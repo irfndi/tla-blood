@@ -10,6 +10,13 @@ release workflow.
 
 ## [Unreleased]
 
+### Changed
+
+- Replaced the MIT license with the PolyForm Noncommercial License 1.0.0
+  (`LICENSE`): free to use for non-commercial purposes; commercial or monetizing
+  use now requires a paid commercial license from Irfandi M
+  <join.mantap@gmail.com>. README, license badge and badge generator updated.
+
 ## [0.1.0] - 2026-12-24
 
 ### Added
