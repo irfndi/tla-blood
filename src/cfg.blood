@@ -51,6 +51,48 @@ priv fn after_equals(line: str) -> str {
     out.trim().clone()
 }
 
+priv fn is_cfg_keyword(k: str) -> bool {
+    k == "SPECIFICATION" || k == "INIT" || k == "NEXT" || k == "INVARIANT" || k == "INVARIANTS" || k == "PROPERTY" || k == "PROPERTIES" || k == "SYMMETRY" || k == "VIEW" || k == "ALIAS" || k == "CONSTRAINT" || k == "CONSTRAINTS" || k == "POSTCONDITION" || k == "CHECK_DEADLOCK" || k == "DEFINITION" || k == "CONSTANT" || k == "CONSTANTS"
+}
+
+priv fn is_cfg_block_scalar_keyword(k: str) -> bool {
+    k == "SPECIFICATION" || k == "INIT" || k == "NEXT" || k == "VIEW" || k == "ALIAS" || k == "SYMMETRY" || k == "CHECK_DEADLOCK"
+}
+
+/// Flatten TLC's block syntax (`KEYWORD` followed by indented values on the
+/// next lines) into single-line entries the rest of the parser handles.
+priv fn normalize_cfg_lines(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let pending: str = ""
+    for raw in text.lines() {
+        let line = raw.trim().clone()
+        if line.len() == 0 || line.starts_with("\\*") || line.starts_with("----") || line.starts_with("====") {
+        } else {
+            let words = line.split(" ")
+            let nonempty: Vec<str> = []
+            for w in words {
+                if w.len() > 0 { nonempty.push(w.clone()) }
+            }
+            if nonempty.len() > 0 && is_cfg_keyword(nonempty[0].clone()) {
+                if nonempty.len() > 1 {
+                    out.push(line.clone())
+                    pending = ""
+                } else if is_cfg_block_scalar_keyword(nonempty[0].clone()) {
+                    pending = nonempty[0].clone()
+                } else {
+                    pending = ""
+                }
+            } else if pending.len() > 0 {
+                out.push("${pending} $line")
+                pending = ""
+            } else {
+                out.push(line.clone())
+            }
+        }
+    }
+    out
+}
+
 pub fn parse_cfg(text: str) -> Config {
     let spec: str = ""
     let init: str = ""
@@ -65,7 +107,7 @@ pub fn parse_cfg(text: str) -> Config {
     let postcondition: Vec<str> = []
     let definitions: Vec<(str, str)> = []
     let check_deadlock = true
-    let lines = text.lines()
+    let lines = normalize_cfg_lines(text)
     for raw in lines {
         let line = raw.trim()
         if line.len() == 0 || line.starts_with("\\*") {

@@ -437,52 +437,155 @@ priv fn expr_has_temporal(e: Expr) -> bool {
     }
 }
 
-pub fn resolve_spec(m: Module, spec_name: str) -> Option<(str, str)> {
-    resolve_spec_depth(m, spec_name, 0)
+priv fn expr_is_temporal_through(m: Module, e: Expr, depth: u64) -> bool {
+    if depth > 8 {
+        return false
+    }
+    if expr_has_temporal(e.clone()) {
+        return true
+    }
+    match e.clone() {
+        Expr.OpCall(name, args) => {
+            match m.find(name) {
+                .Some(d) => if expr_is_temporal_through(m, d.body.clone(), depth + 1) { return true },
+                .None => (),
+            }
+            for a in args {
+                if expr_is_temporal_through(m, a.clone(), depth + 1) { return true }
+            }
+            false
+        },
+        Expr.Apply(base, args) => {
+            if expr_is_temporal_through(m, base.clone(), depth + 1) {
+                return true
+            }
+            for a in args {
+                if expr_is_temporal_through(m, a.clone(), depth + 1) { return true }
+            }
+            false
+        },
+        Expr.Binary(_, l, r) => expr_is_temporal_through(m, l.clone(), depth + 1) || expr_is_temporal_through(m, r.clone(), depth + 1),
+        Expr.Quant(_, _, body) => expr_is_temporal_through(m, body.clone(), depth + 1),
+        Expr.Unary(_, inner) => expr_is_temporal_through(m, inner.clone(), depth + 1),
+        Expr.Var(v) => {
+            match m.find(v.clone()) {
+                .Some(d) => expr_is_temporal_through(m, d.body.clone(), depth + 1),
+                .None => false,
+            }
+        },
+        Expr.Let(_, _) => true,
+        Expr.If(c, a, b) => expr_is_temporal_through(m, c.clone(), depth + 1) || expr_is_temporal_through(m, a.clone(), depth + 1) || expr_is_temporal_through(m, b.clone(), depth + 1),
+        _ => false,
+    }
 }
 
-priv fn resolve_spec_depth(m: Module, spec_name: str, depth: u64) -> Option<(str, str)> {
-    if depth > 8 {
-        return .Some((spec_name.clone(), "Next"))
-    }
-    match m.find(spec_name.clone()) {
-        .None => .None,
-        .Some(d) => match d.body.clone() {
-            Expr.Var(n) => {
-                match m.find(n.clone()) {
-                    .Some(nd) => if expr_has_temporal(nd.body.clone()) {
-                        resolve_spec_depth(m, n, depth + 1)
-                    } else {
-                        .Some((n.clone(), "Next"))
-                    },
-                    .None => .Some((n.clone(), "Next")),
-                }
-            },
-            body => {
-                let (init_name, next_name) = walk_spec(body, "", "")
-                if init_name.len() > 0 && next_name.len() > 0 {
-                    match m.find(init_name.clone()) {
-                        .Some(id) => if expr_has_temporal(id.body.clone()) && init_name != spec_name {
-                            resolve_spec_depth(m, init_name, depth + 1)
-                        } else {
-                            .Some((init_name, next_name))
-                        },
-                        .None => .Some((init_name, next_name)),
-                    }
-                } else if init_name.len() > 0 {
-                    match m.find(init_name.clone()) {
-                        .Some(id) => if expr_has_temporal(id.body.clone()) && init_name != spec_name {
-                            resolve_spec_depth(m, init_name, depth + 1)
-                        } else {
-                            .Some((init_name, "Next"))
-                        },
-                        .None => .Some((init_name, "Next")),
-                    }
-                } else {
-                    .None
-                }
-            },
+pub struct SpecActions {
+    pub init: Option<Expr>
+    pub next: Option<Expr>
+}
+
+priv fn combine_spec_init(a: Option<Expr>, b: Option<Expr>) -> Option<Expr> {
+    match a.clone() {
+        Option.None => b.clone(),
+        Option.Some(x) => match b.clone() {
+            Option.None => Option.Some(x.clone()),
+            Option.Some(y) => Option.Some(Expr.Binary(BinOp.And, x.clone(), y.clone())),
         },
+    }
+}
+
+priv fn spec_alias_body(m: Module, name: str) -> Option<Expr> {
+    match m.find(name.clone()) {
+        .Some(d) => {
+            if d.params.len() > 0 {
+                return .None
+            }
+            if expr_has_temporal(d.body.clone()) {
+                return .Some(d.body.clone())
+            }
+            match d.body.clone() {
+                Expr.Var(w) => {
+                    if w != name { .Some(d.body.clone()) } else { .None }
+                },
+                _ => .None,
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn spec_actions_expr(m: Module, e: Expr, depth: u64) -> SpecActions {
+    if depth > 16 {
+        return SpecActions { init: .None, next: .None }
+    }
+    match e.clone() {
+        Expr.Var(v) => {
+            match spec_alias_body(m, v.clone()) {
+                .Some(body) => spec_actions_expr(m, body.clone(), depth + 1),
+                .None => {
+                    if expr_is_temporal_through(m, Expr.Var(v.clone()), 0) {
+                        SpecActions { init: .None, next: .None }
+                    } else {
+                        SpecActions { init: Option.Some(Expr.Var(v.clone())), next: .None }
+                    }
+                },
+            }
+        },
+        Expr.Binary(BinOp.And, l, r) => {
+            let a = spec_actions_expr(m, l.clone(), depth)
+            let b = spec_actions_expr(m, r.clone(), depth)
+            let init = combine_spec_init(a.init.clone(), b.init.clone())
+            let next = match a.next.clone() {
+                Option.Some(x) => Option.Some(x.clone()),
+                Option.None => b.next.clone(),
+            }
+            SpecActions { init, next }
+        },
+        Expr.Always(inner) => {
+            match inner.clone() {
+                Expr.ActionOp(a, _) => SpecActions { init: .None, next: Option.Some(a.clone()) },
+                other => {
+                    if expr_is_temporal_through(m, other.clone(), 0) {
+                        SpecActions { init: .None, next: .None }
+                    } else {
+                        SpecActions { init: .None, next: Option.Some(other.clone()) }
+                    }
+                },
+            }
+        },
+        Expr.ActionOp(a, _) => SpecActions { init: .None, next: Option.Some(a.clone()) },
+        Expr.Eventually(_) => SpecActions { init: .None, next: .None },
+        other => {
+            if expr_is_temporal_through(m, other.clone(), 0) {
+                SpecActions { init: .None, next: .None }
+            } else {
+                SpecActions { init: Option.Some(other.clone()), next: .None }
+            }
+        },
+    }
+}
+
+pub fn resolve_spec_parts(m: Module, spec_name: str) -> Option<SpecActions> {
+    match m.find(spec_name) {
+        .None => .None,
+        .Some(d) => {
+            let r = spec_actions_expr(m, d.body, 0)
+            if r.init is .None && r.next is .None { .None } else { .Some(r) }
+        },
+    }
+}
+
+pub fn resolve_spec(m: Module, spec_name: str) -> Option<(str, str)> {
+    match resolve_spec_parts(m.clone(), spec_name) {
+        .Some(parts) => match parts.init.clone() {
+            .Some(Expr.Var(i)) => match parts.next.clone() {
+                .Some(Expr.Var(n)) => Option.Some((i.clone(), n.clone())),
+                .Some(_) => Option.Some((i.clone(), "__SpecNext".clone())),
+                .None => Option.Some((i.clone(), "Next".clone())),
+            },
+            _ => .None,
+        },
+        .None => .None,
     }
 }
 

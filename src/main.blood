@@ -1401,6 +1401,12 @@ priv fn load_extends(m: Module, dir: str, depth: u64, reg: Vec<Module>) -> Modul
     Module { name: m.name.clone(), vars: vars.clone(), defs: defs.clone(), extends: m.extends.clone(), instances: m.instances.clone(), nested: m.nested.clone() }
 }
 
+priv fn add_spec_action_def(m: Module, name: str, body: Expr) -> Module {
+    let defs = m.defs.clone()
+    defs.push(Def { name: name.clone(), params: [], body: body.clone() })
+    Module { name: m.name.clone(), vars: m.vars.clone(), defs, extends: m.extends.clone(), instances: m.instances.clone(), nested: m.nested.clone() }
+}
+
 priv fn error_result(message: str) -> CheckResult {
     CheckResult {
         status: Status.Error,
@@ -2236,24 +2242,87 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall,
         return 151u8
     }
 
-    let init_name = if cfg.init.len() > 0 { cfg.init.clone() } else { "Init" }
-    let next_name = if cfg.next.len() > 0 { cfg.next.clone() } else { "Next" }
-    if cfg.spec.len() > 0 && cfg.init.len() == 0 && cfg.next.len() == 0 {
-        match resolve_spec(module.clone(), cfg.spec.clone()) {
-            .Some(pair) => {
-                init_name = pair.0.clone()
-                next_name = pair.1.clone()
+    let init_name = cfg.init.clone()
+    let next_name = cfg.next.clone()
+    let spec_resolved = false
+    if cfg.spec.len() > 0 {
+        match resolve_spec_parts(module.clone(), cfg.spec.clone()) {
+            .Some(parts) => {
+                spec_resolved = true
+                match parts.init.clone() {
+                    .Some(ie) => {
+                        if init_name.len() == 0 {
+                            match ie.clone() {
+                                Expr.Var(v) => {
+                                    if module.find(v.clone()) is .Some(_) {
+                                        init_name = v.clone()
+                                    } else {
+                                        module = add_spec_action_def(module.clone(), "__SpecInit", ie.clone())
+                                        init_name = "__SpecInit"
+                                    }
+                                },
+                                _ => {
+                                    module = add_spec_action_def(module.clone(), "__SpecInit", ie.clone())
+                                    init_name = "__SpecInit"
+                                },
+                            }
+                        }
+                    },
+                    .None => (),
+                }
+                match parts.next.clone() {
+                    .Some(ne) => {
+                        if next_name.len() == 0 {
+                            match ne.clone() {
+                                Expr.Var(v) => {
+                                    if module.find(v.clone()) is .Some(_) {
+                                        next_name = v.clone()
+                                    } else {
+                                        module = add_spec_action_def(module.clone(), "__SpecNext", ne.clone())
+                                        next_name = "__SpecNext"
+                                    }
+                                },
+                                _ => {
+                                    module = add_spec_action_def(module.clone(), "__SpecNext", ne.clone())
+                                    next_name = "__SpecNext"
+                                },
+                            }
+                        }
+                    },
+                    .None => (),
+                }
             },
-            .None => match split_spec(module.clone(), cfg.spec.clone()) {
-                .Some(res) => {
-                    let defs = module.defs.clone()
-                    defs.push(Def { name: "__SpecInit", params: [], body: res.0.clone() })
-                    module = Module { name: module.name.clone(), vars: module.vars.clone(), defs, extends: module.extends.clone(), instances: module.instances.clone() }
-                    init_name = "__SpecInit".clone()
-                    next_name = res.1.clone()
-                },
-                .None => (),
-            },
+            .None => (),
+        }
+    }
+
+    let empty_model = false
+    if init_name.len() == 0 {
+        if cfg.spec.len() > 0 {
+            if spec_resolved {
+                empty_model = true
+            } else {
+                init_name = "Init"
+            }
+        } else if module.find("Init") is .Some(_) {
+            init_name = "Init"
+        } else {
+            empty_model = true
+        }
+    }
+    if empty_model {
+        module = add_spec_action_def(module.clone(), "__EmptyInit", Expr.Bool(false))
+        init_name = "__EmptyInit"
+        if next_name.len() == 0 {
+            module = add_spec_action_def(module.clone(), "__EmptyNext", Expr.Bool(false))
+            next_name = "__EmptyNext"
+        }
+    } else {
+        if init_name.len() == 0 {
+            init_name = "Init"
+        }
+        if next_name.len() == 0 {
+            next_name = "Next"
         }
     }
 
