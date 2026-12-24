@@ -382,6 +382,65 @@ priv fn instance_filename(name: str) -> str {
     "${name}.tla"
 }
 
+priv fn find_module_text(dir: str, name: str) -> Option<str> needs { std.sys.Fs } {
+    let cands: Vec<str> = []
+    cands.push(std.path.join(dir.clone(), "${name}.tla"))
+    cands.push(std.path.join(dir.clone(), "lib/${name}.tla"))
+    cands.push(std.path.join(dir.clone(), "../lib/${name}.tla"))
+    cands.push(std.path.join(dir.clone(), "../../lib/${name}.tla"))
+    cands.push(std.path.join(dir.clone(), "../../../lib/${name}.tla"))
+    cands.push(std.path.join(dir.clone(), "modules/${name}.tla"))
+    cands.push(std.path.join(dir.clone(), "modules/stdlib/${name}.tla"))
+    cands.push(std.path.join(dir.clone(), "../modules/${name}.tla"))
+    cands.push(std.path.join(dir.clone(), "../modules/stdlib/${name}.tla"))
+    cands.push(std.path.join(dir.clone(), "../../modules/stdlib/${name}.tla"))
+    let found: Option<str> = .None
+    for p in cands {
+        if found is .None {
+            match read_file(p) {
+                .Some(t) => { found = .Some(t) },
+                .None => (),
+            }
+        }
+    }
+    found
+}
+
+priv fn parse_module_lenient(text: str) -> Module {
+    let toks = try { lex(text)? } catch { SyntaxError { line, message } => {
+        let _ = line; let _ = message; []
+    } }
+    if toks.len() == 0 {
+        return empty_module()
+    }
+    let child = try { parse_module(move toks)? } catch { SyntaxError { line, message } => {
+        let _ = line; let _ = message; empty_module()
+    } }
+    child
+}
+
+priv fn module_for(dir: str, name: str) -> Module needs { std.sys.Fs } {
+    let child = empty_module()
+    match find_module_text(dir.clone(), name.clone()) {
+        .Some(text) => {
+            child = parse_module_lenient(text)
+        },
+        .None => (),
+    }
+    if child.name.len() == 0 || child.defs.len() == 0 {
+        match standard_module(name.clone()) {
+            .Some(text) => {
+                let std = parse_module_lenient(text)
+                if std.name.len() > 0 {
+                    child = std
+                }
+            },
+            .None => (),
+        }
+    }
+    child
+}
+
 priv fn load_extends(mut m: Module, dir: str, depth: u64) -> Module needs { std.sys.Fs } {
     if depth > 8 {
         return m.clone()
@@ -389,69 +448,43 @@ priv fn load_extends(mut m: Module, dir: str, depth: u64) -> Module needs { std.
     let defs = m.defs.clone()
     let vars = m.vars.clone()
     for ext in m.extends {
-        let path = std.path.join(dir.clone(), "${ext}.tla")
-        match read_file(path) {
-            .Some(text) => {
-                let toks = try { lex(text)? } catch { SyntaxError { line, message } => {
-                    let _ = line; let _ = message; []
-                } }
-                if toks.len() > 0 {
-                    let child = try { parse_module(move toks.clone())? } catch { SyntaxError { line, message } => {
-                        let _ = line; let _ = message; empty_module()
-                    } }
-                    if child.name.len() > 0 && child.name != m.name {
-                        let loaded = load_extends(mut child.clone(), dir.clone(), depth + 1)
-                        for d in loaded.defs {
-                            defs.push(d.clone())
-                        }
-                        for v in loaded.vars {
-                            let dup = false
-                            for existing in vars {
-                                if existing == v {
-                                    dup = true
-                                }
-                            }
-                            if !dup {
-                                vars.push(v.clone())
-                            }
-                        }
+        let child = module_for(dir.clone(), ext.clone())
+        if child.name.len() > 0 && child.name != m.name {
+            let loaded = load_extends(mut child.clone(), dir.clone(), depth + 1)
+            for d in loaded.defs {
+                defs.push(d.clone())
+            }
+            for v in loaded.vars {
+                let dup = false
+                for existing in vars {
+                    if existing == v {
+                        dup = true
                     }
                 }
-            },
-            .None => (),
+                if !dup {
+                    vars.push(v.clone())
+                }
+            }
         }
     }
     for inst in m.instances.clone() {
-        let path = std.path.join(dir.clone(), instance_filename(inst.module.clone()))
-        match read_file(path) {
-            .Some(text) => {
-                let toks = try { lex(text)? } catch { SyntaxError { line, message } => {
-                    let _ = line; let _ = message; []
-                } }
-                if toks.len() > 0 {
-                    let child = try { parse_module(move toks.clone())? } catch { SyntaxError { line, message } => {
-                        let _ = line; let _ = message; empty_module()
-                    } }
-                    if child.name.len() > 0 {
-                        let loaded = load_extends(mut child.clone(), dir.clone(), depth + 1)
-                        let local_subs = inst.subs.clone()
-                        if inst.alias.len() > 0 {
-                            for d in loaded.defs.clone() {
-                                local_subs.push((d.name.clone(), Expr.Var("${inst.alias}!${d.name}")))
-                            }
-                        }
-                        for d in loaded.defs {
-                            let body = subst_expr(d.body.clone(), local_subs.clone(), [])
-                            if inst.alias.len() == 0 {
-                                defs.push(Def { name: d.name.clone(), params: d.params.clone(), body })
-                            } else {
-                                defs.push(Def { name: "${inst.alias}!${d.name}", params: d.params.clone(), body })
-                            }
-                        }
-                    }
+        let child = module_for(dir.clone(), inst.module.clone())
+        if child.name.len() > 0 {
+            let loaded = load_extends(mut child.clone(), dir.clone(), depth + 1)
+            let local_subs = inst.subs.clone()
+            if inst.alias.len() > 0 {
+                for d in loaded.defs.clone() {
+                    local_subs.push((d.name.clone(), Expr.Var("${inst.alias}!${d.name}")))
                 }
-            },
-            .None => (),
+            }
+            for d in loaded.defs {
+                let body = subst_expr(d.body.clone(), local_subs.clone(), [])
+                if inst.alias.len() == 0 {
+                    defs.push(Def { name: d.name.clone(), params: d.params.clone(), body })
+                } else {
+                    defs.push(Def { name: "${inst.alias}!${d.name}", params: d.params.clone(), body })
+                }
+            }
         }
     }
     Module { name: m.name.clone(), vars: vars.clone(), defs: defs.clone(), extends: m.extends.clone(), instances: m.instances.clone() }
@@ -1195,7 +1228,15 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall,
                 error_result("liveness properties are not supported: ${cfg.properties[0]}")
             } else {
                 try {
-                    check_with_options(module.clone(), invariants, opts.max_states, init_name, next_name, cfg.check_deadlock && !opts.disable_deadlock)?
+                    let ccfg = CheckCfg {
+                        check_deadlock: cfg.check_deadlock && !opts.disable_deadlock,
+                        view: cfg.view.clone(),
+                        alias: cfg.alias.clone(),
+                        constraints: cfg.constraints.clone(),
+                        postconditions: cfg.postcondition.clone(),
+                        symmetry: if cfg.symmetry.len() > 0 { cfg.symmetry[0].clone() } else { "" },
+                    }
+                    check_with_config(module.clone(), invariants, opts.max_states, init_name, next_name, ccfg)?
                 } catch {
                     EvalError { message } => error_result(message),
                 }

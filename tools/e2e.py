@@ -483,6 +483,38 @@ def undefined_cfg_identifiers_become_model_values():
     assert r.returncode == 0
 
 
+@case
+def cfg_view_projects_state_identity():
+    spec = SPEC_DIR / 'CfgView.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'distinct': 2})
+    assert r.returncode == 0
+
+
+@case
+def cfg_constraint_prunes_and_postcondition_checks():
+    spec = SPEC_DIR / 'CfgConstraint.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'distinct': 3})
+    assert r.returncode == 0
+    r2, d2 = json_case(spec, ['--cfg', str(SPEC_DIR / 'CfgConstraintBad.cfg')])
+    assert d2['status'] == 'invariant' and d2['name'] == 'PostBad', d2
+    assert r2.returncode == 12
+
+
+@case
+def cfg_symmetry_reduces_the_state_space():
+    spec = SPEC_DIR / 'CfgSymmetry.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'distinct': 4})
+    assert r.returncode == 0
+    r2, d2 = check_counts(spec, {'status': 'ok', 'distinct': 8}, ['--cfg', str(SPEC_DIR / 'CfgSymmetryNoSym.cfg')])
+    assert r2.returncode == 0
+
+
+@case
+def standard_modules_evaluate_and_load_text():
+    spec = SPEC_DIR / 'StdModules.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'distinct': 1})
+    assert r.returncode == 0
+
 def main():
     global BINARY
     ap = argparse.ArgumentParser()

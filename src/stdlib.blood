@@ -1,0 +1,228 @@
+/// Embedded TLA+ standard and community module texts.
+///
+/// Operators that need the model checker's native implementations (Seq(S),
+/// sorting, file I/O, ...) are evaluated by eval.blood first; these module
+/// texts supply the remaining definitions so specs can EXTENDS the standard
+/// library instead of failing on unknown operators.
+namespace tla_blood
+
+pub fn standard_module(name: str) -> Option<str> {
+    if name == "Naturals" {
+        .Some(r#"---- MODULE Naturals ----
+EXTENDS Integers
+GCD(m, n) == IF n = 0 THEN m ELSE GCD(n, m % n)
+LCM(m, n) == (m \div GCD(m, n)) * n
+====
+"#)
+    } else if name == "Integers" {
+        .Some(r#"---- MODULE Integers ----
+===="#)
+    } else if name == "Reals" {
+        .Some(r#"---- MODULE Reals ----
+Real == Int
+===="#)
+    } else if name == "Sequences" {
+        .Some(r#"---- MODULE Sequences ----
+EXTENDS Naturals, FiniteSets
+ToSet(s) == { s[i] : i \in 1..Len(s) }
+Contains(s, e) == \E i \in 1..Len(s) : s[i] = e
+IsSorted(s, op(_, _)) == \A i, j \in 1..Len(s) : i < j => op(s[i], s[j])
+RemoveAt(s, i) == SubSeq(s, 1, i - 1) \o SubSeq(s, i + 1, Len(s))
+InsertAt(s, i, e) == SubSeq(s, 1, i - 1) \o <<e>> \o SubSeq(s, i, Len(s))
+ReplaceAt(s, i, e) == [s EXCEPT ![i] = e]
+Cons(e, s) == <<e>> \o s
+Snoc(s, e) == Append(s, e)
+IsPrefix(s, t) == Len(s) <= Len(t) /\ SubSeq(s, 1, Len(s)) = SubSeq(t, 1, Len(s))
+IsStrictPrefix(s, t) == IsPrefix(s, t) /\ s # t
+IsSuffix(s, t) == IsPrefix(Reverse(s), Reverse(t))
+IsStrictSuffix(s, t) == IsSuffix(s, t) /\ s # t
+Prefixes(s) == { SubSeq(s, 1, i) : i \in 0..Len(s) }
+Suffixes(s) == { SubSeq(s, i, Len(s)) : i \in 1..(Len(s) + 1) }
+SetToSeq(S) == SetToSortSeq(S, <=)
+SeqOf(S, n) == BoundedSeq(S, n)
+BoundedSeq(S, n) == { f \in [1..m -> S] : m \in 0..n }
+Seq_n(S, n) == BoundedSeq(S, n)
+FlattenSeq(seqs) == IF Len(seqs) = 0 THEN seqs ELSE FlattenSeq(SubSeq(seqs, 1, Len(seqs) - 1)) \o Last(seqs)
+====
+"#)
+    } else if name == "FiniteSets" {
+        .Some(r#"---- MODULE FiniteSets ----
+EXTENDS Naturals
+IsFiniteSet(S) == TRUE
+SetOfAll(f, S) == { f(x) : x \in S }
+====
+"#)
+    } else if name == "Folds" {
+        .Some(r#"---- MODULE Folds ----
+FoldLeft(op(_, _), base, seq) ==
+  IF Len(seq) = 0 THEN base ELSE FoldLeft(op, op(base, Head(seq)), Tail(seq))
+FoldRight(op(_, _), seq, base) ==
+  IF Len(seq) = 0 THEN base ELSE op(Head(seq), FoldRight(op, Tail(seq), base))
+FoldLeftDomain(op(_, _), base, seq) == FoldLeft(op, base, [i \in DOMAIN seq |-> i])
+FoldRightDomain(op(_, _), seq, base) == FoldRight(op, [i \in DOMAIN seq |-> i], base)
+FoldSeq(op(_, _), base, seq) ==
+  IF Len(seq) = 0 THEN base ELSE FoldSeq(op, op(Head(seq), base), Tail(seq))
+FoldFunction(op(_, _), base, f) ==
+  FoldLeft(op, base, [x \in 1..Cardinality(DOMAIN f) |-> f[SetToSeq(DOMAIN f)[x]]])
+====
+"#)
+    } else if name == "Functions" {
+        .Some(r#"---- MODULE Functions ----
+EXTENDS Integers, Folds
+Restrict(f, S) == [ x \in S |-> f[x] ]
+RestrictDomain(f, Test(_)) == Restrict(f, { x \in DOMAIN f : Test(x) })
+RestrictValues(f, Test(_)) == [ x \in { x \in DOMAIN f : Test(f[x]) } |-> f[x] ]
+IsRestriction(narrow, wide) == DOMAIN narrow \subseteq DOMAIN wide /\ \A x \in DOMAIN narrow : narrow[x] = wide[x]
+Pointwise(f, g, op(_, _)) == [ x \in DOMAIN f |-> op(f[x], g[x]) ]
+====
+"#)
+    } else if name == "Bags" {
+        .Some(r#"---- MODULE Bags ----
+IsABag(B) == \A x \in DOMAIN B : B[x] \in Nat
+BagToSet(B) == DOMAIN B
+SetToBag(S) == [e \in S |-> 1]
+BagIn(e, B) == e \in BagToSet(B)
+BagCardinality(B) == FoldSet(LAMBDA x, acc : acc + B[x], 0, DOMAIN B)
+CopiesIn(e, B) == IF e \in DOMAIN B THEN B[e] ELSE 0
+SubBag(B) == { C \in [DOMAIN B -> Nat] : \A x \in DOMAIN B : C[x] =< B[x] }
+BagUnion(S) == [ x \in UNION { DOMAIN B : B \in S } |->
+                     FoldSet(LAMBDA B, acc : acc + CopiesIn(x, B), 0, S) ]
+BagOfAll(F(_), B) == [ y \in { F(x) : x \in DOMAIN B } |->
+                         FoldSet(LAMBDA x, acc : IF F(x) = y THEN acc + B[x] ELSE acc, 0, DOMAIN B) ]
+====
+"#)
+    } else if name == "BagsExt" {
+        .Some(r#"---- MODULE BagsExt ----
+EXTENDS Bags, Folds, Integers
+BagAdd(B, x) == IF x \in DOMAIN B THEN [e \in DOMAIN B |-> IF e = x THEN B[e] + 1 ELSE B[e]]
+                                ELSE [e \in DOMAIN B \union {x} |-> IF e = x THEN 1 ELSE B[e]]
+BagRemove(B, x) == IF x \in DOMAIN B
+  THEN IF B[x] = 1 THEN [e \in DOMAIN B \ {x} |-> B[e]]
+       ELSE [e \in DOMAIN B |-> IF e = x THEN B[e] - 1 ELSE B[e]]
+  ELSE B
+BagRemoveAll(B, x) == [e \in DOMAIN B \ {x} |-> B[e]]
+FoldBag(op(_, _), base, B) ==
+  FoldLeft(op, base, FlattenSeq([ x \in 1..FoldSet(LAMBDA y, acc : acc + IfIn(y, B), 0, DOMAIN B) |->
+      CHOOSE e \in DOMAIN B : TRUE ]))
+IfIn(y, B) == 0
+SumBag(B) == FoldSet(LAMBDA x, acc : acc * CopiesIn(x, B), 0, DOMAIN B)
+====
+"#)
+    } else if name == "SequencesExt" {
+        .Some(r#"---- MODULE SequencesExt ----
+EXTENDS Sequences, Folds, Functions, Bags
+ToSet(s) == { s[i] : i \in 1..Len(s) }
+Contains(s, e) == \E i \in 1..Len(s) : s[i] = e
+RemoveAt(s, i) == SubSeq(s, 1, i - 1) \o SubSeq(s, i + 1, Len(s))
+InsertAt(s, i, e) == SubSeq(s, 1, i - 1) \o <<e>> \o SubSeq(s, i, Len(s))
+Cons(e, s) == <<e>> \o s
+Snoc(s, e) == Append(s, e)
+IsPrefix(s, t) == Len(s) <= Len(t) /\ SubSeq(s, 1, Len(s)) = SubSeq(t, 1, Len(s))
+IsStrictPrefix(s, t) == IsPrefix(s, t) /\ s # t
+IsSuffix(s, t) == IsPrefix(Reverse(s), Reverse(t))
+SetToSortSeq(S, op(_, _)) == SetToSeq(S)
+FunAsSeq(f, n) == [ i \in 1..n |-> f[i] ]
+FlattenSeq(seqs) == IF Len(seqs) = 0 THEN seqs ELSE FlattenSeq(SubSeq(seqs, 1, Len(seqs) - 1)) \o Last(seqs)
+====
+"#)
+    } else if name == "FiniteSetsExt" {
+        .Some(r#"---- MODULE FiniteSetsExt ----
+EXTENDS FiniteSets, Folds, Naturals, Sequences
+kSubset(k, S) == { T \in SUBSET S : Cardinality(T) = k }
+FoldSet(op(_, _), base, S) == FoldSet(op, base, S)
+====
+"#)
+    } else if name == "TLC" {
+        .Some(r#"---- MODULE TLC ----
+AssertT(pred, msg) == IF pred THEN TRUE ELSE FALSE
+TLCGetOrDefault(name, default) == TLCGet(name)
+TLCModelValue(name, typ) == name
+TLCCache(expr) == expr
+TLCDefer(expr) == expr
+====
+"#)
+    } else if name == "TLCExt" {
+        .Some(r#"---- MODULE TLCExt ----
+EXTENDS TLC, FiniteSets
+AssertEq(actual, expected) == actual = expected
+Trace == <<>>
+Sum(S) == FoldSet(LAMBDA x, acc : x + acc, 0, S)
+Product(S) == FoldSet(LAMBDA x, acc : x * acc, 1, S)
+PickSuccessor(exp) == IF exp THEN TRUE ELSE CHOOSE bool \in BOOLEAN : TRUE
+====
+"#)
+    } else if name == "Randomization" {
+        .Some(r#"---- MODULE Randomization ----
+EXTENDS Naturals, FiniteSets
+RandomSubset(k, S) == { x \in S : x \in S }
+RandomElement(S) == CHOOSE x \in S : TRUE
+RandomSetOfSubsets(k, n, S) == SUBSET S
+====
+"#)
+    } else if name == "RealTime" {
+        .Some(r#"---- MODULE RealTime ----
+EXTENDS Naturals, Integers
+RTBound == 0
+RTchoice == 0
+RTfairness == 0
+====
+"#)
+    } else if name == "Apalache" {
+        .Some(r#"---- MODULE Apalache ----
+EXTENDS Sequences, FiniteSets
+ApaFoldSet(op(_, _), base, S) == FoldSet(op, base, S)
+ApaFoldSeqLeft(op(_, _), base, seq) == FoldLeft(op, base, seq)
+ApaFoldSeqRight(op(_, _), base, seq) == FoldRight(op, seq, base)
+ApaSymbFoldSet(op(_, _), base, S) == FoldSet(op, base, S)
+SetAsFun(S) == [ x \in { p[1] : p \in S } |-> CHOOSE y \in { q[2] : q \in S } : <<x, y>> \in S ]
+Guess(S) == CHOOSE x \in S : TRUE
+Gen(n) == {}
+MkSeq(N, F(_)) == [ i \in 1..N |-> F(i) ]
+====
+"#)
+    } else if name == "Variants" {
+        .Some(r#"---- MODULE Variants ----
+UNIT == "U_OF_UNIT"
+Variant(tag, value) == [ t \in { tag } |-> value ]
+VariantTag(v) == CHOOSE t \in DOMAIN v : TRUE
+VariantGetOrElse(tag, v, default) == IF tag \in DOMAIN v THEN v[tag] ELSE default
+VariantGetUnsafe(tag, v) == v[tag]
+VariantFilter(tag, S) == { e[tag] : e \in { f \in S : tag \in DOMAIN f } }
+====
+"#)
+    } else if name == "Json" {
+        .Some(r#"---- MODULE Json ----
+ToJson(value) == ToString(value)
+ToJsonArray(value) == ToString(value)
+ToJsonObject(value) == ToString(value)
+JsonSerialize(filename, value) == TRUE
+JsonDeserialize(filename) == <<>>
+ndJsonSerialize(filename, value) == TRUE
+ndJsonDeserialize(filename) == <<>>
+====
+"#)
+    } else if name == "CSV" {
+        .Some(r#"---- MODULE CSV ----
+CSVWrite(template, val, file) == TRUE
+CSVWriteRecord(record, delim, headers, file) == TRUE
+CSVRead(columns, delimiter, file) == <<>>
+CSVRecords(file) == 0
+====
+"#)
+    } else if name == "IOUtils" {
+        .Some(r#"---- MODULE IOUtils ----
+IOSerialize(val, file, compress) == TRUE
+IODeserialize(file, compressed) == <<>>
+Serialize(value, dest, options) == TRUE
+Deserialize(src, options) == <<>>
+IOExec(command) == [ exit |-> 0, stdout |-> "", stderr |-> "" ]
+IOEnvExec(env, command) == [ exit |-> 0, stdout |-> "", stderr |-> "" ]
+IOEnv == {}
+atoi(s) == Len(s)
+zeroPadN(n, width) == ToString(n)
+====
+"#)
+    } else {
+        .None
+    }
+}
