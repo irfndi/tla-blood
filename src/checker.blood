@@ -599,7 +599,7 @@ pub fn resolve_spec_parts(m: Module, spec_name: str) -> Option<SpecActions> {
 }
 
 pub fn resolve_spec(m: Module, spec_name: str) -> Option<(str, str)> {
-    match resolve_spec_parts(m.clone(), spec_name) {
+    match resolve_spec_parts(m, spec_name) {
         .Some(parts) => match parts.init.clone() {
             .Some(Expr.Var(i)) => match parts.next.clone() {
                 .Some(Expr.Var(n)) => Option.Some((i.clone(), n.clone())),
@@ -772,7 +772,7 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
             fail EvalError { message: "unknown POSTCONDITION operator '$pc'" }
         }
     }
-    let sym = symmetry_cfg(m.clone(), cfg.symmetry.clone())?
+    let sym = symmetry_cfg(m, cfg.symmetry.clone())?
     let max_depth = cfg.max_depth
     let cont = cfg.continue_on_violation
     let violations: Vec<Violation> = []
@@ -783,16 +783,16 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
     let head: u64 = 0
     let limit_hit = false
 
-    let inits = initial_states(m.clone(), init_name.clone())?
+    let inits = initial_states(m, init_name.clone())?
     for st0 in inits {
-        let cok = constraint_holds(m.clone(), constraints.clone(), st0.clone())?
+        let cok = constraint_holds(m, constraints.clone(), st0.clone())?
         let st = if cok {
-            let k = identity_key(m.clone(), st0.clone(), view.clone(), sym.clone())?
+            let k = identity_key(m, st0.clone(), view.clone(), sym)?
             State { values: st0.values.clone(), key: k }
         } else {
             State { values: st0.values.clone(), key: "" }
         }
-        let env0 = state_env_at(m.clone(), st.clone(), 1u64)
+        let env0 = state_env_at(m, st.clone(), 1u64)
         if cok {
             generated += 1
             let id = nodes.len()
@@ -809,10 +809,10 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
             if added || view.len() > 0 {
                 let inv_env = env0.clone()
                 if added && nodes.len() > id {
-                    inv_env.locals.push(("Trace", trace_value(m.clone(), nodes.clone(), id)))
+                    inv_env.locals.push(("Trace", trace_value(m, nodes.clone(), id)))
                 }
                 for inv in invariants.clone() {
-                    if !invariant_holds_env(m.clone(), inv.clone(), inv_env.clone())? {
+                    if !invariant_holds_env(m, inv.clone(), inv_env.clone())? {
                         let trace: Vec<State> = if nodes.len() > id { build_trace(nodes.clone(), id) } else { let one: Vec<State> = []; one.push(st.clone()); one }
                         if cont {
                             violations.push(Violation { kind: "invariant", name: inv.clone(), message: "Invariant violation", trace: trace.clone() })
@@ -833,7 +833,7 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
             }
         } else {
             for inv in invariants.clone() {
-                if !invariant_holds_env(m.clone(), inv.clone(), env0.clone())? {
+                if !invariant_holds_env(m, inv.clone(), env0.clone())? {
                     let trace: Vec<State> = [st.clone()]
                     if cont {
                         violations.push(Violation { kind: "invariant", name: inv.clone(), message: "Invariant violation", trace: trace.clone() })
@@ -859,7 +859,7 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
         head += 1
         let node = nodes[id].clone()
         if !(max_depth > 0 && node.depth >= max_depth) {
-        let succs = successors(m.clone(), next_name.clone(), node.state.clone())?
+        let succs = successors(m, next_name.clone(), node.state.clone())?
         if succs.len() == 0 && cfg.check_deadlock {
             return CheckResult {
                 status: Status.Deadlock,
@@ -873,9 +873,9 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
             }
         }
         for s0 in succs {
-            let cok = constraint_holds(m.clone(), constraints.clone(), s0.clone())?
+            let cok = constraint_holds(m, constraints.clone(), s0.clone())?
             if cok {
-                let k = identity_key(m.clone(), s0.clone(), view.clone(), sym.clone())?
+                let k = identity_key(m, s0.clone(), view.clone(), sym)?
                 let s = State { values: s0.values.clone(), key: k }
                 generated += 1
                 let new_id = nodes.len()
@@ -890,12 +890,12 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
                     }
                 }
                 if added || view.len() > 0 {
-                    let env0 = state_env_at(m.clone(), s.clone(), node.depth + 1)
+                    let env0 = state_env_at(m, s.clone(), node.depth + 1)
                     if added && nodes.len() > new_id {
-                        env0.locals.push(("Trace", trace_value(m.clone(), nodes.clone(), new_id)))
+                        env0.locals.push(("Trace", trace_value(m, nodes.clone(), new_id)))
                     }
                     for inv in invariants.clone() {
-                        if !invariant_holds_env(m.clone(), inv.clone(), env0.clone())? {
+                        if !invariant_holds_env(m, inv.clone(), env0.clone())? {
                             let trace = if nodes.len() > new_id { build_trace(nodes.clone(), new_id) } else { build_trace(nodes.clone(), id) }
                             if cont {
                                 violations.push(Violation { kind: "invariant", name: inv.clone(), message: "Invariant violation", trace: trace.clone() })
@@ -915,9 +915,9 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
                     }
                 }
             } else {
-                let env0 = state_env_at(m.clone(), s0.clone(), node.depth + 1)
+                let env0 = state_env_at(m, s0.clone(), node.depth + 1)
                 for inv in invariants.clone() {
-                    if !invariant_holds_env(m.clone(), inv.clone(), env0.clone())? {
+                    if !invariant_holds_env(m, inv.clone(), env0.clone())? {
                         let base: Vec<State> = build_trace(nodes.clone(), id)
                         let trace: Vec<State> = base.clone()
                         trace.push(s0.clone())
@@ -944,7 +944,7 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
 
     let status = if limit_hit { Status.Incomplete } else { Status.Ok }
     let message = if limit_hit { "Reached max-states limit" } else { "" }
-    let failed_post = check_postconditions(m.clone(), posts.clone(), generated, seen.len(), queue.len() - head, max_depth_of(nodes))?
+    let failed_post = check_postconditions(m, posts.clone(), generated, seen.len(), queue.len() - head, max_depth_of(nodes))?
     if failed_post.len() > 0 {
         return CheckResult {
             status: Status.Invariant,
@@ -991,13 +991,13 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
     let limit_hit = false
     let view = cfg.view.clone()
     let constraints = cfg.constraints.clone()
-    let sym = symmetry_cfg(m.clone(), cfg.symmetry.clone())?
+    let sym = symmetry_cfg(m, cfg.symmetry.clone())?
 
-    let init_states = initial_states(m.clone(), init_name.clone())?
+    let init_states = initial_states(m, init_name.clone())?
     for st0 in init_states {
-        if !constraint_holds(m.clone(), constraints.clone(), st0.clone())? {
+        if !constraint_holds(m, constraints.clone(), st0.clone())? {
         } else {
-            let k = identity_key(m.clone(), st0.clone(), view.clone(), sym.clone())?
+            let k = identity_key(m, st0.clone(), view.clone(), sym)?
             let st = State { values: st0.values.clone(), key: k }
             generated += 1
             if !seen.contains(st.key.clone()) {
@@ -1018,11 +1018,11 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
         let id = queue[head]
         head += 1
         let cur = states[id].clone()
-        let succs = successors(m.clone(), next_name.clone(), cur)?
+        let succs = successors(m, next_name.clone(), cur)?
         for s0 in succs {
-            if !constraint_holds(m.clone(), constraints.clone(), s0.clone())? {
+            if !constraint_holds(m, constraints.clone(), s0.clone())? {
             } else {
-                let k = identity_key(m.clone(), s0.clone(), view.clone(), sym.clone())?
+                let k = identity_key(m, s0.clone(), view.clone(), sym)?
                 let s = State { values: s0.values.clone(), key: k }
                 generated += 1
                 match seen.lookup(s.key.clone()) {
