@@ -10,6 +10,11 @@ release workflow.
 
 ## [Unreleased]
 
+### Changed
+
+- LICENSE: back to the MIT license (from PolyForm Noncommercial 1.0.0).
+  README license section, license badge and badge generator restored to MIT.
+
 ## [0.2.0] - 2026-12-24
 
 ### Added
