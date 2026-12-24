@@ -459,6 +459,30 @@ def tlc_cli_flags_are_accepted():
         assert json.loads(r.stdout.strip().splitlines()[-1])['status'] == 'ok'
 
 
+@case
+def implication_continuation_bullet_stays_inside_implication():
+    spec = SPEC_DIR / 'ImplicationPrecedence.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'distinct': 3, 'generated': 4},
+                        ['--cfg', str(SPEC_DIR / 'ImplicationPrecedence.cfg')])
+    assert r.returncode == 0
+
+
+@case
+def temporal_action_op_with_implication_parses():
+    spec = SPEC_DIR / 'TemporalActionOp.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'TemporalActionOp.cfg')])
+    assert r.returncode == 0
+
+
+@case
+def undefined_cfg_identifiers_become_model_values():
+    spec = SPEC_DIR / 'CfgModelValues.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'distinct': 4, 'generated': 4},
+                        ['--cfg', str(SPEC_DIR / 'CfgModelValues.cfg')])
+    assert r.returncode == 0
+
+
 def main():
     global BINARY
     ap = argparse.ArgumentParser()
