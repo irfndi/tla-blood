@@ -279,7 +279,21 @@ priv fn subst_expr(e: Expr, subs: Vec<(str, Expr)>, shadow: Vec<str>) -> Expr {
             }
             match subst_lookup(subs.clone(), shadow.clone(), name.clone()) {
                 .Some(Expr.Var(real)) => Expr.OpCall(real.clone(), out),
-                _ => Expr.OpCall(name.clone(), out),
+                .Some(Expr.Lambda(lps, lbody)) => {
+                    let lsubs = subs.clone()
+                    for i in 0..lps.clone().len() {
+                        if i < out.len() {
+                            lsubs.push((lps[i].clone(), out[i].clone()))
+                        }
+                    }
+                    let lsh = shadow.clone()
+                    for prm in lps.clone() {
+                        lsh.push(prm.clone())
+                    }
+                    subst_expr(lbody.clone(), lsubs, lsh)
+                },
+                .Some(other) => Expr.Apply(other.clone(), out),
+                .None => Expr.OpCall(name.clone(), out),
             }
         },
         Expr.Binary(op, l, r) => Expr.Binary(op, subst_expr(l.clone(), subs.clone(), shadow.clone()), subst_expr(r.clone(), subs.clone(), shadow.clone())),
@@ -362,10 +376,10 @@ priv fn subst_expr(e: Expr, subs: Vec<(str, Expr)>, shadow: Vec<str>) -> Expr {
         },
         Expr.Except(base, updates) => {
             let nu: Vec<ExceptUpdate> = []
-            for u in updates {
+            for u in updates.clone() {
                 let path: Vec<ExceptPath> = []
-                for step in u.path {
-                    match step {
+                for step in u.path.clone() {
+                    match step.clone() {
                         ExceptPath.Index(ix) => path.push(ExceptPath.Index(subst_expr(ix.clone(), subs.clone(), shadow.clone()))),
                         ExceptPath.Field(f) => path.push(ExceptPath.Field(f.clone())),
                     }
@@ -375,7 +389,16 @@ priv fn subst_expr(e: Expr, subs: Vec<(str, Expr)>, shadow: Vec<str>) -> Expr {
             Expr.Except(subst_expr(base.clone(), subs.clone(), shadow.clone()), nu)
         },
         Expr.Unchanged(inner) => Expr.Unchanged(subst_expr(inner.clone(), subs.clone(), shadow.clone())),
-        Expr.ActionOp(inner, names) => Expr.ActionOp(subst_expr(inner.clone(), subs.clone(), shadow.clone()), names.clone()),
+        Expr.ActionOp(inner, names) => {
+            let nn: Vec<str> = []
+            for nm in names {
+                match subst_lookup(subs.clone(), shadow.clone(), nm.clone()) {
+                    .Some(Expr.Var(real)) => nn.push(real.clone()),
+                    _ => nn.push(nm.clone()),
+                }
+            }
+            Expr.ActionOp(subst_expr(inner.clone(), subs.clone(), shadow.clone()), nn)
+        },
         Expr.FuncSet(d, c) => Expr.FuncSet(subst_expr(d.clone(), subs.clone(), shadow.clone()), subst_expr(c.clone(), subs.clone(), shadow.clone())),
         Expr.Apply(f, args) => {
             let out: Vec<Expr> = []
@@ -407,7 +430,7 @@ priv fn subst_expr(e: Expr, subs: Vec<(str, Expr)>, shadow: Vec<str>) -> Expr {
         },
         Expr.Always(inner) => Expr.Always(subst_expr(inner.clone(), subs.clone(), shadow.clone())),
         Expr.Eventually(inner) => Expr.Eventually(subst_expr(inner.clone(), subs.clone(), shadow.clone())),
-        other => other,
+        other => other.clone(),
     }
 }
 
@@ -474,53 +497,908 @@ priv fn module_for(dir: str, name: str) -> Module needs { std.sys.Fs } {
     child
 }
 
-priv fn load_extends(mut m: Module, dir: str, depth: u64) -> Module needs { std.sys.Fs } {
+priv fn is_standard_module(name: str) -> bool {
+    name == "Naturals" || name == "Integers" || name == "Sequences" || name == "FiniteSets" || name == "Reals" || name == "Bags" || name == "Functions" || name == "TLC" || name == "TCLExt" || name == "TLAPS" || name == "Apalache" || name == "Randomization" || name == "IOUtils" || name == "CSV" || name == "Json" || name == "Bitwise" || name == "Combinatorics" || name == "DyadicRationals" || name == "Folds" || name == "Graphs" || name == "Relations" || name == "SequencesExt" || name == "FiniteSetsExt" || name == "BagsExt" || name == "Statistics" || name == "VectorClocks" || name == "UndirectedGraphs" || name == "SVG"
+}
+
+priv fn find_nested_module(mods: Vec<Module>, name: str) -> Option<Module> {
+    for md in mods {
+        if md.name == name {
+            return .Some(md.clone())
+        }
+        match find_nested_module(md.nested.clone(), name.clone()) {
+            .Some(hit) => return .Some(hit),
+            .None => (),
+        }
+    }
+    .None
+}
+
+priv fn add_registry(reg: Vec<Module>, m: Module) -> Vec<Module> {
+    let out = reg.clone()
+    let seen = false
+    for x in out.clone() {
+        if x.name == m.name { seen = true }
+    }
+    if !seen { out.push(m.clone()) }
+    for sub in m.nested.clone() {
+        let dup = false
+        for x in out.clone() {
+            if x.name == sub.name { dup = true }
+        }
+        if !dup { out.push(sub.clone()) }
+    }
+    out
+}
+
+priv fn parse_file_module(path: str) -> Option<Module> needs { std.sys.Fs } {
+    match read_file(path) {
+        .Some(text) => {
+            let toks = try { lex(text)? } catch {
+                SyntaxError { line, message } => {
+                    let _ = line
+                    let _ = message
+                    []
+                },
+            }
+            if toks.len() == 0 {
+                return .None
+            }
+            let parsed = try { parse_module(move toks.clone())? } catch {
+                SyntaxError { line, message } => {
+                    let _ = line
+                    let _ = message
+                    empty_module()
+                },
+            }
+            if parsed.name.len() == 0 { .None } else { .Some(parsed) }
+        },
+        .None => .None,
+    }
+}
+
+priv fn resolve_module_ast(name: str, dir: str, reg: Vec<Module>) -> Option<Module> needs { std.sys.Fs } {
+    match find_nested_module(reg.clone(), name.clone()) {
+        .Some(hit) => return .Some(hit),
+        .None => (),
+    }
+    match find_module_text(dir.clone(), name.clone()) {
+        .Some(text) => {
+            let m = parse_module_lenient(text)
+            if m.name.len() > 0 { return .Some(m) }
+        },
+        .None => (),
+    }
+    match standard_module(name.clone()) {
+        .Some(text) => {
+            let m = parse_module_lenient(text)
+            if m.name.len() > 0 { return .Some(m) }
+        },
+        .None => (),
+    }
+    .None
+}
+
+priv fn rewrite_qualified(e: Expr, prefix: str, aliases: Vec<str>, alias_params: Vec<str>, def_names: Vec<str>) -> Expr {
+    match e.clone() {
+        Expr.OpCall(name, args) => {
+            if name == "!" && args.len() == 2 {
+                let head = args[0].clone()
+                let field = args[1].clone()
+                match head {
+                    Expr.Var(b) => {
+                        let first = one_segment(b.clone())
+                        let is_alias = aliases.contains(first.clone())
+                        if is_alias {
+                            let nb = "${prefix}!${b}"
+                            if alias_params.len() > 0 {
+                                let hargs: Vec<Expr> = []
+                                for p in alias_params.clone() { hargs.push(Expr.Var(p.clone())) }
+                                return Expr.OpCall("!".clone(), [Expr.OpCall(nb, hargs), field])
+                            } else {
+                                return Expr.OpCall("!".clone(), [Expr.Var(nb), field])
+                            }
+                        }
+                        return Expr.OpCall("!".clone(), [Expr.Var(b.clone()), field])
+                    },
+                    Expr.OpCall(bn, bargs) => {
+                        let first = one_segment(bn.clone())
+                        let is_alias = aliases.contains(first.clone())
+                        let nargs: Vec<Expr> = []
+                        if is_alias {
+                            for p in alias_params.clone() { nargs.push(Expr.Var(p.clone())) }
+                        }
+                        for a in bargs { nargs.push(rewrite_qualified(a.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone())) }
+                        let nbn = if is_alias { "${prefix}!${bn}" } else { bn.clone() }
+                        return Expr.OpCall("!".clone(), [Expr.OpCall(nbn, nargs), field])
+                    },
+                    other => {
+                        return Expr.OpCall("!".clone(), [rewrite_qualified(other.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone()), field])
+                    },
+                }
+            }
+            if def_names.contains(name.clone()) {
+                let nargs: Vec<Expr> = []
+                for p in alias_params.clone() { nargs.push(Expr.Var(p.clone())) }
+                for a in args { nargs.push(rewrite_qualified(a.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone())) }
+                return Expr.OpCall("${prefix}!${name}", nargs)
+            }
+            let out: Vec<Expr> = []
+            for a in args { out.push(rewrite_qualified(a.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone())) }
+            Expr.OpCall(name, out)
+        },
+        Expr.Var(n) => {
+            if def_names.contains(n.clone()) {
+                let nargs: Vec<Expr> = []
+                for p in alias_params.clone() { nargs.push(Expr.Var(p.clone())) }
+                return Expr.OpCall("${prefix}!${n}", nargs)
+            }
+            Expr.Var(n)
+        },
+        Expr.Binary(op, l, r) => Expr.Binary(op, rewrite_qualified(l.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone()), rewrite_qualified(r.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone())),
+        Expr.Unary(op, inner) => Expr.Unary(op, rewrite_qualified(inner.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone())),
+        Expr.If(c, a, b) => Expr.If(rewrite_qualified(c.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone()), rewrite_qualified(a.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone()), rewrite_qualified(b.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone())),
+        Expr.SetEnum(items) => {
+            let out: Vec<Expr> = []
+            for it in items { out.push(rewrite_qualified(it.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone())) }
+            Expr.SetEnum(out)
+        },
+        Expr.SetFilter(binders, body) => {
+            let out: Vec<Binder> = []
+            for b in binders { out.push(Binder { name: b.name.clone(), domain: rewrite_qualified(b.domain.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone()) }) }
+            Expr.SetFilter(out, rewrite_qualified(body.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone()))
+        },
+        Expr.SetMap(body, binders) => {
+            let out: Vec<Binder> = []
+            for b in binders { out.push(Binder { name: b.name.clone(), domain: rewrite_qualified(b.domain.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone()) }) }
+            Expr.SetMap(rewrite_qualified(body.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone()), out)
+        },
+        Expr.FuncCtor(binders, body) => {
+            let out: Vec<Binder> = []
+            for b in binders { out.push(Binder { name: b.name.clone(), domain: rewrite_qualified(b.domain.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone()) }) }
+            Expr.FuncCtor(out, rewrite_qualified(body.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone()))
+        },
+        Expr.Quant(kind, binders, body) => {
+            let out: Vec<Binder> = []
+            for b in binders { out.push(Binder { name: b.name.clone(), domain: rewrite_qualified(b.domain.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone()) }) }
+            Expr.Quant(kind, out, rewrite_qualified(body.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone()))
+        },
+        Expr.Choose(binders, body) => {
+            let out: Vec<Binder> = []
+            for b in binders { out.push(Binder { name: b.name.clone(), domain: rewrite_qualified(b.domain.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone()) }) }
+            Expr.Choose(out, rewrite_qualified(body.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone()))
+        },
+        Expr.ChooseAny(name, body) => Expr.ChooseAny(name, rewrite_qualified(body.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone())),
+        Expr.Lambda(params, body) => Expr.Lambda(params, rewrite_qualified(body.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone())),
+        Expr.Tuple(items) => {
+            let out: Vec<Expr> = []
+            for it in items { out.push(rewrite_qualified(it.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone())) }
+            Expr.Tuple(out)
+        },
+        Expr.Record(fields) => {
+            let out: Vec<(str, Expr)> = []
+            for f in fields { out.push((f.0.clone(), rewrite_qualified(f.1.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone()))) }
+            Expr.Record(out)
+        },
+        Expr.RecordSet(fields) => {
+            let out: Vec<(str, Expr)> = []
+            for f in fields { out.push((f.0.clone(), rewrite_qualified(f.1.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone()))) }
+            Expr.RecordSet(out)
+        },
+        Expr.Except(base, updates) => {
+            let nu: Vec<ExceptUpdate> = []
+            for u in updates.clone() {
+                let path: Vec<ExceptPath> = []
+                for step in u.path.clone() {
+                    match step.clone() {
+                        ExceptPath.Index(ix) => path.push(ExceptPath.Index(rewrite_qualified(ix.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone()))),
+                        ExceptPath.Field(f) => path.push(ExceptPath.Field(f.clone())),
+                    }
+                }
+                nu.push(ExceptUpdate { path, value: rewrite_qualified(u.value.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone()) })
+            }
+            Expr.Except(rewrite_qualified(base.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone()), nu)
+        },
+        Expr.Unchanged(inner) => Expr.Unchanged(rewrite_qualified(inner.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone())),
+        Expr.ActionOp(inner, names) => Expr.ActionOp(rewrite_qualified(inner.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone()), names),
+        Expr.FuncSet(d, c) => Expr.FuncSet(rewrite_qualified(d.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone()), rewrite_qualified(c.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone())),
+        Expr.Apply(f, args) => {
+            let out: Vec<Expr> = []
+            for a in args { out.push(rewrite_qualified(a.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone())) }
+            Expr.Apply(rewrite_qualified(f.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone()), out)
+        },
+        Expr.Field(base, name) => Expr.Field(rewrite_qualified(base.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone()), name),
+        Expr.Let(defs, body) => {
+            let nd: Vec<(str, Vec<str>, Expr)> = []
+            for d in defs {
+                nd.push((d.0.clone(), d.1.clone(), rewrite_qualified(d.2.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone())))
+            }
+            Expr.Let(nd, rewrite_qualified(body.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone()))
+        },
+        Expr.Case(arms, default) => {
+            let na: Vec<(Expr, Expr)> = []
+            for (c, v) in arms {
+                na.push((rewrite_qualified(c.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone()), rewrite_qualified(v.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone())))
+            }
+            let nd: Option<Expr> = match default {
+                .Some(d) => .Some(rewrite_qualified(d.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone())),
+                .None => .None,
+            }
+            Expr.Case(na, nd)
+        },
+        Expr.Always(inner) => Expr.Always(rewrite_qualified(inner.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone())),
+        Expr.Eventually(inner) => Expr.Eventually(rewrite_qualified(inner.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone())),
+        other => other.clone(),
+    }
+}
+
+priv fn rewrite_alias_qual(e: Expr, from: str, to: str) -> Expr {
+    match e.clone() {
+        Expr.OpCall(name, args) => {
+            if name == "!" && args.len() == 2 {
+                match args[0].clone() {
+                    Expr.Var(b) => {
+                        let nb = if b == from { to.clone() } else { b.clone() }
+                        return Expr.OpCall("!".clone(), [Expr.Var(nb), args[1].clone()])
+                    },
+                    other => {
+                        return Expr.OpCall("!".clone(), [rewrite_alias_qual(other.clone(), from.clone(), to.clone()), args[1].clone()])
+                    },
+                }
+            }
+            let out: Vec<Expr> = []
+            for a in args { out.push(rewrite_alias_qual(a.clone(), from.clone(), to.clone())) }
+            Expr.OpCall(name, out)
+        },
+        Expr.Binary(op, l, r) => Expr.Binary(op, rewrite_alias_qual(l.clone(), from.clone(), to.clone()), rewrite_alias_qual(r.clone(), from.clone(), to.clone())),
+        Expr.Unary(op, inner) => Expr.Unary(op, rewrite_alias_qual(inner.clone(), from.clone(), to.clone())),
+        Expr.If(c, a, b) => Expr.If(rewrite_alias_qual(c.clone(), from.clone(), to.clone()), rewrite_alias_qual(a.clone(), from.clone(), to.clone()), rewrite_alias_qual(b.clone(), from.clone(), to.clone())),
+        Expr.SetEnum(items) => {
+            let out: Vec<Expr> = []
+            for it in items { out.push(rewrite_alias_qual(it.clone(), from.clone(), to.clone())) }
+            Expr.SetEnum(out)
+        },
+        Expr.SetFilter(binders, body) => {
+            let out: Vec<Binder> = []
+            for b in binders { out.push(Binder { name: b.name.clone(), domain: rewrite_alias_qual(b.domain.clone(), from.clone(), to.clone()) }) }
+            Expr.SetFilter(out, rewrite_alias_qual(body.clone(), from.clone(), to.clone()))
+        },
+        Expr.SetMap(body, binders) => {
+            let out: Vec<Binder> = []
+            for b in binders { out.push(Binder { name: b.name.clone(), domain: rewrite_alias_qual(b.domain.clone(), from.clone(), to.clone()) }) }
+            Expr.SetMap(rewrite_alias_qual(body.clone(), from.clone(), to.clone()), out)
+        },
+        Expr.FuncCtor(binders, body) => {
+            let out: Vec<Binder> = []
+            for b in binders { out.push(Binder { name: b.name.clone(), domain: rewrite_alias_qual(b.domain.clone(), from.clone(), to.clone()) }) }
+            Expr.FuncCtor(out, rewrite_alias_qual(body.clone(), from.clone(), to.clone()))
+        },
+        Expr.Quant(kind, binders, body) => {
+            let out: Vec<Binder> = []
+            for b in binders { out.push(Binder { name: b.name.clone(), domain: rewrite_alias_qual(b.domain.clone(), from.clone(), to.clone()) }) }
+            Expr.Quant(kind, out, rewrite_alias_qual(body.clone(), from.clone(), to.clone()))
+        },
+        Expr.Choose(binders, body) => {
+            let out: Vec<Binder> = []
+            for b in binders { out.push(Binder { name: b.name.clone(), domain: rewrite_alias_qual(b.domain.clone(), from.clone(), to.clone()) }) }
+            Expr.Choose(out, rewrite_alias_qual(body.clone(), from.clone(), to.clone()))
+        },
+        Expr.ChooseAny(name, body) => Expr.ChooseAny(name, rewrite_alias_qual(body.clone(), from.clone(), to.clone())),
+        Expr.Lambda(params, body) => Expr.Lambda(params, rewrite_alias_qual(body.clone(), from.clone(), to.clone())),
+        Expr.Tuple(items) => {
+            let out: Vec<Expr> = []
+            for it in items { out.push(rewrite_alias_qual(it.clone(), from.clone(), to.clone())) }
+            Expr.Tuple(out)
+        },
+        Expr.Record(fields) => {
+            let out: Vec<(str, Expr)> = []
+            for f in fields { out.push((f.0.clone(), rewrite_alias_qual(f.1.clone(), from.clone(), to.clone()))) }
+            Expr.Record(out)
+        },
+        Expr.RecordSet(fields) => {
+            let out: Vec<(str, Expr)> = []
+            for f in fields { out.push((f.0.clone(), rewrite_alias_qual(f.1.clone(), from.clone(), to.clone()))) }
+            Expr.RecordSet(out)
+        },
+        Expr.Except(base, updates) => {
+            let nu: Vec<ExceptUpdate> = []
+            for u in updates.clone() {
+                let path: Vec<ExceptPath> = []
+                for step in u.path.clone() {
+                    match step.clone() {
+                        ExceptPath.Index(ix) => path.push(ExceptPath.Index(rewrite_alias_qual(ix.clone(), from.clone(), to.clone()))),
+                        ExceptPath.Field(f) => path.push(ExceptPath.Field(f.clone())),
+                    }
+                }
+                nu.push(ExceptUpdate { path, value: rewrite_alias_qual(u.value.clone(), from.clone(), to.clone()) })
+            }
+            Expr.Except(rewrite_alias_qual(base.clone(), from.clone(), to.clone()), nu)
+        },
+        Expr.Unchanged(inner) => Expr.Unchanged(rewrite_alias_qual(inner.clone(), from.clone(), to.clone())),
+        Expr.ActionOp(inner, names) => Expr.ActionOp(rewrite_alias_qual(inner.clone(), from.clone(), to.clone()), names),
+        Expr.FuncSet(d, c) => Expr.FuncSet(rewrite_alias_qual(d.clone(), from.clone(), to.clone()), rewrite_alias_qual(c.clone(), from.clone(), to.clone())),
+        Expr.Apply(f, args) => {
+            let out: Vec<Expr> = []
+            for a in args { out.push(rewrite_alias_qual(a.clone(), from.clone(), to.clone())) }
+            Expr.Apply(rewrite_alias_qual(f.clone(), from.clone(), to.clone()), out)
+        },
+        Expr.Field(base, name) => Expr.Field(rewrite_alias_qual(base.clone(), from.clone(), to.clone()), name),
+        Expr.Let(defs, body) => {
+            let nd: Vec<(str, Vec<str>, Expr)> = []
+            for d in defs {
+                nd.push((d.0.clone(), d.1.clone(), rewrite_alias_qual(d.2.clone(), from.clone(), to.clone())))
+            }
+            Expr.Let(nd, rewrite_alias_qual(body.clone(), from.clone(), to.clone()))
+        },
+        Expr.Case(arms, default) => {
+            let na: Vec<(Expr, Expr)> = []
+            for (c, v) in arms {
+                na.push((rewrite_alias_qual(c.clone(), from.clone(), to.clone()), rewrite_alias_qual(v.clone(), from.clone(), to.clone())))
+            }
+            let nd: Option<Expr> = match default {
+                .Some(d) => .Some(rewrite_alias_qual(d.clone(), from.clone(), to.clone())),
+                .None => .None,
+            }
+            Expr.Case(na, nd)
+        },
+        Expr.Always(inner) => Expr.Always(rewrite_alias_qual(inner.clone(), from.clone(), to.clone())),
+        Expr.Eventually(inner) => Expr.Eventually(rewrite_alias_qual(inner.clone(), from.clone(), to.clone())),
+        other => other.clone(),
+    }
+}
+
+priv fn expr_has_let_instance(e: Expr) -> bool {
+    match e {
+        Expr.OpCall(n, a) => {
+            if n == "__INSTANCE__" { return true }
+            for x in a {
+                if expr_has_let_instance(x.clone()) { return true }
+            }
+            false
+        },
+        Expr.Apply(f, a) => {
+            if expr_has_let_instance(f.clone()) { return true }
+            for x in a {
+                if expr_has_let_instance(x.clone()) { return true }
+            }
+            false
+        },
+        Expr.Binary(_, l, r) => expr_has_let_instance(l.clone()) || expr_has_let_instance(r.clone()),
+        Expr.Unary(_, x) => expr_has_let_instance(x.clone()),
+        Expr.If(c, a, b) => expr_has_let_instance(c.clone()) || expr_has_let_instance(a.clone()) || expr_has_let_instance(b.clone()),
+        Expr.Let(defs, body) => {
+            for d in defs {
+                if expr_has_let_instance(d.2.clone()) { return true }
+            }
+            expr_has_let_instance(body.clone())
+        },
+        Expr.SetEnum(items) => {
+            for x in items {
+                if expr_has_let_instance(x.clone()) { return true }
+            }
+            false
+        },
+        Expr.Tuple(items) => {
+            for x in items {
+                if expr_has_let_instance(x.clone()) { return true }
+            }
+            false
+        },
+        Expr.Record(fields) => {
+            for f in fields {
+                if expr_has_let_instance(f.1.clone()) { return true }
+            }
+            false
+        },
+        Expr.RecordSet(fields) => {
+            for f in fields {
+                if expr_has_let_instance(f.1.clone()) { return true }
+            }
+            false
+        },
+        Expr.Field(b, _) => expr_has_let_instance(b.clone()),
+        Expr.Except(b, us) => {
+            if expr_has_let_instance(b.clone()) { return true }
+            for u in us {
+                if expr_has_let_instance(u.value.clone()) { return true }
+            }
+            false
+        },
+        Expr.Unchanged(x) => expr_has_let_instance(x.clone()),
+        Expr.ActionOp(x, _) => expr_has_let_instance(x.clone()),
+        Expr.Always(x) => expr_has_let_instance(x.clone()),
+        Expr.Eventually(x) => expr_has_let_instance(x.clone()),
+        Expr.Lambda(_, b) => expr_has_let_instance(b.clone()),
+        Expr.Quant(_, bs, b) => {
+            for x in bs {
+                if expr_has_let_instance(x.domain.clone()) { return true }
+            }
+            expr_has_let_instance(b.clone())
+        },
+        Expr.Choose(bs, b) => {
+            for x in bs {
+                if expr_has_let_instance(x.domain.clone()) { return true }
+            }
+            expr_has_let_instance(b.clone())
+        },
+        Expr.ChooseAny(_, b) => expr_has_let_instance(b.clone()),
+        Expr.SetFilter(bs, b) => {
+            for x in bs {
+                if expr_has_let_instance(x.domain.clone()) { return true }
+            }
+            expr_has_let_instance(b.clone())
+        },
+        Expr.SetMap(b, bs) => {
+            if expr_has_let_instance(b.clone()) { return true }
+            for x in bs {
+                if expr_has_let_instance(x.domain.clone()) { return true }
+            }
+            false
+        },
+        Expr.FuncCtor(bs, b) => {
+            for x in bs {
+                if expr_has_let_instance(x.domain.clone()) { return true }
+            }
+            expr_has_let_instance(b.clone())
+        },
+        Expr.FuncSet(d, c) => expr_has_let_instance(d.clone()) || expr_has_let_instance(c.clone()),
+        Expr.Case(arms, d) => {
+            for a in arms {
+                if expr_has_let_instance(a.0.clone()) || expr_has_let_instance(a.1.clone()) { return true }
+            }
+            match d {
+                .Some(x) => expr_has_let_instance(x.clone()),
+                .None => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+priv fn resolve_lets_expr(e: Expr, dir: str, depth: u64, reg: Vec<Module>) -> (Expr, Vec<Def>) needs { std.sys.Fs } {
+    let extra: Vec<Def> = []
+    match e.clone() {
+        Expr.Let(defs, body) => {
+            let nd: Vec<(str, Vec<str>, Expr)> = []
+            for d in defs.clone() {
+                let b0 = d.2.clone()
+                let handled = false
+                match b0.clone() {
+                    Expr.OpCall(nm, iargs) => {
+                        if nm == "__INSTANCE__" && iargs.len() >= 1 {
+                            let mn = match iargs[0].clone() {
+                                Expr.Str(s) => s,
+                                _ => "",
+                            }
+                            if mn.len() > 0 {
+                                let subs: Vec<(str, Expr)> = []
+                                for k in 1..iargs.len() {
+                                    match iargs[k].clone() {
+                                        Expr.OpCall(sn, sargs) => {
+                                            if sn == "__SUB__" && sargs.len() == 2 {
+                                                match sargs[0].clone() {
+                                                    Expr.Str(subname) => subs.push((subname, sargs[1].clone())),
+                                                    _ => (),
+                                                }
+                                            }
+                                        },
+                                        _ => (),
+                                    }
+                                }
+                                let ast = resolve_module_ast(mn.clone(), dir.clone(), reg.clone())
+                                match ast {
+                                    .Some(child) => {
+                                        let reg3 = add_registry(reg.clone(), child.clone())
+                                        let loaded = load_extends(child.clone(), dir.clone(), depth + 1, reg3)
+                                        let child_aliases: Vec<str> = []
+                                        for li in loaded.instances.clone() {
+                                            if li.alias.len() > 0 { child_aliases.push(li.alias.clone()) }
+                                        }
+                                        let loaded_names: Vec<str> = []
+                                        for ldn in loaded.defs.clone() { loaded_names.push(ldn.name.clone()) }
+                                        for ld in loaded.defs.clone() {
+                                            let (rparams, ren) = freshen_def_params(ld.params.clone(), d.1.clone())
+                                            let b0 = subst_expr(ld.body.clone(), ren, [])
+                                            let body2a = subst_expr(b0, subs.clone(), rparams.clone())
+                                            let body2 = rewrite_qualified(body2a, d.0.clone(), child_aliases.clone(), d.1.clone(), loaded_names.clone())
+                                            let pname = "${d.0}!${ld.name}"
+                                            let parms = d.1.clone()
+                                            for p in rparams.clone() { parms.push(p.clone()) }
+                                            nd.push((pname, parms, body2))
+                                        }
+                                        handled = true
+                                    },
+                                    .None => {
+                                        if is_standard_module(mn.clone()) {
+                                            handled = false
+                                            // marker handled below by rewriting alias refs
+                                            nd.push((d.0.clone(), d.1.clone(), Expr.OpCall("__ALIAS__", [Expr.Str(mn.clone())])))
+                                        }
+                                    },
+                                }
+                            }
+                        }
+                    },
+                    _ => (),
+                }
+                if !handled {
+                    let is_alias_marker = match b0.clone() {
+                        Expr.OpCall(nm, iargs) => nm == "__ALIAS__",
+                        _ => false,
+                    };
+                    if !is_alias_marker {
+                        let (nb, ex) = resolve_lets_expr(b0.clone(), dir.clone(), depth, reg.clone())
+                        nd.push((d.0.clone(), d.1.clone(), nb))
+                        for x in ex { extra.push(x.clone()) }
+                    }
+                }
+            }
+            // rewrite marker aliases in remaining defs and body
+            let out_defs: Vec<(str, Vec<str>, Expr)> = []
+            let alias_names: Vec<str> = []
+            let alias_mods: Vec<str> = []
+            for d in nd.clone() {
+                match d.2.clone() {
+                    Expr.OpCall(nm, iargs) => {
+                        if nm == "__ALIAS__" && iargs.len() == 1 {
+                            match iargs[0].clone() {
+                                Expr.Str(s) => {
+                                    alias_names.push(d.0.clone())
+                                    alias_mods.push(s.clone())
+                                },
+                                _ => (),
+                            }
+                            out_defs.push((d.0.clone(), d.1.clone(), Expr.Bool(true)))
+                        } else {
+                            out_defs.push(d.clone())
+                        }
+                    },
+                    _ => out_defs.push(d.clone()),
+                }
+            }
+            let body2 = rewrite_qualified(body.clone(), "".clone(), [], [], [])
+            for i in 0..alias_names.len() {
+                body2 = rewrite_alias_qual(body2, alias_names[i].clone(), alias_mods[i].clone())
+                let od2: Vec<(str, Vec<str>, Expr)> = []
+                for d in out_defs.clone() {
+                    od2.push((d.0.clone(), d.1.clone(), rewrite_alias_qual(d.2.clone(), alias_names[i].clone(), alias_mods[i].clone())))
+                }
+                out_defs = od2
+            }
+            let (nb2, ex2) = resolve_lets_expr(body2, dir.clone(), depth, reg.clone())
+            for x in ex2 { extra.push(x.clone()) }
+            (Expr.Let(out_defs, nb2), extra)
+        },
+        Expr.OpCall(name, args) => {
+            let out: Vec<Expr> = []
+            for a in args {
+                let (na, ex) = resolve_lets_expr(a.clone(), dir.clone(), depth, reg.clone())
+                out.push(na)
+                for x in ex { extra.push(x.clone()) }
+            }
+            (Expr.OpCall(name, out), extra)
+        },
+        Expr.Binary(op, l, r) => {
+            let (nl, exl) = resolve_lets_expr(l.clone(), dir.clone(), depth, reg.clone())
+            let (nr, exr) = resolve_lets_expr(r.clone(), dir.clone(), depth, reg.clone())
+            for x in exl { extra.push(x.clone()) }
+            for x in exr { extra.push(x.clone()) }
+            (Expr.Binary(op, nl, nr), extra)
+        },
+        Expr.Unary(op, inner) => {
+            let (ni, ex) = resolve_lets_expr(inner.clone(), dir.clone(), depth, reg.clone())
+            for x in ex { extra.push(x.clone()) }
+            (Expr.Unary(op, ni), extra)
+        },
+        Expr.If(c, a, b) => {
+            let (nc, exc) = resolve_lets_expr(c.clone(), dir.clone(), depth, reg.clone())
+            let (na, exa) = resolve_lets_expr(a.clone(), dir.clone(), depth, reg.clone())
+            let (nb, exb) = resolve_lets_expr(b.clone(), dir.clone(), depth, reg.clone())
+            for x in exc { extra.push(x.clone()) }
+            for x in exa { extra.push(x.clone()) }
+            for x in exb { extra.push(x.clone()) }
+            (Expr.If(nc, na, nb), extra)
+        },
+        Expr.SetEnum(items) => {
+            let out: Vec<Expr> = []
+            for it in items {
+                let (ni, ex) = resolve_lets_expr(it.clone(), dir.clone(), depth, reg.clone())
+                out.push(ni)
+                for x in ex { extra.push(x.clone()) }
+            }
+            (Expr.SetEnum(out), extra)
+        },
+        Expr.SetFilter(binders, body) => {
+            let out: Vec<Binder> = []
+            for b in binders {
+                let (ndom, ex) = resolve_lets_expr(b.domain.clone(), dir.clone(), depth, reg.clone())
+                for x in ex { extra.push(x.clone()) }
+                out.push(Binder { name: b.name.clone(), domain: ndom })
+            }
+            let (nb, exb) = resolve_lets_expr(body.clone(), dir.clone(), depth, reg.clone())
+            for x in exb { extra.push(x.clone()) }
+            (Expr.SetFilter(out, nb), extra)
+        },
+        Expr.SetMap(body, binders) => {
+            let out: Vec<Binder> = []
+            for b in binders {
+                let (ndom, ex) = resolve_lets_expr(b.domain.clone(), dir.clone(), depth, reg.clone())
+                for x in ex { extra.push(x.clone()) }
+                out.push(Binder { name: b.name.clone(), domain: ndom })
+            }
+            let (nb, exb) = resolve_lets_expr(body.clone(), dir.clone(), depth, reg.clone())
+            for x in exb { extra.push(x.clone()) }
+            (Expr.SetMap(nb, out), extra)
+        },
+        Expr.FuncCtor(binders, body) => {
+            let out: Vec<Binder> = []
+            for b in binders {
+                let (ndom, ex) = resolve_lets_expr(b.domain.clone(), dir.clone(), depth, reg.clone())
+                for x in ex { extra.push(x.clone()) }
+                out.push(Binder { name: b.name.clone(), domain: ndom })
+            }
+            let (nb, exb) = resolve_lets_expr(body.clone(), dir.clone(), depth, reg.clone())
+            for x in exb { extra.push(x.clone()) }
+            (Expr.FuncCtor(out, nb), extra)
+        },
+        Expr.Quant(kind, binders, body) => {
+            let out: Vec<Binder> = []
+            for b in binders {
+                let (ndom, ex) = resolve_lets_expr(b.domain.clone(), dir.clone(), depth, reg.clone())
+                for x in ex { extra.push(x.clone()) }
+                out.push(Binder { name: b.name.clone(), domain: ndom })
+            }
+            let (nb, exb) = resolve_lets_expr(body.clone(), dir.clone(), depth, reg.clone())
+            for x in exb { extra.push(x.clone()) }
+            (Expr.Quant(kind, out, nb), extra)
+        },
+        Expr.Choose(binders, body) => {
+            let out: Vec<Binder> = []
+            for b in binders {
+                let (ndom, ex) = resolve_lets_expr(b.domain.clone(), dir.clone(), depth, reg.clone())
+                for x in ex { extra.push(x.clone()) }
+                out.push(Binder { name: b.name.clone(), domain: ndom })
+            }
+            let (nb, exb) = resolve_lets_expr(body.clone(), dir.clone(), depth, reg.clone())
+            for x in exb { extra.push(x.clone()) }
+            (Expr.Choose(out, nb), extra)
+        },
+        Expr.ChooseAny(name, body) => {
+            let (nb, ex) = resolve_lets_expr(body.clone(), dir.clone(), depth, reg.clone())
+            for x in ex { extra.push(x.clone()) }
+            (Expr.ChooseAny(name, nb), extra)
+        },
+        Expr.Lambda(params, body) => {
+            let (nb, ex) = resolve_lets_expr(body.clone(), dir.clone(), depth, reg.clone())
+            for x in ex { extra.push(x.clone()) }
+            (Expr.Lambda(params, nb), extra)
+        },
+        Expr.Tuple(items) => {
+            let out: Vec<Expr> = []
+            for it in items {
+                let (ni, ex) = resolve_lets_expr(it.clone(), dir.clone(), depth, reg.clone())
+                out.push(ni)
+                for x in ex { extra.push(x.clone()) }
+            }
+            (Expr.Tuple(out), extra)
+        },
+        Expr.Record(fields) => {
+            let out: Vec<(str, Expr)> = []
+            for f in fields {
+                let (nv, ex) = resolve_lets_expr(f.1.clone(), dir.clone(), depth, reg.clone())
+                out.push((f.0.clone(), nv))
+                for x in ex { extra.push(x.clone()) }
+            }
+            (Expr.Record(out), extra)
+        },
+        Expr.RecordSet(fields) => {
+            let out: Vec<(str, Expr)> = []
+            for f in fields {
+                let (nv, ex) = resolve_lets_expr(f.1.clone(), dir.clone(), depth, reg.clone())
+                out.push((f.0.clone(), nv))
+                for x in ex { extra.push(x.clone()) }
+            }
+            (Expr.RecordSet(out), extra)
+        },
+        Expr.Except(base, updates) => {
+            let (nb, exb) = resolve_lets_expr(base.clone(), dir.clone(), depth, reg.clone())
+            for x in exb { extra.push(x.clone()) }
+            let nu: Vec<ExceptUpdate> = []
+            for u in updates.clone() {
+                let path: Vec<ExceptPath> = []
+                for step in u.path.clone() {
+                    match step.clone() {
+                        ExceptPath.Index(ix) => {
+                            let (nix, ex) = resolve_lets_expr(ix.clone(), dir.clone(), depth, reg.clone())
+                            for x in ex { extra.push(x.clone()) }
+                            path.push(ExceptPath.Index(nix))
+                        },
+                        ExceptPath.Field(f) => path.push(ExceptPath.Field(f.clone())),
+                    }
+                }
+                let (nv, exv) = resolve_lets_expr(u.value.clone(), dir.clone(), depth, reg.clone())
+                for x in exv { extra.push(x.clone()) }
+                nu.push(ExceptUpdate { path, value: nv })
+            }
+            (Expr.Except(nb, nu), extra)
+        },
+        Expr.Unchanged(inner) => {
+            let (ni, ex) = resolve_lets_expr(inner.clone(), dir.clone(), depth, reg.clone())
+            for x in ex { extra.push(x.clone()) }
+            (Expr.Unchanged(ni), extra)
+        },
+        Expr.ActionOp(inner, names) => {
+            let (ni, ex) = resolve_lets_expr(inner.clone(), dir.clone(), depth, reg.clone())
+            for x in ex { extra.push(x.clone()) }
+            (Expr.ActionOp(ni, names), extra)
+        },
+        Expr.FuncSet(d, c) => {
+            let (nd, exd) = resolve_lets_expr(d.clone(), dir.clone(), depth, reg.clone())
+            let (nc, exc) = resolve_lets_expr(c.clone(), dir.clone(), depth, reg.clone())
+            for x in exd { extra.push(x.clone()) }
+            for x in exc { extra.push(x.clone()) }
+            (Expr.FuncSet(nd, nc), extra)
+        },
+        Expr.Apply(f, args) => {
+            let (nf, exf) = resolve_lets_expr(f.clone(), dir.clone(), depth, reg.clone())
+            for x in exf { extra.push(x.clone()) }
+            let out: Vec<Expr> = []
+            for a in args {
+                let (na, ex) = resolve_lets_expr(a.clone(), dir.clone(), depth, reg.clone())
+                out.push(na)
+                for x in ex { extra.push(x.clone()) }
+            }
+            (Expr.Apply(nf, out), extra)
+        },
+        Expr.Field(base, name) => {
+            let (nb, ex) = resolve_lets_expr(base.clone(), dir.clone(), depth, reg.clone())
+            for x in ex { extra.push(x.clone()) }
+            (Expr.Field(nb, name), extra)
+        },
+        Expr.Case(arms, default) => {
+            let na: Vec<(Expr, Expr)> = []
+            for (c, v) in arms {
+                let (nc, exc) = resolve_lets_expr(c.clone(), dir.clone(), depth, reg.clone())
+                let (nv, exv) = resolve_lets_expr(v.clone(), dir.clone(), depth, reg.clone())
+                for x in exc { extra.push(x.clone()) }
+                for x in exv { extra.push(x.clone()) }
+                na.push((nc, nv))
+            }
+            let nd: Option<Expr> = match default {
+                .Some(d) => {
+                    let (n, ex) = resolve_lets_expr(d.clone(), dir.clone(), depth, reg.clone())
+                    for x in ex { extra.push(x.clone()) }
+                    .Some(n)
+                },
+                .None => .None,
+            }
+            (Expr.Case(na, nd), extra)
+        },
+        Expr.Always(inner) => {
+            let (ni, ex) = resolve_lets_expr(inner.clone(), dir.clone(), depth, reg.clone())
+            for x in ex { extra.push(x.clone()) }
+            (Expr.Always(ni), extra)
+        },
+        Expr.Eventually(inner) => {
+            let (ni, ex) = resolve_lets_expr(inner.clone(), dir.clone(), depth, reg.clone())
+            for x in ex { extra.push(x.clone()) }
+            (Expr.Eventually(ni), extra)
+        },
+        other => (other.clone(), extra),
+    }
+}
+
+priv fn freshen_def_params(params: Vec<str>, alias_params: Vec<str>) -> (Vec<str>, Vec<(str, Expr)>) {
+    let out: Vec<str> = []
+    let ren: Vec<(str, Expr)> = []
+    let idx: u64 = 0
+    for p in params {
+        let collision = alias_params.contains(p.clone())
+        let dup = false
+        for q in out.clone() { if q == p { dup = true } }
+        if collision || dup {
+            let fresh = "${p}__r${idx}"
+            idx += 1
+            out.push(fresh.clone())
+            ren.push((p.clone(), Expr.Var(fresh.clone())))
+        } else {
+            out.push(p.clone())
+        }
+    }
+    (out, ren)
+}
+
+priv fn load_extends(m: Module, dir: str, depth: u64, reg: Vec<Module>) -> Module needs { std.sys.Fs } {
     if depth > 8 {
         return m.clone()
     }
     let defs = m.defs.clone()
     let vars = m.vars.clone()
+    let reg2 = add_registry(reg.clone(), m.clone())
     for ext in m.extends {
-        let child = module_for(dir.clone(), ext.clone())
-        if child.name.len() > 0 && child.name != m.name {
-            let loaded = load_extends(mut child.clone(), dir.clone(), depth + 1)
-            for d in loaded.defs {
-                defs.push(d.clone())
-            }
-            for v in loaded.vars {
-                let dup = false
-                for existing in vars {
-                    if existing == v {
-                        dup = true
+        match resolve_module_ast(ext.clone(), dir.clone(), reg2.clone()) {
+            .Some(child) => {
+                if child.name.len() > 0 && child.name != m.name {
+                    let reg3 = add_registry(reg2.clone(), child.clone())
+                    let loaded = load_extends(child.clone(), dir.clone(), depth + 1, reg3)
+                    for d in loaded.defs {
+                        let exists = false
+                        for ex in defs.clone() {
+                            if ex.name == d.name && ex.params.len() == d.params.len() { exists = true }
+                        }
+                        if !exists { defs.push(d.clone()) }
+                    }
+                    for v in loaded.vars {
+                        if !vars.contains(v.clone()) { vars.push(v.clone()) }
                     }
                 }
-                if !dup {
-                    vars.push(v.clone())
-                }
-            }
+            },
+            .None => (),
         }
     }
     for inst in m.instances.clone() {
-        let child = module_for(dir.clone(), inst.module.clone())
-        if child.name.len() > 0 {
-            let loaded = load_extends(mut child.clone(), dir.clone(), depth + 1)
-            let local_subs = inst.subs.clone()
-            if inst.alias.len() > 0 {
-                for d in loaded.defs.clone() {
-                    local_subs.push((d.name.clone(), Expr.Var("${inst.alias}!${d.name}")))
+        match resolve_module_ast(inst.module.clone(), dir.clone(), reg2.clone()) {
+            .Some(child) => {
+                let reg3 = add_registry(reg2.clone(), child.clone())
+                let loaded = load_extends(child.clone(), dir.clone(), depth + 1, reg3)
+                let child_aliases: Vec<str> = []
+                for li in loaded.instances.clone() {
+                    if li.alias.len() > 0 { child_aliases.push(li.alias.clone()) }
                 }
-            }
-            for d in loaded.defs {
-                let body = subst_expr(d.body.clone(), local_subs.clone(), [])
-                if inst.alias.len() == 0 {
-                    defs.push(Def { name: d.name.clone(), params: d.params.clone(), body })
-                } else {
-                    defs.push(Def { name: "${inst.alias}!${d.name}", params: d.params.clone(), body })
+                let subs = inst.subs.clone()
+                let loaded_names: Vec<str> = []
+                for ldn in loaded.defs.clone() { loaded_names.push(ldn.name.clone()) }
+                for d in loaded.defs {
+                    if inst.alias.len() == 0 {
+                        let body1 = subst_expr(d.body.clone(), subs.clone(), d.params.clone())
+                        let exists = false
+                        for ex in defs.clone() {
+                            if ex.name == d.name && ex.params.len() == d.params.len() { exists = true }
+                        }
+                        if !exists { defs.push(Def { name: d.name.clone(), params: d.params.clone(), body: body1 }) }
+                    } else {
+                        let (rparams, ren) = freshen_def_params(d.params.clone(), inst.params.clone())
+                        let b0 = subst_expr(d.body.clone(), ren, [])
+                        let b1 = subst_expr(b0, subs.clone(), rparams.clone())
+                        let body = rewrite_qualified(b1, inst.alias.clone(), child_aliases.clone(), inst.params.clone(), loaded_names.clone())
+                        let parms = inst.params.clone()
+                        for p in rparams.clone() { parms.push(p.clone()) }
+                        defs.push(Def { name: "${inst.alias}!${d.name}", params: parms, body })
+                    }
                 }
-            }
+                for v in child.vars.clone() {
+                    let add = true
+                    let mapped = v.clone()
+                    match subst_lookup(subs.clone(), [], v.clone()) {
+                        .Some(Expr.Var(real)) => mapped = real.clone(),
+                        .Some(_) => add = false,
+                        .None => (),
+                    }
+                    if add {
+                        if !vars.contains(mapped.clone()) { vars.push(mapped) }
+                    }
+                }
+            },
+            .None => {
+                if inst.alias.len() > 0 && is_standard_module(inst.module.clone()) {
+                    for i in 0..defs.len() {
+                        defs[i].body = rewrite_alias_qual(defs[i].body.clone(), inst.alias.clone(), inst.module.clone())
+                    }
+                }
+            },
         }
     }
-    Module { name: m.name.clone(), vars: vars.clone(), defs: defs.clone(), extends: m.extends.clone(), instances: m.instances.clone() }
+    let init_len = defs.len()
+    let i: u64 = 0
+    while i < init_len {
+        if expr_has_let_instance(defs[i].body.clone()) {
+            let (nb, ex) = resolve_lets_expr(defs[i].body.clone(), dir.clone(), depth, reg2.clone())
+            defs[i].body = nb
+            for x in ex { defs.push(x.clone()) }
+        }
+        i += 1
+    }
+    Module { name: m.name.clone(), vars: vars.clone(), defs: defs.clone(), extends: m.extends.clone(), instances: m.instances.clone(), nested: m.nested.clone() }
 }
 
 priv fn error_result(message: str) -> CheckResult {
@@ -1336,7 +2214,8 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall,
             return 150u8
         },
     }
-    module = load_extends(mut module, dir_name(opts.spec_path.clone()), 0)
+    let root_nested = module.nested.clone()
+    module = load_extends(module, dir_name(opts.spec_path.clone()), 0, root_nested)
     let cfg = match cfg_text {
         .Some(t) => parse_cfg(t),
         .None => Config { invariants: [], constants: [] },

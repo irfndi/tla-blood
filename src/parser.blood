@@ -241,10 +241,17 @@ priv fn parse_branch_expr(mut p: Parser) -> Expr fails { SyntaxError } {
 priv fn parse_unary(mut p: Parser) -> Expr fails { SyntaxError } {
     let t = p.peek()
     if t.kind is .Symbol && (t.text == "/\\" || t.text == "\\/") {
-        // Leading bullet in a multi-line conjunction/disjunction: `== /\ a /\ b`.
-        p.advance()
-        let is_and = t.text == "/\\"
-        parse_bullet_item(mut p, t.col, if is_and { 4 } else { 3 })?
+        let nxt = peek_at(p, 1)
+        let as_op_arg = nxt.kind is .Symbol && (nxt.text == ")" || nxt.text == "," || nxt.text == "]")
+        if as_op_arg {
+            p.advance()
+            Expr.Var(t.text)
+        } else {
+            // Leading bullet in a multi-line conjunction/disjunction: `== /\ a /\ b`.
+            p.advance()
+            let is_and = t.text == "/\\"
+            parse_bullet_item(mut p, t.col, if is_and { 4 } else { 3 })?
+        }
     } else if t.kind is .Symbol && t.text == "<>" {
         p.advance()
         let inner = parse_unary(mut p)?
@@ -312,7 +319,9 @@ priv fn parse_postfix(mut p: Parser) -> Expr fails { SyntaxError } {
         } else if t.kind is .Symbol && t.text == "(" {
             let a1 = peek_at(p, 1)
             let a2 = peek_at(p, 2)
-            if a1.kind is .Symbol && a2.kind is .Symbol && a2.text == ")" && is_infix_sym(a1.text.clone()) {
+            let a3 = peek_at(p, 3)
+            let after_is_op_arg = a3.kind is .Eof || (a3.kind is .Symbol && (a3.text == "!" || a3.text == ")" || a3.text == "," || a3.text == "]" || a3.text == "}"))
+            if a1.kind is .Symbol && a2.kind is .Symbol && a2.text == ")" && is_infix_sym(a1.text.clone()) && !after_is_op_arg {
                 let opname = "(${a1.text})"
                 p.advance()
                 p.advance()
@@ -583,7 +592,13 @@ priv fn parse_let(mut p: Parser) -> Expr fails { SyntaxError } {
             if b0.kind is .Ident && b0.text == "INSTANCE" {
                 p.advance()
                 let mn = expect_ident(mut p)?
-                defs.push((name.text, params, Expr.OpCall("__INSTANCE__", [Expr.Str(mn.text)])))
+                let subs = parse_instance_with(mut p)?
+                let iargs: Vec<Expr> = []
+                iargs.push(Expr.Str(mn.text))
+                for sb in subs {
+                    iargs.push(Expr.OpCall("__SUB__", [Expr.Str(sb.0.clone()), sb.1.clone()]))
+                }
+                defs.push((name.text, params, Expr.OpCall("__INSTANCE__", iargs)))
             } else {
                 let body = parse_expr(mut p, 0)?
                 defs.push((name.text, params, body))
@@ -951,6 +966,11 @@ priv fn parse_primary(mut p: Parser) -> Expr fails { SyntaxError } {
             return Expr.OpCall("DOMAIN", args)
         }
         if t.text == "SUBSET" || t.text == "UNION" {
+            let nxt = peek_at(p, 1)
+            if nxt.kind is .Symbol && (nxt.text == ")" || nxt.text == "," || nxt.text == "]") {
+                p.advance()
+                return Expr.Var(t.text)
+            }
             p.advance()
             let operand = parse_unary(mut p)?
             let args: Vec<Expr> = []
@@ -997,7 +1017,9 @@ priv fn parse_primary(mut p: Parser) -> Expr fails { SyntaxError } {
         if is_sym(p, "(") {
             let a1 = peek_at(p, 1)
             let a2 = peek_at(p, 2)
-            if a1.kind is .Symbol && a2.kind is .Symbol && a2.text == ")" && is_infix_sym(a1.text.clone()) {
+            let a3 = peek_at(p, 3)
+            let after_is_op_arg = a3.kind is .Eof || (a3.kind is .Symbol && (a3.text == "!" || a3.text == ")" || a3.text == "," || a3.text == "]" || a3.text == "}"))
+            if a1.kind is .Symbol && a2.kind is .Symbol && a2.text == ")" && is_infix_sym(a1.text.clone()) && !after_is_op_arg {
                 return Expr.Var(t.text)
             }
             let args = parse_args(mut p)?
@@ -1077,19 +1099,21 @@ priv fn parse_instance_with(mut p: Parser) -> Vec<(str, Expr)> fails { SyntaxErr
     subs
 }
 
-pub fn parse_module(move toks: Vec<Token>) -> Module fails { SyntaxError } {
-    let p = Parser { toks, pos: 0 }
-    let name: str = ""
+priv fn parse_one_module(mut p: Parser) -> Module fails { SyntaxError } {
+    let start_tok = p.advance()
+    let name = start_tok.text
     let vars: Vec<str> = []
     let defs: Vec<Def> = []
     let extends: Vec<str> = []
     let instances: Vec<Instance> = []
+    let nested: Vec<Module> = []
     while !(p.peek().kind is .Eof) {
         let t = p.peek()
         if t.kind is .ModuleStart {
-            name = t.text
-            p.advance()
+            let sub = parse_one_module(mut p)?
+            nested.push(sub)
         } else if t.kind is .ModuleEnd {
+            p.advance()
             break
         } else if t.kind is .Symbol && t.text == "<" {
             while !(p.peek().kind is .Eof) && p.peek().line == t.line {
@@ -1140,7 +1164,6 @@ pub fn parse_module(move toks: Vec<Token>) -> Module fails { SyntaxError } {
             instances.push(Instance { alias: "", module: mn.text, subs })
         } else if t.kind is .Ident && (t.text == "THEOREM" || t.text == "LEMMA" || t.text == "PROPOSITION" || t.text == "COROLLARY") {
             p.advance()
-            // Skip the whole theorem/proof block: consume definitions until a PROOF marker then skip proof lines.
             while !(p.peek().kind is .Eof) && !(p.peek().kind is .ModuleEnd) {
                 let cur = p.peek()
                 if cur.kind is .Ident && cur.text == "PROOF" {
@@ -1172,7 +1195,6 @@ pub fn parse_module(move toks: Vec<Token>) -> Module fails { SyntaxError } {
             }
             let _assumption = parse_expr(mut p, 0)?
         } else if t.kind is .Ident {
-            // Infix operator definition: `a <op> b == body` or `a (op) b == body`.
             let n1 = peek_at(p, 1)
             if n1.kind is .Symbol && is_infix_sym(n1.text.clone()) {
                 let a = p.advance()
@@ -1191,23 +1213,22 @@ pub fn parse_module(move toks: Vec<Token>) -> Module fails { SyntaxError } {
                 let body = parse_expr(mut p, 0)?
                 defs.push(Def { name: "infix:(${op.text})", params: [a.text, b.text], body })
             } else {
-            let def_name = p.advance()
-            let params = parse_def_params(mut p)?
-            expect_sym(mut p, "==")?
-            let b0 = p.peek()
-            if b0.kind is .Ident && b0.text == "INSTANCE" {
-                p.advance()
-                let mn = expect_ident(mut p)?
-                let subs = parse_instance_with(mut p)?
-                instances.push(Instance { alias: def_name.text.clone(), module: mn.text.clone(), subs })
-                defs.push(Def { name: def_name.text, params, body: Expr.Bool(true) })
-            } else {
-                let body = parse_expr(mut p, 0)?
-                defs.push(Def { name: def_name.text, params, body })
-            }
+                let def_name = p.advance()
+                let params = parse_def_params(mut p)?
+                expect_sym(mut p, "==")?
+                let b0 = p.peek()
+                if b0.kind is .Ident && b0.text == "INSTANCE" {
+                    p.advance()
+                    let mn = expect_ident(mut p)?
+                    let subs = parse_instance_with(mut p)?
+                    instances.push(Instance { alias: def_name.text.clone(), module: mn.text.clone(), subs, params: params.clone() })
+                    defs.push(Def { name: def_name.text, params, body: Expr.Bool(true) })
+                } else {
+                    let body = parse_expr(mut p, 0)?
+                    defs.push(Def { name: def_name.text, params, body })
+                }
             }
         } else if t.kind is .Symbol && (is_infix_sym(t.text.clone()) || t.text == "(") {
-            // Prefix operator definition: `\op x == body` or `(op) x == body`.
             let opname: str = ""
             if t.text == "(" {
                 p.advance()
@@ -1245,5 +1266,25 @@ pub fn parse_module(move toks: Vec<Token>) -> Module fails { SyntaxError } {
     if name == "" {
         fail SyntaxError { line: 1, message: "no MODULE header found" }
     }
-    Module { name, vars, defs, extends, instances }
+    Module { name, vars, defs, extends, instances, nested }
+}
+
+pub fn parse_module(move toks: Vec<Token>) -> Module fails { SyntaxError } {
+    let p = Parser { toks, pos: 0 }
+    while !(p.peek().kind is .Eof) && !(p.peek().kind is .ModuleStart) {
+        p.advance()
+    }
+    if !(p.peek().kind is .ModuleStart) {
+        fail SyntaxError { line: 1, message: "no MODULE header found" }
+    }
+    let root = parse_one_module(mut p)?
+    while !(p.peek().kind is .Eof) {
+        if p.peek().kind is .ModuleStart {
+            let extra = parse_one_module(mut p)?
+            root.nested.push(extra)
+        } else {
+            p.advance()
+        }
+    }
+    root
 }

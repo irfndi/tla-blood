@@ -166,7 +166,7 @@ pub fn eval_expr(m: Module, e: Expr, move env: Env) -> Vec<Outcome> fails { Eval
         Expr.Let(defs, body) => {
             let simple = true
             for d in defs {
-                if d.1.len() > 0 {
+                if d.1.len() > 0 || d.0.contains("!") {
                     simple = false
                 }
             }
@@ -431,9 +431,68 @@ pub fn apply_operator(m: Module, op: Expr, values: Vec<Value>, env: Env) -> Valu
             let o = eval_single(m, body, e2)?
             o.value
         },
+        Expr.OpCall(nm, a) => {
+            if nm == "!" && a.len() == 2 {
+                match flatten_qual_call(Expr.OpCall(nm.clone(), a.clone())) {
+                    .Some((joined, fargs)) => {
+                        match m.find(joined.clone()) {
+                            .Some(d) => {
+                                if d.params.len() == fargs.len() + values.len() {
+                                    let vals: Vec<Value> = []
+                                    let cur = env.clone()
+                                    for fa in fargs.clone() {
+                                        let o = eval_single(m, fa.clone(), cur.clone())?
+                                        vals.push(o.value)
+                                        cur = o.env
+                                    }
+                                    for v in values.clone() { vals.push(v.clone()) }
+                                    let e2 = bind_local_values(cur, d.params.clone(), vals)
+                                    let o = eval_single(m, d.body.clone(), e2)?
+                                    return o.value
+                                } else {
+                                    fail EvalError { message: "'$joined' takes ${d.params.len()} arguments, got ${fargs.len() + values.len()}" }
+                                }
+                            },
+                            .None => {
+                                let first = one_segment(joined.clone())
+                                if is_standard_base(first) {
+                                    let fname = match a[1].clone() { Expr.Str(s2) => s2.clone(), _ => "" }
+                                    match m.find(fname) {
+                                        .Some(d) => {
+                                            let e2 = bind_local_values(env.clone(), d.params.clone(), values.clone())
+                                            let o = eval_single(m, d.body.clone(), e2)?
+                                            return o.value
+                                        },
+                                        .None => fail EvalError { message: "operator '$joined' is not supported as an operator argument" },
+                                    }
+                                } else {
+                                    fail EvalError { message: "unknown operator '$joined'" }
+                                }
+                            },
+                        }
+                    },
+                    .None => fail EvalError { message: "expected an operator argument (LAMBDA or operator name)" },
+                }
+            }
+            fail EvalError { message: "expected an operator argument (LAMBDA or operator name)" }
+        },
         Expr.Var(name) => {
             if op_local_lookup(env.clone(), name.clone()) is .Some(inner) {
                 apply_operator(m, inner, values, env)?
+            } else if name == "SUBSET" && values.len() == 1 {
+                let items = match values[0].clone() { Value.Set(xs) => xs, _ => fail EvalError { message: "SUBSET requires a set" } }
+                let out: Vec<Value> = []
+                let total: u64 = 1u64 << items.len()
+                let mask: u64 = 0
+                while mask < total {
+                    let sub: Vec<Value> = []
+                    for j in 0..items.len() {
+                        if (mask >> j) & 1u64 == 1u64 { sub.push(items[j].clone()) }
+                    }
+                    out.push(make_set(sub))
+                    mask += 1
+                }
+                make_set(out)
             } else if m.find(name) is .None && values.len() == 2 {
                 apply_binop_value(name, values[0].clone(), values[1].clone())?
             } else {
@@ -534,6 +593,9 @@ priv fn eval_case(m: Module, arms: Vec<(Expr, Expr)>, default: Option<Expr>, mov
 }
 
 priv fn eval_var(m: Module, name: str, move env: Env) -> Vec<Outcome> fails { EvalError } {
+    if op_local_lookup(env.clone(), name.clone()) is .Some(op) {
+        return eval_expr(m, op, env)?
+    }
     if local_lookup(env, name) is .Some(v) {
         return outcome(v, env)
     }
@@ -761,7 +823,8 @@ priv fn set_intersect_value(a: Value, b: Value) -> Value {
 }
 
 priv fn op_local_lookup(env: Env, name: str) -> Option<Expr> {
-    for i in 0..env.oplocals.len() {
+    for k in 0..env.oplocals.len() {
+        let i = env.oplocals.len() - 1 - k
         if env.oplocals[i].0 == name {
             return .Some(env.oplocals[i].1.clone())
         }
@@ -769,12 +832,127 @@ priv fn op_local_lookup(env: Env, name: str) -> Option<Expr> {
     .None
 }
 
+priv fn is_builtin_op_arg(name: str) -> bool {
+    name == "+" || name == "-" || name == "*" || name == "/" || name == "%" || name == "^" || name == ".." || name == "\\o" || name == "\\cup" || name == "\\union" || name == "\\cap" || name == "\\intersect" || name == "\\" || name == "\\X" || name == "\\subseteq" || name == "=" || name == "/=" || name == "#" || name == "/\\" || name == "\\/" || name == "<=>" || name == "=>" || name == "~>" || name == "<" || name == ">" || name == "<=" || name == ">=" || name == "SUBSET" || name == "UNION" || name == "DOMAIN"
+}
+
+priv fn flatten_qual_call(e: Expr) -> Option<(str, Vec<Expr>)> {
+    match e.clone() {
+        Expr.Var(n) => .Some((n.clone(), [])),
+        Expr.OpCall(n, a) => {
+            if n == "!" && a.len() == 2 {
+                match a[1].clone() {
+                    Expr.Str(f) => match flatten_qual_call(a[0].clone()) {
+                        .Some((base, bargs)) => .Some(("${base}!${f}", bargs)),
+                        .None => .None,
+                    },
+                    _ => .None,
+                }
+            } else {
+                .Some((n.clone(), a.clone()))
+            }
+        },
+        Expr.Apply(f, a) => match flatten_qual_call(f.clone()) {
+            .Some((name, fargs)) => {
+                let all: Vec<Expr> = []
+                for x in fargs.clone() { all.push(x.clone()) }
+                for x in a.clone() { all.push(x.clone()) }
+                .Some((name, all))
+            },
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn one_segment(name: str) -> str {
+    let out = name.clone()
+    for i in 0..name.len() {
+        if name[i..i + 1] == "!" {
+            out = name[0..i].clone()
+            return out.clone()
+        }
+    }
+    out.clone()
+}
+
+priv fn last_segment(name: str) -> str {
+    let out = name.clone()
+    for i in 0..name.len() {
+        if name[i..i + 1] == "!" {
+            out = name[i + 1..name.len()].clone()
+        }
+    }
+    out.clone()
+}
+
+priv fn alias_module_name(m: Module, base: str) -> Option<str> {
+    for inst in m.instances {
+        if inst.alias == base {
+            return .Some(inst.module.clone())
+        }
+    }
+    .None
+}
+
+priv fn is_standard_base(name: str) -> bool {
+    name == "TLC" || name == "TCLExt" || name == "Naturals" || name == "Integers" || name == "Sequences" || name == "FiniteSets" || name == "Reals" || name == "Bags" || name == "Functions" || name == "IOUtils" || name == "CSV" || name == "Json" || name == "Bitwise" || name == "Apalache" || name == "Randomization" || name == "SequencesExt" || name == "FiniteSetsExt" || name == "BagsExt" || name == "Folds" || name == "Graphs" || name == "Relations" || name == "DyadicRationals" || name == "Combinatorics"
+}
+
+priv fn eval_qualified_call(m: Module, head: Expr, field: str, args: Vec<Expr>, move env: Env) -> Option<Vec<Outcome>> fails { EvalError } {
+    let full = Expr.OpCall("!".clone(), [head.clone(), Expr.Str(field.clone())])
+    match flatten_qual_call(full) {
+        .Some((name, fargs)) => {
+            let all: Vec<Expr> = []
+            for x in fargs.clone() { all.push(x.clone()) }
+            for x in args.clone() { all.push(x.clone()) }
+            match m.find(name.clone()) {
+                .Some(d) => {
+                    if d.params.len() == all.len() {
+                        return .Some(eval_op_call(m, name.clone(), all, move env)?)
+                    }
+                },
+                .None => (),
+            }
+            let first = one_segment(name.clone())
+            let std_mod = is_standard_base(first.clone()) || first == "TLC" || first == "TCLExt"
+            match alias_module_name(m.clone(), first.clone()) {
+                .Some(mn) => if is_standard_base(mn) { std_mod = true },
+                .None => (),
+            }
+            if std_mod {
+                return .Some(eval_op_call(m, field.clone(), args, move env)?)
+            }
+        },
+        .None => (),
+    }
+    .None
+}
+
 priv fn op_arg_expr(m: Module, env: Env, a: Expr) -> Option<Expr> {
     match a.clone() {
         Expr.Lambda(_, _) => .Some(a.clone()),
+        Expr.OpCall(n, a) => {
+            if n == "!" {
+                match flatten_qual_call(Expr.OpCall(n.clone(), a.clone())) {
+                    .Some((joined, _)) => {
+                        if m.find(joined.clone()) is .Some(_) || is_standard_base(one_segment(joined.clone())) {
+                            .Some(Expr.OpCall(n.clone(), a.clone()))
+                        } else {
+                            .None
+                        }
+                    },
+                    .None => .None,
+                }
+            } else {
+                .None
+            }
+        },
         Expr.Var(v) => {
             if op_local_lookup(env.clone(), v.clone()) is .Some(op) {
                 .Some(op)
+            } else if is_builtin_op_arg(v.clone()) {
+                .Some(a.clone())
             } else if local_lookup(env.clone(), v.clone()) is .None && env.vars.lookup(v.clone()) is .None {
                 match m.find(v.clone()) {
                     .Some(d) => if d.params.len() > 0 { .Some(Expr.Var(v)) } else { .None },
@@ -1717,26 +1895,49 @@ priv fn eval_op_call(m: Module, name: str, args: Vec<Expr>, move env: Env) -> Ve
     }
     if name == "!" && args.len() == 2 {
         match (args[0].clone(), args[1].clone()) {
-            (Expr.Var(base), Expr.Str(field)) => {
-                if base == "TLC" || base == "TCLExt" {
-                    return eval_op_call(m, field.clone(), [], env)?
+            (head, Expr.Str(field)) => {
+                match eval_qualified_call(m, head.clone(), field.clone(), [], env.clone())? {
+                    .Some(outs) => return outs,
+                    .None => (),
                 }
-                let joined = "${base}!${field}"
-                if m.find(joined.clone()) is .Some(_) {
-                    return eval_op_call(m, joined, [], env)?
-                }
-                // Conjunct selection: `Op!N` picks the N-th conjunct of Op.
-                match parse_int_text(field.clone()) {
-                    .Some(idx) => {
-                        match m.find(base.clone()) {
-                            .Some(d) => match select_conjunct(d.body.clone(), idx) {
-                                .Some(part) => return eval_expr(m, part, env)?,
-                                .None => fail EvalError { message: "operator '$base' has no conjunct $idx" },
-                            },
-                            .None => fail EvalError { message: "unknown operator '$base'" },
+                match head.clone() {
+                    Expr.OpCall(an, iargs) => {
+                        let joined = "${an}!${field}"
+                        if m.find(joined.clone()) is .Some(_) {
+                            return eval_op_call(m, joined, iargs, env)?
                         }
                     },
-                    .None => fail EvalError { message: "unknown identifier '${base}!${field}'" },
+                    _ => (),
+                }
+                match flatten_qual_call(head.clone()) {
+                    .Some((base, _)) => {
+                        let joined = "${base}!${field}"
+                        if m.find(joined.clone()) is .Some(_) {
+                            return eval_op_call(m, joined, [], env)?
+                        }
+                        let first = one_segment(base.clone())
+                        let std_mod = is_standard_base(first.clone())
+                        match alias_module_name(m.clone(), first.clone()) {
+                            .Some(mn) => if is_standard_base(mn) { std_mod = true },
+                            .None => (),
+                        }
+                        if std_mod {
+                            return eval_op_call(m, field.clone(), [], env)?
+                        }
+                        match parse_int_text(field.clone()) {
+                            .Some(idx) => {
+                                match m.find(base.clone()) {
+                                    .Some(d) => match select_conjunct(d.body.clone(), idx) {
+                                        .Some(part) => return eval_expr(m, part, env)?,
+                                        .None => fail EvalError { message: "operator '$base' has no conjunct $idx" },
+                                    },
+                                    .None => fail EvalError { message: "unknown operator '$base'" },
+                                }
+                            },
+                            .None => fail EvalError { message: "unknown identifier '${base}!${field}'" },
+                        }
+                    },
+                    .None => fail EvalError { message: "unsupported ! application" },
                 }
             },
             _ => fail EvalError { message: "unsupported ! application" },
@@ -1766,7 +1967,7 @@ priv fn eval_op_call(m: Module, name: str, args: Vec<Expr>, move env: Env) -> Ve
                     },
                 }
             }
-            let e2 = cur
+            let e2 = cur.clone()
             for i in 0..m.defs[idx].params.len() {
                 let pname = m.defs[idx].params[i].clone()
                 match opexprs[i].clone() {
@@ -1801,6 +2002,10 @@ fn eval_single(m: Module, e: Expr, move env: Env) -> Outcome fails { EvalError }
         },
         Expr.Var(name) => {
             let nm = name.clone()
+            if op_local_lookup(env.clone(), nm.clone()) is .Some(op) {
+                let o = eval_single(m, op, env.clone())?
+                return Outcome { value: o.value, env: o.env }
+            }
             if local_lookup(env, nm.clone()) is .Some(v) {
                 return Outcome { value: v, env }
             }
@@ -1997,11 +2202,46 @@ priv fn eval_apply(m: Module, f: Expr, args: Vec<Expr>, move env: Env) -> Vec<Ou
     match f.clone() {
         Expr.OpCall(nm, a) => {
             if nm == "!" && a.len() == 2 {
-                match (a[0].clone(), a[1].clone()) {
-                    (Expr.Var(base), Expr.Str(field)) => {
-                        let joined = "${base}!${field}"
-                        if m.find(joined.clone()) is .Some(_) {
-                            return eval_op_call(m, joined, args, move env)? 
+                match a[1].clone() {
+                    Expr.Str(field) => {
+                        match eval_qualified_call(m, a[0].clone(), field.clone(), args.clone(), env.clone())? {
+                            .Some(outs) => return outs,
+                            .None => (),
+                        }
+                        match a[0].clone() {
+                            Expr.OpCall(an, iargs) => {
+                                let joined = "${an}!${field}"
+                                match m.find(joined.clone()) {
+                                    .Some(d) => {
+                                        if d.params.len() == iargs.len() + args.len() {
+                                            let all: Vec<Expr> = []
+                                            for ia in iargs.clone() { all.push(ia.clone()) }
+                                            for ar in args.clone() { all.push(ar.clone()) }
+                                            return eval_op_call(m, joined, all, move env)?
+                                        }
+                                    },
+                                    .None => (),
+                                }
+                            },
+                            _ => (),
+                        }
+                        let full = Expr.Apply(Expr.OpCall("!".clone(), [a[0].clone(), Expr.Str(field.clone())]), args.clone())
+                        match flatten_qual_call(full) {
+                            .Some((base, all)) => {
+                                if m.find(base.clone()) is .Some(_) {
+                                    return eval_op_call(m, base, all, move env)?
+                                }
+                                let first = one_segment(base.clone());
+                                let std_mod = is_standard_base(first.clone());
+                                match alias_module_name(m.clone(), first.clone()) {
+                                    .Some(mn) => if is_standard_base(mn) { std_mod = true },
+                                    .None => (),
+                                }
+                                if std_mod {
+                                    return eval_op_call(m, field.clone(), args, move env)?
+                                }
+                            },
+                            .None => (),
                         }
                     },
                     _ => (),
