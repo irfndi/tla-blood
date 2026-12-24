@@ -770,6 +770,15 @@ def crash_and_std_gap_regressions():
     assert r.returncode == 0
 
 
+@case
+def soundness_regressions_bullets_let_except_mod_and_value_equality():
+    r, d = check_counts(SPEC_DIR / 'SoundnessRegressions.tla',
+                        {'status': 'ok', 'generated': 4, 'distinct': 4, 'depth': 4},
+                        ['--cfg', str(SPEC_DIR / 'SoundnessRegressions.cfg')])
+    assert r.returncode == 0
+    assert 'trace' not in d
+
+
 if __name__ == '__main__':
     sys.exit(main())
 

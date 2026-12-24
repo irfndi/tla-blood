@@ -29,6 +29,22 @@ release workflow.
   `goto`, `define`, `fair` and unlabeled termination are covered; e2e specs
   `PlusCalSequential` and `PlusCalProcesses` check the translated behavior.
 
+
+### Fixed
+
+- Differential soundness fixes from the wave-2 everystate triage (#90): cfg
+  parser now reads standard multi-line keyword lists (#94); invariants are
+  checked on states pruned by `CONSTRAINT` (#95); unary `~` over bulleted
+  conjunctions and bullet boundaries after `<=>` parse correctly (#96); empty
+  sequences, records and functions compare canonically and n-ary `\X` is flat
+  (#97); `LET`-bound actions stay actions (#98); liveness graphs use
+  VIEW/SYMMETRY/CONSTRAINT (#99); primed definition aliases and
+  `TLCGet("level")`/`Trace` work (#100); INSTANCE substitution avoids binder
+  capture and preserves `ENABLED` primes (#101); `\div`/`%` are Euclidean
+  (#102); off-domain/missing-key `EXCEPT` leaves functions unchanged (#103);
+  cfg operator overrides bind operator references (#104); `Restrict` keeps its
+  requested domain.
+
 ## [0.3.0] - 2026-12-24
 
 ### Added

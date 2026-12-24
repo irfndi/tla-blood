@@ -166,10 +166,10 @@ pub fn parse_expr(mut p: Parser, min_prec: u8) -> Expr fails { SyntaxError } {
         if !(t.kind is .Symbol) {
             break left
         }
+        if is_line_bullet(p, t.clone()) && p.stop_bullets && bullet_stops(p, t.clone()) {
+            break left
+        }
         if min_prec == 0 && is_line_bullet(p, t.clone()) {
-            if bullet_stops(p, t.clone()) {
-                break left
-            }
             p.advance()
             let is_and = t.text == "/\\"
             let item = parse_bullet_item(mut p, t.col, if is_and { 4 } else { 3 })?
@@ -250,7 +250,22 @@ priv fn parse_unary(mut p: Parser) -> Expr fails { SyntaxError } {
             // Leading bullet in a multi-line conjunction/disjunction: `== /\ a /\ b`.
             p.advance()
             let is_and = t.text == "/\\"
-            parse_bullet_item(mut p, t.col, if is_and { 4 } else { 3 })?
+            let result = parse_bullet_item(mut p, t.col, if is_and { 4 } else { 3 })?
+            loop {
+                let nt = p.peek()
+                if nt.kind is .Symbol && is_line_bullet(p, nt.clone()) && nt.col == t.col && (nt.text == "/\\" || nt.text == "\\/") {
+                    p.advance()
+                    let nand = nt.text == "/\\"
+                    let item = parse_bullet_item(mut p, nt.col, if nand { 4 } else { 3 })?
+                    if nand {
+                        result = Expr.Binary(BinOp.And, result, item)
+                    } else {
+                        result = Expr.Binary(BinOp.Or, result, item)
+                    }
+                } else {
+                    break result
+                }
+            }
         }
     } else if t.kind is .Symbol && t.text == "<>" {
         p.advance()

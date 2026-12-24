@@ -93,6 +93,29 @@ priv fn normalize_cfg_lines(text: str) -> Vec<str> {
     out
 }
 
+priv fn parse_constant_line(line: str) -> Option<(str, str)> {
+    let tokens: Vec<str> = line.split(" ")
+    let nonempty: Vec<str> = []
+    for w in tokens {
+        if w.len() > 0 {
+            nonempty.push(w.clone())
+        }
+    }
+    if nonempty.len() >= 2 && nonempty[1] == "=" {
+        let value = after_equals(line.clone())
+        if value.len() > 0 {
+            return .Some((nonempty[0].clone(), value))
+        }
+    }
+    if nonempty.len() >= 2 && nonempty[1] == "<-" {
+        let value = after_arrow(line.clone())
+        if value.len() > 0 {
+            return .Some((nonempty[0].clone(), value))
+        }
+    }
+    .None
+}
+
 pub fn parse_cfg(text: str) -> Config {
     let spec: str = ""
     let init: str = ""
@@ -107,7 +130,8 @@ pub fn parse_cfg(text: str) -> Config {
     let postcondition: Vec<str> = []
     let definitions: Vec<(str, str)> = []
     let check_deadlock = true
-    let lines = normalize_cfg_lines(text)
+    let mode: str = ""
+    let lines = text.lines()
     for raw in lines {
         let line = raw.trim()
         if line.len() == 0 || line.starts_with("\\*") {
@@ -122,66 +146,180 @@ pub fn parse_cfg(text: str) -> Config {
             }
             if nonempty.len() > 0 {
                 let key = nonempty[0].clone()
-                if key == "SPECIFICATION" && nonempty.len() > 1 {
-                    spec = nonempty[1].clone()
-                } else if key == "INIT" && nonempty.len() > 1 {
-                    init = nonempty[1].clone()
-                } else if key == "NEXT" && nonempty.len() > 1 {
-                    next = nonempty[1].clone()
-                } else if (key == "INVARIANT" || key == "INVARIANTS") && nonempty.len() > 1 {
-                    for j in 1..nonempty.len() {
-                        invariants.push(nonempty[j].clone())
+                let is_key = key == "SPECIFICATION" || key == "INIT" || key == "NEXT"
+                    || key == "INVARIANT" || key == "INVARIANTS"
+                    || key == "PROPERTY" || key == "PROPERTIES"
+                    || key == "SYMMETRY" || key == "VIEW" || key == "ALIAS"
+                    || key == "CONSTRAINT" || key == "CONSTRAINTS"
+                    || key == "POSTCONDITION" || key == "CHECK_DEADLOCK"
+                    || key == "CONSTANT" || key == "CONSTANTS" || key == "DEFINITION"
+                if !is_key {
+                    if mode == "INVARIANTS" {
+                        for j in 0..nonempty.len() {
+                            invariants.push(nonempty[j].clone())
+                        }
+                    } else if mode == "PROPERTIES" {
+                        for j in 0..nonempty.len() {
+                            properties.push(nonempty[j].clone())
+                        }
+                    } else if mode == "SYMMETRY" {
+                        for j in 0..nonempty.len() {
+                            symmetry.push(nonempty[j].clone())
+                        }
+                    } else if mode == "CONSTRAINTS" {
+                        for j in 0..nonempty.len() {
+                            constraints.push(nonempty[j].clone())
+                        }
+                    } else if mode == "POSTCONDITIONS" {
+                        for j in 0..nonempty.len() {
+                            postcondition.push(nonempty[j].clone())
+                        }
+                    } else if mode == "CONSTANTS" {
+                        match parse_constant_line(line.clone()) {
+                            .Some(pair) => constants.push(pair),
+                            .None => (),
+                        }
+                    } else if mode == "DEFINITIONS" {
+                        let dname = nonempty[0].clone()
+                        let value = after_equals(line.clone())
+                        if value.len() > 0 {
+                            definitions.push((dname, value))
+                        }
+                    } else if mode == "SPECIFICATION" && spec.len() == 0 {
+                        spec = nonempty[0].clone()
+                    } else if mode == "INIT" && init.len() == 0 {
+                        init = nonempty[0].clone()
+                    } else if mode == "NEXT" && next.len() == 0 {
+                        next = nonempty[0].clone()
+                    } else if mode == "VIEW" && view.len() == 0 {
+                        view = nonempty[0].clone()
+                    } else if mode == "ALIAS" && alias.len() == 0 {
+                        alias = nonempty[0].clone()
+                    } else if mode == "CHECK_DEADLOCK" {
+                        if nonempty[0] == "FALSE" || nonempty[0] == "false" {
+                            check_deadlock = false
+                        }
+                    } else {
+                        match parse_constant_line(line.clone()) {
+                            .Some(pair) => constants.push(pair),
+                            .None => (),
+                        }
                     }
-                } else if (key == "PROPERTY" || key == "PROPERTIES") && nonempty.len() > 1 {
-                    for j in 1..nonempty.len() {
-                        properties.push(nonempty[j].clone())
+                } else if key == "SPECIFICATION" {
+                    if nonempty.len() > 1 {
+                        spec = nonempty[1].clone()
+                        mode = ""
+                    } else {
+                        mode = "SPECIFICATION"
                     }
-                } else if key == "SYMMETRY" && nonempty.len() > 1 {
-                    for j in 1..nonempty.len() {
-                        symmetry.push(nonempty[j].clone())
+                } else if key == "INIT" {
+                    if nonempty.len() > 1 {
+                        init = nonempty[1].clone()
+                        mode = ""
+                    } else {
+                        mode = "INIT"
                     }
-                } else if key == "VIEW" && nonempty.len() > 1 {
-                    view = nonempty[1].clone()
-                } else if key == "ALIAS" && nonempty.len() > 1 {
-                    alias = nonempty[1].clone()
-                } else if (key == "CONSTRAINT" || key == "CONSTRAINTS") && nonempty.len() > 1 {
-                    for j in 1..nonempty.len() {
-                        constraints.push(nonempty[j].clone())
+                } else if key == "NEXT" {
+                    if nonempty.len() > 1 {
+                        next = nonempty[1].clone()
+                        mode = ""
+                    } else {
+                        mode = "NEXT"
                     }
-                } else if key == "POSTCONDITION" && nonempty.len() > 1 {
-                    for j in 1..nonempty.len() {
-                        postcondition.push(nonempty[j].clone())
+                } else if key == "INVARIANT" || key == "INVARIANTS" {
+                    if nonempty.len() > 1 {
+                        for j in 1..nonempty.len() {
+                            invariants.push(nonempty[j].clone())
+                        }
+                        mode = ""
+                    } else {
+                        mode = "INVARIANTS"
                     }
-                } else if key == "CHECK_DEADLOCK" && nonempty.len() > 1 {
-                    if nonempty[1] == "FALSE" || nonempty[1] == "false" {
-                        check_deadlock = false
+                } else if key == "PROPERTY" || key == "PROPERTIES" {
+                    if nonempty.len() > 1 {
+                        for j in 1..nonempty.len() {
+                            properties.push(nonempty[j].clone())
+                        }
+                        mode = ""
+                    } else {
+                        mode = "PROPERTIES"
                     }
-                } else if key == "DEFINITION" && nonempty.len() >= 2 {
-                    let dname = nonempty[1].clone()
-                    let value = after_equals(line.clone())
-                    if value.len() > 0 {
-                        definitions.push((dname, value))
+                } else if key == "SYMMETRY" {
+                    if nonempty.len() > 1 {
+                        for j in 1..nonempty.len() {
+                            symmetry.push(nonempty[j].clone())
+                        }
+                        mode = ""
+                    } else {
+                        mode = "SYMMETRY"
                     }
-                } else if (key == "CONSTANT" || key == "CONSTANTS") && nonempty.len() >= 2 {
-                    let cname = nonempty[1].clone()
-                    let value = after_equals(line.clone())
-                    if value.len() > 0 {
-                        constants.push((cname, value))
+                } else if key == "VIEW" {
+                    if nonempty.len() > 1 {
+                        view = nonempty[1].clone()
+                        mode = ""
+                    } else {
+                        mode = "VIEW"
                     }
-                } else if nonempty.len() >= 2 && nonempty[1] == "=" {
-                    let value = after_equals(line.clone())
-                    if value.len() > 0 {
-                        constants.push((key.clone(), value))
+                } else if key == "ALIAS" {
+                    if nonempty.len() > 1 {
+                        alias = nonempty[1].clone()
+                        mode = ""
+                    } else {
+                        mode = "ALIAS"
                     }
-                } else if nonempty.len() >= 2 && nonempty[1] == "<-" {
-                    let value = after_arrow(line.clone())
-                    if value.len() > 0 {
-                        constants.push((key.clone(), value))
+                } else if key == "CONSTRAINT" || key == "CONSTRAINTS" {
+                    if nonempty.len() > 1 {
+                        for j in 1..nonempty.len() {
+                            constraints.push(nonempty[j].clone())
+                        }
+                        mode = ""
+                    } else {
+                        mode = "CONSTRAINTS"
                     }
-                } else if nonempty.len() >= 2 && nonempty[1] == "=" {
-                    let value = after_equals(line.clone())
-                    if value.len() > 0 {
-                        constants.push((key.clone(), value))
+                } else if key == "POSTCONDITION" {
+                    if nonempty.len() > 1 {
+                        for j in 1..nonempty.len() {
+                            postcondition.push(nonempty[j].clone())
+                        }
+                        mode = ""
+                    } else {
+                        mode = "POSTCONDITIONS"
+                    }
+                } else if key == "CHECK_DEADLOCK" {
+                    if nonempty.len() > 1 {
+                        if nonempty[1] == "FALSE" || nonempty[1] == "false" {
+                            check_deadlock = false
+                        }
+                        mode = ""
+                    } else {
+                        mode = "CHECK_DEADLOCK"
+                    }
+                } else if key == "DEFINITION" {
+                    if nonempty.len() >= 2 {
+                        let dname = nonempty[1].clone()
+                        let value = after_equals(line.clone())
+                        if value.len() > 0 {
+                            definitions.push((dname, value))
+                        }
+                        mode = ""
+                    } else {
+                        mode = "DEFINITIONS"
+                    }
+                } else if key == "CONSTANT" || key == "CONSTANTS" {
+                    if nonempty.len() >= 2 {
+                        let cname = nonempty[1].clone()
+                        let value = after_equals(line.clone())
+                        if value.len() > 0 {
+                            constants.push((cname, value))
+                        } else {
+                            match parse_constant_line(line.clone()) {
+                                .Some(pair) => constants.push(pair),
+                                .None => (),
+                            }
+                        }
+                        mode = ""
+                    } else {
+                        mode = "CONSTANTS"
                     }
                 }
             }
