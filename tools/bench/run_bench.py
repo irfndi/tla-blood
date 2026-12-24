@@ -251,7 +251,7 @@ def main():
     ap.add_argument("--out", default=str(BENCH / "results"))
     ap.add_argument("--source", default="")
     ap.add_argument("--resume", action="store_true")
-    ap.add_argument("--shard", default="", help="k/n: run only cases where index % n == k")
+    ap.add_argument("--shard", default="", help="k/n: run only cases where index %% n == k")
     args = ap.parse_args()
     bin_path = str(Path(args.bin).resolve())
     cases = discover()
