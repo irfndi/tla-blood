@@ -582,5 +582,31 @@ def main():
     return 1 if failed else 0
 
 
+@case
+def parser_operator_gaps_deep():
+    expected = {
+        'HigherOrderOps': {'generated': 6, 'distinct': 5, 'depth': 5},
+        'CustomInfixOps': {'generated': 5, 'distinct': 4, 'depth': 4},
+        'TupleBinderConstructs': {'generated': 5, 'distinct': 4, 'depth': 4},
+        'ProofAndLetRec': {'generated': 4, 'distinct': 3, 'depth': 3},
+        'ActionSubscripts': {'generated': 13, 'distinct': 10, 'depth': 4},
+    }
+    for name, counts in expected.items():
+        r, d = check_counts(SPEC_DIR / f'{name}.tla', dict(counts, status='ok'))
+        assert r.returncode == 0, f'{name}: exit {r.returncode}'
+        assert 'trace' not in d
+    with tempfile.TemporaryDirectory() as tmp:
+        bundle = Path(tmp) / 'higher-order'
+        r, d = check_counts(SPEC_DIR / 'HigherOrderOps.tla',
+                            {'status': 'incomplete', 'distinct': 2},
+                            ['--max-states', '2', '--report', str(bundle), '--json'])
+        assert r.returncode == 0
+        rep = json.loads((bundle / 'report.json').read_text())
+        assert rep['stats']['distinct'] == 2
+        assert 'MODULE HigherOrderOps' in rep['spec']
+        assert (bundle / 'report.md').exists()
+
+
 if __name__ == '__main__':
     sys.exit(main())
+
