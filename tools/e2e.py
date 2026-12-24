@@ -132,6 +132,15 @@ def queue_ok_and_incomplete():
 
 
 @case
+def function_filter_membership_is_lazy():
+    spec = SPEC_DIR / 'FunctionFilterMembership.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'distinct': 1})
+    assert r.returncode == 0
+    r, d = check_counts(spec, {'status': 'invariant', 'name': 'InvBad'}, ['--invariant', 'InvBad'])
+    assert r.returncode == 12
+
+
+@case
 def peterson_mutual_exclusion():
     spec = SPEC_DIR / 'Peterson.tla'
     r, d = check_counts(spec, {'status': 'ok', 'generated': 21, 'distinct': 17, 'depth': 7})
