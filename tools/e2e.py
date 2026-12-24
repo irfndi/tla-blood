@@ -374,6 +374,20 @@ def specification_formula_split():
 
 
 @case
+def nested_if_bullets_and_two_binding_quantifier():
+    spec = SPEC_DIR / 'BulletScoping.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'generated': 73, 'distinct': 16, 'depth': 4})
+    assert r.returncode == 0
+
+
+@case
+def arrow_after_bullet_list_binds_whole_conjunction():
+    spec = SPEC_DIR / 'ArrowBullets.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'generated': 8, 'distinct': 4, 'depth': 1})
+    assert r.returncode == 0
+
+
+@case
 def differential_match_everystate():
     if shutil.which('everystate') is None:
         print('  (skipped: everystate not on PATH)')
