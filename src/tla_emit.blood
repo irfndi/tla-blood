@@ -1,0 +1,963 @@
+/// TLA+ emitter: turns an `IrModel` into a `.tla` module and a `.cfg`.
+///
+/// This is the only module that names TLA+ syntax. It never inspects
+/// `model.lang`. Domain sets are enumerated as concrete finite sets so the
+/// core checker (and any standard TLA+ tool) accepts them without needing
+/// `SUBSET`, `[S -> T]` or cardinality filters.
+namespace tla_blood
+
+pub struct RenameMap {
+    pub pairs: Vec<(str, str)>
+}
+
+priv fn is_reserved_name(n: str) -> bool {
+    if n == "Init" || n == "Next" || n == "Spec" || n == "vars" { return true }
+    if n == "TRUE" || n == "FALSE" || n == "BOOLEAN" || n == "STRING" { return true }
+    if n == "IF" || n == "THEN" || n == "ELSE" || n == "LET" || n == "IN" { return true }
+    if n == "UNCHANGED" || n == "EXCEPT" || n == "ENABLED" || n == "CASE" { return true }
+    if n == "CHOOSE" || n == "CONSTANT" || n == "CONSTANTS" || n == "EXTENDS" { return true }
+    if n == "INSTANCE" || n == "LOCAL" || n == "MODULE" || n == "OTHER" { return true }
+    if n == "RECURSIVE" || n == "SUBSET" || n == "UNION" || n == "THE" { return true }
+    if n == "VARIABLE" || n == "VARIABLES" || n == "WITH" || n == "ASSUME" { return true }
+    if n == "AXIOM" || n == "DOMAIN" || n == "WF_" || n == "SF_" { return true }
+    if n == "Int" || n == "Nat" || n == "Seq" || n == "Set" { return true }
+    if n == "TLC" { return true }
+    false
+}
+
+priv fn sanitize_one(n: str) -> str {
+    let out: str = ""
+    for c in n.chars() {
+        if (c >= 48u32 && c <= 57u32) || (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32) || c == 95u32 {
+            out.push(std.text.from_scalar(c))
+        } else {
+            out.push("_")
+        }
+    }
+    if out.len() == 0 {
+        out.push("_")
+    }
+    let first = out[0..1].clone()
+    if first >= "0" && first <= "9" {
+        let prefixed = "_$out"
+        prefixed
+    } else {
+        out
+    }
+}
+
+priv fn rename_lookup(rm: RenameMap, orig: str) -> str {
+    for p in rm.pairs {
+        if p.0 == orig {
+            return p.1.clone()
+        }
+    }
+    sanitize_one(orig)
+}
+
+priv fn add_rename(pairs: Vec<(str, str)>, used: Vec<str>, orig: str) -> (Vec<(str, str)>, Vec<str>) {
+    for p in pairs {
+        if p.0 == orig {
+            return (pairs.clone(), used.clone())
+        }
+    }
+    let base = sanitize_one(orig)
+    let mut_name = base.clone()
+    if is_reserved_name(mut_name) {
+        mut_name = "${mut_name}_"
+    }
+    let alive = true
+    let n: u64 = 2
+    while alive {
+        let taken = false
+        for u in used {
+            if u == mut_name {
+                taken = true
+            }
+        }
+        if taken {
+            mut_name = "${base}_${n}"
+            n += 1
+        } else {
+            alive = false
+        }
+    }
+    let new_pairs = pairs.clone()
+    let new_used = used.clone()
+    new_pairs.push((orig.clone(), mut_name.clone()))
+    new_used.push(mut_name)
+    (new_pairs, new_used)
+}
+
+pub fn build_renames(model: IrModel) -> RenameMap {
+    let pairs: Vec<(str, str)> = []
+    let used: Vec<str> = []
+    for v in model.vars {
+        let r = add_rename(pairs.clone(), used.clone(), v.name.clone())
+        pairs = r.0
+        used = r.1
+    }
+    for a in model.actions {
+        let r = add_rename(pairs.clone(), used.clone(), a.name.clone())
+        pairs = r.0
+        used = r.1
+        for p in a.params {
+            let r2 = add_rename(pairs.clone(), used.clone(), p.name.clone())
+            pairs = r2.0
+            used = r2.1
+        }
+    }
+    for h in model.helpers {
+        let r = add_rename(pairs.clone(), used.clone(), h.name.clone())
+        pairs = r.0
+        used = r.1
+        for p in h.params {
+            let r2 = add_rename(pairs.clone(), used.clone(), p.name.clone())
+            pairs = r2.0
+            used = r2.1
+        }
+    }
+    for p in model.props {
+        let r = add_rename(pairs.clone(), used.clone(), p.name.clone())
+        pairs = r.0
+        used = r.1
+        if p.prev is .Some(n) {
+            let r2 = add_rename(pairs.clone(), used.clone(), n)
+            pairs = r2.0
+            used = r2.1
+        }
+    }
+    RenameMap { pairs }
+}
+
+pub fn tla_string_literal(s: str) -> str {
+    let out: str = "\""
+    for c in s.chars() {
+        if c == 34u32 {
+            out.push("\\\"")
+        } else if c == 92u32 {
+            out.push("\\\\")
+        } else if c == 10u32 {
+            out.push("\\n")
+        } else {
+            out.push(std.text.from_scalar(c))
+        }
+    }
+    out.push("\"")
+    out
+}
+
+priv fn is_atom_expr(e: IrExpr) -> bool {
+    match e {
+        IrExpr.Bool(b) => true,
+        IrExpr.Int(n) => true,
+        IrExpr.Str(s) => true,
+        IrExpr.Null => true,
+        IrExpr.Var(v) => true,
+        IrExpr.Prev(v) => true,
+        IrExpr.Param(v) => true,
+        IrExpr.Local(v) => true,
+        IrExpr.Call(c, args) => true,
+        IrExpr.Field(t, f) => true,
+        IrExpr.Index(t, i) => true,
+        IrExpr.Tuple(items) => true,
+        IrExpr.Record(fields) => true,
+        IrExpr.Seq(items) => true,
+        IrExpr.SetEnum(items) => true,
+        _ => false,
+    }
+}
+
+priv fn ir_prec(e: IrExpr) -> u8 {
+    match e {
+        IrExpr.Un(op, inner) => 10u8,
+        IrExpr.Bin(op, a, b) => match op {
+            IrBinOp.Or => 1u8,
+            IrBinOp.Implies => 2u8,
+            IrBinOp.And => 4u8,
+            IrBinOp.Eq => 5u8,
+            IrBinOp.Ne => 5u8,
+            IrBinOp.Lt => 5u8,
+            IrBinOp.Le => 5u8,
+            IrBinOp.Gt => 5u8,
+            IrBinOp.Ge => 5u8,
+            IrBinOp.Add => 8u8,
+            IrBinOp.Sub => 8u8,
+            IrBinOp.Mul => 9u8,
+            IrBinOp.Div => 9u8,
+            IrBinOp.Mod => 9u8,
+        },
+        IrExpr.Range(a, b) => 7u8,
+        IrExpr.In(a, b) => 5u8,
+        IrExpr.Subseteq(a, b) => 5u8,
+        IrExpr.SetUnion(items) => 6u8,
+        IrExpr.SetIntersect(items) => 6u8,
+        IrExpr.SetMinus(a, b) => 6u8,
+        _ => 13u8,
+    }
+}
+
+priv fn domain_elem_values(d: IrDomain, cap: u64) -> Vec<str> {
+    match d {
+        IrDomain.Bool => ["FALSE", "TRUE"],
+        IrDomain.IntRange(lo, hi) => {
+            let out: Vec<str> = []
+            let x: i64 = lo
+            let guard_count: u64 = 0
+            while x <= hi && guard_count < cap {
+                out.push("$x")
+                guard_count += 1
+                if x == hi { break }
+                x += 1
+            }
+            out
+        },
+        IrDomain.IntSet(items) => {
+            let out: Vec<str> = []
+            for it in items {
+                if !veccontains_str(out.clone(), "$it") {
+                    out.push("$it")
+                }
+            }
+            out
+        },
+        IrDomain.StrSet(items) => {
+            let out: Vec<str> = []
+            for it in items {
+                let lit = tla_string_literal(it.clone())
+                if !veccontains_str(out.clone(), lit.clone()) {
+                    out.push(lit)
+                }
+            }
+            out
+        },
+        IrDomain.Nullable(inner) => {
+            let base = domain_elem_values(inner, cap)
+            let out = base.clone()
+            if !veccontains_str(out.clone(), "\"__null\"") {
+                out.push("\"__null\"")
+            }
+            out
+        },
+        IrDomain.Record(fields) => {
+            let acc: Vec<Vec<(str, str)>> = [[]]
+            for f in fields {
+                let vals = domain_elem_values(f.domain.clone(), cap)
+                let next: Vec<Vec<(str, str)>> = []
+                for row in acc {
+                    for v in vals {
+                        let nr = row.clone()
+                        nr.push((f.name.clone(), v.clone()))
+                        next.push(nr)
+                    }
+                }
+                acc = next
+            }
+            let out: Vec<str> = []
+            for row in acc {
+                let s = "[" 
+                let mut_text = s
+                for i in 0..row.len() {
+                    if i > 0 { mut_text.push(", ") }
+                    mut_text.push("${row[i].0} |-> ${row[i].1}")
+                }
+                mut_text.push("]")
+                out.push(mut_text)
+            }
+            out
+        },
+        IrDomain.Tuple(items) => {
+            let acc: Vec<Vec<str>> = [[]]
+            for it in items {
+                let vals = domain_elem_values(it, cap)
+                let next: Vec<Vec<str>> = []
+                for row in acc {
+                    for v in vals {
+                        let nr = row.clone()
+                        nr.push(v.clone())
+                        next.push(nr)
+                    }
+                }
+                acc = next
+            }
+            let out: Vec<str> = []
+            for row in acc {
+                let s = "<<"
+                let mut_text = s
+                for i in 0..row.len() {
+                    if i > 0 { mut_text.push(", ") }
+                    mut_text.push(row[i].clone())
+                }
+                mut_text.push(">>")
+                out.push(mut_text)
+            }
+            out
+        },
+        IrDomain.Seq(elem, min_len, max_len) => {
+            let vals = domain_elem_values(elem, cap)
+            let out: Vec<str> = []
+            let len: u64 = min_len
+            while len <= max_len {
+                let rows: Vec<Vec<str>> = seq_rows(vals.clone(), len, cap)
+                for row in rows {
+                    let s = "<<"
+                    let mut_text = s
+                    for i in 0..row.len() {
+                        if i > 0 { mut_text.push(", ") }
+                        mut_text.push(row[i].clone())
+                    }
+                    mut_text.push(">>")
+                    if !veccontains_str(out.clone(), mut_text.clone()) {
+                        out.push(mut_text)
+                    }
+                    if out.len() >= cap { break }
+                }
+                if len == max_len { break }
+                len += 1
+            }
+            out
+        },
+        IrDomain.Set(elem, max_size) => {
+            let vals = domain_elem_values(elem, cap)
+            let all = seq_rows(vals, vals.len(), 100000)
+            let out: Vec<str> = []
+            for subset in all {
+                if subset.len() <= max_size {
+                    let mut_text = "{"
+                    for i in 0..subset.len() {
+                        if i > 0 { mut_text.push(", ") }
+                        mut_text.push(subset[i].clone())
+                    }
+                    mut_text.push("}")
+                    if !veccontains_str(out.clone(), mut_text.clone()) {
+                        out.push(mut_text)
+                    }
+                    if out.len() >= cap { break }
+                }
+            }
+            out
+        },
+        IrDomain.Map(k, v) => {
+            let keys = domain_elem_values(k, cap)
+            let vals = domain_elem_values(v, cap)
+            let acc: Vec<Vec<str>> = [[]]
+            for key in keys {
+                let next: Vec<Vec<str>> = []
+                for row in acc {
+                    for val in vals {
+                        let nr = row.clone()
+                        nr.push("$key |-> $val")
+                        next.push(nr)
+                    }
+                }
+                acc = next
+            }
+            let out: Vec<str> = []
+            for row in acc {
+                let mut_text = "["
+                for i in 0..row.len() {
+                    if i > 0 { mut_text.push(", ") }
+                    mut_text.push(row[i].clone())
+                }
+                mut_text.push("]")
+                out.push(mut_text)
+                if out.len() >= cap { break }
+            }
+            out
+        },
+        IrDomain.Tagged(tag, variants) => {
+            let out: Vec<str> = []
+            for v in variants {
+                let fields: Vec<IrRecordField> = []
+                fields.push(IrRecordField { name: tag.clone(), domain: IrDomain.StrSet([v.name.clone()]), })
+                for f in v.fields {
+                    fields.push(f.clone())
+                }
+                let recs = domain_elem_values(IrDomain.Record(fields), cap)
+                for r in recs {
+                    out.push(r.clone())
+                    if out.len() >= cap { break }
+                }
+            }
+            out
+        },
+        IrDomain.Ref(name) => ["Ref_$name"],
+    }
+}
+
+priv fn seq_rows(vals: Vec<str>, len: u64, cap: u64) -> Vec<Vec<str>> {
+    if len == 0 {
+        return [[]]
+    }
+    let rest = seq_rows(vals.clone(), len - 1, cap)
+    let out: Vec<Vec<str>> = []
+    for v in vals {
+        for r in rest {
+            let nr: Vec<str> = [v.clone()]
+            for x in r {
+                nr.push(x.clone())
+            }
+            out.push(nr)
+            if out.len() >= cap { return out }
+        }
+    }
+    out
+}
+
+priv fn veccontains_str(xs: Vec<str>, s: str) -> bool {
+    for x in xs {
+        if x == s { return true }
+    }
+    false
+}
+
+pub fn ir_domain_set_text(d: IrDomain) -> str {
+    let vals = domain_elem_values(d.clone(), 4096)
+    if vals.len() == 0 {
+        return "{}"
+    }
+    let out: str = "{"
+    for i in 0..vals.len() {
+        if i > 0 { out.push(", ") }
+        out.push(vals[i].clone())
+    }
+    out.push("}")
+    out
+}
+
+
+pub fn emit_ir_expr(e: IrExpr, rm: RenameMap, parent_prec: u8) -> str {
+    let text = emit_ir_expr_raw(e.clone(), rm.clone())
+    let prec = ir_prec(e)
+    if prec < parent_prec {
+        "($text)"
+    } else {
+        text
+    }
+}
+
+priv fn emit_ir_expr_raw(e: IrExpr, rm: RenameMap) -> str {
+    match e {
+        IrExpr.Bool(b) => if b { "TRUE" } else { "FALSE" },
+        IrExpr.Int(n) => "$n",
+        IrExpr.Str(s) => tla_string_literal(s),
+        IrExpr.Null => "\"__null\"",
+        IrExpr.Var(v) => rename_lookup(rm.clone(), v),
+        IrExpr.Prev(v) => rename_lookup(rm.clone(), v),
+        IrExpr.Param(v) => rename_lookup(rm.clone(), v),
+        IrExpr.Local(v) => rename_lookup(rm.clone(), v),
+        IrExpr.Un(op, inner) => {
+            let itext = emit_ir_expr(inner.clone(), rm.clone(), 10)
+            match op {
+                IrUnOp.Not => "~$itext",
+                IrUnOp.Neg => "-$itext",
+            }
+        },
+        IrExpr.Bin(op, a, b) => {
+            match op {
+                IrBinOp.And => {
+                    let at = emit_bool_operand(a.clone(), rm.clone())
+                    let bt = emit_bool_operand(b.clone(), rm.clone())
+                    "$at /\\ $bt"
+                },
+                IrBinOp.Or => {
+                    let at = emit_bool_operand(a.clone(), rm.clone())
+                    let bt = emit_bool_operand(b.clone(), rm.clone())
+                    "$at \\/ $bt"
+                },
+                IrBinOp.Implies => {
+                    let at = emit_ir_expr(a.clone(), rm.clone(), 2)
+                    let bt = emit_ir_expr(b.clone(), rm.clone(), 3)
+                    "$at => $bt"
+                },
+                IrBinOp.Add => {
+                    let at = emit_ir_expr(a.clone(), rm.clone(), 8)
+                    let bt = emit_ir_expr(b.clone(), rm.clone(), 9)
+                    "$at + $bt"
+                },
+                IrBinOp.Sub => {
+                    let at = emit_ir_expr(a.clone(), rm.clone(), 8)
+                    let bt = emit_ir_expr(b.clone(), rm.clone(), 9)
+                    "$at - $bt"
+                },
+                IrBinOp.Mul => {
+                    let at = emit_ir_expr(a.clone(), rm.clone(), 9)
+                    let bt = emit_ir_expr(b.clone(), rm.clone(), 10)
+                    "$at * $bt"
+                },
+                IrBinOp.Div => {
+                    let at = emit_ir_expr(a.clone(), rm.clone(), 9)
+                    let bt = emit_ir_expr(b.clone(), rm.clone(), 10)
+                    "$at \\div $bt"
+                },
+                IrBinOp.Mod => {
+                    let at = emit_ir_expr(a.clone(), rm.clone(), 9)
+                    let bt = emit_ir_expr(b.clone(), rm.clone(), 10)
+                    "$at % $bt"
+                },
+                IrBinOp.Eq => {
+                    let at = emit_ir_expr(a.clone(), rm.clone(), 6)
+                    let bt = emit_ir_expr(b.clone(), rm.clone(), 6)
+                    "$at = $bt"
+                },
+                IrBinOp.Ne => {
+                    let at = emit_ir_expr(a.clone(), rm.clone(), 6)
+                    let bt = emit_ir_expr(b.clone(), rm.clone(), 6)
+                    "$at /= $bt"
+                },
+                IrBinOp.Lt => {
+                    let at = emit_ir_expr(a.clone(), rm.clone(), 6)
+                    let bt = emit_ir_expr(b.clone(), rm.clone(), 6)
+                    "$at < $bt"
+                },
+                IrBinOp.Le => {
+                    let at = emit_ir_expr(a.clone(), rm.clone(), 6)
+                    let bt = emit_ir_expr(b.clone(), rm.clone(), 6)
+                    "$at <= $bt"
+                },
+                IrBinOp.Gt => {
+                    let at = emit_ir_expr(a.clone(), rm.clone(), 6)
+                    let bt = emit_ir_expr(b.clone(), rm.clone(), 6)
+                    "$at > $bt"
+                },
+                IrBinOp.Ge => {
+                    let at = emit_ir_expr(a.clone(), rm.clone(), 6)
+                    let bt = emit_ir_expr(b.clone(), rm.clone(), 6)
+                    "$at >= $bt"
+                },
+            }
+        },
+        IrExpr.If(c, t, f) => {
+            let ct = emit_ir_expr(c.clone(), rm.clone(), 0)
+            let tt = emit_ir_expr(t.clone(), rm.clone(), 0)
+            let ft = emit_ir_expr(f.clone(), rm.clone(), 0)
+            "IF $ct THEN $tt ELSE $ft"
+        },
+        IrExpr.Let(name, value, body) => {
+            let vt = emit_ir_expr(value.clone(), rm.clone(), 0)
+            let bt = emit_ir_expr(body.clone(), rm.clone(), 0)
+            "(LET ${rename_lookup(rm.clone(), name)} == $vt IN $bt)"
+        },
+        IrExpr.Call(name, args) => {
+            let out: str = "${rename_lookup(rm.clone(), name.clone())}("
+            for i in 0..args.len() {
+                if i > 0 { out.push(", ") }
+                out.push(emit_ir_expr(args[i].clone(), rm.clone(), 0))
+            }
+            out.push(")")
+            out
+        },
+        IrExpr.Field(target, field) => {
+            let tt = emit_ir_expr(target.clone(), rm.clone(), 12)
+            "${tt}.${field}"
+        },
+        IrExpr.Index(target, index) => {
+            let tt = emit_ir_expr(target.clone(), rm.clone(), 12)
+            let it = emit_ir_expr(index.clone(), rm.clone(), 0)
+            "${tt}[$it]"
+        },
+        IrExpr.Tuple(items) => {
+            let out: str = "<<"
+            for i in 0..items.len() {
+                if i > 0 { out.push(", ") }
+                out.push(emit_ir_expr(items[i].clone(), rm.clone(), 0))
+            }
+            out.push(">>")
+            out
+        },
+        IrExpr.Record(fields) => {
+            let out: str = "["
+            for i in 0..fields.len() {
+                if i > 0 { out.push(", ") }
+                out.push("${fields[i].name} |-> ${emit_ir_expr(fields[i].value.clone(), rm.clone(), 0)}")
+            }
+            out.push("]")
+            out
+        },
+        IrExpr.Seq(items) => {
+            let out: str = "<<"
+            for i in 0..items.len() {
+                if i > 0 { out.push(", ") }
+                out.push(emit_ir_expr(items[i].clone(), rm.clone(), 0))
+            }
+            out.push(">>")
+            out
+        },
+        IrExpr.SetEnum(items) => {
+            let out: str = "{"
+            for i in 0..items.len() {
+                if i > 0 { out.push(", ") }
+                out.push(emit_ir_expr(items[i].clone(), rm.clone(), 0))
+            }
+            out.push("}")
+            out
+        },
+        IrExpr.Range(lo, hi) => {
+            let lt = emit_ir_expr(lo.clone(), rm.clone(), 8)
+            let ht = emit_ir_expr(hi.clone(), rm.clone(), 8)
+            "$lt..$ht"
+        },
+        IrExpr.In(value, set) => {
+            let vt = emit_ir_expr(value.clone(), rm.clone(), 6)
+            let st = emit_ir_expr(set.clone(), rm.clone(), 6)
+            "$vt \\in $st"
+        },
+        IrExpr.Subseteq(left, right) => {
+            let lt = emit_ir_expr(left.clone(), rm.clone(), 6)
+            let rt = emit_ir_expr(right.clone(), rm.clone(), 6)
+            "$lt \\subseteq $rt"
+        },
+        IrExpr.SetUnion(items) => {
+            let out: str = ""
+            for i in 0..items.len() {
+                if i > 0 { out.push(" \\cup ") }
+                out.push(emit_ir_expr(items[i].clone(), rm.clone(), 6))
+            }
+            out
+        },
+        IrExpr.SetIntersect(items) => {
+            let out: str = ""
+            for i in 0..items.len() {
+                if i > 0 { out.push(" \\cap ") }
+                out.push(emit_ir_expr(items[i].clone(), rm.clone(), 6))
+            }
+            out
+        },
+        IrExpr.SetMinus(left, right) => {
+            let lt = emit_ir_expr(left.clone(), rm.clone(), 6)
+            let rt = emit_ir_expr(right.clone(), rm.clone(), 6)
+            "{x \\in $lt : x \\notin $rt}"
+        },
+        IrExpr.SetOf(elem, domain, body) => {
+            let dt = emit_ir_expr(domain.clone(), rm.clone(), 7)
+            let bt = emit_ir_expr(body.clone(), rm.clone(), 0)
+            "{ $bt : ${rename_lookup(rm.clone(), elem)} \\in $dt }"
+        },
+        IrExpr.Cardinality(inner) => "Cardinality(${emit_ir_expr(inner.clone(), rm.clone(), 0)})",
+        IrExpr.Len(inner) => "Len(${emit_ir_expr(inner.clone(), rm.clone(), 0)})",
+        IrExpr.Append(seq, value) => "Append(${emit_ir_expr(seq.clone(), rm.clone(), 0)}, ${emit_ir_expr(value.clone(), rm.clone(), 0)})",
+        IrExpr.Concat(left, right) => "${emit_ir_expr(left.clone(), rm.clone(), 7)} \\o ${emit_ir_expr(right.clone(), rm.clone(), 7)}",
+        IrExpr.Head(inner) => "Head(${emit_ir_expr(inner.clone(), rm.clone(), 0)})",
+        IrExpr.Tail(inner) => "Tail(${emit_ir_expr(inner.clone(), rm.clone(), 0)})",
+        IrExpr.SubSeq(seq, lo, hi) => "SubSeq(${emit_ir_expr(seq.clone(), rm.clone(), 0)}, ${emit_ir_expr(lo.clone(), rm.clone(), 0)}, ${emit_ir_expr(hi.clone(), rm.clone(), 0)})",
+        IrExpr.DomainOf(inner) => "DOMAIN ${emit_ir_expr(inner.clone(), rm.clone(), 12)}",
+        IrExpr.FuncUpdate(target, key, value) => {
+            let tt = emit_ir_expr(target.clone(), rm.clone(), 12)
+            let kt = emit_ir_expr(key.clone(), rm.clone(), 0)
+            let vt = emit_ir_expr(value.clone(), rm.clone(), 0)
+            "[$tt EXCEPT ![$kt] = $vt]"
+        },
+        IrExpr.Quant(kind, binders, body) => {
+            let kw = match kind {
+                IrQuantKind.Forall => "\\A",
+                IrQuantKind.Exists => "\\E",
+            }
+            let bs: str = ""
+            for i in 0..binders.len() {
+                if i > 0 { bs.push(", ") }
+                bs.push("${rename_lookup(rm.clone(), binders[i].name)} \\in ${emit_ir_expr(binders[i].domain.clone(), rm.clone(), 0)}")
+            }
+            "$kw $bs : ${emit_ir_expr(body.clone(), rm.clone(), 0)}"
+        },
+        IrExpr.Variant(tag, fields) => {
+            let out: str = "[${tag} |-> ${tla_string_literal(rename_lookup(rm.clone(), tag.clone()))}"
+            for f in fields {
+                out.push(", ${f.name} |-> ${emit_ir_expr(f.value.clone(), rm.clone(), 0)}")
+            }
+            out.push("]")
+            out
+        },
+        IrExpr.DomainSet(d) => ir_domain_set_text(d),
+    }
+}
+
+priv fn emit_bool_operand(e: IrExpr, rm: RenameMap) -> str {
+    let p = ir_prec(e.clone())
+    if p >= 5 && p <= 5 {
+        let text = emit_ir_expr(e.clone(), rm.clone(), 13)
+        "($text)"
+    } else if is_atom_expr(e.clone()) {
+        emit_ir_expr(e, rm, 13)
+    } else if p == 1 || p == 4 {
+        emit_ir_expr(e, rm, p)
+    } else {
+        let text = emit_ir_expr(e, rm, 13)
+        "($text)"
+    }
+}
+
+priv fn emit_action_prop_expr(e: IrExpr, rm: RenameMap, prev: Option<str>) -> str {
+    match e {
+        IrExpr.Var(v) => "${rename_lookup(rm.clone(), v)}'",
+        IrExpr.Prev(v) => rename_lookup(rm, v),
+        IrExpr.Un(op, inner) => {
+            let it = emit_action_prop_expr(inner, rm, prev.clone())
+            match op {
+                IrUnOp.Not => "~($it)",
+                IrUnOp.Neg => "-($it)",
+            }
+        },
+        IrExpr.Bin(op, a, b) => {
+            let at = emit_action_prop_expr(a.clone(), rm.clone(), prev.clone())
+            let bt = emit_action_prop_expr(b.clone(), rm, prev.clone())
+            match op {
+                IrBinOp.And => "($at) /\\ ($bt)",
+                IrBinOp.Or => "($at) \\/ ($bt)",
+                IrBinOp.Implies => "($at) => ($bt)",
+                IrBinOp.Eq => "($at) = ($bt)",
+                IrBinOp.Ne => "($at) /= ($bt)",
+                IrBinOp.Lt => "($at) < ($bt)",
+                IrBinOp.Le => "($at) <= ($bt)",
+                IrBinOp.Gt => "($at) > ($bt)",
+                IrBinOp.Ge => "($at) >= ($bt)",
+                IrBinOp.Add => "($at) + ($bt)",
+                IrBinOp.Sub => "($at) - ($bt)",
+                IrBinOp.Mul => "($at) * ($bt)",
+                IrBinOp.Div => "($at) \\div ($bt)",
+                IrBinOp.Mod => "($at) % ($bt)",
+            }
+        },
+        IrExpr.If(c, t, f) => "IF ${emit_action_prop_expr(c.clone(), rm.clone(), prev.clone())} THEN ${emit_action_prop_expr(t.clone(), rm.clone(), prev.clone())} ELSE ${emit_action_prop_expr(f.clone(), rm, prev.clone())}",
+        IrExpr.Field(target, field) => match target.clone() {
+            IrExpr.Param(pn) => match prev.clone() {
+                .Some(pv) => { if pv == pn { rename_lookup(rm.clone(), field.clone()) } else { emit_ir_expr(e.clone(), rm, 0) } },
+                .None => emit_ir_expr(e.clone(), rm, 0),
+            },
+            _ => emit_ir_expr(e.clone(), rm, 0),
+        },
+        _ => emit_ir_expr(e.clone(), rm, 0),
+    }
+}
+
+/// Emit `<name> == <definition>`; returns the text.
+pub fn emit_model(model: IrModel) -> IrEmitResult {
+    let rm = build_renames(model.clone())
+    let diags: Vec<IrDiagnostic> = []
+    let notes: Vec<IrNote> = model.notes.clone()
+    if model.actions.len() == 0 {
+        diags.push(IrDiagnostic {
+            code: IrDiagCode.EmptyModel,
+            severity: IrSeverity.Error,
+            message: "model has no actions to check",
+            hint: "export at least one function that changes state",
+            span: IrSpan { file: model.name.clone(), start_line: 1, start_col: 1, end_line: 1, end_col: 1 },
+        })
+        return IrEmitResult { tla: "", cfg: "", diagnostics: diags }
+    }
+
+    let tla: str = "---- MODULE ${model.name} ----\n"
+    tla.push("EXTENDS Integers\n\n")
+
+    if model.vars.len() > 0 {
+        tla.push("VARIABLES ")
+        for i in 0..model.vars.len() {
+            if i > 0 { tla.push(", ") }
+            tla.push(rename_lookup(rm.clone(), model.vars[i].name.clone()))
+        }
+        tla.push("\n")
+        tla.push("vars == <<")
+        for i in 0..model.vars.len() {
+            if i > 0 { tla.push(", ") }
+            tla.push(rename_lookup(rm.clone(), model.vars[i].name.clone()))
+        }
+        tla.push(">>\n\n")
+    } else {
+        tla.push("vars == <<>>\n\n")
+    }
+
+    for td in model.types {
+        let vals = domain_elem_values(td.domain.clone(), 4096)
+        tla.push("${rename_lookup(rm.clone(), td.name.clone())} == ")
+        tla.push(ir_domain_set_text(td.domain.clone()))
+        tla.push("\n")
+    }
+
+    for h in model.helpers {
+        let hname = rename_lookup(rm.clone(), h.name.clone())
+        tla.push("$hname(")
+        for i in 0..h.params.len() {
+            if i > 0 { tla.push(", ") }
+            tla.push(rename_lookup(rm.clone(), h.params[i].name.clone()))
+        }
+        tla.push(") == ${emit_ir_expr(h.body.clone(), rm.clone(), 0)}\n")
+    }
+    if model.types.len() > 0 || model.helpers.len() > 0 {
+        tla.push("\n")
+    }
+
+    if model.vars.len() == 0 {
+        tla.push("Init == TRUE\n\n")
+    } else if model.vars.len() == 1 {
+        let v = model.vars[0].clone()
+        tla.push("Init == ${emit_init_clause(v.clone(), rm.clone())}\n\n")
+    } else {
+        tla.push("Init ==\n")
+        for v in model.vars {
+            tla.push("  /\\ ${emit_init_clause(v.clone(), rm.clone())}\n")
+        }
+        tla.push("\n")
+    }
+
+    for a in model.actions {
+        let aname = rename_lookup(rm.clone(), a.name.clone())
+        if a.params.len() == 0 {
+            tla.push("$aname ==\n")
+        } else {
+            tla.push("$aname(")
+            for i in 0..a.params.len() {
+                if i > 0 { tla.push(", ") }
+                tla.push(rename_lookup(rm.clone(), a.params[i].name.clone()))
+            }
+            tla.push(") ==\n")
+        }
+        let guard_true = match a.guard {
+            IrExpr.Bool(b) => b,
+            _ => false,
+        }
+        if !guard_true {
+            let gt = emit_guard(a.guard.clone(), rm.clone())
+            tla.push("  /\\ $gt\n")
+        }
+        for u in a.updates {
+            let vname = rename_lookup(rm.clone(), u.var.clone())
+            let vt = emit_ir_expr(u.value.clone(), rm.clone(), 0)
+            tla.push("  /\\ ${vname}' = $vt\n")
+        }
+        let unchanged: Vec<str> = []
+        for v in model.vars {
+            let changed = false
+            for u in a.updates {
+                if u.var == v.name { changed = true }
+            }
+            if !changed {
+                unchanged.push(rename_lookup(rm.clone(), v.name.clone()))
+            }
+        }
+        for uv in unchanged.clone() {
+            // The core checker accepts one variable per UNCHANGED clause.
+            tla.push("  /\\ UNCHANGED $uv\n")
+        }
+        let fair = match a.fairness {
+            IrFairness.None_ => "",
+            IrFairness.Weak => "weak",
+            IrFairness.Strong => "strong",
+        }
+        if fair.len() > 0 {
+            // The core checker parses only safety; fairness is recorded as a comment
+            // so the emitted module stays parseable.
+            tla.push("  \\* fairness: ${fair} on $aname (not checked by this core version)\n")
+        }
+        tla.push("\n")
+    }
+
+    let next_formulas: Vec<str> = []
+    for a in model.actions {
+        let aname = rename_lookup(rm.clone(), a.name.clone())
+        if a.params.len() == 0 {
+            next_formulas.push(aname)
+        } else {
+            let binders: str = ""
+            for i in 0..a.params.len() {
+                if i > 0 { binders.push(", ") }
+                let p = a.params[i].clone()
+                binders.push("${rename_lookup(rm.clone(), p.name)} \\in ${ir_domain_set_text(p.domain)}")
+            }
+            let args: str = ""
+            for i in 0..a.params.len() {
+                if i > 0 { args.push(", ") }
+                args.push(rename_lookup(rm.clone(), a.params[i].name.clone()))
+            }
+            next_formulas.push("(\\E $binders : $aname($args))")
+        }
+    }
+    if next_formulas.len() == 1 {
+        tla.push("Next == ${next_formulas[0]}\n\n")
+    } else {
+        tla.push("Next ==\n")
+        for i in 0..next_formulas.len() {
+            let sep = if i == 0 { "" } else { "\\/ " }
+            tla.push("  $sep${next_formulas[i]}\n")
+        }
+        tla.push("\n")
+    }
+
+    tla.push("Spec == Init /\\ [][Next]_vars\n\n")
+
+    let cfg: str = "SPECIFICATION Spec\n"
+    for p in model.props {
+        let pname = rename_lookup(rm.clone(), p.name.clone())
+        match p.kind {
+            IrPropKind.Invariant => {
+                tla.push("$pname == ${emit_ir_expr(p.expr.clone(), rm.clone(), 0)}\n\n")
+                cfg.push("INVARIANT $pname\n")
+            },
+            IrPropKind.ActionProperty => {
+                let body = emit_action_prop_expr(p.expr.clone(), rm.clone(), p.prev.clone())
+                tla.push("$pname == [][$body]_vars\n\n")
+                cfg.push("PROPERTY $pname\n")
+            },
+            IrPropKind.Eventually => {
+                tla.push("$pname == <>(${emit_ir_expr(p.expr.clone(), rm.clone(), 0)})\n\n")
+                cfg.push("PROPERTY $pname\n")
+            },
+            IrPropKind.AlwaysEventually => {
+                tla.push("$pname == []<>(${emit_ir_expr(p.expr.clone(), rm.clone(), 0)})\n\n")
+                cfg.push("PROPERTY $pname\n")
+            },
+            IrPropKind.EventuallyAlways => {
+                tla.push("$pname == <>[](${emit_ir_expr(p.expr.clone(), rm.clone(), 0)})\n\n")
+                cfg.push("PROPERTY $pname\n")
+            },
+            IrPropKind.LeadsTo => {
+                let rhs = match p.other {
+                    .Some(o) => emit_ir_expr(o, rm.clone(), 0),
+                    .None => "TRUE",
+                }
+                tla.push("$pname == (${emit_ir_expr(p.expr.clone(), rm.clone(), 0)}) ~> ($rhs)\n\n")
+                cfg.push("PROPERTY $pname\n")
+            },
+            IrPropKind.Constraint => {
+                tla.push("$pname == ${emit_ir_expr(p.expr.clone(), rm.clone(), 0)}\n\n")
+                cfg.push("CONSTRAINT $pname\n")
+            },
+            IrPropKind.ActionConstraint => {
+                tla.push("$pname == ${emit_ir_expr(p.expr.clone(), rm.clone(), 0)}\n\n")
+                cfg.push("PROPERTY $pname\n")
+            },
+            IrPropKind.View => {
+                tla.push("$pname == ${emit_ir_expr(p.expr.clone(), rm.clone(), 0)}\n\n")
+                cfg.push("VIEW $pname\n")
+            },
+            IrPropKind.Symmetric => {
+                tla.push("$pname == ${emit_ir_expr(p.expr.clone(), rm.clone(), 0)}\n\n")
+                cfg.push("SYMMETRY $pname\n")
+            },
+            IrPropKind.Refines => {
+                tla.push("\\* $pname refines target (not supported by v1)\n")
+            },
+        }
+    }
+    if model.options.check_deadlock {
+        cfg.push("CHECK_DEADLOCK TRUE\n")
+    } else {
+        cfg.push("CHECK_DEADLOCK FALSE\n")
+    }
+
+    tla.push("====\n")
+    IrEmitResult { tla, cfg, diagnostics: diags }
+}
+
+priv fn emit_init_clause(v: IrVarDecl, rm: RenameMap) -> str {
+    let vn = rename_lookup(rm, v.name.clone())
+    match v.init {
+        IrInit.Value(e) => "${vn} = ${emit_ir_expr(e, rm, 0)}",
+        IrInit.Domain(d) => "${vn} \\in ${ir_domain_set_text(d)}",
+    }
+}
+
+priv fn emit_guard(g: IrExpr, rm: RenameMap) -> str {
+    match g {
+        IrExpr.Bin(IrBinOp.And, a, b) => "${emit_guard(a, rm.clone())} /\\ ${emit_guard(b, rm)}",
+        _ => emit_ir_expr(g, rm, 6),
+    }
+}

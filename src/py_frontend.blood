@@ -1,0 +1,985 @@
+/// Python (indentation) frontend: parses a modelable subset of Python into
+/// `SProgram` and builds the shared IR model.
+namespace tla_blood
+
+pub struct PyLine {
+    pub indent: u64
+    pub code: str
+    pub comment: str
+    pub line_no: u64
+}
+
+pub struct PyTok {
+    pub kind: str
+    pub text: str
+    pub int_v: i64
+    pub line: u64
+}
+
+pub struct PyExprParser {
+    pub toks: Vec<PyTok>
+    pub pos: u64
+}
+
+fn py_is_digit_str(c: str) -> bool { c >= "0" && c <= "9" }
+
+pub fn py_prepare_lines(source: str) -> Vec<PyLine> {
+    let out: Vec<PyLine> = []
+    let raws = split_lines(source)
+    let ln: u64 = 1
+    for raw in raws {
+        let n = raw.len()
+        let i: u64 = 0
+        let indent: u64 = 0
+        while i < n {
+            let c = raw[i..i + 1].clone()
+            if c == " " { indent += 1; i += 1 }
+            else if c == "\t" { indent += 4; i += 1 }
+            else { break }
+        }
+        let code_end: u64 = n
+        let comment_start: u64 = n
+        let quote: str = ""
+        let j: u64 = i
+        while j < n {
+            let c = raw[j..j + 1].clone()
+            if quote.len() > 0 {
+                if c == "\\" { j += 2; continue }
+                if c == quote { quote = "" }
+            } else if c == "\"" || c == "'" {
+                quote = c.clone()
+            } else if c == "#" {
+                code_end = j
+                comment_start = j + 1
+                break
+            }
+            j += 1
+        }
+        let code = trim_str(raw[i..code_end].clone())
+        let comment = if comment_start < n { trim_str(raw[comment_start..n].clone()) } else { "" }
+        if code.len() > 0 || comment.len() > 0 {
+            out.push(PyLine { indent, code, comment, line_no: ln })
+        }
+        ln += 1
+    }
+    out
+}
+
+priv fn py_diag(mut bag: DiagBag, code: IrDiagCode, message: str, hint: str, line: u64) {
+    bag.err(code, message, hint, ir_span(line, 1))
+}
+
+pub fn py_tokenize(text: str, mut bag: DiagBag, line: u64) -> Vec<PyTok> {
+    let out: Vec<PyTok> = []
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let c = text[i..i + 1].clone()
+        if c == " " || c == "\t" {
+            i += 1
+        } else if py_is_digit_str(c.clone()) {
+            let start = i
+            let is_float = false
+            while i < n && py_is_digit_str(text[i..i + 1].clone()) { i += 1 }
+            if i < n && text[i..i + 1] == "." && i + 1 < n && py_is_digit_str(text[i + 1..i + 2].clone()) {
+                is_float = true
+                i += 1
+                while i < n && py_is_digit_str(text[i..i + 1].clone()) { i += 1 }
+            }
+            let literal = text[start..i].clone()
+            if is_float {
+                py_diag(mut bag, IrDiagCode.Float, "py: floating-point type 'float' has no finite domain", "scale to an integer type or use a small literal union", line)
+                out.push(PyTok { kind: "int", text: "0", int_v: 0, line })
+            } else {
+                let v = match parse_int_literal(literal.clone()) { .Some(x) => x, .None => 0 }
+                out.push(PyTok { kind: "int", text: literal, int_v: v, line })
+            }
+        } else if c == "\"" || c == "'" {
+            let q = c.clone()
+            i += 1
+            let s: str = ""
+            while i < n {
+                let ch = text[i..i + 1].clone()
+                if ch == "\\" && i + 1 < n {
+                    let nx = text[i + 1..i + 2].clone()
+                    if nx == "n" { s.push("\n") }
+                    else if nx == "t" { s.push("\t") }
+                    else { s.push(nx.clone()) }
+                    i += 2
+                } else if ch == q {
+                    i += 1
+                    break
+                } else {
+                    s.push(ch.clone())
+                    i += 1
+                }
+            }
+            out.push(PyTok { kind: "str", text: s, int_v: 0, line })
+        } else if (c >= "a" && c <= "z") || (c >= "A" && c <= "Z") || c == "_" {
+            let start = i
+            while i < n {
+                let ch = text[i..i + 1].clone()
+                if (ch >= "a" && ch <= "z") || (ch >= "A" && ch <= "Z") || (ch >= "0" && ch <= "9") || ch == "_" {
+                    i += 1
+                } else { break }
+            }
+            out.push(PyTok { kind: "ident", text: text[start..i].clone(), int_v: 0, line })
+        } else {
+            let two = if i + 2 <= n { text[i..i + 2].clone() } else { "" }
+            if two == "==" || two == "!=" || two == "<=" || two == ">=" || two == "//" || two == "**" || two == ":=" || two == "+=" || two == "-=" || two == "*=" || two == "%=" {
+                out.push(PyTok { kind: "op", text: two, int_v: 0, line })
+                i += 2
+            } else {
+                out.push(PyTok { kind: "op", text: c.clone(), int_v: 0, line })
+                i += 1
+            }
+        }
+    }
+    out.push(PyTok { kind: "eof", text: "", int_v: 0, line })
+    out
+}
+
+priv fn pe_peek(p: PyExprParser) -> PyTok {
+    if p.pos < p.toks.len() { p.toks[p.pos].clone() } else { PyTok { kind: "eof", text: "", int_v: 0, line: 0 } }
+}
+
+priv fn pe_at(p: PyExprParser, off: u64) -> PyTok {
+    let i = p.pos + off
+    if i < p.toks.len() { p.toks[i].clone() } else { PyTok { kind: "eof", text: "", int_v: 0, line: 0 } }
+}
+
+priv fn pe_advance(mut p: PyExprParser) -> PyTok {
+    let t = pe_peek(p.clone())
+    if p.pos + 1 < p.toks.len() { p.pos += 1 }
+    t
+}
+
+priv fn pe_is_op(p: PyExprParser, op: str) -> bool {
+    let t = pe_peek(p)
+    t.kind == "op" && t.text == op
+}
+
+priv fn pe_is_ident(p: PyExprParser, word: str) -> bool {
+    let t = pe_peek(p)
+    t.kind == "ident" && t.text == word
+}
+
+pub fn py_parse_expr(text: str, mut bag: DiagBag, line: u64) -> SExpr {
+    let toks = py_tokenize(text, mut bag, line)
+    let p = PyExprParser { toks, pos: 0 }
+    let e = pe_parse_seq(mut p, mut bag, line)
+    e
+}
+
+priv fn pe_parse_seq(mut p: PyExprParser, mut bag: DiagBag, line: u64) -> SExpr {
+    let first = pe_parse_cond(mut p, mut bag, line)
+    if pe_is_op(p.clone(), ",") {
+        let items: Vec<SExpr> = [first]
+        while pe_is_op(p.clone(), ",") {
+            pe_advance(mut p)
+            let t = pe_peek(p.clone())
+            if t.kind == "eof" { break }
+            let nx = pe_parse_cond(mut p, mut bag, line)
+            items.push(nx)
+        }
+        return SExpr.Tuple(items)
+    }
+    first
+}
+
+priv fn pe_parse_cond(mut p: PyExprParser, mut bag: DiagBag, line: u64) -> SExpr {
+    let e = pe_parse_or(mut p, mut bag, line)
+    if pe_is_ident(p.clone(), "if") {
+        pe_advance(mut p)
+        let c = pe_parse_or(mut p, mut bag, line)
+        if pe_is_ident(p.clone(), "else") {
+            pe_advance(mut p)
+        } else {
+            py_diag(mut bag, IrDiagCode.Syntax, "py: cannot parse conditional expression at line $line", "the frontend supports the subset in 02-frontends.md", line)
+        }
+        let f = pe_parse_cond(mut p, mut bag, line)
+        return SExpr.Cond(c, e, f)
+    }
+    e
+}
+
+priv fn pe_parse_or(mut p: PyExprParser, mut bag: DiagBag, line: u64) -> SExpr {
+    let mut_e = pe_parse_and(mut p, mut bag, line)
+    while pe_is_ident(p.clone(), "or") {
+        pe_advance(mut p)
+        let r = pe_parse_and(mut p, mut bag, line)
+        mut_e = SExpr.Binary("or", mut_e, r)
+    }
+    mut_e
+}
+
+priv fn pe_parse_and(mut p: PyExprParser, mut bag: DiagBag, line: u64) -> SExpr {
+    let mut_e = pe_parse_not(mut p, mut bag, line)
+    while pe_is_ident(p.clone(), "and") {
+        pe_advance(mut p)
+        let r = pe_parse_not(mut p, mut bag, line)
+        mut_e = SExpr.Binary("and", mut_e, r)
+    }
+    mut_e
+}
+
+priv fn pe_parse_not(mut p: PyExprParser, mut bag: DiagBag, line: u64) -> SExpr {
+    if pe_is_ident(p.clone(), "not") {
+        pe_advance(mut p)
+        let inner = pe_parse_not(mut p, mut bag, line)
+        return SExpr.Unary("not", inner)
+    }
+    pe_parse_cmp(mut p, mut bag, line)
+}
+
+priv fn pe_cmp_op(p: PyExprParser) -> Option<str> {
+    let t = pe_peek(p.clone())
+    if t.kind == "op" && (t.text == "==" || t.text == "!=" || t.text == "<" || t.text == "<=" || t.text == ">" || t.text == ">=") {
+        return .Some(t.text.clone())
+    }
+    if t.kind == "ident" && t.text == "in" { return .Some("in") }
+    if t.kind == "ident" && t.text == "is" { return .Some("==") }
+    if t.kind == "ident" && t.text == "not" {
+        let nx = pe_at(p.clone(), 1)
+        if nx.kind == "ident" && nx.text == "in" { return .Some("not in") }
+    }
+    .None
+}
+
+priv fn pe_parse_cmp(mut p: PyExprParser, mut bag: DiagBag, line: u64) -> SExpr {
+    let left = pe_parse_add(mut p, mut bag, line)
+    let cur = left.clone()
+    let chain: Vec<SExpr> = []
+    let current = left.clone()
+    let more = true
+    while more {
+        match pe_cmp_op(p.clone()) {
+            .Some(op) => {
+                if op == "not in" {
+                    pe_advance(mut p)
+                    pe_advance(mut p)
+                } else {
+                    pe_advance(mut p)
+                }
+                let r = pe_parse_add(mut p, mut bag, line)
+                chain.push(SExpr.Binary(op, current.clone(), r.clone()))
+                current = r
+            },
+            .None => { more = false },
+        }
+    }
+    if chain.len() == 0 { current.clone() }
+    else if chain.len() == 1 { chain[0].clone() }
+    else {
+        let acc = chain[0].clone()
+        for i in 1..chain.len() {
+            acc = SExpr.Binary("and", acc.clone(), chain[i].clone())
+        }
+        acc
+    }
+}
+
+priv fn pe_parse_add(mut p: PyExprParser, mut bag: DiagBag, line: u64) -> SExpr {
+    let mut_e = pe_parse_mul(mut p, mut bag, line)
+    let more = true
+    while more {
+        if pe_is_op(p.clone(), "+") {
+            pe_advance(mut p)
+            let r = pe_parse_mul(mut p, mut bag, line)
+            mut_e = SExpr.Binary("+", mut_e, r)
+        } else if pe_is_op(p.clone(), "-") {
+            pe_advance(mut p)
+            let r = pe_parse_mul(mut p, mut bag, line)
+            mut_e = SExpr.Binary("-", mut_e, r)
+        } else {
+            more = false
+        }
+    }
+    mut_e
+}
+
+priv fn pe_parse_mul(mut p: PyExprParser, mut bag: DiagBag, line: u64) -> SExpr {
+    let mut_e = pe_parse_unary(mut p, mut bag, line)
+    let more = true
+    while more {
+        if pe_is_op(p.clone(), "*") || pe_is_op(p.clone(), "/") || pe_is_op(p.clone(), "//") || pe_is_op(p.clone(), "%") {
+            let op = pe_advance(mut p).text
+            let r = pe_parse_unary(mut p, mut bag, line)
+            mut_e = SExpr.Binary(op, mut_e, r)
+        } else {
+            more = false
+        }
+    }
+    mut_e
+}
+
+priv fn pe_parse_unary(mut p: PyExprParser, mut bag: DiagBag, line: u64) -> SExpr {
+    if pe_is_op(p.clone(), "-") {
+        pe_advance(mut p)
+        let inner = pe_parse_unary(mut p, mut bag, line)
+        return SExpr.Unary("-", inner)
+    }
+    if pe_is_op(p.clone(), "+") {
+        pe_advance(mut p)
+        return pe_parse_unary(mut p, mut bag, line)
+    }
+    pe_parse_postfix(mut p, mut bag, line)
+}
+
+priv fn pe_parse_postfix(mut p: PyExprParser, mut bag: DiagBag, line: u64) -> SExpr {
+    let base = pe_parse_atom(mut p, mut bag, line)
+    let cur = base
+    let more = true
+    while more {
+        if pe_is_op(p.clone(), "(") {
+            pe_advance(mut p)
+            let args: Vec<SExpr> = []
+            if !pe_is_op(p.clone(), ")") {
+                let a0 = pe_parse_cond(mut p, mut bag, line)
+                args.push(a0)
+                while pe_is_op(p.clone(), ",") {
+                    pe_advance(mut p)
+                    if pe_is_op(p.clone(), ")") { break }
+                    let ax = pe_parse_cond(mut p, mut bag, line)
+                    args.push(ax)
+                }
+            }
+            if pe_is_op(p.clone(), ")") {
+                pe_advance(mut p)
+            } else {
+                py_diag(mut bag, IrDiagCode.Syntax, "py: cannot parse call arguments at line $line", "the frontend supports the subset in 02-frontends.md", line)
+            }
+            cur = SExpr.Call(cur, args)
+        } else if pe_is_op(p.clone(), "[") {
+            pe_advance(mut p)
+            let idx = pe_parse_seq(mut p, mut bag, line)
+            if pe_is_op(p.clone(), "]") { pe_advance(mut p) } else {
+                py_diag(mut bag, IrDiagCode.Syntax, "py: cannot parse index expression at line $line", "the frontend supports the subset in 02-frontends.md", line)
+            }
+            cur = SExpr.Index(cur, idx)
+        } else if pe_is_op(p.clone(), ".") {
+            pe_advance(mut p)
+            let f = pe_advance(mut p)
+            cur = SExpr.Field(cur, f.text.clone())
+        } else {
+            more = false
+        }
+    }
+    cur
+}
+
+priv fn pe_parse_atom(mut p: PyExprParser, mut bag: DiagBag, line: u64) -> SExpr {
+    let t = pe_peek(p.clone())
+    if t.kind == "int" {
+        pe_advance(mut p)
+        return SExpr.Int(t.int_v)
+    }
+    if t.kind == "str" {
+        pe_advance(mut p)
+        return SExpr.Str(t.text.clone())
+    }
+    if t.kind == "ident" {
+        if t.text == "True" { pe_advance(mut p); return SExpr.Bool(true) }
+        if t.text == "False" { pe_advance(mut p); return SExpr.Bool(false) }
+        if t.text == "None" { pe_advance(mut p); return SExpr.Null }
+        if t.text == "lambda" {
+            py_diag(mut bag, IrDiagCode.UnsupportedExpr, "py: expression 'lambda' cannot be lowered to TLA+", "extract it into a local statement or a pure helper", line)
+            pe_advance(mut p)
+            return SExpr.Bool(false)
+        }
+        pe_advance(mut p)
+        return SExpr.Ident(t.text.clone())
+    }
+    if t.kind == "op" && t.text == "(" {
+        pe_advance(mut p)
+        if pe_is_op(p.clone(), ")") {
+            pe_advance(mut p)
+            return SExpr.Tuple([])
+        }
+        let first = pe_parse_cond(mut p, mut bag, line)
+        if pe_is_op(p.clone(), ",") {
+            let items: Vec<SExpr> = [first]
+            while pe_is_op(p.clone(), ",") {
+                pe_advance(mut p)
+                if pe_is_op(p.clone(), ")") { break }
+                let nx = pe_parse_cond(mut p, mut bag, line)
+                items.push(nx)
+            }
+            if pe_is_op(p.clone(), ")") { pe_advance(mut p) }
+            return SExpr.Tuple(items)
+        }
+        if pe_is_op(p.clone(), ")") { pe_advance(mut p) }
+        return first
+    }
+    if t.kind == "op" && t.text == "[" {
+        pe_advance(mut p)
+        let items: Vec<SExpr> = []
+        if !pe_is_op(p.clone(), "]") {
+            items.push(pe_parse_cond(mut p, mut bag, line))
+            while pe_is_op(p.clone(), ",") {
+                pe_advance(mut p)
+                if pe_is_op(p.clone(), "]") { break }
+                items.push(pe_parse_cond(mut p, mut bag, line))
+            }
+        }
+        if pe_is_op(p.clone(), "]") { pe_advance(mut p) }
+        return SExpr.Array(items)
+    }
+    if t.kind == "op" && t.text == "{" {
+        pe_advance(mut p)
+        if pe_is_op(p.clone(), "}") {
+            pe_advance(mut p)
+            return SExpr.SetLit([])
+        }
+        // Look for dict `key: value`.
+        let first = pe_parse_cond(mut p, mut bag, line)
+        if pe_is_op(p.clone(), ":") {
+            pe_advance(mut p)
+            let firstv = pe_parse_cond(mut p, mut bag, line)
+            let fields: Vec<(str, SExpr)> = []
+            let k0 = py_key_text(first.clone())
+            fields.push((k0, firstv))
+            while pe_is_op(p.clone(), ",") {
+                pe_advance(mut p)
+                if pe_is_op(p.clone(), "}") { break }
+                let k = pe_parse_cond(mut p, mut bag, line)
+                if pe_is_op(p.clone(), ":") { pe_advance(mut p) }
+                let v = pe_parse_cond(mut p, mut bag, line)
+                fields.push((py_key_text(k), v))
+            }
+            if pe_is_op(p.clone(), "}") { pe_advance(mut p) }
+            return SExpr.Obj(fields)
+        }
+        let items: Vec<SExpr> = [first]
+        while pe_is_op(p.clone(), ",") {
+            pe_advance(mut p)
+            if pe_is_op(p.clone(), "}") { break }
+            items.push(pe_parse_cond(mut p, mut bag, line))
+        }
+        if pe_is_op(p.clone(), "}") { pe_advance(mut p) }
+        return SExpr.SetLit(items)
+    }
+    py_diag(mut bag, IrDiagCode.Syntax, "py: cannot parse expression '${t.text}' at line $line, column 1", "the frontend supports the subset in 02-frontends.md", line)
+    pe_advance(mut p)
+    SExpr.Bool(false)
+}
+
+priv fn py_key_text(e: SExpr) -> str {
+    match e {
+        SExpr.Str(s) => s.clone(),
+        SExpr.Ident(s) => s.clone(),
+        _ => "key",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Top-level and block parsing
+// ---------------------------------------------------------------------------
+
+priv fn skip_comment_lines(lines: Vec<PyLine>, idx_in: u64) -> u64 {
+    let i = idx_in
+    let k = idx_in
+    let go = true
+    while go && k < lines.len() {
+        if lines[k].code.len() == 0 { k += 1 } else { go = false }
+    }
+    k
+}
+
+priv fn decorator_directive(name: str) -> Option<str> {
+    let n = trim_str(name.clone())
+    if n == "tla_action" { .Some("tla:action") }
+    else if n == "tla_invariant" { .Some("tla:invariant") }
+    else if n == "tla_ignore" { .Some("tla:ignore") }
+    else if n == "tla_fair" { .Some("tla:fair") }
+    else if n == "tla_strong_fair" { .Some("tla:strong_fair") }
+    else { .None }
+}
+
+/// Find a top-level assignment operator in a statement line.
+pub fn py_find_assign(code: str) -> Option<(str, str, str)> {
+    let n = code.len()
+    let depth: i64 = 0
+    let quote: str = ""
+    let i: u64 = 0
+    while i < n {
+        let c = code[i..i + 1].clone()
+        if quote.len() > 0 {
+            if c == "\\" { i += 2; continue }
+            if c == quote { quote = "" }
+            i += 1
+            continue
+        }
+        if c == "\"" || c == "'" {
+            quote = c.clone()
+            i += 1
+            continue
+        }
+        if c == "(" || c == "[" || c == "{" { depth += 1 }
+        if c == ")" || c == "]" || c == "}" { depth -= 1 }
+        if depth == 0 {
+            let two = if i + 2 <= n { code[i..i + 2].clone() } else { "" }
+            if two == "==" || two == "!=" || two == "<=" || two == ">=" || two == ":=" || two == "//" || two == "**" {
+                i += 2
+                continue
+            }
+            if c == "=" {
+                return .Some((trim_str(code[0..i].clone()), "=", trim_str(code[i + 1..n].clone())))
+            }
+            if i + 1 < n && code[i + 1..i + 2] == "=" && (c == "+" || c == "-" || c == "*" || c == "%") {
+                return .Some((trim_str(code[0..i].clone()), "${c}=", trim_str(code[i + 2..n].clone())))
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn split_annotated_lhs(lhs: str) -> (str, str) {
+    // Split `name: Type` at the first top-level colon.
+    let n = lhs.len()
+    let depth: i64 = 0
+    let i: u64 = 0
+    while i < n {
+        let c = lhs[i..i + 1].clone()
+        if c == "(" || c == "[" || c == "{" { depth += 1 }
+        if c == ")" || c == "]" || c == "}" { depth -= 1 }
+        if c == ":" && depth == 0 {
+            return (trim_str(lhs[0..i].clone()), trim_str(lhs[i + 1..n].clone()))
+        }
+        i += 1
+    }
+    (trim_str(lhs.clone()), "")
+}
+
+priv fn parse_params(text: str, mut bag: DiagBag, line: u64) -> Vec<SParam> {
+    let out: Vec<SParam> = []
+    if trim_str(text.clone()).len() == 0 { return out }
+    for raw in split_top_level(text, ",") {
+        let p = trim_str(raw.clone())
+        if p.len() == 0 { }
+        else {
+            let type_text = ""
+            let head = p.clone()
+            let eq = find_sub(p.clone(), "=")
+            if eq >= 0 {
+                head = trim_str(p[0..eq.to_u64()].clone())
+            }
+            let (nm, ty) = split_annotated_lhs(head.clone())
+            type_text = ty
+            let name = trim_str(nm.clone())
+            if name == "*" || name.starts_with("*") || name.starts_with("**") {
+                py_diag(mut bag, IrDiagCode.UnsupportedConstruct, "py construct '${p}' is outside the modelable subset", "use a plain parameter list", line)
+            } else if name.len() > 0 {
+                out.push(SParam { name, type_text, default: .None, span: ir_span(line, 1) })
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_expr_or_diag(text: str, mut bag: DiagBag, line: u64) -> SExpr {
+    let e = py_parse_expr(text, mut bag, line)
+    e
+}
+
+priv fn parse_block(lines: Vec<PyLine>, idx_in: u64, indent: u64, mut bag: DiagBag) -> (Vec<SStmt>, u64) {
+    let stmts: Vec<SStmt> = []
+    let idx = idx_in
+    let go = true
+    while go && idx < lines.len() {
+        let ln = lines[idx].clone()
+        if ln.code.len() == 0 {
+            idx += 1
+        } else if ln.indent < indent {
+            go = false
+        } else if ln.indent > indent {
+            py_diag(mut bag, IrDiagCode.Syntax, "py: cannot parse indentation at line ${ln.line_no}", "the frontend supports the subset in 02-frontends.md", ln.line_no)
+            idx += 1
+        } else {
+            let code = ln.code.clone()
+            let line = ln.line_no
+            if code.starts_with("if ") && ends_with_str(code.clone(), ":") {
+                let (st, ni) = parse_if_chain(lines.clone(), idx, indent, mut bag)
+                for s in st { stmts.push(s.clone()) }
+                idx = ni
+            } else if code.starts_with("def ") || code.starts_with("async def ") {
+                py_diag(mut bag, IrDiagCode.UnsupportedConstruct, "py construct 'nested function' is outside the modelable subset", "move it to the module level", line)
+                idx = skip_block(lines.clone(), idx, indent)
+            } else if code.starts_with("return") {
+                let rest = if code.len() > 6 { trim_str(code[6..code.len()].clone()) } else { "" }
+                if rest.len() == 0 {
+                    stmts.push(SStmt.Return(.None))
+                } else {
+                    stmts.push(SStmt.Return(.Some(parse_expr_or_diag(rest, mut bag, line))))
+                }
+                idx += 1
+            } else if code.starts_with("assert ") {
+                let rest = trim_str(code[7..code.len()].clone())
+                stmts.push(SStmt.Assert(parse_expr_or_diag(rest, mut bag, line)))
+                idx += 1
+            } else if code.starts_with("global ") {
+                // Handled at function parse time; ignore here.
+                idx += 1
+            } else if code.starts_with("raise") {
+                py_diag(mut bag, IrDiagCode.ExceptionFlow, "exception control flow 'raise' is not modeled", "use guards and asserts instead of try/catch/throw", line)
+                idx += 1
+            } else if code.starts_with("try:") || code.starts_with("try ") || code.starts_with("except") || code.starts_with("finally") {
+                py_diag(mut bag, IrDiagCode.ExceptionFlow, "exception control flow '$code' is not modeled", "use guards and asserts instead of try/catch/throw", line)
+                idx = skip_block(lines.clone(), idx, indent)
+            } else if code.starts_with("for ") || code.starts_with("while ") {
+                py_diag(mut bag, IrDiagCode.Loop, "loop at line $line has no constant bound", "use a constant range up to 32, or move the iteration into an invariant", line)
+                idx = skip_block(lines.clone(), idx, indent)
+            } else if code.starts_with("with ") || code.starts_with("del ") || code.starts_with("yield") || code.starts_with("break") || code.starts_with("continue") || code.starts_with("pass") {
+                if code.starts_with("pass") {
+                    idx += 1
+                } else if code.starts_with("yield") || code.starts_with("break") || code.starts_with("continue") {
+                    py_diag(mut bag, IrDiagCode.UnsupportedConstruct, "py construct '$code' is outside the modelable subset", "rewrite it as a plain assignment or move it out of exported functions", line)
+                    idx += 1
+                } else if code.starts_with("with ") {
+                    py_diag(mut bag, IrDiagCode.Concurrency, "concurrency primitive 'with' is not interpreted", "export each interleaving point as its own action; one exported function is one atomic step", line)
+                    idx = skip_block(lines.clone(), idx, indent)
+                } else {
+                    py_diag(mut bag, IrDiagCode.UnsupportedConstruct, "py construct 'del' is outside the modelable subset", "assign a new value instead", line)
+                    idx += 1
+                }
+            } else if code.starts_with("print(") || code.starts_with("open(") {
+                let parts = code.split("(")
+                let cname = if parts.len() > 0 { parts[0].clone() } else { "call" }
+                py_diag(mut bag, IrDiagCode.UnsupportedCall, "call to '$cname' is not a known pure helper or state operation", "inline it, annotate it, or move it out of the model", line)
+                idx += 1
+            } else {
+                match py_find_assign(code.clone()) {
+                    .Some(pair) => {
+                        let lhs = pair.0
+                        let op = pair.1
+                        let rhs = pair.2
+                        let (nm, ty) = split_annotated_lhs(lhs.clone())
+                        let target = parse_target(nm, mut bag, line)
+                        let value = if op == "=" { parse_expr_or_diag(rhs, mut bag, line) } else {
+                            // Compound assignment RHS may have a trailing comma; keep simple.
+                            parse_expr_or_diag(rhs, mut bag, line)
+                        }
+                        stmts.push(SStmt.Assign(target, op, value))
+                        idx += 1
+                    },
+                    .None => {
+                        // Possible bare annotated declaration (no assignment) or expression statement.
+                        let (nm, ty) = split_annotated_lhs(code.clone());
+                        if ty.len() > 0 && !contains_str(code.clone(), "(") {
+                            let target = parse_target(nm, mut bag, line)
+                            stmts.push(SStmt.Assign(target, "=", SExpr.Null))
+                            idx += 1
+                        } else {
+                            let e = parse_expr_or_diag(code.clone(), mut bag, line)
+                            stmts.push(SStmt.ExprStmt(e))
+                            idx += 1
+                        }
+                    },
+                }
+            }
+        }
+    }
+    (stmts, idx)
+}
+
+priv fn parse_target(text: str, mut bag: DiagBag, line: u64) -> SExpr {
+    let t = trim_str(text.clone())
+    if contains_str(t.clone(), ",") {
+        return parse_expr_or_diag(t, mut bag, line)
+    }
+    parse_expr_or_diag(t, mut bag, line)
+}
+
+priv fn skip_block(lines: Vec<PyLine>, idx_in: u64, indent: u64) -> u64 {
+    let idx = idx_in + 1
+    let go = true
+    while go && idx < lines.len() {
+        let ln = lines[idx].clone()
+        if ln.code.len() == 0 { idx += 1 }
+        else if ln.indent <= indent { go = false }
+        else { idx += 1 }
+    }
+    idx
+}
+
+/// Find the index of the next code (non-comment) line.
+priv fn next_code(lines: Vec<PyLine>, idx_in: u64) -> u64 {
+    let i = idx_in
+    while i < lines.len() && lines[i].code.len() == 0 { i += 1 }
+    i
+}
+
+priv fn parse_if_chain(lines: Vec<PyLine>, idx_in: u64, indent: u64, mut bag: DiagBag) -> (Vec<SStmt>, u64) {
+    let idx = idx_in
+    let conds: Vec<SExpr> = []
+    let bodies: Vec<Vec<SStmt>> = []
+    let else_body: Vec<SStmt> = []
+    let first = true
+    let go = true
+    while go && idx < lines.len() {
+        let ln = lines[idx].clone()
+        let code = ln.code.clone()
+        let line = ln.line_no
+        if ln.indent != indent { go = false; }
+        else if first && code.starts_with("if ") && ends_with_str(code.clone(), ":") {
+            let cnd_text = trim_str(code[3..code.len() - 1].clone())
+            let cond = parse_expr_or_diag(cnd_text, mut bag, line)
+            // Check for the assertion form: `if bad: raise ...` as a single-line block.
+            let nxt = next_code(lines.clone(), idx + 1)
+            let raise_only = nxt < lines.len()
+                && lines[nxt].indent > indent
+                && lines[nxt].code.starts_with("raise")
+                && (next_code(lines.clone(), nxt + 1) >= lines.len() || lines[next_code(lines.clone(), nxt + 1)].indent <= indent)
+                && !lines[nxt].code.starts_with("raise ")
+                && false;
+            if raise_only {
+                // unreachable placeholder; raise handling below
+            }
+            // A block consisting solely of a raise is an assertion shape.
+            if nxt < lines.len() && lines[nxt].indent > indent && lines[nxt].code.starts_with("raise") {
+                let nxt2 = next_code(lines.clone(), nxt + 1)
+                if nxt2 >= lines.len() || lines[nxt2].indent <= indent {
+                    // Assert(not cond) and skip the raise line.
+                    // (raise without message is still a raise; both forms accepted here)
+                    conds.push(SExpr.Unary("not", cond));
+                    bodies.push([]);
+                    // Represent assertion directly as an else branch marker.
+                    let assertion = SStmt.Assert(SExpr.Unary("not", parse_expr_or_diag(trim_str(code[3..code.len() - 1].clone()), mut bag, line)));
+                    first = false;
+                    // Return immediately with the assertion and any following else handled by caller path.
+                    let out: Vec<SStmt> = [assertion];
+                    idx = nxt2;
+                    // continue to optional else at same indent
+                    if idx < lines.len() && lines[idx].indent == indent && lines[idx].code == "else:" {
+                        let b2 = next_code(lines.clone(), idx + 1)
+                        if b2 < lines.len() && lines[b2].indent > indent {
+                            let (eb, ni) = parse_block(lines.clone(), b2, lines[b2].indent, mut bag);
+                            for s in eb { out.push(s.clone()) }
+                            idx = ni;
+                        }
+                    }
+                    return (out, idx)
+                }
+            }
+            let nxt_i = next_code(lines.clone(), idx + 1)
+            let then_body: Vec<SStmt> = []
+            if nxt_i < lines.len() && lines[nxt_i].indent > indent {
+                let (tb, ni) = parse_block(lines.clone(), nxt_i, lines[nxt_i].indent, mut bag)
+                then_body = tb
+                idx = ni
+            } else {
+                idx += 1
+            }
+            conds.push(cond)
+            bodies.push(then_body)
+            first = false
+            // Continue the same loop for elif/else at this indent.
+        } else if !first && code.starts_with("elif ") && ends_with_str(code.clone(), ":") {
+            let cnd_text = trim_str(code[5..code.len() - 1].clone())
+            let cond = parse_expr_or_diag(cnd_text, mut bag, line)
+            let nxt_i = next_code(lines.clone(), idx + 1)
+            let body: Vec<SStmt> = []
+            if nxt_i < lines.len() && lines[nxt_i].indent > indent {
+                let (tb, ni) = parse_block(lines.clone(), nxt_i, lines[nxt_i].indent, mut bag)
+                body = tb
+                idx = ni
+            } else { idx += 1 }
+            conds.push(cond)
+            bodies.push(body)
+        } else if !first && code == "else:" {
+            let nxt_i = next_code(lines.clone(), idx + 1)
+            if nxt_i < lines.len() && lines[nxt_i].indent > indent {
+                let (eb, ni) = parse_block(lines.clone(), nxt_i, lines[nxt_i].indent, mut bag)
+                else_body = eb
+                idx = ni
+            } else { idx += 1 }
+            go = false
+        } else {
+            go = false
+        }
+    }
+    // Build nested If from the end.
+    let out = else_body.clone()
+    let j = conds.len()
+    while j > 0 {
+        j -= 1
+        let single: Vec<SStmt> = [SStmt.If(conds[j].clone(), bodies[j].clone(), out.clone())]
+        out = single
+    }
+    (out, idx)
+}
+
+pub fn parse_python(source: str, path: str) -> SProgram {
+    let bag = diag_bag()
+    let lines = py_prepare_lines(source)
+    let vars: Vec<SVarDecl> = []
+    let fns: Vec<SFn> = []
+    let consts: Vec<SConst> = []
+    let prog_annos: Vec<str> = []
+    let idx: u64 = 0
+    let pending_comments: Vec<str> = []
+    let pending_decorators: Vec<str> = []
+    let pending_deco_ok = true
+
+    while idx < lines.len() {
+        let ln = lines[idx].clone()
+        let line = ln.line_no
+        if ln.code.len() == 0 {
+            pending_comments.push(ln.comment.clone())
+            idx += 1
+        } else if ln.indent > 0 {
+            py_diag(mut bag, IrDiagCode.Syntax, "py: cannot parse indentation at line $line", "the frontend supports the subset in 02-frontends.md", line)
+            idx += 1
+        } else if ln.code.starts_with("@") {
+            let deco = trim_str(ln.code[1..ln.code.len()].clone())
+            let deco_name = match deco.split("(") {
+                parts => if parts.len() > 0 { parts[0].clone() } else { deco.clone() },
+            }
+            match decorator_directive(deco_name.clone()) {
+                .Some(d) => pending_decorators.push(d),
+                .None => {
+                    if deco_name == "dataclass" || deco_name == "dataclasses.dataclass" {
+                        // recognized but classes are rejected separately
+                    } else {
+                        py_diag(mut bag, IrDiagCode.UnsupportedConstruct, "py construct '@${deco_name}' is outside the modelable subset", "rewrite it as ... or move it out of exported functions", line)
+                        pending_deco_ok = false
+                    }
+                },
+            }
+            idx += 1
+        } else if ln.code.starts_with("import ") || ln.code.starts_with("from ") {
+            let code = ln.code.clone()
+            if code.starts_with("from typing import") || code == "import typing" || code.starts_with("from dataclasses import") || code.starts_with("from enum import") {
+                idx += 1
+            } else {
+                let words = code.split(" ")
+                let nm = if words.len() > 1 { words[1].clone() } else { code.clone() }
+                py_diag(mut bag, IrDiagCode.Import, "import of '$nm' is outside the single-file model", "inline the used functions or pass --allow-import to extend scope", line)
+                idx += 1
+            }
+        } else if ln.code.starts_with("async def ") {
+            let nm = ln.code.split(" ")[2].clone()
+            py_diag(mut bag, IrDiagCode.Concurrency, "concurrency primitive 'async def ${nm}' is not interpreted", "export each interleaving point as its own action; one exported function is one atomic step", line)
+            idx = skip_block(lines.clone(), idx, 0)
+        } else if ln.code.starts_with("def ") {
+            let code = ln.code.clone()
+            let rest = code[4..code.len()].clone()
+            if ends_with_str(rest.clone(), ":") {
+                rest = rest[0..rest.len() - 1].clone()
+            }
+            let lp = find_sub(rest.clone(), "(")
+            let name = if lp >= 0 { trim_str(rest[0..lp.to_u64()].clone()) } else { trim_str(rest.clone()) }
+            let params: Vec<SParam> = []
+            let ret_type = ""
+            if lp >= 0 {
+                // Find matching closing paren.
+                let depth: i64 = 0
+                let close: i64 = -1
+                let k = lp.to_u64()
+                while k < rest.len() {
+                    let ch = rest[k..k + 1].clone()
+                    if ch == "(" { depth += 1 }
+                    if ch == ")" { depth -= 1; if depth == 0 { close = k.to_i64(); break } }
+                    k += 1
+                }
+                if close >= 0 {
+                    let cu = close.to_u64()
+                    let ptext = rest[lp.to_u64() + 1..cu].clone()
+                    params = parse_params(ptext, mut bag, line)
+                    let after = trim_str(rest[cu + 1..rest.len()].clone())
+                    if starts_with_str(after.clone(), "->") {
+                        ret_type = trim_str(after[2..after.len()].clone())
+                    }
+                }
+            }
+            // Body.
+            let nxt_i = next_code(lines.clone(), idx + 1)
+            let body: Vec<SStmt> = []
+            let next_idx = idx + 1
+            if nxt_i < lines.len() && lines[nxt_i].indent > 0 {
+                let body_indent = lines[nxt_i].indent
+                let (b, ni) = parse_block(lines.clone(), nxt_i, body_indent, mut bag)
+                body = b
+                next_idx = ni
+            }
+            // Collect globals from body lines.
+            let globals: Vec<str> = []
+            let gscan = idx + 1
+            while gscan < next_idx {
+                let gcode = lines[gscan].code.clone()
+                if gcode.starts_with("global ") {
+                    for nm in split_top_level(gcode[7..gcode.len()].clone(), ",") {
+                        let t = trim_str(nm.clone())
+                        if t.len() > 0 { globals.push(t) }
+                    }
+                }
+                gscan += 1
+            }
+            let annos = pending_comments.clone()
+            for d in pending_decorators.clone() { annos.push(d.clone()) }
+            pending_comments = []
+            pending_decorators = []
+            let exported = !name.starts_with("_") && pending_deco_ok
+            pending_deco_ok = true
+            fns.push(SFn {
+                name: name.clone(),
+                params,
+                ret_type,
+                body,
+                exported,
+                annotations: annos,
+                globals,
+                span: ir_span(line, 1),
+                is_async: false,
+                is_static_method_of_class: false,
+            })
+            idx = next_idx
+        } else if ln.code.starts_with("class ") {
+            py_diag(mut bag, IrDiagCode.UnsupportedConstruct, "py construct '${ln.code}' is outside the modelable subset", "rewrite it as ... or move it out of exported functions", line)
+            idx = skip_block(lines.clone(), idx, 0)
+        } else if ends_with_str(ln.code.clone(), ":") && !contains_str(ln.code.clone(), "=") {
+            py_diag(mut bag, IrDiagCode.UnsupportedConstruct, "py construct '${ln.code}' is outside the modelable subset", "rewrite it as ... or move it out of exported functions", line)
+            idx = skip_block(lines.clone(), idx, 0)
+        } else {
+            // Top-level variable declaration.
+            let code = ln.code.clone()
+            match py_find_assign(code.clone()) {
+                .Some(pair) => {
+                    let (name_raw, type_text) = split_annotated_lhs(pair.0.clone())
+                    let name = trim_str(name_raw.clone())
+                    let init = parse_expr_or_diag(pair.2.clone(), mut bag, line)
+                    let annos = pending_comments.clone()
+                    for d in pending_decorators.clone() { annos.push(d.clone()) }
+                    vars.push(SVarDecl { name, type_text, init: .Some(init), annotations: annos, span: ir_span(line, 1), is_const: false })
+                },
+                .None => {
+                    let (nm, ty) = split_annotated_lhs(code.clone())
+                    if ty.len() > 0 && !contains_str(nm.clone(), "(") {
+                        vars.push(SVarDecl { name: trim_str(nm.clone()), type_text: ty, init: .None, annotations: pending_comments.clone(), span: ir_span(line, 1), is_const: false })
+                    } else {
+                        py_diag(mut bag, IrDiagCode.Syntax, "py: cannot parse statement at line $line, column 1", "the frontend supports the subset in 02-frontends.md", line)
+                    }
+                },
+            }
+            pending_comments = []
+            pending_decorators = []
+            idx += 1
+        }
+    }
+    SProgram {
+        module_name: "",
+        vars,
+        fns,
+        consts,
+        annotations: prog_annos,
+        diagnostics: bag.diags,
+        notes: bag.notes,
+        class_state_rejected: false,
+    }
+}
+
+pub fn extract_python(source: str, path: str, opts: IrModelOptions, bounds: Vec<SBound>) -> IrExtractResult {
+    let prog = parse_python(source.clone(), path.clone())
+    build_model(prog, IrLang.Py, source, path, opts, bounds)
+}

@@ -18,6 +18,11 @@ pub struct CliOptions {
     pub github_issue: bool = false
     pub repo: str = ""
     pub help: bool = false
+    pub command_check: bool = false
+    pub emit_tla: bool = false
+    pub emit_cfg: bool = false
+    pub lang: str = ""
+    pub bounds: Vec<str>
 }
 
 pub struct UsageError {
@@ -36,7 +41,7 @@ pub struct ReportContext {
 const USAGE: str = "Usage: tla-blood <spec.tla> [--cfg file] [-json] [--invariant NAME] [--max-states N]\n       [--report DIR] [--github-issue] [--repo owner/repo]\n"
 
 priv fn parse_cli(args: Vec<str>) -> CliOptions fails { UsageError } {
-    let opts = CliOptions { invariants: [] }
+    let opts = CliOptions { invariants: [], bounds: [] }
     let i: u64 = 0
     while i < args.len() {
         let a = args[i].clone()
@@ -46,6 +51,27 @@ priv fn parse_cli(args: Vec<str>) -> CliOptions fails { UsageError } {
         } else if a == "--help" || a == "-h" {
             opts.help = true
             i += 1
+        } else if a == "check" && opts.spec_path == "" && !opts.command_check {
+            opts.command_check = true
+            i += 1
+        } else if a == "--emit-tla" {
+            opts.emit_tla = true
+            i += 1
+        } else if a == "--emit-cfg" {
+            opts.emit_cfg = true
+            i += 1
+        } else if a == "--lang" {
+            if i + 1 >= args.len() {
+                fail UsageError { message: "missing value for --lang" }
+            }
+            opts.lang = args[i + 1].clone()
+            i += 2
+        } else if a == "--bound" {
+            if i + 1 >= args.len() {
+                fail UsageError { message: "missing value for --bound" }
+            }
+            opts.bounds.push(args[i + 1].clone())
+            i += 2
         } else if a == "--cfg" || a == "-config" || a == "--config" {
             if i + 1 >= args.len() {
                 fail UsageError { message: "missing value for $a" }
@@ -495,6 +521,25 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall,
     if opts.spec_path == "" {
         std.sys.Stdio.eprintln(USAGE)
         return 2u8
+    }
+
+    let source_mode = is_source_path(opts.spec_path.clone()) || (opts.lang.len() > 0 && opts.lang != "tla")
+    if source_mode {
+        let cli = SourceCli {
+            path: opts.spec_path.clone(),
+            cfg_path: opts.cfg_path.clone(),
+            json: opts.json,
+            emit_tla: opts.emit_tla,
+            emit_cfg: opts.emit_cfg,
+            lang: opts.lang.clone(),
+            bounds: opts.bounds.clone(),
+            invariants: opts.invariants.clone(),
+            max_states: opts.max_states.clone(),
+            report_dir: opts.report_dir.clone(),
+            github_issue: opts.github_issue,
+            repo: opts.repo.clone(),
+        }
+        return run_source_cli(cli)
     }
 
     let command = ""

@@ -1,0 +1,429 @@
+/// End-to-end frontend tests: real sample sources -> extract -> emit -> core check.
+namespace tla_blood
+
+priv fn check_emitted(e: IrEmitResult) -> CheckResult fails { SyntaxError, EvalError } {
+    let toks = lex(e.tla.clone())?
+    let m = parse_module(move toks)?
+    let cfg = parse_cfg(e.cfg.clone())
+    let invs: Vec<str> = []
+    for inv in cfg.invariants { invs.push(inv.clone()) }
+    check(m, invs, .None, "Init", "Next")?
+}
+
+struct TestFail {
+    pub message: str
+}
+
+priv fn unwrap_model(res: IrExtractResult) -> IrModel fails { TestFail } {
+    match res.model.clone() {
+        .Some(m) => m.clone(),
+        .None => fail TestFail { message: "expected a model" },
+    }
+}
+
+priv fn span0() -> IrSpan {
+    ir_span(1, 1)
+}
+
+priv fn var_zero(name: str) -> IrVarDecl {
+    IrVarDecl { name: name.clone(), domain: IrDomain.IntRange(0, 2), init: IrInit.Value(IrExpr.Int(0)), span: span0() }
+}
+
+priv fn bin(op: IrBinOp, a: IrExpr, b: IrExpr) -> IrExpr {
+    IrExpr.Bin(op.clone(), a.clone(), b.clone())
+}
+
+priv fn prelude_expr() -> IrExpr {
+    IrExpr.Var("shared".clone())
+}
+
+/// Equivalent of the handoff's Go Counter model, built directly in the IR.
+priv fn go_counter_model() -> IrModel {
+    IrModel {
+        name: "Counter",
+        lang: IrLang.Go,
+        source: "",
+        types: [],
+        vars: [IrVarDecl { name: "count", domain: IrDomain.IntRange(0, 2), init: IrInit.Value(IrExpr.Int(0)), span: span0() }],
+        helpers: [],
+        actions: [IrActionDecl {
+            name: "Increment",
+            params: [],
+            guard: bin(IrBinOp.Lt, IrExpr.Var("count"), IrExpr.Int(2)),
+            updates: [IrUpdate { var: "count", value: bin(IrBinOp.Add, IrExpr.Var("count"), IrExpr.Int(1)), span: span0() }],
+            fairness: IrFairness.None_,
+            span: span0(),
+        }],
+        props: [IrPropDecl { name: "Small", kind: IrPropKind.Invariant, expr: bin(IrBinOp.Lt, IrExpr.Var("count"), IrExpr.Int(3)), other: .None, prev: .None, span: span0() }],
+        options: ir_default_options(),
+        notes: [],
+    }
+}
+
+/// Equivalent of the handoff's Go LostUpdate model, built directly in the IR.
+priv fn go_lost_update_model() -> IrModel {
+    let vars: Vec<IrVarDecl> = []
+    for n in ["shared", "r1", "r2", "p1", "p2"] {
+        vars.push(var_zero(n.clone()))
+    }
+    let read1 = IrActionDecl {
+        name: "Read1",
+        params: [],
+        guard: bin(IrBinOp.Eq, IrExpr.Var("p1"), IrExpr.Int(0)),
+        updates: [
+            IrUpdate { var: "r1", value: IrExpr.Var("shared"), span: span0() },
+            IrUpdate { var: "p1", value: IrExpr.Int(1), span: span0() },
+        ],
+        fairness: IrFairness.None_,
+        span: span0(),
+    };
+    let write1 = IrActionDecl {
+        name: "Write1",
+        params: [],
+        guard: bin(IrBinOp.Eq, IrExpr.Var("p1"), IrExpr.Int(1)),
+        updates: [
+            IrUpdate { var: "shared", value: bin(IrBinOp.Add, IrExpr.Var("r1"), IrExpr.Int(1)), span: span0() },
+            IrUpdate { var: "p1", value: IrExpr.Int(2), span: span0() },
+        ],
+        fairness: IrFairness.None_,
+        span: span0(),
+    };
+    let read2 = IrActionDecl {
+        name: "Read2",
+        params: [],
+        guard: bin(IrBinOp.Eq, IrExpr.Var("p2"), IrExpr.Int(0)),
+        updates: [
+            IrUpdate { var: "r2", value: IrExpr.Var("shared"), span: span0() },
+            IrUpdate { var: "p2", value: IrExpr.Int(1), span: span0() },
+        ],
+        fairness: IrFairness.None_,
+        span: span0(),
+    };
+    let write2 = IrActionDecl {
+        name: "Write2",
+        params: [],
+        guard: bin(IrBinOp.Eq, IrExpr.Var("p2"), IrExpr.Int(1)),
+        updates: [
+            IrUpdate { var: "shared", value: bin(IrBinOp.Add, IrExpr.Var("r2"), IrExpr.Int(1)), span: span0() },
+            IrUpdate { var: "p2", value: IrExpr.Int(2), span: span0() },
+        ],
+        fairness: IrFairness.None_,
+        span: span0(),
+    };
+    let inv = IrExpr.Bin(
+        IrBinOp.Or,
+        bin(IrBinOp.Ne, IrExpr.Var("p1"), IrExpr.Int(2)),
+        IrExpr.Bin(
+            IrBinOp.Or,
+            bin(IrBinOp.Ne, IrExpr.Var("p2"), IrExpr.Int(2)),
+            bin(IrBinOp.Eq, IrExpr.Var("shared"), IrExpr.Int(2)),
+        ),
+    );
+    IrModel {
+        name: "LostUpdate",
+        lang: IrLang.Go,
+        source: "",
+        types: [],
+        vars,
+        helpers: [],
+        actions: [read1, write1, read2, write2],
+        props: [IrPropDecl { name: "NoLostUpdate", kind: IrPropKind.Invariant, expr: inv, other: .None, prev: .None, span: span0() }],
+        options: ir_default_options(),
+        notes: [],
+    }
+}
+
+priv fn sample_counter_py() -> str {
+    r#"count: int = 0
+
+
+def increment() -> None:
+    global count
+    if count >= 2:
+        return
+    count += 1
+
+
+def small() -> bool:
+    return count < 3
+"#
+}
+
+priv fn sample_lost_update_py() -> str {
+    r#"shared = 0
+r1 = 0
+r2 = 0
+p1 = 0
+p2 = 0
+
+
+def read1() -> None:
+    global r1, p1
+    if p1 != 0:
+        return
+    r1 = shared
+    p1 = 1
+
+
+def write1() -> None:
+    global shared, p1
+    if p1 != 1:
+        return
+    shared = r1 + 1
+    p1 = 2
+
+
+def read2() -> None:
+    global r2, p2
+    if p2 != 0:
+        return
+    r2 = shared
+    p2 = 1
+
+
+def write2() -> None:
+    global shared, p2
+    if p2 != 1:
+        return
+    shared = r2 + 1
+    p2 = 2
+
+
+def no_lost_update() -> bool:
+    return (p1 != 2) or (p2 != 2) or (shared == 2)
+"#
+}
+
+priv fn sample_counter_ts() -> str {
+    r#"let count: number = 0;
+
+export function increment(): void {
+  if (count >= 2) return;
+  count += 1;
+}
+
+export function small(): boolean {
+  return count < 3;
+}
+"#
+}
+
+priv fn sample_lost_update_ts() -> str {
+    r#"let shared: number = 0;
+let r1: number = 0;
+let r2: number = 0;
+let p1: number = 0;
+let p2: number = 0;
+
+export function read1(): void {
+  if (p1 !== 0) return;
+  r1 = shared;
+  p1 = 1;
+}
+
+export function write1(): void {
+  if (p1 !== 1) return;
+  shared = r1 + 1;
+  p1 = 2;
+}
+
+export function read2(): void {
+  if (p2 !== 0) return;
+  r2 = shared;
+  p2 = 1;
+}
+
+export function write2(): void {
+  if (p2 !== 1) return;
+  shared = r2 + 1;
+  p2 = 2;
+}
+
+export function noLostUpdate(): boolean {
+  return p1 !== 2 || p2 !== 2 || shared === 2;
+}
+"#
+}
+
+test "e2e python counter extracts, emits and checks clean" {
+    let res = extract_python(sample_counter_py(), "examples/counter.py", ir_default_options(), [])
+    let m = unwrap_model(res)?
+    let emitted = emit_model(m.clone())
+    assert has_error(emitted.diagnostics.clone()) == false
+    assert emitted.tla.contains("VARIABLES count")
+    assert emitted.tla.contains("count' = count + 1")
+    assert emitted.cfg.contains("INVARIANT small")
+    let result = check_emitted(emitted.clone())?
+    assert result.status is .Ok
+    assert result.distinct == 3
+}
+
+test "e2e python lost_update violates invariant with a trace" {
+    let res = extract_python(sample_lost_update_py(), "examples/lost_update.py", ir_default_options(), [])
+    let m = unwrap_model(res)?
+    let emitted = emit_model(m.clone())
+    assert emitted.cfg.contains("INVARIANT no_lost_update")
+    let result = check_emitted(emitted.clone())?
+    assert result.status is .Invariant
+    assert result.invariant == "no_lost_update"
+    assert result.distinct == 12
+    assert result.trace.len() == 5
+    assert value_eq(result.trace[4].values[0].clone(), Value.Int(1))
+}
+
+test "e2e typescript counter and lost_update extract, emit and check" {
+    let cres = extract_ts(sample_counter_ts(), "examples/counter.ts", ir_default_options(), [], true)
+    let cm = unwrap_model(cres)?
+    let cemit = emit_model(cm.clone())
+    assert cemit.cfg.contains("INVARIANT small")
+    let cresult = check_emitted(cemit.clone())?
+    assert cresult.status is .Ok
+    assert cresult.distinct == 3
+
+    let lres = extract_ts(sample_lost_update_ts(), "examples/lost_update.ts", ir_default_options(), [], true)
+    let lm = unwrap_model(lres)?
+    let lemit = emit_model(lm.clone())
+    let lresult = check_emitted(lemit.clone())?
+    assert lresult.status is .Invariant
+    assert lresult.invariant == "noLostUpdate"
+    assert lresult.distinct == 12
+    assert lresult.trace.len() == 5
+}
+
+test "javascript shares the TS frontend without type annotations" {
+    let src = r#"
+let count = 0;
+function increment() {
+  if (count >= 2) return;
+  count += 1;
+}
+function small() { return count < 3; }
+export { increment, small };
+"#
+    let res = extract_ts(src.clone(), "counter.js", ir_default_options(), [], false)
+    let m = unwrap_model(res)?
+    let emitted = emit_model(m.clone())
+    assert emitted.cfg.contains("INVARIANT small")
+    let result = check_emitted(emitted.clone())?
+    assert result.status is .Ok
+    assert result.distinct == 3
+}
+
+test "emitter reproduces the handoff Go sample semantics language-neutrally" {
+    let counter = emit_model(go_counter_model())
+    assert has_error(counter.diagnostics.clone()) == false
+    assert counter.tla.contains("---- MODULE Counter ----")
+    assert counter.tla.contains("Increment ==")
+    assert counter.cfg.contains("INVARIANT Small")
+    let cres = check_emitted(counter.clone())?
+    assert cres.status is .Ok
+    assert cres.distinct == 3
+
+    let lost = emit_model(go_lost_update_model())
+    assert has_error(lost.diagnostics.clone()) == false
+    assert lost.tla.contains("NoLostUpdate ==")
+    assert lost.cfg.contains("INVARIANT NoLostUpdate")
+    let lres = check_emitted(lost.clone())?
+    assert lres.status is .Invariant
+    assert lres.invariant == "NoLostUpdate"
+    assert lres.distinct == 12
+    assert lres.trace.len() == 5
+}
+
+test "bounds pragmas override domains and contradictions are diagnosed" {
+    let src = r#"
+# @tla:bound count 0..0
+count = 0
+
+def increment():
+    global count
+    if count >= 2:
+        return
+    count += 1
+
+def small():
+    return count < 3
+"#
+    let res = extract_python(src, "contra.py", ir_default_options(), [])
+    assert res.model is .None
+    let has_bound = false
+    for d in res.diagnostics.clone() {
+        if d.code is .BoundContradiction { has_bound = true }
+    }
+    assert has_bound
+
+    // CLI-style override parses.
+    let ov = parse_bound_override("queue.len=0..3")
+    assert ov is .Some(b) && b.name == "queue" && b.kind == "len" && b.lo == 0 && b.hi == 3
+}
+
+test "out-of-scope constructs produce actionable diagnostics" {
+    let bad_ts = r#"
+class Foo {}
+export function f(): void {
+  if (true) return;
+}
+"#
+    let r1 = extract_ts(bad_ts, "bad.ts", ir_default_options(), [], true)
+    assert r1.model is .None
+    let has_class = false
+    for d in r1.diagnostics.clone() {
+        if d.code is .UnsupportedConstruct { has_class = true }
+    }
+    assert has_class
+
+    let bad_py = r#"
+import os
+def f():
+    return True
+"#
+    let r2 = extract_python(bad_py, "bad.py", ir_default_options(), [])
+    assert r2.model is .None
+    let has_import = false
+    for d in r2.diagnostics.clone() {
+        if d.code is .Import { has_import = true }
+    }
+    assert has_import
+
+    let async_ts = r#"
+let n = 0;
+export async function step(): Promise<void> { await something(); n += 1; }
+"#
+    let r3 = extract_ts(async_ts, "async.ts", ir_default_options(), [], true)
+    assert r3.model is .None
+}
+
+test "annotations classify functions and emit temporal properties" {
+    let src = r#"
+let n = 0;
+
+// @tla:fair
+export function step(): void {
+  if (n >= 1) return;
+  n += 1;
+}
+
+// @tla:ignore
+export function ignored(): boolean {
+  return n < 0;
+}
+
+/** @always */
+export function monotonic(before: { n: number }): boolean {
+  return n >= before.n;
+}
+
+// @tla:eventually
+export function reachesTwo(): boolean {
+  return n >= 2;
+}
+"#
+    let res = extract_ts(src.clone(), "anno.ts", ir_default_options(), [], true)
+    let m = unwrap_model(res)?
+    assert m.actions.len() == 1
+    assert m.props.len() == 2
+    let emitted = emit_model(m.clone())
+    assert emitted.tla.contains("reachesTwo == <>(")
+    assert emitted.cfg.contains("PROPERTY reachesTwo")
+    assert emitted.tla.contains("monotonic == [][(n') >= (n)]_vars")
+}

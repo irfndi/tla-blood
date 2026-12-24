@@ -1,0 +1,266 @@
+/// Frontend dispatch and the `tla-blood check <source>` pipeline:
+/// extract -> emit in memory -> run the existing checker.
+namespace tla_blood
+
+pub struct SourceCli {
+    pub path: str
+    pub cfg_path: str = ""
+    pub json: bool = false
+    pub emit_tla: bool = false
+    pub emit_cfg: bool = false
+    pub lang: str = ""
+    pub bounds: Vec<str>
+    pub invariants: Vec<str>
+    pub max_states: Option<u64> = .None
+    pub report_dir: str = ""
+    pub github_issue: bool = false
+    pub repo: str = ""
+}
+
+pub fn source_lang(path: str, forced: str) -> Option<IrLang> {
+    if forced.len() > 0 {
+        if forced == "ts" { return .Some(IrLang.Ts) }
+        if forced == "js" { return .Some(IrLang.Js) }
+        if forced == "py" { return .Some(IrLang.Py) }
+        return .None
+    }
+    if path.ends_with(".ts") || path.ends_with(".tsx") || path.ends_with(".mts") || path.ends_with(".cts") {
+        .Some(IrLang.Ts)
+    } else if path.ends_with(".js") || path.ends_with(".jsx") || path.ends_with(".mjs") || path.ends_with(".cjs") {
+        .Some(IrLang.Js)
+    } else if path.ends_with(".py") {
+        .Some(IrLang.Py)
+    } else {
+        .None
+    }
+}
+
+pub fn is_source_path(path: str) -> bool {
+    let l = source_lang(path.clone(), "")
+    l is .Some(_)
+}
+
+pub fn diagnostic_line(d: IrDiagnostic, default_file: str) -> str {
+    let sev = match d.severity {
+        IrSeverity.Error => "error",
+        IrSeverity.Warn => "warn",
+        IrSeverity.Info => "info",
+    }
+    let code = ir_diag_code_name(d.code.clone())
+    let f = if d.span.file.len() > 0 { d.span.file.clone() } else { default_file.clone() }
+    "$f:${d.span.start_line}:${d.span.start_col}: $sev: $code: ${d.message}"
+}
+
+pub fn diagnostic_json(d: IrDiagnostic, default_file: str) -> str {
+    let o: str = "{\"severity\":"
+    let sev = match d.severity {
+        IrSeverity.Error => "error",
+        IrSeverity.Warn => "warn",
+        IrSeverity.Info => "info",
+    }
+    o.push(json_quoted(sev))
+    o.push(",\"code\":")
+    o.push(json_quoted(ir_diag_code_name(d.code.clone())))
+    o.push(",\"message\":")
+    o.push(json_quoted(d.message.clone()))
+    o.push(",\"hint\":")
+    o.push(json_quoted(d.hint.clone()))
+    o.push(",\"file\":")
+    let df = if d.span.file.len() > 0 { d.span.file.clone() } else { default_file.clone() }
+    o.push(json_quoted(df))
+    o.push(",\"line\":${d.span.start_line},\"col\":${d.span.start_col}}")
+    o
+}
+
+pub fn emit_diagnostics(diags: Vec<IrDiagnostic>, notes: Vec<IrNote>, json: bool, file: str) needs { std.sys.Stdio } {
+    for n in notes {
+        if json {
+            // Notes keep their code; construct directly.
+            let o: str = "{\"severity\":"
+            let sev = match n.severity {
+                IrSeverity.Error => "error",
+                IrSeverity.Warn => "warn",
+                IrSeverity.Info => "info",
+            }
+            o.push(json_quoted(sev))
+            let nf = if n.span.file.len() > 0 { n.span.file.clone() } else { file.clone() }
+            o.push(",\"code\":${json_quoted(n.code.clone())},\"message\":${json_quoted(n.message.clone())},\"hint\":\"\",\"file\":${json_quoted(nf)},\"line\":${n.span.start_line},\"col\":${n.span.start_col}}")
+            o.push("\n")
+            std.sys.Stdio.write_out(o) ?? ()
+        } else {
+            let sev = match n.severity {
+                IrSeverity.Error => "error",
+                IrSeverity.Warn => "warn",
+                IrSeverity.Info => "info",
+            }
+            std.sys.Stdio.write_out("$file:${n.span.start_line}:${n.span.start_col}: $sev: ${n.code}: ${n.message}\n") ?? ()
+        }
+    }
+    for d in diags {
+        if json {
+            let o = diagnostic_json(d.clone(), file.clone())
+            o.push("\n")
+            std.sys.Stdio.write_out(o) ?? ()
+        } else {
+            std.sys.Stdio.write_out("${diagnostic_line(d.clone(), file.clone())}\n") ?? ()
+            if d.hint.len() > 0 {
+                std.sys.Stdio.write_out("  hint: ${d.hint}\n") ?? ()
+            }
+        }
+    }
+}
+
+pub fn extract_with_dispatch(source: str, path: str, lang: IrLang, opts: IrModelOptions, bounds: Vec<SBound>) -> IrExtractResult {
+    match lang {
+        IrLang.Py => extract_python(source.clone(), path.clone(), opts.clone(), bounds.clone()),
+        IrLang.Ts => extract_ts(source.clone(), path.clone(), opts.clone(), bounds.clone(), true),
+        IrLang.Js => extract_ts(source.clone(), path.clone(), opts.clone(), bounds.clone(), false),
+        _ => {
+            let diag = make_diag(IrDiagCode.UnsupportedConstruct, "${ir_lang_name(lang.clone())}: construct 'frontend' is outside the modelable subset", "this frontend is not implemented yet; supported languages: ts, js, py", ir_span(1, 1))
+            IrExtractResult { model: .None, diagnostics: [diag] }
+        },
+    }
+}
+
+pub fn run_source_cli(c: SourceCli) -> u8 needs { std.sys.Fs, std.sys.Stdio, SysCall, std.mem.Arena } {
+    let source = try {
+        std.sys.Fs.read_text(c.path.clone())?
+    } catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("Error: cannot read source '${c.path}'")
+            return 255u8
+        },
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("Error: cannot read source '${c.path}'")
+            return 255u8
+        },
+    }
+    let lang_opt = source_lang(c.path.clone(), c.lang.clone())
+    let lang = match lang_opt {
+        .Some(l) => l,
+        .None => {
+            std.sys.Stdio.eprintln("Error: unsupported source extension for '${c.path}' (use --lang ts|js|py)")
+            return 150u8
+        },
+    }
+    let opts = ir_default_options()
+    let bounds: Vec<SBound> = []
+    let bounds_ok = true
+    for b in c.bounds {
+        match parse_bound_override(b.clone()) {
+            .Some(sb) => bounds.push(sb.clone()),
+            .None => {
+                std.sys.Stdio.eprintln("Error: invalid --bound '${b}'")
+                bounds_ok = false
+            },
+        }
+    }
+    if !bounds_ok { return 2u8 }
+    let res = extract_with_dispatch(source, c.path.clone(), lang, opts, bounds)
+    let diags = res.diagnostics.clone()
+    // Resolve the model (or reject).
+    let model = match res.model {
+        .Some(m) => m,
+        .None => {
+            emit_diagnostics(diags, [], c.json, c.path.clone())
+            if c.json {
+                std.sys.Stdio.write_out("{\"status\":\"rejected\",\"exit\":255}\n") ?? ()
+            }
+            std.sys.Stdio.eprintln("Error: source rejected by frontend")
+            return 255u8
+        },
+    }
+    let emitted = emit_model(model.clone())
+    let emit_diags = emitted.diagnostics.clone()
+    if has_error(emit_diags.clone()) {
+        emit_diagnostics(emit_diags, model.notes.clone(), c.json, c.path.clone())
+        if c.json {
+            std.sys.Stdio.write_out("{\"status\":\"rejected\",\"exit\":255}\n") ?? ()
+        }
+        std.sys.Stdio.eprintln("Error: emitter rejected model")
+        return 255u8
+    }
+    if c.emit_tla {
+        if c.emit_cfg {
+            std.sys.Stdio.write_out(emitted.cfg.clone()) ?? ()
+        } else {
+            let out = emitted.tla.clone()
+            out.push("\n")
+            out.push(emitted.cfg.clone())
+            std.sys.Stdio.write_out(out) ?? ()
+        }
+        return 0u8
+    }
+    if c.emit_cfg {
+        std.sys.Stdio.write_out(emitted.cfg.clone()) ?? ()
+        return 0u8
+    }
+    emit_diagnostics([], model.notes.clone(), c.json, c.path.clone())
+    let toks = try { lex(emitted.tla.clone())? } catch {
+        SyntaxError { line, message } => {
+            std.sys.Stdio.eprintln("Error: emitted TLA+ parse error at line $line: $message")
+            return 255u8
+        },
+    }
+    let module = try { parse_module(move toks)? } catch {
+        SyntaxError { line, message } => {
+            std.sys.Stdio.eprintln("Error: emitted TLA+ parse error at line $line: $message")
+            return 255u8
+        },
+    }
+    let cfg = parse_cfg(emitted.cfg.clone())
+    let invariants: Vec<str> = []
+    for inv in cfg.invariants { invariants.push(inv.clone()) }
+    for inv in c.invariants {
+        if !invariants.contains(inv.clone()) { invariants.push(inv.clone()) }
+    }
+    let init_name = if cfg.init.len() > 0 { cfg.init.clone() } else { "Init" }
+    let next_name = if cfg.next.len() > 0 { cfg.next.clone() } else { "Next" }
+    let result = try {
+        check(module.clone(), invariants, c.max_states.clone(), init_name, next_name)?
+    } catch {
+        EvalError { message } => error_result_pub(message),
+    }
+    let mut_result = result.clone()
+    if (c.report_dir.len() > 0 || c.github_issue) && (result.status is .Invariant || result.status is .Error) {
+        let rc = ReportContext {
+            spec_path: c.path.clone(),
+            spec_text: emitted.tla.clone(),
+            cfg_path: "",
+            cfg_text: emitted.cfg.clone(),
+            command: "tla-blood check ${c.path}",
+            repro: "tla-blood check ${c.path}",
+        }
+        let fake_opts = CliOptions {
+            invariants: [],
+            bounds: [],
+            report_dir: c.report_dir.clone(),
+            github_issue: c.github_issue,
+            repo: c.repo.clone(),
+        }
+        let _ = failure_bundle(rc, fake_opts, .Some(module.clone()), result.clone())
+    }
+    let output = if c.json {
+        let j = result_json(module, result.clone())
+        j.push("\n")
+        j
+    } else {
+        result_text(module, result.clone())
+    }
+    std.sys.Stdio.write_out(output) ?? ()
+    status_exit_code(result)
+}
+
+pub fn error_result_pub(message: str) -> CheckResult {
+    CheckResult {
+        status: Status.Error,
+        invariant: "",
+        message: message.clone(),
+        generated: 0,
+        distinct: 0,
+        queue: 0,
+        depth: 0,
+        trace: [],
+    }
+}
+
