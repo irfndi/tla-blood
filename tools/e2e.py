@@ -405,6 +405,60 @@ def differential_match_everystate():
         assert ev_status == tb['status']
 
 
+@case
+def unbounded_choose_selects_a_fresh_value():
+    spec = SPEC_DIR / 'ChooseUnbounded.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'distinct': 1})
+    assert r.returncode == 0
+
+
+@case
+def extends_and_instance_with_alias():
+    spec = SPEC_DIR / 'UseInstance.tla'
+    r, d = json_case(spec)
+    assert d['status'] == 'ok' and d['distinct'] > 1, d
+    assert r.returncode == 0
+
+
+@case
+def deadlock_is_reported_and_configurable():
+    spec = SPEC_DIR / 'Deadlock.tla'
+    r, d = check_counts(spec, {'status': 'deadlock', 'depth': 2})
+    assert r.returncode == 11
+    t = run(spec)
+    assert 'Deadlock reached' in t.stdout
+    r2, d2 = check_counts(spec, {'status': 'ok'}, ['--cfg', str(SPEC_DIR / 'DeadlockOff.cfg')])
+    assert r2.returncode == 0
+    r3, d3 = json_case(spec, ['-deadlock'])
+    assert d3['status'] == 'ok' and r3.returncode == 0
+
+
+@case
+def operator_parameters_alias_state_variables():
+    spec = SPEC_DIR / 'ParamAlias.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'distinct': 3, 'generated': 3})
+    assert r.returncode == 0
+
+
+@case
+def extended_operators_and_cfg_model_values():
+    spec = SPEC_DIR / 'Operators.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'distinct': 2, 'generated': 2})
+    assert r.returncode == 0
+
+
+@case
+def tlc_cli_flags_are_accepted():
+    spec = SPEC_DIR / 'Counter.tla'
+    for flags in (['-workers', '2'], ['-workers', 'auto'], ['-simulate'],
+                  ['-generate'], ['-depth', '10'], ['-seed', '7'], ['-tool'],
+                  ['-continue'], ['-Xmx512m'], ['-deadlock'],
+                  ['-config', str(SPEC_DIR / 'Counter.cfg')]):
+        r = run(spec, flags + ['-json'])
+        assert r.returncode == 0, f'{flags}: rc={r.returncode} stderr={r.stderr}'
+        assert json.loads(r.stdout.strip().splitlines()[-1])['status'] == 'ok'
+
+
 def main():
     global BINARY
     ap = argparse.ArgumentParser()

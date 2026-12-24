@@ -39,6 +39,27 @@ SOURCES = [
     ("community-fpaxos-tlaplus", "fpaxos/fpaxos-tlaplus", ["."], "MIT"),
     ("community-raft-tla", "ongardie/raft.tla", ["."], "MIT"),
     ("community-azure-cosmos-tla", "Azure/azure-cosmos-tla", ["."], "MIT"),
+    # GitHub-wide expansion (2026-12-24): diverse protocols, PlusCal, std
+    # modules, conformance/regression suites and another model checker corpus.
+    ("community-ewd998", "tlaplus-workshops/ewd998", ["."], "MIT"),
+    ("community-blockingqueue", "lemmy/BlockingQueue", ["."], "MIT"),
+    ("community-raft-tlaplus", "Vanlightly/raft-tlaplus", ["."], "MIT"),
+    ("community-bookkeeper-tlaplus", "Vanlightly/bookkeeper-tlaplus", ["."], "MIT"),
+    ("community-vsr-tlaplus", "Vanlightly/vsr-tlaplus", ["."], "MIT"),
+    ("community-s3-wal-tlaplus", "Vanlightly/s3-wal-collection", ["."], "MIT"),
+    ("community-table-formats-tlaplus", "Vanlightly/table-formats-tlaplus", ["."], "MIT"),
+    ("community-linux-formal", "brauner/linux-formal", ["."], "MPL-2.0"),
+    ("community-irontla", "miolini/irontla", ["."], "BSD-2-Clause"),
+    ("community-fuzztla", "tlaplus/fuzztla", ["."], "Apache-2.0"),
+    ("community-tlx", "tlaplus-x/tlx", ["."], "MIT"),
+    ("community-tezedge", "tezedge/tezedge-specification", ["."], "MIT"),
+    ("community-tidb-tlaplus", "pingcap/tla-plus", ["."], "Apache-2.0"),
+    ("community-pragmatic-formal", "ElliotSwart/pragmaticformalmodeling", ["."], "MIT"),
+    ("community-jolt-tla", "CharlesHoskinson/jolt-tla", ["."], "Apache-2.0"),
+    ("community-ceph-consensus", "afonsonf/ceph-consensus-spec", ["."], "MIT"),
+    ("community-radix-tree", "mitchellh/tlaplus-radix-tree", ["."], "MIT"),
+    ("community-mongodb-tla", "muratdem/MDBTLA", ["."], "MIT"),
+    ("community-paxos-simple", "nano-o/PaxosMadeSimple", ["."], "MIT"),
 ]
 
 # tla-ts conformance generated snippets: deterministic sample of 20 per
