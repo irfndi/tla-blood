@@ -1529,6 +1529,38 @@ priv fn model_value_expr(e: Expr, m: Module, local: Vec<str>) -> Expr {
     }
 }
 
+priv fn strip_cfg_module_override(text: str) -> str {
+    if !text.starts_with("[") {
+        return text.clone()
+    }
+    let close: i64 = -1
+    let i: u64 = 1
+    let valid = true
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == ']' {
+            close = i.to_i64()
+            break
+        }
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '.') {
+            valid = false
+            break
+        }
+        i += 1
+    }
+    if !valid || close < 0 || close.to_u64() + 1 >= text.len() {
+        return text.clone()
+    }
+    let base = close.to_u64() + 1
+    while base < text.len() && (text.byte(base) == ' ' || text.byte(base) == '\t') {
+        base += 1
+    }
+    if base >= text.len() {
+        return text.clone()
+    }
+    text[base..text.len()].clone()
+}
+
 priv fn apply_constants(m: Module, constants: Vec<(str, str)>) -> (Module, str) {
     let defs: Vec<Def> = []
     let err = ""
@@ -1536,8 +1568,9 @@ priv fn apply_constants(m: Module, constants: Vec<(str, str)>) -> (Module, str) 
         if err.len() == 0 {
             let cname = c.0.clone()
             let value_text = c.1.clone()
+            let stripped_text = strip_cfg_module_override(value_text.clone())
             let parsed = try {
-                let value_toks = lex(value_text)?
+                let value_toks = lex(stripped_text)?
                 let vp = Parser { toks: value_toks, pos: 0 }
                 let parsed0 = parse_expr(mut vp, 0)?
                 model_value_expr(parsed0, m.clone(), [])
