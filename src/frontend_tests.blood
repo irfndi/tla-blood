@@ -1285,3 +1285,305 @@ function bad() {
     assert has_class
     assert has_loop
 }
+
+priv fn sample_counter_rb() -> str {
+    r#"LIMIT = 2
+$count = 0
+
+def increment
+  return if $count >= LIMIT
+  $count += 1
+end
+
+def small?
+  $count < 3
+end
+"#
+}
+
+priv fn sample_lost_update_rb() -> str {
+    r#"$shared = 0
+$r1 = 0
+$r2 = 0
+$p1 = 0
+$p2 = 0
+
+def read1
+  return if $p1 != 0
+  $r1 = $shared
+  $p1 = 1
+end
+
+def write1
+  return if $p1 != 1
+  $shared = $r1 + 1
+  $p1 = 2
+end
+
+def read2
+  return if $p2 != 0
+  $r2 = $shared
+  $p2 = 1
+end
+
+def write2
+  return if $p2 != 1
+  $shared = $r2 + 1
+  $p2 = 2
+end
+
+def no_lost_update?
+  ($p1 != 2) || ($p2 != 2) || ($shared == 2)
+end
+"#
+}
+
+test "e2e ruby counter and lost_update extract, emit and check" {
+    assert source_lang("examples/counter.rb", "") is .Some(IrLang.Ruby)
+    assert source_lang("anything.txt", "ruby") is .Some(IrLang.Ruby)
+
+    let cres = extract_ruby(sample_counter_rb(), "examples/counter.rb", ir_default_options(), [])
+    let cm = unwrap_model(cres)?
+    assert cm.name == "Counter"
+    assert cm.lang is .Ruby
+    assert cm.vars.len() == 1
+    assert cm.actions.len() == 1
+    assert cm.props.len() == 1
+    let cemit = emit_model(cm.clone())
+    assert has_error(cemit.diagnostics.clone()) == false
+    assert cemit.tla.contains("---- MODULE Counter ----")
+    assert cemit.tla.contains("increment ==")
+    assert cemit.tla.contains("count' = count + 1")
+    assert cemit.tla.contains("small == count < 3")
+    assert cemit.tla.contains("LIMIT") == false
+    assert cemit.cfg.contains("INVARIANT small")
+    let cresult = check_emitted(cemit.clone())?
+    assert cresult.status is .Ok
+    assert cresult.distinct == 3
+
+    let lres = extract_ruby(sample_lost_update_rb(), "examples/lost_update.rb", ir_default_options(), [])
+    let lm = unwrap_model(lres)?
+    assert lm.name == "LostUpdate"
+    assert lm.vars.len() == 5
+    assert lm.actions.len() == 4
+    assert lm.props.len() == 1
+    let lemit = emit_model(lm.clone())
+    assert has_error(lemit.diagnostics.clone()) == false
+    assert lemit.tla.contains("no_lost_update ==")
+    assert lemit.cfg.contains("INVARIANT no_lost_update")
+    let lresult = check_emitted(lemit.clone())?
+    assert lresult.status is .Invariant
+    assert lresult.invariant == "no_lost_update"
+    assert lresult.distinct == 12
+    assert lresult.trace.len() == 5
+    assert value_eq(lresult.trace[4].values[0].clone(), Value.Int(1))
+}
+
+test "ruby constants, helpers, unless, modifiers, multiple assignment and collections lower through the IR" {
+    let src = r#"LIMIT = 2
+$count = 0
+$mode = 0
+
+private
+def bump(x)
+  return x + 1
+end
+public
+
+def step
+  if $count < LIMIT
+    $count = bump($count)
+  else
+    $count = 0
+  end
+  unless $mode == 0
+    $mode = 0
+  else
+    $mode = 1
+  end
+  $count = 0 if $count > LIMIT
+end
+
+def safe?
+  $count <= LIMIT && ($mode >= 0 && $mode <= 1)
+end
+"#
+    let res = extract_ruby(src, "Features.rb", ir_default_options(), [])
+    let m = unwrap_model(res)?
+    assert m.vars.len() == 2
+    assert m.actions.len() == 1
+    assert m.helpers.len() == 1
+    assert m.props.len() == 1
+    let emitted = emit_model(m.clone())
+    assert has_error(emitted.diagnostics.clone()) == false
+    assert emitted.tla.contains("bump(x) == x + 1")
+    assert emitted.tla.contains("safe == ")
+    let result = check_emitted(emitted.clone())?
+    assert result.status is .Ok
+
+    let seq = r#"$items = []
+
+def push_one
+  return if $items.length >= 2
+  $items << 1
+end
+
+def small?
+  $items.length <= 2
+end
+"#
+    let sres = extract_ruby(seq, "Seq.rb", ir_default_options(), [])
+    let sm = unwrap_model(sres)?
+    assert sm.vars.len() == 1
+    let semit = emit_model(sm.clone())
+    assert semit.tla.contains("items' = Append(items, 1)")
+    let sresult = check_emitted(semit.clone())?
+    assert sresult.status is .Ok
+    assert sresult.distinct == 3
+
+    let swap = r#"$alpha = 0
+$beta = 0
+
+def swap
+  return if $alpha != 0
+  $alpha, $beta = 1, 2
+end
+
+def done?
+  $alpha == 0 || ($alpha == 1 && $beta == 2)
+end
+"#
+    let wres = extract_ruby(swap, "Swap.rb", ir_default_options(), [])
+    let wm = unwrap_model(wres)?
+    let wemit = emit_model(wm.clone())
+    assert has_error(wemit.diagnostics.clone()) == false
+    let wresult = check_emitted(wemit.clone())?
+    assert wresult.status is .Ok
+    assert wresult.distinct == 2
+}
+
+test "ruby single @tla:model class maps ivars to state and public methods to exports" {
+    let src = r#"# @tla:model
+class Counter
+  def initialize
+    @count = 0
+  end
+
+  def increment
+    return if @count >= 2
+    @count += 1
+  end
+
+  def small?
+    @count < 3
+  end
+end
+"#
+    let res = extract_ruby(src, "Counter.rb", ir_default_options(), [])
+    let m = unwrap_model(res)?
+    assert m.vars.len() == 1
+    assert m.vars[0].name == "count"
+    assert m.actions.len() == 1
+    assert m.props.len() == 1
+    let emitted = emit_model(m.clone())
+    assert has_error(emitted.diagnostics.clone()) == false
+    assert emitted.tla.contains("increment ==")
+    assert emitted.tla.contains("small == count < 3")
+    let result = check_emitted(emitted.clone())?
+    assert result.status is .Ok
+    assert result.distinct == 3
+}
+
+test "ruby out-of-scope constructs report threads, loops, mixins, imports and exceptions" {
+    let src = r#"require 'json'
+$count = 0
+include Comparable
+
+class Worker
+  def run
+    $count += 1
+  end
+end
+
+def run_thread
+  Thread.new { $count += 1 }
+end
+
+def spin
+  while $count < 3
+    $count += 1
+  end
+end
+
+def iterate
+  [1, 2].each do |i|
+    $count += i
+  end
+end
+
+def unsafe
+  begin
+    $count += 1
+  rescue
+    $count = 0
+  end
+end
+
+def sneaky
+  eval("$count = 1")
+end
+
+def truthy
+  if $count
+    $count = 1
+  end
+end
+
+def floaty
+  $rate = 1.5
+end
+
+module Helper
+  def helper
+    $count += 1
+  end
+end
+"#
+    let res = extract_ruby(src, "Bad.rb", ir_default_options(), [])
+    assert res.model is .None
+    let has_import = false
+    let has_mixin = false
+    let has_thread = false
+    let has_loop = false
+    let has_each = false
+    let has_exception = false
+    let has_meta = false
+    let has_truthiness = false
+    let has_float = false
+    let has_class = false
+    let has_module = false
+    for d in res.diagnostics.clone() {
+        if d.code is .Import { has_import = true }
+        if d.code is .UnsupportedConstruct && d.message.contains("mixin include") { has_mixin = true }
+        if d.code is .Concurrency && d.message.contains("Thread") { has_thread = true }
+        if d.code is .Loop { has_loop = true }
+        if d.code is .Loop && d.message.contains("line 22") { has_each = true }
+        if d.code is .ExceptionFlow && d.message.contains("begin") { has_exception = true }
+        if d.code is .UnsupportedConstruct && d.message.contains("metaprogramming eval") { has_meta = true }
+        if d.code is .UnsupportedExpr && d.message.contains("expression '$$count'") { has_truthiness = true }
+        if d.code is .Float { has_float = true }
+        if d.code is .UnsupportedConstruct && d.message.contains("class Worker") { has_class = true }
+        if d.code is .UnsupportedConstruct && d.message.contains("mixin module") { has_module = true }
+    }
+    assert has_import
+    assert has_mixin
+    assert has_thread
+    assert has_loop
+    assert has_each
+    assert has_exception
+    assert has_meta
+    assert has_truthiness
+    assert has_float
+    assert has_class
+    assert has_module
+}
