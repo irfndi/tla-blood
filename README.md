@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/assets/badges.svg" alt="tla-blood badges: version v0.2.0, language Blood 0.0.21, license MIT, status pre-alpha" width="598">
+<img src="docs/assets/badges.svg" alt="tla-blood badges: version v0.3.0, language Blood 0.0.22, license MIT, status pre-alpha" width="598">
 
 # tla-blood
 
@@ -9,16 +9,17 @@
 </div>
 
 `tla-blood` checks plain `.tla` modules with TLC `.cfg` files, and extracts finite-state
-models directly from TypeScript/JavaScript, Python, Go and Java source code. It explores every
-reachable state breadth-first with a distinct-state table, reports invariant violations with a
-TLC-style counterexample trace and exit code `12`, and can bundle a reproducible failure report.
+models directly from source code in the top-10 languages: TypeScript/JavaScript, Python, Go,
+Java, Ruby, C#, C++, Rust and PHP. It explores every reachable state breadth-first with a
+distinct-state table, reports invariant violations with a TLC-style counterexample trace and exit
+code `12`, and can bundle a reproducible failure report.
 
 The goal is **"for Blood, any language"**: write code in the language you already use, extract a
-finite-state model, emit TLA+, and check it with the same native engine. v0.2.0 ships the
-TypeScript/JavaScript, Python, Go and Java frontends; more languages are on the
-[Roadmap](#roadmap).
+finite-state model, emit TLA+, and check it with the same native engine. v0.3.0 ships all ten
+frontends on one shared IR, plus a 2,063-config TLA+ benchmark corpus that measures how much real
+TLA+ the checker covers (see [Benchmark corpus](#benchmark-corpus)).
 
-<img src="docs/assets/demo.svg" alt="Terminal demo: tla-blood checks examples/Counter.tla (no error, exit 0), examples/Store.tla (NoLostUpdates violated with a 5-state trace, exit 12), and the source examples examples/counter.ts, examples/counter.py, examples/counter.go and examples/Counter.java (no error, exit 0)" width="820">
+<img src="docs/assets/demo.svg" alt="Terminal demo: tla-blood checks examples/Counter.tla (no error, exit 0), examples/Store.tla (NoLostUpdates violated with a 5-state trace, exit 12), and the source examples counter.ts, counter.py, counter.go, Counter.java, counter.cs, counter.cpp, counter.rs, counter.php and counter.rb (no error, exit 0)" width="820">
 
 <div align="center"><sub>Recorded from a real run of the built binary — regenerate with <code>python3 scripts/render-assets.py --bin ./tla-blood</code>.</sub></div>
 
@@ -27,14 +28,16 @@ TypeScript/JavaScript, Python, Go and Java frontends; more languages are on the
 - **Plain TLA+ checking** — `MODULE` headers, `VARIABLES`/`CONSTANTS` (including multi-line
   lists), `ASSUME`, `RECURSIVE`, `LET ... IN`, `CASE`, operator definitions, actions with
   primed variables, functions, records, tuples, sequences, sets, `EXCEPT` (with `@` old-value
-  references), quantifiers, `IF/THEN/ELSE`, `UNCHANGED`, `\X`, `\o`, `~>`, `DOMAIN`,
-  `[S -> T]` and the standard module prelude (`BOOLEAN`, `Nat`, `Int`, `Len`, `Head`, `Tail`,
-  `Append`, `SubSeq`, `Cardinality`, ...).
+  references), quantifiers with multi-name binders (`\A x, y \in S`), `IF/THEN/ELSE`,
+  `UNCHANGED`, `#`, `\X`, `\o`, `~>`, `DOMAIN`, `[S -> T]`, `CHOOSE`, `LAMBDA`,
+  `SPECIFICATION` written as a formula, and the standard module prelude (`BOOLEAN`, `Nat`,
+  `Int`, `Len`, `Head`, `Tail`, `Append`, `SubSeq`, `Cardinality`, ...).
 - **Source-code checking** — `tla-blood check <file>` for TypeScript/JavaScript
-  (`.ts/.tsx/.mts/.cts/.js/.jsx/.mjs/.cjs`), Python (`.py`), Go (`.go`) and Java (`.java`).
-  One exported function is one atomic step (the tla-ts convention); bounds are inferred from
-  initializers, guards and updates, with `@tla:bound` pragmas and `--bound` overrides. The
-  generated TLA+ can be printed with `--emit-tla` / `--emit-cfg`.
+  (`.ts/.tsx/.mts/.cts/.js/.jsx/.mjs/.cjs`), Python (`.py`), Go (`.go`), Java (`.java`), C#
+  (`.cs`), C++ (`.cpp/.cc/.cxx`), Rust (`.rs`), PHP (`.php`) and Ruby (`.rb`). One exported
+  function is one atomic step (the tla-ts convention); bounds are inferred from initializers,
+  guards and updates, with `@tla:bound` pragmas and `--bound` overrides. The generated TLA+ can
+  be printed with `--emit-tla` / `--emit-cfg`.
 - **TLC `.cfg` files** — `SPECIFICATION`, `INIT`, `NEXT`, `CONSTANT` bindings, and one or more
   `INVARIANT` entries.
 - **Breadth-first exploration** — distinct-state table, parent links, traces from the initial
@@ -48,7 +51,7 @@ TypeScript/JavaScript, Python, Go and Java frontends; more languages are on the
 
 ## Install
 
-Requires the [Blood](https://github.com/anomalyco/blood) toolchain (v0.0.21 at the time of
+Requires the [Blood](https://github.com/anomalyco/blood) toolchain (v0.0.22 at the time of
 writing).
 
 ```sh
@@ -140,9 +143,9 @@ $ echo $?
 
 ### Check source code
 
-Point `check` at a TypeScript, JavaScript, Python, Go or Java file. The extractor turns each
-exported function into a guarded atomic step, infers bounds for the state variables, emits TLA+
-in memory, and runs the same engine:
+Point `check` at a source file in any of the top-10 languages. The extractor turns each exported
+function into a guarded atomic step, infers bounds for the state variables, emits TLA+ in memory,
+and runs the same engine:
 
 ```console
 $ ./tla-blood check examples/counter.ts
@@ -170,10 +173,54 @@ $ echo $?
 0
 ```
 
-A real race in source code is found the same way. `examples/lost_update.ts` (and its Python, Go
-and Java twins `examples/lost_update.py`, `examples/lost_update.go`, `examples/lost_update.java`)
-exports `read1`/`write1`/`read2`/`write2`, each one atomic step, plus the invariant
-`noLostUpdate`:
+The new v0.3.0 frontends take the same command — Ruby, C#, C++, Rust and PHP:
+
+```console
+$ ./tla-blood check examples/counter.rb
+Model checking completed. No error has been found.
+3 states generated, 3 distinct states found, 0 states left on queue.
+$ echo $?
+0
+
+$ ./tla-blood check examples/counter.cs
+Model checking completed. No error has been found.
+3 states generated, 3 distinct states found, 0 states left on queue.
+$ echo $?
+0
+
+$ ./tla-blood check examples/counter.cpp
+Model checking completed. No error has been found.
+3 states generated, 3 distinct states found, 0 states left on queue.
+$ echo $?
+0
+
+$ ./tla-blood check examples/counter.rs
+Model checking completed. No error has been found.
+3 states generated, 3 distinct states found, 0 states left on queue.
+$ echo $?
+0
+
+$ ./tla-blood check examples/counter.php
+Model checking completed. No error has been found.
+3 states generated, 3 distinct states found, 0 states left on queue.
+$ echo $?
+0
+```
+
+What each extractor reads as state:
+
+| Language | State and constants | Exported steps | Notes |
+| --- | --- | --- | --- |
+| Ruby (`.rb`) | top-level `$globals`, uppercase constants; one `# @tla:model` class with `@ivars` | `def` methods; `name?` boolean readers as invariants | `return if` guards; `examples/counter.rb`, `examples/lost_update.rb` |
+| C# (`.cs`) | `static` fields and auto-properties, `const`/`static readonly` | `public static` methods | switch → `If`; `async`/`lock`/`Thread` → `E_CONCURRENCY` |
+| C++ (`.cpp`) | namespace variables, `const`/`constexpr`, `#define` literal macros | free functions | whitelisted includes, braces/vector initializers |
+| Rust (`.rs`) | `static mut` and `static X: AtomicI32 = AtomicI32::new(..)`, `const` | `pub fn` | `load`/`store`/`fetch_add`/`fetch_sub`/`swap`, tail expressions |
+| PHP (`.php`) | top-level `$vars`, `global`, `const`/`define` | functions | `===`/`!==`, `assert` |
+
+A real race in source code is found the same way. `examples/lost_update.ts` and its twins in every
+frontend (`examples/lost_update.py`, `.go`, `.java`, `.cs`, `.cpp`, `.rs`, `.php`, `.rb`) export
+`read1`/`write1`/`read2`/`write2`, each one atomic step, plus the invariant `noLostUpdate`
+(`NoLostUpdate` in C#/Java, `no_lost_update` in Ruby):
 
 ```console
 $ ./tla-blood check examples/lost_update.ts
@@ -218,6 +265,9 @@ State 5:
 $ echo $?
 12
 ```
+
+Every twin reports the same 5-state trace, `13 states generated, 12 distinct states found` and
+exit code `12`.
 
 `--emit-tla` shows the model that was checked, and `--emit-cfg` prints the matching config:
 
@@ -298,7 +348,7 @@ to rendered value.
 tla-blood <spec.tla> [--cfg file] [-json] [--invariant NAME] [--max-states N]
                      [--report DIR] [--github-issue] [--repo owner/repo]
 
-tla-blood check <source> [--lang ts|js|py] [--bound NAME=...] [-json]
+tla-blood check <source> [--lang ts|js|py|go|java|cs|cpp|rust|php|rb] [--bound NAME=...] [-json]
                          [--invariant NAME] [--max-states N]
                          [--emit-tla] [--emit-cfg]
                          [--report DIR] [--github-issue] [--repo owner/repo]
@@ -313,7 +363,7 @@ tla-blood check <source> [--lang ts|js|py] [--bound NAME=...] [-json]
 | `--report DIR` | Write the reproducible report bundle to `DIR` on failure/incomplete results. |
 | `--github-issue` | File the report bundle as a GitHub issue via `gh`, with a printed fallback command and URL. |
 | `--repo owner/repo` | Repository to use with `--github-issue` (otherwise inferred from the git remote). |
-| `--lang ts\|js\|py\|go\|java` | Force the source language instead of inferring it from the extension. |
+| `--lang ts\|js\|py\|go\|java\|cs\|cpp\|rust\|php\|rb` | Force the source language instead of inferring it from the extension (`csharp`, `cxx`, `rs`, `ruby` are accepted aliases). |
 | `--bound NAME=...` | Override an inferred bound (repeatable); `@tla:bound` works inline in the source. |
 | `--emit-tla` | With `check`, print the generated TLA+ module (and config) instead of checking. |
 | `--emit-cfg` | With `check`, print only the generated `.cfg`. |
@@ -339,12 +389,94 @@ tla-blood check <source> [--lang ts|js|py] [--bound NAME=...] [-json]
 | [`lost_update.go`](examples/lost_update.go) | Same race in Go | `NoLostUpdate` | Violated, 5-state trace, 13 generated / 12 distinct | `12` |
 | [`Counter.java`](examples/Counter.java) | `public static` methods with `static` fields | `Small` (`count < 3`) | 3 states, no error | `0` |
 | [`lost_update.java`](examples/lost_update.java) | Same race in Java | `noLostUpdate` | Violated, 5-state trace, 13 generated / 12 distinct | `12` |
+| [`counter.rb`](examples/counter.rb) | Ruby counter | `small` (`count < 3`) | 3 states, no error | `0` |
+| [`lost_update.rb`](examples/lost_update.rb) | Same race in Ruby | `no_lost_update` | Violated, 5-state trace, 13 generated / 12 distinct | `12` |
+| [`counter.cs`](examples/counter.cs) | C# `static` field with a `public static` step | `Small` (`count < 3`) | 3 states, no error | `0` |
+| [`lost_update.cs`](examples/lost_update.cs) | Same race in C# | `NoLostUpdate` | Violated, 5-state trace, 13 generated / 12 distinct | `12` |
+| [`counter.cpp`](examples/counter.cpp) | C++ namespace variable with a free function | `small` (`count < 3`) | 3 states, no error | `0` |
+| [`lost_update.cpp`](examples/lost_update.cpp) | Same race in C++ | `noLostUpdate` | Violated, 5-state trace, 13 generated / 12 distinct | `12` |
+| [`counter.rs`](examples/counter.rs) | Rust `static` atomic counter | `small` (`count < 3`) | 3 states, no error | `0` |
+| [`lost_update.rs`](examples/lost_update.rs) | Same race in Rust | `noLostUpdate` | Violated, 5-state trace, 13 generated / 12 distinct | `12` |
+| [`counter.php`](examples/counter.php) | PHP top-level `$count` counter | `small` (`count < 3`) | 3 states, no error | `0` |
+| [`lost_update.php`](examples/lost_update.php) | Same race in PHP | `noLostUpdate` | Violated, 5-state trace, 13 generated / 12 distinct | `12` |
 
 The deeper end-to-end specs live in [`tests/e2e/`](tests/e2e/): Counter, Queue (ring buffer with
 function `EXCEPT`), Peterson mutual exclusion, Ledger (nested quantifiers and multi-point
 `EXCEPT`) and QuantifierChoice. `tools/e2e.py` checks every verdict and distinct-state count
 against [everystate](https://github.com/mattzcarey/everystate), and
 `tools/fuzz_everystate.py` runs deterministic differential fuzzing on generated specs.
+
+## Benchmark corpus
+
+`tools/bench` is a pinned, repeatable corpus of real TLA+ specs and `.cfg` configs from public
+projects, plus a runner that checks every config and can cross-check verdict, violated invariant
+and distinct-state count against [everystate](https://github.com/mattzcarey/everystate). No Java
+or TLC is used anywhere.
+
+- **18 sources**, each pinned to a commit with its paths and license in
+  [`tools/bench/corpus/manifest.json`](tools/bench/corpus/manifest.json): 10 public projects
+  (everystate, tla-ts, tlaplus, tlaplus/Examples, CommunityModules, kafka-tlaplus,
+  tlaplus_specs, fpaxos-tlaplus, raft.tla, azure-cosmos-tla) and 8 workspace repositories
+  (prism-liquidity-agent, aetherdex, perpflip, nexus-arc, open-polymarket, goflux, beam-clmm,
+  meets-match).
+- **2,508 `.tla` files and 2,063 `.cfg` configs** vendored under `tools/bench/corpus/` together
+  with each upstream `LICENSE`.
+
+```sh
+export PATH="$HOME/.blood/bin:$PATH"
+blood build tla_blood.main -o ./tla-blood
+npm install -g everystate            # optional differential oracle
+
+# one source, tla-blood only (fast)
+python3 tools/bench/run_bench.py --bin ./tla-blood --source everystate --no-everystate
+
+# full sweep: writes tools/bench/results.md and results.json
+python3 tools/bench/run_bench.py --bin ./tla-blood --timeout 2 --workers 8 --out tools/bench/results
+```
+
+`run_bench.py` pairs each `.cfg` with its sibling `.tla`, records exit code, verdict
+(`ok` / `violated` / `error` / `timeout`), violated invariant, distinct and generated states and
+wall time for both checkers, then groups `tla-blood` errors by normalised message with one
+minimal repro each. `tools/bench/fetch_corpus.py` re-fetches the pinned sources.
+
+### TLA+ coverage at v0.3.0
+
+Measured with the built `v0.3.0` binary, 2 s timeout per checker, 8 workers
+([`tools/bench/results-v030.md`](tools/bench/results-v030.md)):
+
+| sweep | binary | raw verdict (ok/violated) | oracle verdicts matched | exact match (verdict + invariant + distinct states) |
+|---|---|---:|---:|---:|
+| `results-before` | pre-benchmark core | 210 / 2063 (10.2%) | — | — |
+| `results-after` | benchmark PR #47 | 545 / 2063 (26.4%) | 398 / 1230 (32.4%) | 318 / 1230 (25.9%) |
+| `results-v030` | v0.3.0 | **568 / 2063 (27.5%)** | **421 / 1212 (34.7%)** | **355 / 1212 (29.3%)** |
+
+- Every one of the 2,063 configs is either paired and run or reported as `no-spec`; 568 configs
+  reach a real verdict today, and 421 of the 1,212 configs everystate can also verdict get one
+  from `tla-blood`.
+- Of those, 355 match everystate exactly on verdict, invariant name and distinct-state count.
+  Most remaining differences are liveness/fairness properties (not supported by design),
+  timeouts under the 2 s cap, first-violation traversal order on violating configs, and
+  initial-state invariant naming.
+- Top remaining error groups in `results-v030.md`: Bags/record operators (`:>`, `@@`, `\oplus`),
+  `unknown operator 'Init'` for specs whose `Init` comes from another module, the `Seq(S)`
+  operator, missing definitions from extended modules, set-of-records literals (`{...}` in
+  argument position), `SUBSET` of large sets, and a handful of stack overflows on the kafka
+  specs. Each group lists a minimal repro config.
+
+## TLA+ coverage statement
+
+For plain TLA+ safety models, v0.3.0 covers the subset listed under
+[Supported TLA+ subset](#supported-tla-subset): the everyday core of a TLA+ model (declarations,
+operators, finite sets/functions/records/sequences/tuples, quantifiers, `IF`/`CASE`/`LET`,
+`CHOOSE`/`LAMBDA`, `EXCEPT` with `@`, `UNCHANGED`, `[A]_v` and `SPECIFICATION` formulas, the
+standard module prelude; `SUBSET`/`UNION` work on small sets). It does not
+implement liveness or fairness checking: temporal operators (`[]`, `<>`, `~>`) are parsed for
+`SPECIFICATION`, but `PROPERTY` entries in a `.cfg` are not evaluated and `WF_`/`SF_` are not
+parsed. It also lacks `INSTANCE ... WITH`, `EXTENDS` of arbitrary user modules beyond the standard
+prelude, `SYMMETRY`, `VIEW` and `ALIAS`. The benchmark above is the
+honest measure of that boundary: 27.5% of a 2,063-config corpus drawn from real repositories
+produces a verdict, and the failure groups in `tools/bench/results-v030.md` name each remaining
+gap with a minimal repro.
 
 ## Architecture
 
@@ -353,12 +485,12 @@ flowchart LR
     subgraph Input
         T["examples/*.tla<br/>TLA+ modules"]
         C["examples/*.cfg<br/>SPECIFICATION · INIT · NEXT · INVARIANT"]
-        S["source files<br/>TS/JS · Python · Go · Java"]
+        S["source files<br/>TS/JS · Python · Go · Java<br/>Ruby · C# · C++ · Rust · PHP"]
     end
     subgraph Frontend
         L["lexer.blood<br/>tokenizer"]
         P["parser.blood<br/>recursive descent → ast.blood"]
-        F["source frontends<br/>ts · py · go · java frontends → ir.blood → tla_emit.blood"]
+        F["source frontends<br/>10 languages → ir.blood → tla_emit.blood"]
     end
     subgraph Engine
         E["eval.blood<br/>relational actions · value.blood"]
@@ -398,11 +530,14 @@ into one native binary.
 | `src/frontend.blood`, `src/build_model.blood` | Model construction and bounds inference |
 | `src/ts_frontend.blood`, `src/py_frontend.blood` | TypeScript/JavaScript and Python extractors |
 | `src/go_frontend.blood`, `src/java_frontend.blood` | Go and Java extractors |
+| `src/ruby_frontend.blood`, `src/cs_frontend.blood` | Ruby and C# extractors |
+| `src/cpp_frontend.blood`, `src/rust_frontend.blood`, `src/php_frontend.blood` | C++, Rust and PHP extractors |
 | `src/frontends.blood` | Source-mode dispatch (`tla-blood check`) |
 | `src/tla_blood_tests.blood`, `src/frontend_tests.blood` | Unit and end-to-end tests (`blood test`) |
-| `examples/` | `.tla/.cfg` specs and `.ts/.py` source examples |
+| `examples/` | `.tla/.cfg` specs and source examples for all ten frontends |
 | `tests/e2e/`, `tools/e2e.py` | Deeper specs and the e2e runner compared with everystate |
 | `tools/fuzz_everystate.py` | Deterministic differential fuzzer vs everystate |
+| `tools/bench/` | Pinned TLA+ corpus (18 sources, 2,063 configs), fetch script and benchmark runner |
 | `tools/verify.sh` | Full verification pass (check, test, e2e, optional fuzz) |
 | `docs/blood-notes.md`, `docs/frontends-notes.md`, `docs/verification-notes.md` | Implementation notes and limitations |
 | `docs/assets/` | Demo, badge and architecture SVGs generated from real runs |
@@ -424,7 +559,8 @@ into one native binary.
   old-value references); Cartesian product `\X`; function sets `[S -> T]`; `DOMAIN f`.
 - **Operators**: `/\`, `\/`, `=>`, `<=>`, `~`, `=`, `/=`, `<`, `<=`, `>`, `>=`, `\in`, `\notin`,
   `\subseteq`, `\cup` / `\union`, `\cap` / `\intersect`, `\`, `..`, `+`, `-`, `*`, `/` / `\div`,
-  `%` / `\bmod`, `\o` (sequence concatenation), `IF ... THEN ... ELSE ...`, `CASE`,
+  `%` / `\bmod`, `\o` (sequence concatenation), `SUBSET`, `UNION`, `IF ... THEN ... ELSE ...`,
+  `CASE`,
   `\E x \in S : p`, `\A x \in S : p`, `UNCHANGED x` (including defined tuple aliases), `~>`,
   and the temporal prefixes/wrappers `[]`, `<>`, `[A]_v` (parsed only, for `SPECIFICATION`).
 - **Syntax niceties**: multi-line bulleted conjunctions/disjunctions (including after `IF/ELSE`
@@ -452,7 +588,7 @@ into one native binary.
 
 ```sh
 blood check                         # type/ownership check
-blood test                          # unit + end-to-end tests (26 passing)
+blood test                          # unit + end-to-end tests (38 passing)
 blood build tla_blood.main -o ./tla-blood
 python3 scripts/render-assets.py --bin ./tla-blood   # refresh docs/assets
 tools/verify.sh                     # check + test + e2e suite + optional everystate fuzz
@@ -479,15 +615,15 @@ deliberately small and needs no Node tooling:
 so changesets would need a synthetic `package.json` duplicating the version and would not publish
 or attach the native binary.)
 
-### Cutting the v0.2.0 release after merge
+### Cutting the v0.3.0 release after merge
 
 ```sh
 git checkout main
 git pull --ff-only
-git tag -a v0.2.0 -m "tla-blood v0.2.0"
-git push origin v0.2.0
+git tag -a v0.3.0 -m "tla-blood v0.3.0"
+git push origin v0.3.0
 # .github/workflows/release.yml creates the GitHub release with generated notes.
-# Without Actions: gh release create v0.2.0 --title "tla-blood v0.2.0" --generate-notes --verify-tag
+# Without Actions: gh release create v0.3.0 --title "tla-blood v0.3.0" --generate-notes --verify-tag
 ```
 
 ## Roadmap
@@ -499,10 +635,14 @@ git push origin v0.2.0
   `LET ... IN`, `CASE`, `ASSUME`, `RECURSIVE`, `\X`, `[S -> T]`, `DOMAIN`, `\o`, `~>`, `@` in
   `EXCEPT`, temporal `[]`/`<>`, `.cfg` `CONSTANT` bindings, the standard module prelude, and
   bullet-boundary fixes for `IF/ELSE` and `CASE`.
-- **Next — more languages**: C#, PHP, Rust, Ruby, C++, then Kotlin and Swift, in the same
+- **v0.3.0 — all top-10 frontends, benchmark corpus, soundness fixes (shipped)**: Ruby, C#, C++,
+  Rust and PHP extractors; the 2,063-config benchmark corpus and runner; `#`, multi-name
+  binders, `CHOOSE`/`LAMBDA`, `SPECIFICATION` formulas; column-aware bullet/quantifier scoping
+  (PositionsRisk soundness) and the evaluator performance work that cleared 16 of 18 timeouts.
+- **Next — more languages**: Kotlin and Swift, in the same
   `extract → IR → TLA+ → engine` pipeline.
-- **Next — broader TLA+**: `CHOOSE`, `SUBSET`, `UNION`, operator parameters, `--depth`,
-  `--continue`, deadlock checking, graph dumps.
+- **Next — broader TLA+**: `SUBSET`, `UNION`, `INSTANCE ... WITH`, Bags operators, operator
+  parameters, `--depth`, `--continue`, deadlock checking, graph dumps.
 - **Later — liveness and scale**: fairness checking (`[]<>`, `~>`, `WF_`, `SF_`), `SYMMETRY` /
   `VIEW` / `ALIAS`, parallel workers, and less clone-heavy evaluation.
 

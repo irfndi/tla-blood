@@ -10,10 +10,68 @@ release workflow.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-24
+
+### Added
+
+- Source frontends for the remaining top-10 languages, all on the shared IR:
+  - C#, C++, Rust and PHP (#49): `tla-blood check` accepts `.cs`,
+    `.cpp`/`.cc`/`.cxx`, `.rs` and `.php` files, and `--lang` takes `cs`,
+    `cpp`, `rust` and `php`. New examples: `examples/counter.cs`,
+    `examples/lost_update.cs`, `examples/counter.cpp`,
+    `examples/lost_update.cpp`, `examples/counter.rs`,
+    `examples/lost_update.rs`, `examples/counter.php`,
+    `examples/lost_update.php`.
+  - Ruby (#48): `.rb` files, `--lang rb`; `examples/counter.rb` and
+    `examples/lost_update.rb`.
+- TLA+ benchmark corpus and runner (`tools/bench`, #47): 18 pinned sources
+  (10 public spec repositories plus 8 workspace repositories), 2,508 `.tla`
+  specs and 2,063 `.cfg` configs vendored with their upstream licenses, and a
+  runner that checks every config, groups failures by root cause and optionally
+  cross-checks verdict, invariant name and distinct-state count against
+  everystate (no Java/TLC).
+- Broader TLA+ input from the corpus sweep (#47): `#` as the not-equal operator,
+  multi-name binders (`\A x, y \in S`), function-set notation `[S -> T]`,
+  `CHOOSE` and `LAMBDA`, `SPECIFICATION` given as a formula, and `CASE`/`IF`
+  bullet scoping.
+- TLA+ coverage statements in the README: what the checker accepts, what the
+  benchmark measures, and how to reproduce the sweep.
+
 ### Changed
 
-- LICENSE: back to the MIT license (from PolyForm Noncommercial 1.0.0).
+- All ten source frontends are live (TypeScript/JavaScript, Python, Go, Java,
+  Ruby, C#, C++, Rust, PHP); `docs/frontends-notes.md` documents each subset and
+  its diagnostics.
+- README updated for the complete frontend list (quickstarts for C#, C++, Rust,
+  PHP and Ruby), the benchmark corpus and the TLA+ coverage statement; the demo,
+  badge and architecture SVGs are regenerated from a real binary run and include
+  the new languages.
+- LICENSE: back to the MIT license (from PolyForm Noncommercial 1.0.0, #30).
   README license section, license badge and badge generator restored to MIT.
+
+### Fixed
+
+- Quantifier and bullet scoping soundness (#41): quantified action bodies and
+  `IF`/`ELSE` branches no longer swallow a following `/\` or `\/` bullet, and a
+  `\A`/`\E` binding no longer drops the environment for the rest of the action.
+  Bullet items, branches and quantifier bodies are now scoped by indentation
+  (column-aware), so `PositionsRiskFixed.cfg` explores its full 6,758 states
+  (matching everystate) and each of the seven `PositionsRisk*Buggy` configs
+  reports its intended invariant instead of a false pass.
+- An implication after a bullet list now binds the whole conjunction instead of
+  only the last conjunct (#46), so `PolicyFixed.cfg` explores all 127,776 states
+  (was 42,592).
+- Parse gaps across the prism specs (#43-#45): `IF/THEN` bullets, nested bullet
+  actions and multi-line declarations in actions.
+- Performance (#42): structural value comparison with sorted fast paths in set
+  and function operations, range membership without materialising large ranges,
+  move semantics to cut environment clones, single-pass `UNCHANGED` over variable
+  tuples, one environment per state for invariants, and eager evaluation of
+  parameterless `LET` definitions. 16 of the 18 known prism timeouts now
+  complete; the two remaining (`ProposalsFixed` at ~153k states,
+  `SettlementFixed` at ~7.9M states) are beyond the sweep's time cap.
+- `tools/bench/run_bench.py --help` no longer crashes on a literal `%` in an option
+  description (#51).
 
 ## [0.2.0] - 2026-12-24
 
@@ -114,7 +172,8 @@ release workflow.
 - README with a terminal demo and architecture diagram generated from real runs,
   `CHANGELOG.md`, release script and CI/release workflows.
 
-[Unreleased]: https://github.com/irfndi/tla-blood/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/irfndi/tla-blood/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/irfndi/tla-blood/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/irfndi/tla-blood/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/irfndi/tla-blood/compare/v0.0.1...v0.1.0
 [0.0.1]: https://github.com/irfndi/tla-blood/releases/tag/v0.0.1

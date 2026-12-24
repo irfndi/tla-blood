@@ -96,6 +96,7 @@ Run on a 1-vCPU machine, 2 s timeout per checker, `--max-states 20000`.
 | `results-pre-28.md` | `bf75fa9` (before #28) | 29 / 2063 (1.4%) | dogfood-era reference |
 | `results-before.md` | main `1130718` (after #28) | 210 / 2063 (10.2%) | tla-blood only |
 | `results-after.md` | corpus expansion (TLAB-22) | 1172 / 6623 (17.7%) | tla-blood only; 1172 / 5452 (21.5%) of cases without unsupported PROPERTY |
+| `results-v030.md` | v0.3.0 (`ed9f043` + release prep) | 568 / 2063 (27.5%) | oracle: 421/1212 verdicts, 355 exact matches |
 
 The TLAB-22 sweep expands the corpus from 2,063 to 6,623 configs (37 sources)
 and makes unsupported liveness `PROPERTY` configs fail closed instead of
@@ -107,5 +108,9 @@ or unresolved `INSTANCE`/standard modules (221), parser gaps at `(` (207),
 `RandomSubset` and other standard-module operators (125), unknown invariants
 (106), and timeouts. Root causes are tracked in issues #53-#62 plus the
 pre-existing #31-#40/#51 set.
+
+`results-v030` (2 s timeout, 8 workers, 190 s) is the newest sweep: 568/2063 configs reach a
+verdict, 421 of the 1212 configs everystate can verdict also get one from tla-blood, and 355
+match everystate exactly on verdict + violated invariant + distinct-state count.
 
 Regenerate after any core change and diff the failure groups.

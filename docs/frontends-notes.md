@@ -1,4 +1,4 @@
-# Source frontends notes (TS/JS, Python, Go, Java, C#, C++, Rust and PHP)
+# Source frontends notes (TS/JS, Python, Go, Java, Ruby, C#, C++, Rust and PHP)
 
 Implementation of the design handoff in
 `handoffs/frontend-design/` (shared IR, TLA+ emitter, bounds inference,
@@ -29,6 +29,9 @@ TypeScript/JavaScript and Python extractors, CLI dispatch).
   exports, `load`/`store`/`fetch_add`/`fetch_sub`/`swap`, tail expressions).
 - `src/php_frontend.blood` — PHP tokenizer/parser (top-level `$vars`,
   `global`, functions, `const`/`define`, `===`/`!==`, `assert`).
+- `src/ruby_frontend.blood` — Ruby line/token parser (top-level `$globals` as
+  state, uppercase constants, `def` exports, `return if` guards, `name?`
+  boolean readers as invariants, a single `# @tla:model` class with `@ivars`).
 - `src/frontends.blood` — extension dispatch and `tla-blood check <source>`
   pipeline (extract -> emit in memory -> existing core checker).
 - `src/frontend_tests.blood` — end-to-end tests (samples through emit + core).
@@ -210,8 +213,8 @@ module/config. Emitter change: `IF ... THEN ... ELSE ...` expressions are now
 always parenthesized so a following `/\` conjunct is not swallowed by the core
 parser.
 
-`blood test` runs 34 tests including the eighteen end-to-end frontend tests (TS/JS,
-Python, Go, Java, C#, C++, Rust, PHP; happy paths and out-of-scope diagnostics).
+`blood test` runs 38 tests including the end-to-end frontend tests (TS/JS,
+Python, Go, Java, Ruby, C#, C++, Rust, PHP; happy paths and out-of-scope diagnostics).
 - C#: one class; `static` fields and `static` auto-properties as state,
   `const`/`static readonly` primitives as constants, `public static` methods as
   exports, non-public static methods as helpers. `async`/`await`, `lock`,
