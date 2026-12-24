@@ -92,7 +92,7 @@ priv fn infix_prec_below(text: str, limit: u8) -> bool {
 }
 
 priv fn is_infix_sym(text: str) -> bool {
-    if text == "&" || text == "|" || text == "." || text == ":=" || text.starts_with("$") || text == "\\oslash" || text == "\\mod" || text == "\\uplus" || text == "\\prec" || text == "\\sqsubseteq" || text == "\\sqsupseteq" || text == "\\sqsubset" || text == "\\sqsupset" || text == "\\odot" || text == "\\otimes" || text == "\\oplus" || text == "\\ominus" || text == "\\star" || text == "\\bullet" || text == "\\prec" || text == "\\succ" || text == "\\preceq" || text == "\\succeq" || text == "\\sim" || text == "\\simeq" || text == "\\approx" || text == "\\equiv" || text == "\\ll" || text == "\\gg" || text == "\\wr" || text == "\\cong" || text == "\\propto" || text == "\\asymp" || text == "\\bowtie" || text == "\\models" || text == "\\vdash" || text == "\\dashv" || text == "\\sqcap" || text == "\\sqcup" || text == "\\subset" || text == "\\supset" || text == "\\subsetneq" || text == "\\supsetneq" {
+    if text == "&" || text == "|" || text == "." || text == ":=" || text.starts_with("$") || text == "\\oslash" || text == "\\mod" || text == "\\uplus" || text == "\\prec" || text == "\\sqsubseteq" || text == "\\sqsupseteq" || text == "\\sqsubset" || text == "\\sqsupset" || text == "\\odot" || text == "\\otimes" || text == "\\oplus" || text == "\\ominus" || text == "\\star" || text == "\\bullet" || text == "\\bigcirc" || text == "\\prec" || text == "\\succ" || text == "\\preceq" || text == "\\succeq" || text == "\\sim" || text == "\\simeq" || text == "\\approx" || text == "\\equiv" || text == "\\ll" || text == "\\gg" || text == "\\wr" || text == "\\cong" || text == "\\propto" || text == "\\asymp" || text == "\\bowtie" || text == "\\models" || text == "\\vdash" || text == "\\dashv" || text == "\\sqcap" || text == "\\sqcup" || text == "\\subset" || text == "\\supset" || text == "\\subsetneq" || text == "\\supsetneq" {
         true
     } else if text == "+" || text == "-" || text == "*" || text == "/" || text == "%" || text == ".." || text == "..." || text == "\\o" || text == "\\circ" || text == "\\cup" || text == "\\cap" || text == "\\union" || text == "\\intersect" || text == "\\X" || text == "\\times" || text == "\\subseteq" || text == "\\subset" || text == "\\supset" || text == "\\div" || text == "\\bmod" || text == "\\cdot" || text == "\\star" || text == "\\bullet" || text == "\\prec" || text == "\\leq" || text == "\\geq" || text == "<=" || text == ">=" || text == "<" || text == ">" || text == "/=" || text == "=" || text == "#" || text == "~>" || text == "=>" || text == "<=>" {
         true
@@ -328,6 +328,37 @@ priv fn parse_postfix(mut p: Parser) -> Expr fails { SyntaxError } {
             if f.kind is .Ident || f.kind is .Int {
                 p.advance()
                 base = Expr.OpCall("!", [base, Expr.Str(f.text)])
+            } else if f.kind is .Symbol && f.text == "(" {
+                p.advance()
+                let sel_args: Vec<Expr> = []
+                sel_args.push(parse_expr(mut p, 0)?)
+                while is_sym(p, ",") {
+                    p.advance()
+                    sel_args.push(parse_expr(mut p, 0)?)
+                }
+                expect_sym(mut p, ")")?
+                base = Expr.Apply(Expr.OpCall("!", [base, Expr.Str("@")]), sel_args)
+            } else if f.kind is .Symbol && (f.text == ":" || f.text == "::" || f.text == "<<" || f.text == ">>" || f.text == "++" || f.text == "@" || f.text == "<:" || f.text == ":>" || f.text == "|-" || f.text == "-|" || f.text == "=|" || f.text == ":=" || f.text == "::=" || f.text == "<" || f.text == "-" || f.text == "=") {
+                p.advance()
+                let mut_sel = f.text.clone()
+                if f.text == "<" && is_sym(p, ":") {
+                    p.advance()
+                    mut_sel = "<:"
+                }
+                let sel = Expr.Str(mut_sel.clone())
+                if is_sym(p, "(") {
+                    p.advance()
+                    let sel_args: Vec<Expr> = []
+                    sel_args.push(parse_expr(mut p, 0)?)
+                    while is_sym(p, ",") {
+                        p.advance()
+                        sel_args.push(parse_expr(mut p, 0)?)
+                    }
+                    expect_sym(mut p, ")")?
+                    base = Expr.Apply(Expr.OpCall("!", [base, sel]), sel_args)
+                } else {
+                    base = Expr.OpCall("!", [base, sel])
+                }
             } else {
                 break base
             }
@@ -1010,14 +1041,16 @@ priv fn parse_primary(mut p: Parser) -> Expr fails { SyntaxError } {
             if nxt.kind is .Symbol && nxt.text == "<<" {
                 p.advance()
                 let sub: str = ""
-                while !(p.peek().kind is .Eof) && !is_sym(p, ">>") {
+                let depth: u64 = 1
+                while !(p.peek().kind is .Eof) && depth > 0 {
                     let tok = p.advance()
-                    if tok.text != "," && tok.text.len() > 0 {
+                    if tok.kind is .Symbol && tok.text == "<<" { depth += 1 }
+                    if tok.kind is .Symbol && tok.text == ">>" { depth -= 1 }
+                    if depth > 0 && tok.text != "," && tok.text.len() > 0 {
                         if sub.len() > 0 { sub.push(",") }
                         sub.push(tok.text.clone())
                     }
                 }
-                if is_sym(p, ">>") { p.advance() }
                 if fname == "WF_" || fname == "SF_" {
                     fname = "${fname}<<${sub}>>"
                 }
@@ -1171,6 +1204,60 @@ priv fn parse_const_decls(mut p: Parser) -> Vec<(str, Vec<str>)> fails { SyntaxE
     out
 }
 
+priv fn is_proof_keyword(s: str) -> bool {
+    s == "QED" || s == "BY" || s == "OBVIOUS" || s == "OMITTED" || s == "PROOF" || s == "DEF" || s == "DEFS" || s == "USE" || s == "HIDE" || s == "HAVE" || s == "TAKE" || s == "WITNESS" || s == "PICK" || s == "SUFFICES" || s == "PROVE" || s == "CASE" || s == "ASSUME" || s == "NEW" || s == "THEN" || s == "ONLY"
+}
+
+priv fn proof_def_start(p: Parser) -> bool {
+    let t0 = p.peek()
+    if t0.kind is .Ident {
+        let t1 = peek_at(p, 1)
+        if t1.kind is .Symbol {
+            if t1.text == "==" { return true }
+            if t1.text == "(" { return true }
+            if is_infix_sym(t1.text.clone()) { return true }
+        }
+    } else if t0.kind is .Symbol {
+        if t0.text == "(" { return true }
+        if is_infix_sym(t0.text.clone()) { return true }
+    }
+    false
+}
+
+/// Skips a TLA+ proof block: proof steps, BY/QED clauses and their indented
+/// continuation lines, until the next column-1 module declaration or definition.
+priv fn skip_proof(mut p: Parser) -> () {
+    let running = true
+    let first = true
+    while running && !(p.peek().kind is .Eof) && !(p.peek().kind is .ModuleEnd) {
+        let t = p.peek()
+        if t.kind is .ModuleStart {
+            running = false
+        } else if t.col == 1 && !first {
+            if t.kind is .Ident {
+                if is_decl_keyword(t.text.clone()) || t.text == "THEOREM" || t.text == "LEMMA" || t.text == "PROPOSITION" || t.text == "COROLLARY" || t.text == "ASSUMPTION" || t.text == "AXIOM" || t.text == "EXTENDS" {
+                    running = false
+                } else if is_proof_keyword(t.text.clone()) {
+                    // part of the proof; skip rest of line
+                } else if proof_def_start(p) {
+                    running = false
+                }
+            } else if t.kind is .Symbol && t.text != "<" {
+                if proof_def_start(p) {
+                    running = false
+                }
+            }
+        }
+        if running {
+            first = false
+            let ln = p.peek().line
+            while !(p.peek().kind is .Eof) && p.peek().line == ln && !(p.peek().kind is .ModuleEnd) {
+                p.advance()
+            }
+        }
+    }
+}
+
 priv fn parse_one_module(mut p: Parser) -> Module fails { SyntaxError } {
     let start_tok = p.advance()
     let name = start_tok.text
@@ -1189,13 +1276,11 @@ priv fn parse_one_module(mut p: Parser) -> Module fails { SyntaxError } {
             p.advance()
             break
         } else if t.kind is .Symbol && t.text == "<" {
-            while !(p.peek().kind is .Eof) && p.peek().line == t.line {
-                p.advance()
-            }
-        } else if t.kind is .Ident && (t.text == "QED" || t.text == "BY" || t.text == "OBVIOUS" || t.text == "OMITTED" || t.text == "PROOF" || t.text == "DEF" || t.text == "USE" || t.text == "HIDE" || t.text == "HAVE" || t.text == "TAKE" || t.text == "WITNESS" || t.text == "PICK" || t.text == "SUFFICES" || t.text == "PROVE") {
-            while !(p.peek().kind is .Eof) && p.peek().line == t.line && !(p.peek().kind is .ModuleEnd) {
-                p.advance()
-            }
+            skip_proof(mut p)
+        } else if t.kind is .Ident && (t.text == "QED" || t.text == "BY" || t.text == "OBVIOUS" || t.text == "OMITTED" || t.text == "PROOF" || t.text == "DEF" || t.text == "USE" || t.text == "HIDE" || t.text == "HAVE" || t.text == "TAKE" || t.text == "WITNESS" || t.text == "PICK" || t.text == "SUFFICES" || t.text == "PROVE" || t.text == "CASE") {
+            skip_proof(mut p)
+        } else if t.kind is .Ident && (t.text == "THEOREM" || t.text == "LEMMA" || t.text == "PROPOSITION" || t.text == "COROLLARY" || t.text == "ASSUMPTION" || t.text == "AXIOM") {
+            skip_proof(mut p)
         } else if t.kind is .Ident && t.text == "LOCAL" {
             p.advance()
         } else if t.kind is .Ident && t.text == "EXTENDS" {
@@ -1244,30 +1329,6 @@ priv fn parse_one_module(mut p: Parser) -> Module fails { SyntaxError } {
             let mn = expect_ident(mut p)?
             let subs = parse_instance_with(mut p)?
             instances.push(Instance { alias: "", module: mn.text, subs })
-        } else if t.kind is .Ident && (t.text == "THEOREM" || t.text == "LEMMA" || t.text == "PROPOSITION" || t.text == "COROLLARY") {
-            p.advance()
-            while !(p.peek().kind is .Eof) && !(p.peek().kind is .ModuleEnd) {
-                let cur = p.peek()
-                if cur.kind is .Ident && cur.text == "PROOF" {
-                    p.advance()
-                    break
-                } else if cur.kind is .Ident && (cur.text == "QED" || cur.text == "BY" || cur.text == "OBVIOUS" || cur.text == "OMITTED" || cur.text == "DEF" || cur.text == "USE" || cur.text == "HIDE" || cur.text == "HAVE" || cur.text == "TAKE" || cur.text == "WITNESS" || cur.text == "PICK" || cur.text == "SUFFICES" || cur.text == "PROVE" || cur.text == "CASE") {
-                    while !(p.peek().kind is .Eof) && p.peek().line == cur.line {
-                        p.advance()
-                    }
-                    if cur.text == "QED" {
-                        break
-                    }
-                } else if cur.col <= 1 && cur.line > t.line {
-                    break
-                } else {
-                    p.advance()
-                }
-            }
-        } else if t.kind is .Ident && (t.text == "ASSUMPTION" || t.text == "AXIOM") {
-            while !(p.peek().kind is .Eof) && p.peek().line == t.line && !(p.peek().kind is .ModuleEnd) {
-                p.advance()
-            }
         } else if t.kind is .Ident && t.text == "ASSUME" {
             p.advance()
             let t1 = peek_at(p, 1)
