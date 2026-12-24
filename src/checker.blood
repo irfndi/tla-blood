@@ -69,6 +69,206 @@ priv fn env_from_state(m: Module, state: State) -> Env {
     Env.with_vars(move vars)
 }
 
+pub struct CheckCfg {
+    pub check_deadlock: bool
+    pub view: str
+    pub alias: str
+    pub constraints: Vec<str>
+    pub postconditions: Vec<str>
+    pub symmetry: str
+}
+
+priv fn default_check_cfg(check_deadlock: bool) -> CheckCfg {
+    CheckCfg { check_deadlock, view: "", alias: "", constraints: [], postconditions: [], symmetry: "" }
+}
+
+priv fn eval_cfg_operator(m: Module, name: str, move env: Env) -> Value fails { EvalError } {
+    match m.find(name.clone()) {
+        .None => fail EvalError { message: "unknown operator '$name'" },
+        .Some(d) => {
+            if d.params.len() != 0 {
+                fail EvalError { message: "operator '$name' expects ${d.params.len()} arguments" }
+            }
+            let outs = eval_expr(m, d.body.clone(), move env)?
+            if outs.len() == 0 {
+                fail EvalError { message: "operator '$name' produced no value" }
+            }
+            let first = outs[0].clone()
+            first.value
+        },
+    }
+}
+
+priv fn named_predicate(m: Module, name: str, move env: Env) -> bool fails { EvalError } {
+    let v = eval_cfg_operator(m, name.clone(), move env)?
+    match v {
+        Value.Bool(b) => b,
+        _ => fail EvalError { message: "'$name' must be a boolean" },
+    }
+}
+
+struct SymmetryCfg {
+    perms: Vec<Vec<(Value, Value)>>
+}
+
+priv fn permute_value(v: Value, p: Vec<(Value, Value)>) -> Value {
+    match v.clone() {
+        Value.Str(_) => {
+            let mapped = v.clone()
+            let done = false
+            for pair in p {
+                if !done && value_eq(pair.0.clone(), v.clone()) {
+                    mapped = pair.1.clone()
+                    done = true
+                }
+            }
+            mapped
+        },
+        Value.Int(_) => {
+            let mapped = v.clone()
+            let done = false
+            for pair in p {
+                if !done && value_eq(pair.0.clone(), v.clone()) {
+                    mapped = pair.1.clone()
+                    done = true
+                }
+            }
+            mapped
+        },
+        Value.Set(items) => {
+            let out: Vec<Value> = []
+            for x in items { out.push(permute_value(x, p.clone())) }
+            make_set(out)
+        },
+        Value.Seq(items) => {
+            let out: Vec<Value> = []
+            for x in items { out.push(permute_value(x, p.clone())) }
+            Value.Seq(out)
+        },
+        Value.Tuple(items) => {
+            let out: Vec<Value> = []
+            for x in items { out.push(permute_value(x, p.clone())) }
+            Value.Tuple(out)
+        },
+        Value.Func(pairs) => {
+            let out: Vec<(Value, Value)> = []
+            for pair in pairs {
+                let k = permute_value(pair.0.clone(), p.clone())
+                let val = permute_value(pair.1.clone(), p.clone())
+                out.push((k, val))
+            }
+            make_func(out)
+        },
+        Value.Rec(fields) => {
+            let out: Vec<(str, Value)> = []
+            for f in fields {
+                out.push((f.0.clone(), permute_value(f.1.clone(), p.clone())))
+            }
+            make_rec(out)
+        },
+        other => other,
+    }
+}
+
+priv fn symmetry_cfg(m: Module, name: str) -> SymmetryCfg fails { EvalError } {
+    if name.len() == 0 {
+        return SymmetryCfg { perms: [] }
+    }
+    if m.find(name.clone()) is .None {
+        fail EvalError { message: "unknown SYMMETRY operator '$name'" }
+    }
+    let v = eval_cfg_operator(m, name.clone(), Env.new())?
+    let elems = match v {
+        Value.Set(xs) => xs,
+        _ => fail EvalError { message: "SYMMETRY '$name' must be a set of permutations" },
+    }
+    if elems.len() > 1000 {
+        fail EvalError { message: "SYMMETRY set has too many permutations (${elems.len()})" }
+    }
+    let perms: Vec<Vec<(Value, Value)>> = []
+    for el in elems {
+        let pairs: Vec<(Value, Value)> = []
+        match el.clone() {
+            Value.Seq(items) => {
+                let base = sort_values(items.clone())
+                if base.len() != items.len() {
+                    fail EvalError { message: "SYMMETRY element must be a permutation" }
+                }
+                for i in 0..items.len() {
+                    pairs.push((base[i].clone(), items[i].clone()))
+                }
+            },
+            Value.Tuple(items) => {
+                let base = sort_values(items.clone())
+                if base.len() != items.len() {
+                    fail EvalError { message: "SYMMETRY element must be a permutation" }
+                }
+                for i in 0..items.len() {
+                    pairs.push((base[i].clone(), items[i].clone()))
+                }
+            },
+            Value.Func(fpairs) => {
+                for pair in fpairs {
+                    pairs.push((pair.0.clone(), pair.1.clone()))
+                }
+            },
+            _ => fail EvalError { message: "SYMMETRY element must be a permutation" },
+        }
+        perms.push(pairs)
+    }
+    SymmetryCfg { perms }
+}
+
+priv fn identity_key(m: Module, st: State, view: str, sym: SymmetryCfg) -> str fails { EvalError } {
+    let base = if view.len() > 0 {
+        eval_cfg_operator(m, view.clone(), env_from_state(m, st.clone()))?
+    } else {
+        Value.Tuple(st.values.clone())
+    }
+    if sym.perms.len() == 0 {
+        return value_key(base)
+    }
+    let best = value_key(base.clone())
+    for p in sym.perms {
+        let k = value_key(permute_value(base.clone(), p.clone()))
+        if k < best {
+            best = k
+        }
+    }
+    best
+}
+
+priv fn constraint_holds(m: Module, constraints: Vec<str>, st: State) -> bool fails { EvalError } {
+    let ok = true
+    for c in constraints {
+        if ok && !named_predicate(m, c.clone(), env_from_state(m, st.clone()))? {
+            ok = false
+        }
+    }
+    ok
+}
+
+priv fn check_postconditions(m: Module, posts: Vec<str>, generated: u64, distinct: u64, queue: u64, depth: u64) -> str fails { EvalError } {
+    let env = Env.new()
+    env.locals.push(("__tlc_generated", Value.Int(generated.to_i64())))
+    env.locals.push(("__tlc_distinct", Value.Int(distinct.to_i64())))
+    env.locals.push(("__tlc_queue", Value.Int(queue.to_i64())))
+    env.locals.push(("__tlc_diameter", Value.Int(depth.to_i64())))
+    env.locals.push(("__tlc_level", Value.Int(0)))
+    let stats: Vec<(str, Value)> = []
+    stats.push(("distinct", Value.Int(distinct.to_i64())))
+    stats.push(("generated", Value.Int(generated.to_i64())))
+    stats.push(("diameter", Value.Int(depth.to_i64())))
+    stats.push(("queue", Value.Int(queue.to_i64())))
+    env.locals.push(("__tlc_stats", make_rec(stats)))
+    for p in posts {
+        if !named_predicate(m, p.clone(), env.clone())? {
+            return p.clone()
+        }
+    }
+    ""
+}
+
 priv fn state_from_vars(m: Module, env: Env) -> State fails { EvalError } {
     let values: Vec<Value> = []
     for v in m.vars {
@@ -392,10 +592,31 @@ priv fn max_depth_of(nodes: Vec<Node>) -> u64 {
 }
 
 pub fn check(m: Module, invariants: Vec<str>, max_states: Option<u64>, init_name: str, next_name: str) -> CheckResult fails { EvalError } {
-    check_with_options(m, invariants, max_states, init_name, next_name, false)?
+    check_with_config(m, invariants, max_states, init_name, next_name, default_check_cfg(false))?
 }
 
 pub fn check_with_options(m: Module, invariants: Vec<str>, max_states: Option<u64>, init_name: str, next_name: str, check_deadlock: bool) -> CheckResult fails { EvalError } {
+    check_with_config(m, invariants, max_states, init_name, next_name, default_check_cfg(check_deadlock))?
+}
+
+pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64>, init_name: str, next_name: str, cfg: CheckCfg) -> CheckResult fails { EvalError } {
+    let view = cfg.view.clone()
+    let constraints = cfg.constraints.clone()
+    let posts = cfg.postconditions.clone()
+    if view.len() > 0 && m.find(view.clone()) is .None {
+        fail EvalError { message: "unknown VIEW operator '$view'" }
+    }
+    for c in constraints.clone() {
+        if m.find(c.clone()) is .None {
+            fail EvalError { message: "unknown CONSTRAINT operator '$c'" }
+        }
+    }
+    for pc in posts.clone() {
+        if m.find(pc.clone()) is .None {
+            fail EvalError { message: "unknown POSTCONDITION operator '$pc'" }
+        }
+    }
+    let sym = symmetry_cfg(m.clone(), cfg.symmetry.clone())?
     let nodes: Vec<Node> = []
     let queue: Vec<u64> = []
     let seen: Map<str, u64> = Map.new()
@@ -403,21 +624,33 @@ pub fn check_with_options(m: Module, invariants: Vec<str>, max_states: Option<u6
     let head: u64 = 0
     let limit_hit = false
 
-    let inits = initial_states(m, init_name)?
-    for st in inits {
-        generated += 1
-        if !seen.contains(st.key) {
-            if limit_hit {
-            } else if max_states is .Some(lim) && seen.len() >= lim {
-                limit_hit = true
-            } else {
-                let env0 = env_from_state(m, st)
-                let id = nodes.len()
-                nodes.push(Node { state: st.clone(), parent: .None, depth: 1 })
-                seen.insert(st.key.clone(), id)
-                queue.push(id)
-                for inv in invariants {
-                    if !invariant_holds_env(m, inv, env0.clone())? {
+    let inits = initial_states(m.clone(), init_name.clone())?
+    for st0 in inits {
+        let st = if constraint_holds(m.clone(), constraints.clone(), st0.clone())? {
+            let k = identity_key(m.clone(), st0.clone(), view.clone(), sym.clone())?
+            State { values: st0.values.clone(), key: k }
+        } else {
+            State { values: st0.values.clone(), key: "" }
+        }
+        if st.key.len() == 0 {
+        } else {
+            generated += 1
+            let env0 = env_from_state(m.clone(), st.clone())
+            let id = nodes.len()
+            let added = !seen.contains(st.key.clone()) && !limit_hit
+            if added {
+                if max_states is .Some(lim) && seen.len() >= lim {
+                    limit_hit = true
+                } else {
+                    nodes.push(Node { state: st.clone(), parent: .None, depth: 1 })
+                    seen.insert(st.key.clone(), id)
+                    queue.push(id)
+                }
+            }
+            if added || view.len() > 0 {
+                for inv in invariants.clone() {
+                    if !invariant_holds_env(m.clone(), inv.clone(), env0.clone())? {
+                        let trace: Vec<State> = if nodes.len() > id { build_trace(nodes, id) } else { let one: Vec<State> = []; one.push(st.clone()); one }
                         return CheckResult {
                             status: Status.Invariant,
                             invariant: inv.clone(),
@@ -426,7 +659,7 @@ pub fn check_with_options(m: Module, invariants: Vec<str>, max_states: Option<u6
                             distinct: seen.len(),
                             queue: queue.len() - head,
                             depth: 1,
-                            trace: build_trace(nodes, id),
+                            trace,
                         }
                     }
                 }
@@ -438,8 +671,8 @@ pub fn check_with_options(m: Module, invariants: Vec<str>, max_states: Option<u6
         let id = queue[head]
         head += 1
         let node = nodes[id].clone()
-        let succs = successors(m, next_name, node.state)?
-        if succs.len() == 0 && check_deadlock {
+        let succs = successors(m.clone(), next_name.clone(), node.state.clone())?
+        if succs.len() == 0 && cfg.check_deadlock {
             return CheckResult {
                 status: Status.Deadlock,
                 invariant: "",
@@ -451,19 +684,28 @@ pub fn check_with_options(m: Module, invariants: Vec<str>, max_states: Option<u6
                 trace: build_trace(nodes, id),
             }
         }
-        for s in succs {
-            generated += 1
-            if !seen.contains(s.key) {
-                if max_states is .Some(lim) && seen.len() >= lim {
-                    limit_hit = true
-                } else {
-                    let env0 = env_from_state(m, s)
-                    let new_id = nodes.len()
-                    nodes.push(Node { state: s.clone(), parent: .Some(id), depth: node.depth + 1 })
-                    seen.insert(s.key.clone(), new_id)
-                    queue.push(new_id)
-                    for inv in invariants {
-                        if !invariant_holds_env(m, inv, env0.clone())? {
+        for s0 in succs {
+            if !constraint_holds(m.clone(), constraints.clone(), s0.clone())? {
+            } else {
+                let k = identity_key(m.clone(), s0.clone(), view.clone(), sym.clone())?
+                let s = State { values: s0.values.clone(), key: k }
+                generated += 1
+                let new_id = nodes.len()
+                let added = !seen.contains(s.key.clone()) && !limit_hit
+                if added {
+                    if max_states is .Some(lim) && seen.len() >= lim {
+                        limit_hit = true
+                    } else {
+                        nodes.push(Node { state: s.clone(), parent: .Some(id), depth: node.depth + 1 })
+                        seen.insert(s.key.clone(), new_id)
+                        queue.push(new_id)
+                    }
+                }
+                if added || view.len() > 0 {
+                    let env0 = env_from_state(m.clone(), s.clone())
+                    for inv in invariants.clone() {
+                        if !invariant_holds_env(m.clone(), inv.clone(), env0.clone())? {
+                            let trace = if nodes.len() > new_id { build_trace(nodes, new_id) } else { build_trace(nodes, id) }
                             return CheckResult {
                                 status: Status.Invariant,
                                 invariant: inv.clone(),
@@ -472,7 +714,7 @@ pub fn check_with_options(m: Module, invariants: Vec<str>, max_states: Option<u6
                                 distinct: seen.len(),
                                 queue: queue.len() - head,
                                 depth: node.depth + 1,
-                                trace: build_trace(nodes, new_id),
+                                trace,
                             }
                         }
                     }
@@ -483,6 +725,19 @@ pub fn check_with_options(m: Module, invariants: Vec<str>, max_states: Option<u6
 
     let status = if limit_hit { Status.Incomplete } else { Status.Ok }
     let message = if limit_hit { "Reached max-states limit" } else { "" }
+    let failed_post = check_postconditions(m.clone(), posts.clone(), generated, seen.len(), queue.len() - head, max_depth_of(nodes))?
+    if failed_post.len() > 0 {
+        return CheckResult {
+            status: Status.Invariant,
+            invariant: failed_post.clone(),
+            message: "Postcondition ${failed_post} is false",
+            generated,
+            distinct: seen.len(),
+            queue: queue.len() - head,
+            depth: max_depth_of(nodes),
+            trace: [],
+        }
+    }
     CheckResult {
         status,
         invariant: "",
