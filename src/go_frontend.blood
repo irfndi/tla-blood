@@ -1,0 +1,1321 @@
+/// Go frontend: package-level `var` state, `func` exports (capitalized),
+/// Go's zero values and newline statement terminators.
+namespace tla_blood
+
+pub struct GoTok {
+    pub kind: str
+    pub text: str
+    pub int_v: i64
+    pub line: u64
+}
+
+pub struct GoParser {
+    pub toks: Vec<GoTok>
+    pub pos: u64
+}
+
+priv fn go_is_digit(c: str) -> bool { c >= "0" && c <= "9" }
+priv fn go_is_ident_start(c: str) -> bool { (c >= "a" && c <= "z") || (c >= "A" && c <= "Z") || c == "_" }
+priv fn go_is_ident_char(c: str) -> bool { go_is_ident_start(c.clone()) || go_is_digit(c.clone()) }
+priv fn go_is_word_char(c: str) -> bool { go_is_ident_char(c.clone()) }
+
+pub fn go_tokenize(text: str, mut bag: DiagBag) -> Vec<GoTok> {
+    let out: Vec<GoTok> = []
+    let n = text.len()
+    let i: u64 = 0
+    let line: u64 = 1
+    let last_ends = false
+    while i < n {
+        let c = text[i..i + 1].clone()
+        if c == "\n" {
+            if last_ends {
+                out.push(GoTok { kind: "op", text: ";", int_v: 0, line })
+                last_ends = false
+            }
+            line += 1
+            i += 1
+        } else if c == " " || c == "\t" || c == "\r" {
+            i += 1
+        } else if c == "/" && i + 1 < n && text[i + 1..i + 2] == "/" {
+            while i < n && text[i..i + 1] != "\n" { i += 1 }
+        } else if c == "/" && i + 1 < n && text[i + 1..i + 2] == "*" {
+            i += 2
+            let open = true
+            while open && i + 1 < n {
+                if text[i..i + 1] == "*" && text[i + 1..i + 2] == "/" {
+                    i += 2
+                    open = false
+                } else {
+                    if text[i..i + 1] == "\n" { line += 1 }
+                    i += 1
+                }
+            }
+            if open { i = n }
+        } else if c == "\"" {
+            let start_line = line
+            i += 1
+            let s: str = ""
+            let open = true
+            while open && i < n {
+                let ch = text[i..i + 1].clone()
+                if ch == "\\" && i + 1 < n {
+                    let nx = text[i + 1..i + 2].clone()
+                    if nx == "n" { s.push("\n") }
+                    else if nx == "t" { s.push("\t") }
+                    else { s.push(nx.clone()) }
+                    i += 2
+                } else if ch == "\"" {
+                    i += 1
+                    open = false
+                } else {
+                    if ch == "\n" { line += 1 }
+                    s.push(ch.clone())
+                    i += 1
+                }
+            }
+            out.push(GoTok { kind: "str", text: s, int_v: 0, line: start_line })
+            last_ends = true
+        } else if c == "`" {
+            let start_line = line
+            i += 1
+            let s: str = ""
+            let open = true
+            while open && i < n {
+                let ch = text[i..i + 1].clone()
+                if ch == "`" {
+                    i += 1
+                    open = false
+                } else {
+                    if ch == "\n" { line += 1 }
+                    s.push(ch.clone())
+                    i += 1
+                }
+            }
+            out.push(GoTok { kind: "str", text: s, int_v: 0, line: start_line })
+            last_ends = true
+        } else if c == "'" {
+            let start_line = line
+            i += 1
+            let val: i64 = 0
+            if i < n {
+                let ch = text[i..i + 1].clone()
+                if ch == "\\" && i + 1 < n {
+                    let nx = text[i + 1..i + 2].clone()
+                    if nx == "n" { val = 10 } else if nx == "t" { val = 9 } else { val = 0 }
+                    i += 2
+                } else {
+                    val = ch[0..1].clone().len().to_i64()
+                    i += 1
+                }
+            }
+            if i < n && text[i..i + 1] == "'" { i += 1 }
+            out.push(GoTok { kind: "int", text: "0", int_v: val, line: start_line })
+            last_ends = true
+        } else if go_is_digit(c.clone()) {
+            let start = i
+            let start_line = line
+            while i < n && go_is_digit(text[i..i + 1].clone()) { i += 1 }
+            let is_float = false
+            if i + 1 < n && text[i..i + 1] == "." && go_is_digit(text[i + 1..i + 2].clone()) {
+                is_float = true
+                i += 1
+                while i < n && go_is_digit(text[i..i + 1].clone()) { i += 1 }
+            }
+            let lit = text[start..i].clone()
+            if is_float {
+                bag.err(IrDiagCode.Float, "go: floating-point type 'float' has no finite domain", "scale to an integer type or use a small literal union", ir_span(start_line, 1))
+                out.push(GoTok { kind: "int", text: "0", int_v: 0, line: start_line })
+            } else {
+                let v = match parse_int_literal(lit.clone()) { .Some(x) => x, .None => 0 }
+                out.push(GoTok { kind: "int", text: lit, int_v: v, line: start_line })
+            }
+            last_ends = true
+        } else if go_is_ident_start(c.clone()) {
+            let start = i
+            let start_line = line
+            while i < n && go_is_ident_char(text[i..i + 1].clone()) { i += 1 }
+            out.push(GoTok { kind: "ident", text: text[start..i].clone(), int_v: 0, line: start_line })
+            last_ends = true
+        } else {
+            let three = if i + 3 <= n { text[i..i + 3].clone() } else { "" }
+            let two = if i + 2 <= n { text[i..i + 2].clone() } else { "" }
+            let op = c.clone()
+            if three == "..." || three == ">>=" || three == "<<=" || three == "&^=" {
+                op = three.clone()
+                i += 3
+            } else if two == ":=" || two == "==" || two == "!=" || two == "<=" || two == ">=" || two == "&&" || two == "||" || two == "++" || two == "--" || two == "+=" || two == "-=" || two == "*=" || two == "/=" || two == "%=" || two == "<-" || two == "<<" || two == ">>" || two == "&^" {
+                op = two.clone()
+                i += 2
+            } else {
+                i += 1
+            }
+            out.push(GoTok { kind: "op", text: op.clone(), int_v: 0, line })
+            let ends = op == ")" || op == "]" || op == "}" || op == "++" || op == "--"
+            last_ends = ends
+        }
+    }
+    out.push(GoTok { kind: "eof", text: "", int_v: 0, line })
+    out
+}
+
+priv fn go_peek(p: GoParser) -> GoTok {
+    if p.pos < p.toks.len() { p.toks[p.pos].clone() } else { GoTok { kind: "eof", text: "", int_v: 0, line: 0 } }
+}
+
+priv fn go_at(p: GoParser, off: u64) -> GoTok {
+    let i = p.pos + off
+    if i < p.toks.len() { p.toks[i].clone() } else { GoTok { kind: "eof", text: "", int_v: 0, line: 0 } }
+}
+
+priv fn go_advance(mut p: GoParser) -> GoTok {
+    let t = go_peek(p.clone())
+    if p.pos + 1 < p.toks.len() { p.pos += 1 }
+    t
+}
+
+priv fn go_is_op(p: GoParser, op: str) -> bool {
+    let t = go_at(p, 0)
+    t.kind == "op" && t.text == op
+}
+
+priv fn go_is_ident(p: GoParser, word: str) -> bool {
+    let t = go_at(p, 0)
+    t.kind == "ident" && t.text == word
+}
+
+priv fn go_at_is_op(p: GoParser, off: u64, op: str) -> bool {
+    let t = go_at(p, off)
+    t.kind == "op" && t.text == op
+}
+
+priv fn go_expect_op(mut p: GoParser, op: str, mut bag: DiagBag) -> bool {
+    if go_is_op(p.clone(), op) {
+        go_advance(mut p)
+        true
+    } else {
+        let t = go_peek(p.clone())
+        bag.err(IrDiagCode.Syntax, "go: cannot parse '${op}' at line ${t.line}, column 1", "the frontend supports the subset in 02-frontends.md", ir_span(t.line, 1))
+        false
+    }
+}
+
+priv fn go_annotations_for_line(source: str, decl_line: u64) -> Vec<str> {
+    let lines = split_lines(source)
+    let out: Vec<str> = []
+    if decl_line <= 1 { return out }
+    let i: i64 = decl_line.to_i64() - 2
+    let collected: Vec<str> = []
+    let go = true
+    while go && i >= 0 {
+        let l = trim_str(lines[i.to_u64()].clone())
+        if l.len() == 0 {
+            if collected.len() > 0 { go = false } else { i -= 1 }
+        } else if l.starts_with("//") || l.starts_with("/*") || l.starts_with("*") || l.ends_with("*/") {
+            collected.push(l.clone())
+            i -= 1
+        } else {
+            go = false
+        }
+    }
+    let j = collected.len()
+    while j > 0 {
+        out.push(collected[j - 1].clone())
+        j -= 1
+    }
+    out
+}
+
+priv fn go_resolve_alias(t_in: str, aliases: Vec<(str, str)>) -> str {
+    let t = trim_str(t_in.clone())
+    for a in aliases {
+        if a.0 == t {
+            return a.1.clone()
+        }
+    }
+    t
+}
+
+priv fn go_check_type_scope(type_text: str, span: IrSpan, mut bag: DiagBag) {
+    let t = trim_str(type_text.clone())
+    if starts_with_str(t.clone(), "chan") || contains_str(t.clone(), "chan ") {
+        bag.err(IrDiagCode.Concurrency, "concurrency primitive 'chan' is not interpreted", "export each interleaving point as its own action; one exported function is one atomic step", span.clone())
+    } else if starts_with_str(t.clone(), "interface") {
+        bag.err(IrDiagCode.UnsupportedType, "type '${t}' has no finite TLA+ domain", "use a literal union, enum, or @tla:bound", span.clone())
+    } else if starts_with_str(t.clone(), "*") {
+        bag.err(IrDiagCode.UnsupportedType, "type '${t}' has no finite TLA+ domain", "use a literal union, enum, or @tla:bound", span.clone())
+    } else if starts_with_str(t.clone(), "func") {
+        bag.err(IrDiagCode.UnsupportedType, "type '${t}' has no finite TLA+ domain", "use a literal union, enum, or @tla:bound", span.clone())
+    }
+}
+
+priv fn go_take_type(mut p: GoParser, stop_comma: bool, stop_brace: bool) -> str {
+    let out: str = ""
+    let prev_word = false
+    let prev_ident = ""
+    let depth: i64 = 0
+    let go = true
+    while go && go_peek(p.clone()).kind != "eof" {
+        let t = go_peek(p.clone())
+        let structural_brace = t.kind == "op" && t.text == "{" && (prev_ident == "interface" || prev_ident == "struct")
+        let stop = depth == 0 && t.kind == "op" && (
+            t.text == "=" || t.text == ";" || t.text == "}" ||
+            (stop_comma && (t.text == "," || t.text == ")")) ||
+            (stop_brace && t.text == "{" && !structural_brace)
+        )
+        if stop {
+            go = false
+        } else {
+            go_advance(mut p)
+            let piece = if t.kind == "str" { "\"${t.text}\"" } else { t.text.clone() }
+            let first_w = piece.len() > 0 && go_is_word_char(piece[0..1].clone())
+            if prev_word && first_w { out.push(" ") }
+            out.push(piece.clone())
+            let last_char = if piece.len() > 0 { piece[piece.len() - 1..piece.len()].clone() } else { "" }
+            prev_word = last_char.len() > 0 && go_is_word_char(last_char)
+            if t.kind == "ident" { prev_ident = t.text.clone() } else if t.kind == "op" && (t.text == "{" || t.text == "(" || t.text == "[" || t.text == ",") { prev_ident = "" }
+            if t.kind == "op" && (t.text == "(" || t.text == "[" || t.text == "{") { depth += 1 }
+            if t.kind == "op" && (t.text == ")" || t.text == "]" || t.text == "}") { depth -= 1 }
+        }
+    }
+    out
+}
+
+priv fn go_zero_value(type_text: str) -> Option<SExpr> {
+    let t = trim_str(type_text.clone())
+    if t == "bool" { return .Some(SExpr.Bool(false)) }
+    if t == "string" || t == "str" { return .Some(SExpr.Str("")) }
+    if starts_with_str(t.clone(), "[]") || starts_with_str(t.clone(), "map[") || starts_with_str(t.clone(), "[") {
+        return .Some(SExpr.Array([]))
+    }
+    if t.len() > 0 {
+        return .Some(SExpr.Int(0))
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Expressions
+// ---------------------------------------------------------------------------
+
+priv fn go_parse_expr(mut p: GoParser, mut bag: DiagBag) -> SExpr {
+    go_parse_or(mut p, mut bag)
+}
+
+priv fn go_parse_or(mut p: GoParser, mut bag: DiagBag) -> SExpr {
+    let cur = go_parse_and(mut p, mut bag)
+    while go_is_op(p.clone(), "||") {
+        go_advance(mut p)
+        let r = go_parse_and(mut p, mut bag)
+        cur = SExpr.Binary("||", cur, r)
+    }
+    cur
+}
+
+priv fn go_parse_and(mut p: GoParser, mut bag: DiagBag) -> SExpr {
+    let cur = go_parse_eq(mut p, mut bag)
+    while go_is_op(p.clone(), "&&") {
+        go_advance(mut p)
+        let r = go_parse_eq(mut p, mut bag)
+        cur = SExpr.Binary("&&", cur, r)
+    }
+    cur
+}
+
+priv fn go_parse_eq(mut p: GoParser, mut bag: DiagBag) -> SExpr {
+    let cur = go_parse_rel(mut p, mut bag)
+    let go = true
+    while go {
+        if go_is_op(p.clone(), "==") {
+            go_advance(mut p)
+            let r = go_parse_rel(mut p, mut bag)
+            cur = SExpr.Binary("==", cur, r)
+        } else if go_is_op(p.clone(), "!=") {
+            go_advance(mut p)
+            let r = go_parse_rel(mut p, mut bag)
+            cur = SExpr.Binary("!=", cur, r)
+        } else {
+            go = false
+        }
+    }
+    cur
+}
+
+priv fn go_parse_rel(mut p: GoParser, mut bag: DiagBag) -> SExpr {
+    let cur = go_parse_add(mut p, mut bag)
+    let go = true
+    while go {
+        let op = if go_is_op(p.clone(), "<") { "<" }
+            else if go_is_op(p.clone(), "<=") { "<=" }
+            else if go_is_op(p.clone(), ">") { ">" }
+            else if go_is_op(p.clone(), ">=") { ">=" }
+            else { "" }
+        if op.len() > 0 {
+            go_advance(mut p)
+            let r = go_parse_add(mut p, mut bag)
+            cur = SExpr.Binary(op, cur, r)
+        } else {
+            go = false
+        }
+    }
+    cur
+}
+
+priv fn go_parse_add(mut p: GoParser, mut bag: DiagBag) -> SExpr {
+    let cur = go_parse_mul(mut p, mut bag)
+    let go = true
+    while go {
+        if go_is_op(p.clone(), "+") {
+            go_advance(mut p)
+            let r = go_parse_mul(mut p, mut bag)
+            cur = SExpr.Binary("+", cur, r)
+        } else if go_is_op(p.clone(), "-") {
+            go_advance(mut p)
+            let r = go_parse_mul(mut p, mut bag)
+            cur = SExpr.Binary("-", cur, r)
+        } else {
+            go = false
+        }
+    }
+    cur
+}
+
+priv fn go_parse_mul(mut p: GoParser, mut bag: DiagBag) -> SExpr {
+    let cur = go_parse_unary(mut p, mut bag)
+    let go = true
+    while go {
+        if go_is_op(p.clone(), "*") || go_is_op(p.clone(), "/") || go_is_op(p.clone(), "%") {
+            let op = go_advance(mut p).text
+            let r = go_parse_unary(mut p, mut bag)
+            cur = SExpr.Binary(op, cur, r)
+        } else {
+            go = false
+        }
+    }
+    cur
+}
+
+priv fn go_parse_unary(mut p: GoParser, mut bag: DiagBag) -> SExpr {
+    let t = go_peek(p.clone())
+    if t.kind == "op" && (t.text == "!" || t.text == "-" || t.text == "+") {
+        go_advance(mut p)
+        let inner = go_parse_unary(mut p, mut bag)
+        if t.text == "!" { return SExpr.Unary("!", inner) }
+        if t.text == "-" { return SExpr.Unary("-", inner) }
+        return inner
+    }
+    if t.kind == "op" && (t.text == "++" || t.text == "--") {
+        go_advance(mut p)
+        let inner = go_parse_unary(mut p, mut bag)
+        if t.text == "++" { return SExpr.Unary("preinc", inner) }
+        return SExpr.Unary("predec", inner)
+    }
+    if t.kind == "op" && (t.text == "&" || t.text == "*" || t.text == "<-") {
+        go_advance(mut p)
+        bag.err(IrDiagCode.UnsupportedExpr, "go: expression '${t.text}' cannot be lowered to TLA+", "extract it into a local statement or a pure helper", ir_span(t.line, 1))
+        let _ = go_parse_unary(mut p, mut bag)
+        return SExpr.Bool(false)
+    }
+    if t.kind == "ident" && t.text == "func" {
+        go_advance(mut p)
+        if go_is_op(p.clone(), "(") {
+            let dummy = diag_bag()
+            let _ = go_parse_params(mut p, mut dummy, [])
+        }
+        while !go_is_op(p.clone(), "{") && go_peek(p.clone()).kind != "eof" { go_advance(mut p) }
+        if go_is_op(p.clone(), "{") { go_skip_brace_block(mut p) }
+        bag.err(IrDiagCode.UnsupportedExpr, "expression 'function literal' cannot be lowered to TLA+", "export it as an action or inline it", ir_span(t.line, 1))
+        return SExpr.Bool(false)
+    }
+    go_parse_postfix(mut p, mut bag)
+}
+
+priv fn go_parse_postfix(mut p: GoParser, mut bag: DiagBag) -> SExpr {
+    let cur = go_parse_atom(mut p, mut bag)
+    let go = true
+    while go {
+        if go_is_op(p.clone(), "(") {
+            go_advance(mut p)
+            let args: Vec<SExpr> = []
+            if !go_is_op(p.clone(), ")") {
+                args.push(go_parse_expr(mut p, mut bag))
+                while go_is_op(p.clone(), ",") {
+                    go_advance(mut p)
+                    if go_is_op(p.clone(), ")") { break }
+                    args.push(go_parse_expr(mut p, mut bag))
+                }
+            }
+            if go_is_op(p.clone(), ")") { go_advance(mut p) } else {
+                let t = go_peek(p.clone())
+                bag.err(IrDiagCode.Syntax, "go: cannot parse call arguments at line ${t.line}, column 1", "the frontend supports the subset in 02-frontends.md", ir_span(t.line, 1))
+            }
+            cur = SExpr.Call(cur, args)
+        } else if go_is_op(p.clone(), "[") {
+            go_advance(mut p)
+            let idx = go_parse_expr(mut p, mut bag)
+            if go_is_op(p.clone(), "]") { go_advance(mut p) }
+            cur = SExpr.Index(cur, idx)
+        } else if go_is_op(p.clone(), ".") {
+            go_advance(mut p)
+            let f = go_advance(mut p)
+            if go_is_op(p.clone(), "(") {
+                bag.err(IrDiagCode.UnsupportedExpr, "expression 'type assertion' cannot be lowered to TLA+", "extract it into a local statement or a pure helper", ir_span(f.line, 1))
+                go_skip_parens(mut p)
+                cur = SExpr.Bool(false)
+            } else {
+                cur = SExpr.Field(cur, f.text.clone())
+            }
+        } else if go_is_op(p.clone(), "++") {
+            go_advance(mut p)
+            cur = SExpr.Unary("post++", cur)
+        } else if go_is_op(p.clone(), "--") {
+            go_advance(mut p)
+            cur = SExpr.Unary("post--", cur)
+        } else {
+            go = false
+        }
+    }
+    cur
+}
+
+priv fn go_parse_atom(mut p: GoParser, mut bag: DiagBag) -> SExpr {
+    let t = go_peek(p.clone())
+    if t.kind == "int" {
+        go_advance(mut p)
+        return SExpr.Int(t.int_v)
+    }
+    if t.kind == "str" {
+        go_advance(mut p)
+        return SExpr.Str(t.text.clone())
+    }
+    if t.kind == "ident" {
+        if t.text == "true" { go_advance(mut p); return SExpr.Bool(true) }
+        if t.text == "false" { go_advance(mut p); return SExpr.Bool(false) }
+        if t.text == "nil" { go_advance(mut p); return SExpr.Null }
+        go_advance(mut p)
+        return SExpr.Ident(t.text.clone())
+    }
+    if t.kind == "op" && t.text == "(" {
+        go_advance(mut p)
+        if go_is_op(p.clone(), ")") {
+            go_advance(mut p)
+            return SExpr.Tuple([])
+        }
+        let e = go_parse_expr(mut p, mut bag)
+        let items: Vec<SExpr> = [e]
+        while go_is_op(p.clone(), ",") {
+            go_advance(mut p)
+            if go_is_op(p.clone(), ")") { break }
+            items.push(go_parse_expr(mut p, mut bag))
+        }
+        if go_is_op(p.clone(), ")") { go_advance(mut p) }
+        if items.len() == 1 { return items[0].clone() }
+        return SExpr.Tuple(items)
+    }
+    if t.kind == "op" && t.text == "[" {
+        // Slice or array composite literal: []T{...} / [N]T{...}.
+        go_advance(mut p)
+        let depth: i64 = 1
+        while depth > 0 && go_peek(p.clone()).kind != "eof" {
+            let tt = go_advance(mut p)
+            if tt.kind == "op" && tt.text == "[" { depth += 1 }
+            if tt.kind == "op" && tt.text == "]" { depth -= 1 }
+        }
+        while !go_is_op(p.clone(), "{") && go_peek(p.clone()).kind != "eof" && !go_is_op(p.clone(), ";") && !go_is_op(p.clone(), ")") {
+            go_advance(mut p)
+        }
+        if go_is_op(p.clone(), "{") {
+            go_advance(mut p)
+            let items: Vec<SExpr> = []
+            while !go_is_op(p.clone(), "}") && go_peek(p.clone()).kind != "eof" {
+                if go_is_op(p.clone(), ",") {
+                    go_advance(mut p)
+                } else {
+                    items.push(go_parse_expr(mut p, mut bag))
+                }
+            }
+            if go_is_op(p.clone(), "}") { go_advance(mut p) }
+            return SExpr.Array(items)
+        }
+        return SExpr.Array([])
+    }
+    bag.err(IrDiagCode.Syntax, "go: cannot parse expression '${t.text}' at line ${t.line}, column 1", "the frontend supports the subset in 02-frontends.md", ir_span(t.line, 1))
+    go_advance(mut p)
+    SExpr.Bool(false)
+}
+
+priv fn go_skip_parens(mut p: GoParser) {
+    let depth: i64 = 0
+    let go = true
+    while go && go_peek(p.clone()).kind != "eof" {
+        let t = go_advance(mut p)
+        if t.kind == "op" && t.text == "(" { depth += 1 }
+        if t.kind == "op" && t.text == ")" {
+            depth -= 1
+            if depth <= 0 { go = false }
+        }
+    }
+}
+
+priv fn go_skip_brace_block(mut p: GoParser) {
+    let depth: i64 = 0
+    let go = true
+    while go && go_peek(p.clone()).kind != "eof" {
+        let t = go_advance(mut p)
+        if t.kind == "op" && t.text == "{" { depth += 1 }
+        if t.kind == "op" && t.text == "}" {
+            depth -= 1
+            if depth <= 0 { go = false }
+        }
+    }
+}
+
+priv fn go_skip_statement(mut p: GoParser) {
+    let depth: i64 = 0
+    let go = true
+    while go && go_peek(p.clone()).kind != "eof" {
+        let t = go_peek(p.clone())
+        if depth == 0 && t.kind == "op" && t.text == ";" {
+            go_advance(mut p)
+            go = false
+        } else if depth == 0 && t.kind == "op" && t.text == "}" {
+            go = false
+        } else {
+            go_advance(mut p)
+            if t.kind == "op" && (t.text == "(" || t.text == "[" || t.text == "{") { depth += 1 }
+            if t.kind == "op" && (t.text == ")" || t.text == "]" || t.text == "}") { depth -= 1 }
+        }
+    }
+}
+
+priv fn go_skip_until_block_and_block(mut p: GoParser) {
+    let go = true
+    while go && go_peek(p.clone()).kind != "eof" {
+        if go_is_op(p.clone(), "{") {
+            go_skip_brace_block(mut p)
+            go = false
+        } else if go_is_op(p.clone(), "(") {
+            go_skip_parens(mut p)
+        } else {
+            go_advance(mut p)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Statements
+// ---------------------------------------------------------------------------
+
+priv fn go_parse_arm_stmts(mut p: GoParser, mut bag: DiagBag, source: str, aliases: Vec<(str, str)>) -> Vec<SStmt> {
+    let out: Vec<SStmt> = []
+    let go = true
+    while go {
+        while go_is_op(p.clone(), ";") { go_advance(mut p) }
+        if go_peek(p.clone()).kind == "eof" { go = false }
+        else if go_is_op(p.clone(), "}") { go = false }
+        else if go_is_ident(p.clone(), "case") || go_is_ident(p.clone(), "default") { go = false }
+        else {
+            let st = go_parse_stmt(mut p, mut bag, source.clone(), aliases.clone())
+            for s in st { out.push(s.clone()) }
+        }
+    }
+    out
+}
+
+priv fn go_parse_switch(mut p: GoParser, mut bag: DiagBag, source: str, aliases: Vec<(str, str)>) -> Vec<SStmt> {
+    go_advance(mut p)
+    let has_expr = !go_is_op(p.clone(), "{")
+    let tag: Option<SExpr> = if has_expr { .Some(go_parse_expr(mut p, mut bag)) } else { .None }
+    while !go_is_op(p.clone(), "{") && go_peek(p.clone()).kind != "eof" { go_advance(mut p) }
+    if !go_is_op(p.clone(), "{") { return [] }
+    go_advance(mut p)
+    let arms: Vec<(Vec<SExpr>, Vec<SStmt>)> = []
+    let default_stmts: Vec<SStmt> = []
+    let go = true
+    while go && go_peek(p.clone()).kind != "eof" {
+        while go_is_op(p.clone(), ";") { go_advance(mut p) }
+        if go_is_op(p.clone(), "}") {
+            go_advance(mut p)
+            go = false
+        } else if go_is_ident(p.clone(), "case") {
+            go_advance(mut p)
+            let vals: Vec<SExpr> = []
+            vals.push(go_parse_expr(mut p, mut bag))
+            while go_is_op(p.clone(), ",") {
+                go_advance(mut p)
+                vals.push(go_parse_expr(mut p, mut bag))
+            }
+            if go_is_op(p.clone(), ":") { go_advance(mut p) }
+            let body = go_parse_arm_stmts(mut p, mut bag, source.clone(), aliases.clone())
+            arms.push((vals, body))
+        } else if go_is_ident(p.clone(), "default") {
+            go_advance(mut p)
+            if go_is_op(p.clone(), ":") { go_advance(mut p) }
+            let body = go_parse_arm_stmts(mut p, mut bag, source.clone(), aliases.clone())
+            default_stmts = body
+        } else {
+            go_advance(mut p)
+        }
+    }
+    let acc: Vec<SStmt> = default_stmts.clone()
+    let idx = arms.len()
+    while idx > 0 {
+        let arm = arms[idx - 1].clone()
+        let cond = IrCaseCond(arm.0.clone(), tag.clone())
+        let next_stmts: Vec<SStmt> = [SStmt.If(cond, arm.1.clone(), acc.clone())]
+        acc = next_stmts
+        idx -= 1
+    }
+    acc
+}
+
+priv fn IrCaseCond(vals: Vec<SExpr>, tag: Option<SExpr>) -> SExpr {
+    let cond: Option<SExpr> = .None
+    for v in vals {
+        let one = match tag.clone() {
+            .Some(e) => SExpr.Binary("==", e.clone(), v.clone()),
+            .None => v.clone(),
+        }
+        match cond.clone() {
+            .Some(c) => cond = .Some(SExpr.Binary("||", c, one)),
+            .None => cond = .Some(one),
+        }
+    }
+    match cond {
+        .Some(c) => c,
+        .None => SExpr.Bool(false),
+    }
+}
+
+priv fn go_parse_stmt(mut p: GoParser, mut bag: DiagBag, source: str, aliases: Vec<(str, str)>) -> Vec<SStmt> {
+    let t = go_peek(p.clone())
+    let line = t.line
+    if t.kind == "op" && t.text == "{" {
+        return go_parse_block_stmts(mut p, mut bag, source, aliases)
+    }
+    if t.kind == "op" && t.text == ";" {
+        go_advance(mut p)
+        let empty: Vec<SStmt> = []
+        return empty
+    }
+    if t.kind == "ident" && t.text == "if" {
+        go_advance(mut p)
+        let cond = go_parse_expr(mut p, mut bag)
+        let then_stmts: Vec<SStmt> = []
+        if go_is_op(p.clone(), "{") {
+            then_stmts = go_parse_block_stmts(mut p, mut bag, source.clone(), aliases.clone())
+        } else {
+            let one = go_parse_stmt(mut p, mut bag, source.clone(), aliases.clone())
+            for s in one { then_stmts.push(s.clone()) }
+        }
+        let else_stmts: Vec<SStmt> = []
+        if go_is_ident(p.clone(), "else") {
+            go_advance(mut p)
+            if go_is_ident(p.clone(), "if") {
+                else_stmts = go_parse_stmt(mut p, mut bag, source.clone(), aliases.clone())
+            } else if go_is_op(p.clone(), "{") {
+                else_stmts = go_parse_block_stmts(mut p, mut bag, source.clone(), aliases.clone())
+            } else {
+                else_stmts = go_parse_stmt(mut p, mut bag, source.clone(), aliases.clone())
+            }
+        }
+        let out: Vec<SStmt> = [SStmt.If(cond, then_stmts, else_stmts)]
+        return out
+    }
+    if t.kind == "ident" && t.text == "return" {
+        go_advance(mut p)
+        if go_is_op(p.clone(), ";") {
+            go_advance(mut p)
+            let out: Vec<SStmt> = [SStmt.Return(.None)]
+            return out
+        }
+        if go_is_op(p.clone(), "}") || go_peek(p.clone()).kind == "eof" {
+            let out: Vec<SStmt> = [SStmt.Return(.None)]
+            return out
+        }
+        let items: Vec<SExpr> = []
+        items.push(go_parse_expr(mut p, mut bag))
+        while go_is_op(p.clone(), ",") {
+            go_advance(mut p)
+            items.push(go_parse_expr(mut p, mut bag))
+        }
+        if go_is_op(p.clone(), ";") { go_advance(mut p) }
+        let e = if items.len() == 1 { items[0].clone() } else { SExpr.Tuple(items) }
+        let out: Vec<SStmt> = [SStmt.Return(.Some(e))]
+        return out
+    }
+    if t.kind == "ident" && (t.text == "var" || t.text == "const") {
+        go_advance(mut p)
+        let specs = go_parse_var_spec(mut p, mut bag, source.clone(), aliases.clone())
+        let out: Vec<SStmt> = []
+        for v in specs {
+            let init = match v.init.clone() {
+                .Some(e) => e.clone(),
+                .None => match go_zero_value(v.type_text.clone()) {
+                    .Some(z) => z.clone(),
+                    .None => SExpr.Int(0),
+                },
+            }
+            out.push(SStmt.Assign(SExpr.Ident(v.name.clone()), "=", init))
+        }
+        return out
+    }
+    if t.kind == "ident" && t.text == "go" {
+        bag.err(IrDiagCode.Concurrency, "concurrency primitive 'go' is not interpreted", "export each interleaving point as its own action; one exported function is one atomic step", ir_span(line, 1))
+        go_advance(mut p)
+        go_skip_statement(mut p)
+        let empty: Vec<SStmt> = []
+        return empty
+    }
+    if t.kind == "ident" && t.text == "select" {
+        bag.err(IrDiagCode.Concurrency, "concurrency primitive 'select' is not interpreted", "export each interleaving point as its own action; one exported function is one atomic step", ir_span(line, 1))
+        go_advance(mut p)
+        if go_is_op(p.clone(), "{") { go_skip_brace_block(mut p) }
+        let empty: Vec<SStmt> = []
+        return empty
+    }
+    if t.kind == "ident" && t.text == "defer" {
+        bag.err(IrDiagCode.UnsupportedConstruct, "go construct 'defer' is outside the modelable subset", "rewrite it as ... or move it out of exported functions", ir_span(line, 1))
+        go_advance(mut p)
+        go_skip_statement(mut p)
+        let empty: Vec<SStmt> = []
+        return empty
+    }
+    if t.kind == "ident" && t.text == "for" {
+        bag.err(IrDiagCode.Loop, "loop at line $line has no constant bound", "use a constant range up to 32, or move the iteration into an invariant", ir_span(line, 1))
+        go_advance(mut p)
+        go_skip_until_block_and_block(mut p)
+        let empty: Vec<SStmt> = []
+        return empty
+    }
+    if t.kind == "ident" && t.text == "switch" {
+        return go_parse_switch(mut p, mut bag, source, aliases)
+    }
+    if t.kind == "ident" && (t.text == "panic" || t.text == "recover") && go_at_is_op(p.clone(), 1, "(") {
+        bag.err(IrDiagCode.ExceptionFlow, "exception control flow '${t.text}' is not modeled", "use guards and asserts instead of try/catch/throw", ir_span(line, 1))
+        go_advance(mut p)
+        go_skip_statement(mut p)
+        let empty: Vec<SStmt> = []
+        return empty
+    }
+    if t.kind == "ident" && (t.text == "break" || t.text == "continue" || t.text == "goto" || t.text == "fallthrough") {
+        go_advance(mut p)
+        go_skip_statement(mut p)
+        let empty: Vec<SStmt> = []
+        return empty
+    }
+    if t.kind == "ident" && (t.text == "delete" || t.text == "close") && go_at_is_op(p.clone(), 1, "(") {
+        bag.err(IrDiagCode.UnsupportedCall, "go: call to '${t.text}' is not a known pure helper or state operation", "inline it, annotate it, or move it out of the model", ir_span(line, 1))
+        go_advance(mut p)
+        go_skip_statement(mut p)
+        let empty: Vec<SStmt> = []
+        return empty
+    }
+    if t.kind == "op" && (t.text == "++" || t.text == "--") {
+        go_advance(mut p)
+        let target = go_parse_expr(mut p, mut bag)
+        if go_is_op(p.clone(), ";") { go_advance(mut p) }
+        let opv = if t.text == "--" { "-=" } else { "+=" }
+        let out: Vec<SStmt> = [SStmt.Assign(target, opv, SExpr.Int(1))]
+        return out
+    }
+    let lhs_items: Vec<SExpr> = []
+    lhs_items.push(go_parse_expr(mut p, mut bag))
+    while go_is_op(p.clone(), ",") {
+        go_advance(mut p)
+        lhs_items.push(go_parse_expr(mut p, mut bag))
+    }
+    let lhs = if lhs_items.len() == 1 { lhs_items[0].clone() } else { SExpr.Tuple(lhs_items.clone()) }
+    match lhs.clone() {
+        SExpr.Unary(uop, target) => {
+            if uop == "post++" || uop == "post--" || uop == "preinc" || uop == "predec" {
+                if go_is_op(p.clone(), ";") { go_advance(mut p) }
+                let opv = if uop == "post--" || uop == "predec" { "-=" } else { "+=" }
+                let out: Vec<SStmt> = [SStmt.Assign(target, opv, SExpr.Int(1))]
+                return out
+            }
+        },
+        _ => (),
+    }
+    let op = if go_is_op(p.clone(), "=") { "=" }
+        else if go_is_op(p.clone(), ":=") { ":=" }
+        else if go_is_op(p.clone(), "+=") { "+=" }
+        else if go_is_op(p.clone(), "-=") { "-=" }
+        else if go_is_op(p.clone(), "*=") { "*=" }
+        else if go_is_op(p.clone(), "/=") { "/=" }
+        else if go_is_op(p.clone(), "%=") { "%=" }
+        else { "" }
+    if op.len() > 0 {
+        go_advance(mut p)
+        let rhs_items: Vec<SExpr> = []
+        rhs_items.push(go_parse_expr(mut p, mut bag))
+        while go_is_op(p.clone(), ",") {
+            go_advance(mut p)
+            rhs_items.push(go_parse_expr(mut p, mut bag))
+        }
+        let rhs = if rhs_items.len() == 1 { rhs_items[0].clone() } else { SExpr.Tuple(rhs_items.clone()) }
+        if go_is_op(p.clone(), ";") { go_advance(mut p) }
+        let out: Vec<SStmt> = [SStmt.Assign(lhs, op, rhs)]
+        return out
+    }
+    if go_is_op(p.clone(), ";") { go_advance(mut p) }
+    let out: Vec<SStmt> = [SStmt.ExprStmt(lhs)]
+    out
+}
+
+priv fn go_parse_block_stmts(mut p: GoParser, mut bag: DiagBag, source: str, aliases: Vec<(str, str)>) -> Vec<SStmt> {
+    let out: Vec<SStmt> = []
+    if !go_expect_op(mut p, "{", mut bag) { return out }
+    let go = true
+    while go {
+        while go_is_op(p.clone(), ";") { go_advance(mut p) }
+        if go_is_op(p.clone(), "}") {
+            go_advance(mut p)
+            go = false
+        } else if go_peek(p.clone()).kind == "eof" {
+            go = false
+        } else {
+            let st = go_parse_stmt(mut p, mut bag, source.clone(), aliases.clone())
+            for s in st { out.push(s.clone()) }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Declarations and top level
+// ---------------------------------------------------------------------------
+
+priv fn go_parse_params(mut p: GoParser, mut bag: DiagBag, aliases: Vec<(str, str)>) -> Vec<SParam> {
+    let out: Vec<SParam> = []
+    if !go_is_op(p.clone(), "(") { return out }
+    go_advance(mut p)
+    while !go_is_op(p.clone(), ")") && go_peek(p.clone()).kind != "eof" {
+        while go_is_op(p.clone(), ",") { go_advance(mut p) }
+        if go_is_op(p.clone(), ")") { break }
+        let nt = go_peek(p.clone())
+        let line = nt.line
+        if nt.kind != "ident" {
+            bag.err(IrDiagCode.Syntax, "go: cannot parse parameter at line $line, column 1", "the frontend supports the subset in 02-frontends.md", ir_span(line, 1))
+            go_advance(mut p)
+        } else {
+            let names: Vec<str> = []
+            let first_tok = go_advance(mut p)
+            names.push(first_tok.text.clone())
+            let more = true
+            while more && go_is_op(p.clone(), ",") {
+                go_advance(mut p)
+                let nx = go_peek(p.clone())
+                if nx.kind == "ident" {
+                    let name_tok = go_advance(mut p)
+                    names.push(name_tok.text.clone())
+                } else {
+                    more = false
+                }
+            }
+            let type_raw = go_take_type(mut p, true, true)
+            let type_text = go_resolve_alias(type_raw.clone(), aliases.clone())
+            if type_text.len() > 0 {
+                go_check_type_scope(type_text.clone(), ir_span(line, 1), mut bag)
+            }
+            for nm in names {
+                out.push(SParam { name: nm.clone(), type_text: type_text.clone(), default: .None, span: ir_span(line, 1) })
+            }
+        }
+    }
+    if go_is_op(p.clone(), ")") { go_advance(mut p) }
+    out
+}
+
+priv fn go_parse_var_spec(mut p: GoParser, mut bag: DiagBag, source: str, aliases: Vec<(str, str)>) -> Vec<SVarDecl> {
+    let out: Vec<SVarDecl> = []
+    let names: Vec<(str, u64)> = []
+    let t0 = go_peek(p.clone())
+    if t0.kind != "ident" {
+        bag.err(IrDiagCode.Syntax, "go: cannot parse var declaration at line ${t0.line}, column 1", "the frontend supports the subset in 02-frontends.md", ir_span(t0.line, 1))
+        go_skip_statement(mut p)
+        return out
+    }
+    names.push((go_advance(mut p).text.clone(), t0.line))
+    while go_is_op(p.clone(), ",") {
+        go_advance(mut p)
+        let nt = go_advance(mut p)
+        if nt.kind == "ident" { names.push((nt.text.clone(), nt.line)) }
+    }
+    let type_raw = if go_is_op(p.clone(), "=") { "" } else { go_take_type(mut p, true, true) }
+    let type_text = go_resolve_alias(type_raw.clone(), aliases.clone())
+    let inits: Vec<SExpr> = []
+    if go_is_op(p.clone(), "=") {
+        go_advance(mut p)
+        inits.push(go_parse_expr(mut p, mut bag))
+        while go_is_op(p.clone(), ",") {
+            go_advance(mut p)
+            inits.push(go_parse_expr(mut p, mut bag))
+        }
+    }
+    if go_is_op(p.clone(), ";") { go_advance(mut p) }
+    for i in 0..names.len() {
+        let nm = names[i].0.clone()
+        let ln = names[i].1
+        if type_text.len() > 0 {
+            go_check_type_scope(type_text.clone(), ir_span(ln, 1), mut bag)
+        }
+        let init: Option<SExpr> = if i < inits.len() {
+            .Some(inits[i].clone())
+        } else if inits.len() == 1 && names.len() == 1 {
+            .Some(inits[0].clone())
+        } else {
+            go_zero_value(type_text.clone())
+        }
+        out.push(SVarDecl {
+            name: nm,
+            type_text: type_text.clone(),
+            init,
+            annotations: go_annotations_for_line(source.clone(), ln),
+            span: ir_span(ln, 1),
+            is_const: false,
+        })
+    }
+    out
+}
+
+priv fn go_parse_var_decl(mut p: GoParser, mut bag: DiagBag, source: str, aliases: Vec<(str, str)>) -> Vec<SVarDecl> {
+    let out: Vec<SVarDecl> = []
+    if go_is_op(p.clone(), "(") {
+        go_advance(mut p)
+        let go = true
+        while go {
+            while go_is_op(p.clone(), ";") { go_advance(mut p) }
+            if go_is_op(p.clone(), ")") {
+                go_advance(mut p)
+                go = false
+            } else if go_peek(p.clone()).kind == "eof" {
+                go = false
+            } else {
+                let specs = go_parse_var_spec(mut p, mut bag, source.clone(), aliases.clone())
+                for v in specs { out.push(v.clone()) }
+            }
+        }
+    } else {
+        let specs = go_parse_var_spec(mut p, mut bag, source.clone(), aliases.clone())
+        for v in specs { out.push(v.clone()) }
+    }
+    out
+}
+
+priv fn go_parse_const_group(mut p: GoParser, mut bag: DiagBag, source: str, aliases: Vec<(str, str)>, in_group: bool) -> Vec<SConst> {
+    let out: Vec<SConst> = []
+    let iota_val: i64 = 0
+    let prev_type = ""
+    let prev_expr: Option<SExpr> = .None
+    if in_group && go_is_op(p.clone(), "(") { go_advance(mut p) }
+    let go_peek_loop = in_group
+    let go = go_peek_loop || true
+    let first = true
+    while go && go_peek(p.clone()).kind != "eof" {
+        while go_is_op(p.clone(), ";") { go_advance(mut p) }
+        if in_group && go_is_op(p.clone(), ")") {
+            go_advance(mut p)
+            let stop_loop = true
+            if stop_loop { break }
+        }
+        if !in_group && !first { break }
+        let t0 = go_peek(p.clone())
+        if t0.kind != "ident" { break }
+        let names: Vec<(str, u64)> = []
+        names.push((go_advance(mut p).text.clone(), t0.line))
+        while go_is_op(p.clone(), ",") {
+            go_advance(mut p)
+            let nt = go_advance(mut p)
+            if nt.kind == "ident" { names.push((nt.text.clone(), nt.line)) }
+        }
+        let type_raw = if go_is_op(p.clone(), "=") { "" } else { go_take_type(mut p, false, false) }
+        let mut_type = if type_raw.len() > 0 { go_resolve_alias(type_raw.clone(), aliases.clone()) } else { prev_type.clone() }
+        let exprs: Vec<SExpr> = []
+        if go_is_op(p.clone(), "=") {
+            go_advance(mut p)
+            exprs.push(go_parse_expr(mut p, mut bag))
+            while go_is_op(p.clone(), ",") {
+                go_advance(mut p)
+                exprs.push(go_parse_expr(mut p, mut bag))
+            }
+        }
+        if go_is_op(p.clone(), ";") { go_advance(mut p) }
+        let mut_prev: Option<SExpr> = prev_expr.clone()
+        let mut_val_expr: Option<SExpr> = .None
+        if exprs.len() > 0 {
+            mut_prev = .Some(exprs[0].clone())
+            if expr_is_iota(exprs[0].clone()) {
+                mut_val_expr = .Some(SExpr.Int(iota_val))
+            } else {
+                mut_val_expr = .Some(exprs[0].clone())
+            }
+        } else {
+            match prev_expr.clone() {
+                .Some(pe) => {
+                    if expr_is_iota(pe.clone()) {
+                        mut_val_expr = .Some(SExpr.Int(iota_val))
+                    } else {
+                        mut_val_expr = .Some(pe.clone())
+                    }
+                },
+                .None => {
+                    mut_val_expr = .Some(SExpr.Int(iota_val))
+                },
+            }
+        }
+        for i in 0..names.len() {
+            let val = if i < exprs.len() {
+                if expr_is_iota(exprs[i].clone()) { SExpr.Int(iota_val) } else { exprs[i].clone() }
+            } else {
+                match mut_val_expr.clone() {
+                    .Some(v) => v.clone(),
+                    .None => SExpr.Int(iota_val),
+                }
+            }
+            out.push(SConst { name: names[i].0.clone(), value: val, type_text: mut_type.clone() })
+        }
+        prev_type = mut_type
+        prev_expr = mut_prev
+        iota_val = iota_val + 1
+        first = false
+        if !in_group { break }
+    }
+    out
+}
+
+priv fn expr_is_iota(e: SExpr) -> bool {
+    match e {
+        SExpr.Ident(n) => n == "iota",
+        _ => false,
+    }
+}
+
+priv fn go_parse_type_group(mut p: GoParser, mut bag: DiagBag, mut aliases: Vec<(str, str)>) {
+    if go_is_op(p.clone(), "(") {
+        go_advance(mut p)
+        let go = true
+        while go {
+            while go_is_op(p.clone(), ";") { go_advance(mut p) }
+            if go_is_op(p.clone(), ")") {
+                go_advance(mut p)
+                go = false
+            } else if go_peek(p.clone()).kind == "eof" {
+                go = false
+            } else {
+                go_parse_one_type(mut p, mut bag, mut aliases)
+            }
+        }
+    } else {
+        go_parse_one_type(mut p, mut bag, mut aliases)
+    }
+}
+
+priv fn go_parse_one_type(mut p: GoParser, mut bag: DiagBag, mut aliases: Vec<(str, str)>) {
+    let nt = go_advance(mut p)
+    if nt.kind != "ident" {
+        bag.err(IrDiagCode.Syntax, "go: cannot parse type declaration at line ${nt.line}, column 1", "the frontend supports the subset in 02-frontends.md", ir_span(nt.line, 1))
+        go_skip_statement(mut p)
+        return
+    }
+    let name = nt.text.clone()
+    if go_is_op(p.clone(), "=") { go_advance(mut p) }
+    if go_is_ident(p.clone(), "struct") {
+        go_advance(mut p)
+        if go_is_op(p.clone(), "{") {
+            go_advance(mut p)
+            let fields: Vec<(str, str)> = []
+            let go = true
+            while go {
+                while go_is_op(p.clone(), ";") { go_advance(mut p) }
+                if go_is_op(p.clone(), "}") {
+                    go_advance(mut p)
+                    go = false
+                } else if go_peek(p.clone()).kind == "eof" {
+                    go = false
+                } else {
+                    let ft = go_peek(p.clone())
+                    if ft.kind != "ident" {
+                        go_advance(mut p)
+                    } else {
+                        let fnames: Vec<str> = []
+                        fnames.push(go_advance(mut p).text.clone())
+                        while go_is_op(p.clone(), ",") {
+                            go_advance(mut p)
+                            let nx = go_advance(mut p)
+                            if nx.kind == "ident" { fnames.push(nx.text.clone()) }
+                        }
+                        let ftype_raw = go_take_type(mut p, true, false)
+                        let ftype = go_resolve_alias(ftype_raw.clone(), aliases.clone())
+                        for fnm in fnames {
+                            fields.push((fnm.clone(), ftype.clone()))
+                        }
+                        if go_is_op(p.clone(), ";") { go_advance(mut p) }
+                    }
+                }
+            }
+            let rec = "{"
+            for i in 0..fields.len() {
+                if i > 0 { rec.push("; ") }
+                rec.push("${fields[i].0}: ${fields[i].1}")
+            }
+            rec.push("}")
+            aliases.push((name, rec))
+        }
+        if go_is_op(p.clone(), ";") { let _ = go_advance(mut p) }
+    } else if go_is_ident(p.clone(), "interface") {
+        go_advance(mut p)
+        if go_is_op(p.clone(), "{") { go_skip_brace_block(mut p) }
+        if go_is_op(p.clone(), ";") { go_advance(mut p) }
+        bag.err(IrDiagCode.UnsupportedType, "type '${name}' has no finite TLA+ domain", "use a literal union, enum, or @tla:bound", ir_span(nt.line, 1))
+    } else {
+        let raw = go_take_type(mut p, false, false)
+        if go_is_op(p.clone(), ";") { go_advance(mut p) }
+        go_check_type_scope(raw.clone(), ir_span(nt.line, 1), mut bag)
+        aliases.push((name, go_resolve_alias(raw.clone(), aliases.clone())))
+    }
+}
+
+priv fn go_is_exported(name: str) -> bool {
+    if name.len() == 0 { return false }
+    let c = name[0..1].clone()
+    c >= "A" && c <= "Z"
+}
+
+priv fn go_skip_function_rest(mut p: GoParser) {
+    if go_is_op(p.clone(), "(") { go_skip_parens(mut p) }
+    let go = true
+    while go && go_peek(p.clone()).kind != "eof" {
+        if go_is_op(p.clone(), "(") {
+            go_skip_parens(mut p)
+        } else if go_is_op(p.clone(), "{") {
+            go_skip_brace_block(mut p)
+            go = false
+        } else if go_is_op(p.clone(), ";") {
+            go_advance(mut p)
+        } else {
+            go_advance(mut p)
+        }
+    }
+}
+
+priv fn go_parse_function(mut p: GoParser, mut bag: DiagBag, source: str, aliases: Vec<(str, str)>) -> Option<SFn> {
+    if go_is_op(p.clone(), "(") {
+        // Method receiver: reject with a conversion hint.
+        go_skip_parens(mut p)
+        let nm = go_advance(mut p)
+        bag.err(IrDiagCode.UnsupportedConstruct, "go construct 'method ${nm.text}' is outside the modelable subset", "convert it to a package-level function over the state struct", ir_span(nm.line, 1))
+        go_skip_function_rest(mut p)
+        return .None
+    }
+    let nt = go_advance(mut p)
+    if nt.kind != "ident" {
+        bag.err(IrDiagCode.Syntax, "go: cannot parse func at line ${nt.line}, column 1", "the frontend supports the subset in 02-frontends.md", ir_span(nt.line, 1))
+        go_skip_function_rest(mut p)
+        return .None
+    }
+    let name = nt.text.clone()
+    if name == "init" {
+        bag.note(IrSeverity.Warn, "W_INIT_FUNC", "init() is not modelable; skipped", ir_span(nt.line, 1))
+        go_skip_function_rest(mut p)
+        return .None
+    }
+    if name == "main" {
+        go_skip_function_rest(mut p)
+        return .None
+    }
+    let params = go_parse_params(mut p, mut bag, aliases.clone())
+    let ret_type = if go_is_op(p.clone(), "{") { "" } else { go_take_type(mut p, false, true) }
+    let body = go_parse_block_stmts(mut p, mut bag, source.clone(), aliases.clone())
+    .Some(SFn {
+        name: name.clone(),
+        params,
+        ret_type,
+        body,
+        exported: go_is_exported(name.clone()),
+        annotations: go_annotations_for_line(source.clone(), nt.line),
+        globals: [],
+        span: ir_span(nt.line, 1),
+        is_async: false,
+        is_static_method_of_class: false,
+    })
+}
+
+pub fn go_parse_program(source: str, path: str) -> SProgram {
+    let bag = diag_bag()
+    let toks = go_tokenize(source.clone(), mut bag)
+    let p = GoParser { toks, pos: 0 }
+    let vars: Vec<SVarDecl> = []
+    let fns: Vec<SFn> = []
+    let consts: Vec<SConst> = []
+    let aliases: Vec<(str, str)> = []
+    let go = true
+    while go {
+        while go_is_op(p.clone(), ";") { go_advance(mut p) }
+        let t = go_peek(p.clone())
+        if t.kind == "eof" {
+            go = false
+        } else if t.kind == "ident" && t.text == "package" {
+            go_advance(mut p)
+            if go_peek(p.clone()).kind == "ident" { go_advance(mut p) }
+            if go_is_op(p.clone(), ";") { go_advance(mut p) }
+        } else if t.kind == "ident" && t.text == "import" {
+            go_advance(mut p)
+            let nm = "module"
+            if go_is_op(p.clone(), "(") {
+                go_advance(mut p)
+                if go_peek(p.clone()).kind == "str" { nm = go_advance(mut p).text.clone() }
+                while !go_is_op(p.clone(), ")") && go_peek(p.clone()).kind != "eof" { go_advance(mut p) }
+                if go_is_op(p.clone(), ")") { go_advance(mut p) }
+            } else if go_peek(p.clone()).kind == "str" {
+                nm = go_advance(mut p).text.clone()
+            } else {
+                while !go_is_op(p.clone(), ";") && go_peek(p.clone()).kind != "eof" { go_advance(mut p) }
+            }
+            if go_is_op(p.clone(), ";") { go_advance(mut p) }
+            bag.err(IrDiagCode.Import, "import of '${nm}' is outside the single-file model", "inline the used functions or pass --allow-import to extend scope", ir_span(t.line, 1))
+        } else if t.kind == "ident" && t.text == "var" {
+            go_advance(mut p)
+            let specs = go_parse_var_decl(mut p, mut bag, source.clone(), aliases.clone())
+            for v in specs { vars.push(v.clone()) }
+        } else if t.kind == "ident" && t.text == "const" {
+            go_advance(mut p)
+            let grouped = go_is_op(p.clone(), "(")
+            let specs = go_parse_const_group(mut p, mut bag, source.clone(), aliases.clone(), grouped)
+            for c in specs { consts.push(c.clone()) }
+        } else if t.kind == "ident" && t.text == "type" {
+            go_advance(mut p)
+            go_parse_type_group(mut p, mut bag, mut aliases)
+        } else if t.kind == "ident" && t.text == "func" {
+            go_advance(mut p)
+            let f = go_parse_function(mut p, mut bag, source.clone(), aliases.clone())
+            match f {
+                .Some(fdecl) => fns.push(fdecl.clone()),
+                .None => (),
+            }
+        } else if t.kind == "ident" && (t.text == "go" || t.text == "select") {
+            bag.err(IrDiagCode.Concurrency, "concurrency primitive '${t.text}' is not interpreted", "export each interleaving point as its own action; one exported function is one atomic step", ir_span(t.line, 1))
+            go_advance(mut p)
+            go_skip_statement(mut p)
+        } else if t.kind == "op" && t.text == ";" {
+            go_advance(mut p)
+        } else {
+            bag.err(IrDiagCode.Syntax, "go: cannot parse '${t.text}' at line ${t.line}, column 1", "the frontend supports the subset in 02-frontends.md", ir_span(t.line, 1))
+            go_advance(mut p)
+        }
+    }
+    SProgram {
+        module_name: "",
+        vars,
+        fns,
+        consts,
+        annotations: [],
+        diagnostics: bag.diags,
+        notes: bag.notes,
+        class_state_rejected: false,
+    }
+}
+
+pub fn extract_go(source: str, path: str, opts: IrModelOptions, bounds: Vec<SBound>) -> IrExtractResult {
+    let prog = go_parse_program(source.clone(), path.clone())
+    build_model(prog, IrLang.Go, source, path, opts, bounds)
+}

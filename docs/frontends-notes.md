@@ -14,6 +14,10 @@ TypeScript/JavaScript and Python extractors, CLI dispatch).
   bounds pragmas (`@tla:bound`, `--bound`), diagnostics.
 - `src/py_frontend.blood` — indentation parser for the Python subset.
 - `src/ts_frontend.blood` — brace parser for the TS/JS subset.
+- `src/go_frontend.blood` — Go tokenizer/parser (newline semicolons, zero
+  values, iota constants, struct types, switch -> If).
+- `src/java_frontend.blood` — Java tokenizer/parser (class members, static
+  fields/methods, switch -> If, `new` collection literals).
 - `src/frontends.blood` — extension dispatch and `tla-blood check <source>`
   pipeline (extract -> emit in memory -> existing core checker).
 - `src/frontend_tests.blood` — end-to-end tests (samples through emit + core).
@@ -82,10 +86,28 @@ TypeScript/JavaScript and Python extractors, CLI dispatch).
   default`, loops (`E_LOOP`), exceptions (`E_EXCEPTION_FLOW`), `console`
   (`E_UNSUPPORTED_CALL`), floats (`E_FLOAT`).
 
-Not implemented in v1: constant loop unrolling, `switch`/`match`, Go extractor
-(only TS/JS/Python were in scope for this thread; the emitter and IR are
-tested for the Go handoff samples through an equivalent model constructed in
-the test suite), Python loops, and wrapper `--emit-dir`.
+- Go: package-level `var` (single/grouped) with explicit zero values,
+  `const` including `iota` groups, named types (`type X int`, struct records),
+  capitalized `func` exports, lowercase pure helpers, receivers/methods
+  rejected with a conversion hint, `if`/`else`, `switch` without fallthrough
+  -> `If`, early `return`, assignments (`=`, `:=`, compound, tuple swap),
+  `append(a, x)` -> `Append`. Rejections: `go`/`select`/`chan` -> `E_CONCURRENCY`,
+  `interface{}`/pointers/func types -> `E_UNSUPPORTED_TYPE`, `defer` ->
+  `E_UNSUPPORTED_CONSTRUCT`, `panic`/`recover` -> `E_EXCEPTION_FLOW`,
+  loops -> `E_LOOP`, `import` -> `E_IMPORT`, `delete`/`close` calls.
+- Java: one `class`; `static` fields as state, `static final` primitives as
+  constants, `public static` methods as exports, non-public static methods as
+  helpers, parameterless static boolean methods as invariants, `if`/`else`,
+  `return`, `assert`, `switch` on literals -> `If`, `++`/`--`, compound
+  assignments, `new ArrayList<>()`/`new int[]{}` initializers. Rejections:
+  instance fields/methods -> `E_UNSUPPORTED_CONSTRUCT` with hint to make them
+  `static`, `volatile`/`synchronized`/Thread types -> `E_CONCURRENCY`,
+  `try/catch/throw` -> `E_EXCEPTION_FLOW`, loops -> `E_LOOP`, imports ->
+  `E_IMPORT`, native/constructors/nested types.
+
+Not implemented in v1: constant loop unrolling, Python loops, `match` in
+Python, Java `enum`/`record` type declarations, Go multi-file package loading,
+and wrapper `--emit-dir`.
 
 ## Verified runs
 
@@ -109,6 +131,33 @@ Error: Invariant noLostUpdate is violated.
 ... (5-state trace) ...
 13 states generated, 12 distinct states found, 4 states left on queue.
 exit 12
+
+$ ./tla-blood check examples/counter.go
+Model checking completed. No error has been found.
+3 states generated, 3 distinct states found, 0 states left on queue.
+
+$ ./tla-blood check examples/lost_update.go
+Error: Invariant NoLostUpdate is violated.
+... (5-state trace) ...
+13 states generated, 12 distinct states found, 4 states left on queue.
+exit 12
+
+$ ./tla-blood check examples/Counter.java
+Model checking completed. No error has been found.
+3 states generated, 3 distinct states found, 0 states left on queue.
+
+$ ./tla-blood check examples/lost_update.java
+Error: Invariant noLostUpdate is violated.
+... (5-state trace) ...
+13 states generated, 12 distinct states found, 4 states left on queue.
+exit 12
 ```
 
-`blood test` runs 20 tests including the six end-to-end frontend tests.
+`tla-blood check <file.go>` and `tla-blood check <file.java>` route through
+extract -> emit -> core check; `--emit-tla` and `--emit-cfg` print the generated
+module/config. Emitter change: `IF ... THEN ... ELSE ...` expressions are now
+always parenthesized so a following `/\` conjunct is not swallowed by the core
+parser.
+
+`blood test` runs 26 tests including the ten end-to-end frontend tests (TS/JS,
+Python, Go, Java; happy paths and out-of-scope diagnostics).
