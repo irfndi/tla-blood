@@ -1,0 +1,867 @@
+/// Turns a parsed `SProgram` into an `IrModel`: classification of exports,
+/// helper registration, bounds and annotations.
+namespace tla_blood
+
+pub struct SBound {
+    pub name: str
+    pub kind: str
+    pub lo: i64
+    pub hi: i64
+    pub strs: Vec<str>
+}
+
+pub fn pascal_case_name(path: str) -> str {
+    let parts = path.split("/")
+    let base = if parts.len() > 0 { parts[parts.len() - 1].clone() } else { path.clone() }
+    let dots = base.split(".")
+    let stem = if dots.len() > 0 { dots[0].clone() } else { base.clone() }
+    let out: str = ""
+    let cap = true
+    for c in stem.chars() {
+        if c == 95u32 || c == 45u32 {
+            cap = true
+        } else if cap {
+            if c >= 97u32 && c <= 122u32 {
+                out.push(std.text.from_scalar(c - 32u32))
+            } else {
+                out.push(std.text.from_scalar(c))
+            }
+            cap = false
+        } else {
+            out.push(std.text.from_scalar(c))
+        }
+    }
+    if out.len() == 0 { "Model" } else { out }
+}
+
+priv fn parse_bound_args(args: str) -> Option<SBound> {
+    let parts: Vec<str> = []
+    let cur: str = ""
+    for c in args.chars() {
+        if c == 32u32 || c == 9u32 {
+            if cur.len() > 0 {
+                parts.push(cur.clone())
+                cur = ""
+            }
+        } else {
+            cur.push(std.text.from_scalar(c))
+        }
+    }
+    if cur.len() > 0 { parts.push(cur.clone()) }
+    if parts.len() < 2 { return .None }
+    let name = parts[0].clone()
+    let kind = ""
+    let range_text = ""
+    let strs: Vec<str> = []
+    let rest_start: u64 = 1
+    let second = parts[1].clone()
+    if second == "len" || second == "size" || second == "keys" {
+        kind = second.clone()
+        rest_start = 2
+    }
+    if rest_start >= parts.len() { return .None }
+    let rest = parts[rest_start].clone()
+    if rest.starts_with("{") {
+        let inner = rest[1..rest.len() - 1].clone()
+        for p in split_top_level(inner, ",") {
+            strs.push(unquote(p.clone()))
+        }
+        return .Some(SBound { name, kind, lo: 0, hi: 0, strs })
+    }
+    let dots = find_sub(rest.clone(), "..")
+    if dots >= 0 {
+        let du = dots.to_u64()
+        match parse_int_literal(rest[0..du].clone()) {
+            .Some(lo) => match parse_int_literal(rest[du + 2..rest.len()].clone()) {
+                .Some(hi) => return .Some(SBound { name, kind, lo, hi, strs }),
+                .None => return .None,
+            },
+            .None => return .None,
+        }
+    }
+    match parse_int_literal(rest.clone()) {
+        .Some(n) => .Some(SBound { name, kind, lo: n, hi: n, strs }),
+        .None => .None,
+    }
+}
+
+fn last_dot(s: str) -> i64 {
+    let i: u64 = 0
+    let found: i64 = -1
+    while i < s.len() {
+        if s[i..i + 1] == "." { found = i.to_i64() }
+        i += 1
+    }
+    found
+}
+
+pub fn parse_bound_override(text: str) -> Option<SBound> {
+    // CLI form: name=lo..hi, name.len=min..max, name.keys={...}
+    let eq = find_sub(text.clone(), "=")
+    if eq < 0 { return .None }
+    let eu = eq.to_u64()
+    let lhs = text[0..eu].clone()
+    let rhs = text[eu + 1..text.len()].clone()
+    let kind = ""
+    let dot = last_dot(lhs.clone())
+    if dot >= 0 {
+        let du = dot.to_u64()
+        let k = lhs[du + 1..lhs.len()].clone()
+        if k == "len" || k == "size" || k == "keys" {
+            kind = k
+            lhs = lhs[0..du].clone()
+        }
+    }
+    if rhs.starts_with("{") {
+        let inner = rhs[1..rhs.len() - 1].clone()
+        let strs: Vec<str> = []
+        for p in split_top_level(inner, ",") {
+            strs.push(unquote(p.clone()))
+        }
+        return .Some(SBound { name: lhs, kind, lo: 0, hi: 0, strs })
+    }
+    let dots = find_sub(rhs.clone(), "..")
+    if dots >= 0 {
+        let du = dots.to_u64()
+        match parse_int_literal(rhs[0..du].clone()) {
+            .Some(lo) => match parse_int_literal(rhs[du + 2..rhs.len()].clone()) {
+                .Some(hi) => return .Some(SBound { name: lhs, kind, lo, hi, strs: [] }),
+                .None => return .None,
+            },
+            .None => return .None,
+        }
+    }
+    .None
+}
+
+priv fn find_bound(bounds: Vec<SBound>, name: str) -> Option<SBound> {
+    for b in bounds {
+        if b.name == name {
+            return .Some(b.clone())
+        }
+    }
+    .None
+}
+
+priv fn is_bool_type(t: str) -> bool {
+    t == "bool" || t == "boolean" || t == "Boolean"
+}
+
+priv fn stmt_has_assert(stmts: Vec<SStmt>) -> bool {
+    for s in stmts {
+        match s.clone() {
+            SStmt.Assert(c) => return true,
+            SStmt.If(c, t, e) => {
+                if stmt_has_assert(t) || stmt_has_assert(e) { return true }
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+priv fn stmt_writes_state(stmts: Vec<SStmt>, state_vars: Vec<str>) -> bool {
+    for s in stmts {
+        match s.clone() {
+            SStmt.Assign(target, op, value) => {
+                match target {
+                    SExpr.Ident(n) => {
+                        if state_vars.contains(n) { return true }
+                    },
+                    SExpr.Field(base, f) => {
+                        match base {
+                            SExpr.Ident(n) => { if state_vars.contains(n) { return true } },
+                            _ => (),
+                        }
+                    },
+                    SExpr.Index(base, i) => {
+                        match base {
+                            SExpr.Ident(n) => { if state_vars.contains(n) { return true } },
+                            _ => (),
+                        }
+                    },
+                    SExpr.Tuple(items) => {
+                        for it in items {
+                            match it {
+                                SExpr.Ident(n) => { if state_vars.contains(n.clone()) { return true } },
+                                _ => (),
+                            }
+                        }
+                    },
+                    _ => (),
+                }
+            },
+            SStmt.If(c, t, e) => {
+                if stmt_writes_state(t, state_vars.clone()) || stmt_writes_state(e, state_vars) { return true }
+            },
+            SStmt.ExprStmt(e) => {
+                // Recognize mutating method calls on state.
+                match e {
+                    SExpr.Call(SExpr.Field(SExpr.Ident(n), method), args) => {
+                        let m = method.clone()
+                        if state_vars.contains(n.clone()) && (m == "append" || m == "push" || m == "add" || m == "pop" || m == "remove" || m == "discard" || m == "clear" || m == "insert") {
+                            return true
+                        }
+                    },
+                    _ => (),
+                }
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+priv fn fn_returns_value(fn_decl: SFn) -> bool {
+    if fn_decl.ret_type.len() > 0 && fn_decl.ret_type != "None" && fn_decl.ret_type != "void" {
+        return true
+    }
+    for s in fn_decl.body.clone() {
+        match s {
+            SStmt.Return(.Some(e)) => return true,
+            SStmt.If(c, t, e) => {
+                if body_has_return_value(t.clone()) || body_has_return_value(e.clone()) { return true }
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+priv fn fn_returns_bool(fn_decl: SFn) -> bool {
+    let rt = fn_decl.ret_type.clone()
+    if is_bool_type(rt) { return true }
+    for s in fn_decl.body.clone() {
+        match s {
+            SStmt.Return(.Some(e)) => {
+                let is_b = match e {
+                    SExpr.Bool(b) => true,
+                    SExpr.Binary(op, a, b) => op == "==" || op == "===" || op == "!=" || op == "!==" || op == "<" || op == "<=" || op == ">" || op == ">=" || op == "and" || op == "or" || op == "&&" || op == "||" || op == "in",
+                    SExpr.Unary(op, i) => op == "not" || op == "!",
+                    SExpr.Call(SExpr.Ident(n), args) => n == "bool",
+                    _ => false,
+                }
+                if is_b { return true }
+            },
+            SStmt.If(c, t, e) => {
+                if body_has_bool_return(t.clone()) || body_has_bool_return(e.clone()) { return true }
+            },
+            _ => (),
+        }
+    }
+    false
+}
+
+priv fn body_has_return_value(stmts: Vec<SStmt>) -> bool {
+    for s in stmts {
+        match s {
+            SStmt.Return(.Some(e)) => return true,
+            SStmt.If(c, t, e) => { if body_has_return_value(t) || body_has_return_value(e) { return true } },
+            _ => (),
+        }
+    }
+    false
+}
+
+priv fn body_has_bool_return(stmts: Vec<SStmt>) -> bool {
+    for s in stmts {
+        match s {
+            SStmt.Return(.Some(e)) => {
+                match e {
+                    SExpr.Bool(b) => return true,
+                    SExpr.Binary(op, a, b) => {
+                        let opv = op.clone();
+                        if opv == "==" || opv == "===" || opv == "!=" || opv == "!==" || opv == "<" || opv == "<=" || opv == ">" || opv == ">=" || opv == "and" || opv == "or" || opv == "&&" || opv == "||" || opv == "in" { return true }
+                    },
+                    _ => (),
+                }
+            },
+            SStmt.If(c, t, e) => { if body_has_bool_return(t) || body_has_bool_return(e) { return true } },
+            _ => (),
+        }
+    }
+    false
+}
+
+priv fn stmt_has_expr(fn_decl: SFn) -> bool {
+    for s in fn_decl.body.clone() {
+        match s {
+            SStmt.Return(.Some(e)) => return true,
+            SStmt.ExprStmt(e) => return true,
+            _ => (),
+        }
+    }
+    false
+}
+
+priv fn collect_strings_expr(e: IrExpr, out: Vec<str>) -> Vec<str> {
+    let acc = out.clone()
+    match e {
+        IrExpr.Str(s) => {
+            if !acc.contains(s.clone()) { acc.push(s.clone()) }
+            acc.clone()
+        },
+        IrExpr.Un(op, inner) => collect_strings_expr(inner, acc.clone()),
+        IrExpr.Bin(op, a, b) => {
+            let o1 = collect_strings_expr(a, acc.clone())
+            collect_strings_expr(b, o1)
+        },
+        IrExpr.If(c, t, f) => {
+            let o1 = collect_strings_expr(c, acc.clone())
+            let o2 = collect_strings_expr(t, o1)
+            collect_strings_expr(f, o2)
+        },
+        IrExpr.Index(t, i) => {
+            let o1 = collect_strings_expr(t, acc.clone())
+            collect_strings_expr(i, o1)
+        },
+        IrExpr.Field(t, f) => collect_strings_expr(t, acc.clone()),
+        IrExpr.Call(n, args) => {
+            let o = acc.clone()
+            for a in args { o = collect_strings_expr(a.clone(), o) }
+            o
+        },
+        _ => acc.clone(),
+    }
+}
+
+priv fn collect_var_string_evidence(var_name: str, init: IrInit, actions: Vec<IrActionDecl>) -> Vec<str> {
+    let out: Vec<str> = []
+    match init.clone() {
+        IrInit.Value(e) => { out = collect_strings_expr(e, out) },
+        _ => (),
+    }
+    for a in actions {
+        let guard_refs = expr_refs_var(a.guard.clone(), var_name.clone());
+        if guard_refs {
+            out = collect_strings_expr(a.guard.clone(), out)
+        }
+        for u in a.updates {
+            if u.var == var_name {
+                out = collect_strings_expr(u.value.clone(), out)
+            }
+        }
+    }
+    out
+}
+
+priv fn expr_refs_var(e: IrExpr, var_name: str) -> bool {
+    match e {
+        IrExpr.Var(v) => v == var_name,
+        IrExpr.Un(op, inner) => expr_refs_var(inner, var_name),
+        IrExpr.Bin(op, a, b) => expr_refs_var(a.clone(), var_name.clone()) || expr_refs_var(b, var_name),
+        IrExpr.If(c, t, f) => expr_refs_var(c.clone(), var_name.clone()) || expr_refs_var(t.clone(), var_name.clone()) || expr_refs_var(f, var_name),
+        _ => false,
+    }
+}
+
+priv fn contains_assign_to(stmts: Vec<SStmt>, name: str) -> bool {
+    for s in stmts {
+        match s {
+            SStmt.Assign(t, op, v) => {
+                match t {
+                    SExpr.Ident(n) => { if n == name { return true } },
+                    _ => (),
+                }
+            },
+            SStmt.If(c, t, e) => { if contains_assign_to(t, name.clone()) || contains_assign_to(e, name) { return true } },
+            _ => (),
+        }
+    }
+    false
+}
+
+priv fn collect_param_constants(stmts: Vec<SStmt>, param_name: str, lo: i64, hi: i64) -> (i64, i64) {
+    return (lo, hi)
+}
+
+/// Parse all annotations and separate them per target. Returns program-wide
+/// directives plus bound pragmas and annotations attached to the functions.
+priv fn single_body_expr(body: Vec<SStmt>) -> Option<SExpr> {
+    if body.len() == 1 {
+        match body[0].clone() {
+            SStmt.Return(.Some(e)) => return .Some(e),
+            SStmt.ExprStmt(e) => return .Some(e),
+            _ => return .None,
+        }
+    }
+    .None
+}
+
+pub fn build_model(prog: SProgram, lang: IrLang, source: str, path: str, opts: IrModelOptions, cli_bounds: Vec<SBound>) -> IrExtractResult {
+    let bag = DiagBag { diags: prog.diagnostics.clone(), notes: prog.notes.clone() }
+    let lang_name = ir_lang_name(lang.clone())
+
+    // Program-level annotations (leading file comments).
+    let module_name = prog.module_name.clone()
+    let bounds: Vec<SBound> = []
+    for b in cli_bounds.clone() { bounds.push(b.clone()) }
+    let prog_annos = parse_annotation_lines(prog.annotations.clone())
+    for a in prog_annos {
+        let dir = a.directive.clone()
+        if dir == "module" {
+            module_name = a.args.clone()
+        } else if dir == "bound" {
+            match parse_bound_args(a.args.clone()) {
+                .Some(b) => bounds.push(b.clone()),
+                .None => bag.err(IrDiagCode.BadAnnotation, "unknown tla directive '@tla:bound ${a.args}'", "valid directives: action, invariant, fair, bound, ...", ir_span(1, 1)),
+            }
+        } else if dir == "action" || dir == "invariant" || dir == "ignore" || dir == "fair" || dir == "strong_fair" || dir == "always" || dir == "eventually" || dir == "always_eventually" || dir == "eventually_always" || dir == "leads_to" || dir == "constraint" || dir == "action_constraint" || dir == "view" || dir == "symmetric" {
+            // Program-level classification directives are ignored unless on a function.
+        } else {
+            bag.err(IrDiagCode.BadAnnotation, "unknown tla directive '@tla:${dir}'", "valid directives: action, invariant, fair, bound, ...", ir_span(1, 1))
+        }
+    }
+    if module_name == "" {
+        module_name = pascal_case_name(path.clone())
+    }
+
+    let state_vars: Vec<str> = []
+    for v in prog.vars.clone() {
+        state_vars.push(v.name.clone())
+    }
+
+    // Helpers: non-exported functions. We register pure helpers (return expr,
+    // no state writes); other private functions are ignored unless called.
+    let helper_names: Vec<str> = []
+    for f in prog.fns.clone() {
+        let is_export = f.exported
+        if !is_export && !f.name.starts_with("__") {
+            let has_write = stmt_writes_state(f.body.clone(), state_vars.clone());
+            if !has_write {
+                helper_names.push(f.name.clone())
+            }
+        }
+    }
+
+    let helpers: Vec<IrHelperDecl> = []
+    for f in prog.fns.clone() {
+        if helper_names.contains(f.name.clone()) {
+            let params_ctx: Vec<str> = []
+            let ir_params: Vec<IrParam> = []
+            for p in f.params.clone() {
+                params_ctx.push(p.name.clone())
+                let dom = param_domain(p.clone(), lang.clone(), opts.clone(), mut bag);
+                ir_params.push(IrParam { name: p.name.clone(), domain: dom, span: p.span.clone() })
+            }
+            let ctx = LowerCtx { lang: lang_name.clone(), params: params_ctx.clone(), constants: prog.consts.clone(), helpers: helper_names.clone() }
+            let env = init_state_env(state_vars.clone())
+            let body_expr = match single_body_expr(f.body.clone()) {
+                .Some(e) => lower_expr(e, env, ctx, mut bag, f.span.clone()),
+                .None => IrExpr.Bool(true),
+            }
+            helpers.push(IrHelperDecl { name: f.name.clone(), params: ir_params, body: body_expr, span: f.span.clone() })
+        }
+    }
+
+    let actions: Vec<IrActionDecl> = []
+    let props: Vec<IrPropDecl> = []
+    for f in prog.fns.clone() {
+        let annos = parse_annotation_lines(f.annotations.clone())
+        let force = ""
+        let fairness = IrFairness.None_
+        let prop_kind = ""
+        let ignored = false
+        let valid = true
+        for a in annos.clone() {
+            let d = a.directive.clone()
+            if d == "action" { force = "action" }
+            else if d == "invariant" { force = "invariant" }
+            else if d == "ignore" { ignored = true }
+            else if d == "fair" { fairness = IrFairness.Weak }
+            else if d == "strong_fair" { fairness = IrFairness.Strong }
+            else if d == "always" { prop_kind = "always" }
+            else if d == "eventually" { prop_kind = "eventually" }
+            else if d == "always_eventually" { prop_kind = "always_eventually" }
+            else if d == "eventually_always" { prop_kind = "eventually_always" }
+            else if d == "leads_to" { prop_kind = "leads_to" }
+            else if d == "constraint" { prop_kind = "constraint" }
+            else if d == "action_constraint" { prop_kind = "action_constraint" }
+            else if d == "view" { prop_kind = "view" }
+            else if d == "symmetric" { prop_kind = "symmetric" }
+            else if d == "bound" {
+                match parse_bound_args(a.args.clone()) {
+                    .Some(b) => bounds.push(b.clone()),
+                    .None => {
+                        bag.err(IrDiagCode.BadAnnotation, "unknown tla directive '@tla:bound ${a.args}'", "valid directives: action, invariant, fair, bound, ...", f.span.clone())
+                        valid = false
+                    },
+                }
+            } else {
+                bag.err(IrDiagCode.BadAnnotation, "unknown tla directive '@tla:${d}'", "valid directives: action, invariant, fair, bound, ...", f.span.clone())
+                valid = false
+            }
+        }
+        let is_exported = f.exported
+        if !is_exported || ignored {
+            // helpers already emitted; ignored exports skipped.
+        } else if !valid {
+        } else {
+            let writes = stmt_writes_state(f.body.clone(), state_vars.clone());
+            let returns_value = fn_returns_value(f.clone());
+            let returns_bool = fn_returns_bool(f.clone());
+            let has_params = f.params.len() > 0;
+            let classification = ""
+            if force == "action" { classification = "action" }
+            else if force == "invariant" { classification = "invariant" }
+            else if writes && returns_bool && !has_params { classification = "ambiguous" }
+            else if writes && returns_bool && has_params { classification = "ambiguous" }
+            else if writes { classification = "action" }
+            else if prop_kind.len() > 0 { classification = "invariant" }
+            else if !has_params && returns_value { classification = "invariant" }
+            else if has_params && stmt_has_assert(f.body.clone()) { classification = "check" }
+            else if has_params && returns_value { classification = "unsupported-check" }
+            else { classification = "skip" }
+
+            if classification == "ambiguous" {
+                bag.err(IrDiagCode.AmbiguousExport, "function '${f.name}' both changes state and returns a boolean", "split it into an action and an invariant, or add @tla:action/@tla:invariant", f.span.clone())
+            } else if classification == "unsupported-check" {
+                bag.err(IrDiagCode.UnsupportedExpr, "${lang_name}: expression '${f.name}' cannot be lowered to TLA+", "use an assertion-form check (assert cond) or move it out of the model", f.span.clone())
+            } else if classification == "skip" {
+                bag.note(IrSeverity.Warn, "W_SKIPPED_EXPORT", "exported function '${f.name}' has no state change or boolean predicate; skipped", f.span.clone())
+            } else if classification == "action" {
+                let writable: Vec<str> = state_vars.clone()
+                if lang is .Py {
+                    writable = f.globals.clone()
+                }
+                let params_ctx: Vec<str> = []
+                for p in f.params.clone() { params_ctx.push(p.name.clone()) }
+                let ctx = LowerCtx { lang: lang_name.clone(), params: params_ctx, constants: prog.consts.clone(), helpers: helper_names.clone() }
+                let lowering = lower_action(f.clone(), state_vars.clone(), writable, ctx, mut bag);
+                if lowering.dropped {
+                    bag.note(IrSeverity.Warn, "W_NOOP_ACTION", "exported function '${f.name}' has no effective state update; dropped", f.span.clone())
+                } else {
+                    let ir_params: Vec<IrParam> = []
+                    let arg_count: u64 = 1
+                    let too_big = false
+                    for p in f.params.clone() {
+                        let dom = param_domain(p.clone(), lang.clone(), opts.clone(), mut bag);
+                        let sz = ir_domain_size(dom.clone());
+                        if sz > 0 && arg_count > opts.max_arg_lists / sz { too_big = true } else { arg_count *= sz }
+                        ir_params.push(IrParam { name: p.name.clone(), domain: dom, span: p.span.clone() })
+                    }
+                    if too_big {
+                        bag.err(IrDiagCode.ArgSpaceTooBig, "function '${f.name}' has $arg_count argument lists, more than ${opts.max_arg_lists}", "narrow the parameter domains or split the function", f.span.clone())
+                    } else {
+                        actions.push(IrActionDecl {
+                            name: f.name.clone(),
+                            params: ir_params,
+                            guard: lowering.guard,
+                            updates: lowering.updates,
+                            fairness: fairness.clone(),
+                            span: f.span.clone(),
+                        })
+                    }
+                }
+            } else if classification == "invariant" || classification == "check" {
+                let params_ctx: Vec<str> = []
+                let ir_params: Vec<IrParam> = []
+                for p in f.params.clone() {
+                    params_ctx.push(p.name.clone())
+                    let dom = param_domain(p.clone(), lang.clone(), opts.clone(), mut bag);
+                    ir_params.push(IrParam { name: p.name.clone(), domain: dom, span: p.span.clone() })
+                }
+                let ctx = LowerCtx { lang: lang_name.clone(), params: params_ctx, constants: prog.consts.clone(), helpers: helper_names.clone() }
+                let lowered = if classification == "check" {
+                    lower_assertion_check(f.clone(), state_vars.clone(), ctx, mut bag)
+                } else {
+                    lower_invariant(f.clone(), state_vars.clone(), ctx, mut bag)
+                };
+                let prop_name = if classification == "check" { "check_${f.name}" } else { f.name.clone() }
+                let pk = if prop_kind.len() > 0 { prop_kind} else { "invariant" }
+                let kind = match pk {
+                    "always" => IrPropKind.ActionProperty,
+                    "eventually" => IrPropKind.Eventually,
+                    "always_eventually" => IrPropKind.AlwaysEventually,
+                    "eventually_always" => IrPropKind.EventuallyAlways,
+                    "leads_to" => IrPropKind.LeadsTo,
+                    "constraint" => IrPropKind.Constraint,
+                    "action_constraint" => IrPropKind.ActionConstraint,
+                    "view" => IrPropKind.View,
+                    "symmetric" => IrPropKind.Symmetric,
+                    _ => IrPropKind.Invariant,
+                };
+                let prev_name: Option<str> = match kind.clone() {
+                    IrPropKind.ActionProperty => if f.params.len() > 0 { .Some(f.params[0].name.clone()) } else { .None },
+                    _ => .None,
+                };
+                props.push(IrPropDecl {
+                    name: prop_name.clone(),
+                    kind,
+                    expr: lowered.expr,
+                    other: .None,
+                    prev: prev_name,
+                    span: f.span.clone(),
+                })
+            }
+        }
+    }
+
+    // Variable domains.
+    let vars: Vec<IrVarDecl> = []
+    for v in prog.vars.clone() {
+        let annos = parse_annotation_lines(v.annotations.clone())
+        let var_override: Option<IrDomain> = .None
+        for a in annos {
+            if a.directive == "bound" {
+                match parse_bound_args(a.args.clone()) {
+                    .Some(b) => {
+                        if b.name == v.name {
+                            let dom = domain_from_bound(b.clone(), v.clone(), lang.clone(), opts.clone());
+                            var_override = .Some(dom)
+                        } else {
+                            bounds.push(b.clone())
+                        }
+                    },
+                    .None => bag.err(IrDiagCode.BadAnnotation, "unknown tla directive '@tla:bound ${a.args}'", "valid directives: action, invariant, fair, bound, ...", v.span.clone()),
+                }
+            } else if a.directive == "ignore" {
+                // ignored variable annotation
+            } else if a.directive.len() > 0 {
+                // variable-level classification annotations are not meaningful
+            }
+        }
+        match find_bound(bounds.clone(), v.name.clone()) {
+            .Some(b) => {
+                let dom = domain_from_bound(b.clone(), v.clone(), lang.clone(), opts.clone());
+                var_override = .Some(dom)
+            },
+            .None => (),
+        }
+        let init_dom = var_initial_domain(v.clone(), lang.clone(), opts.clone(), actions.clone(), var_override.clone(), mut bag);
+        let init: IrInit = match v.init.clone() {
+            .Some(e) => {
+                let ctx = LowerCtx { lang: lang_name.clone(), params: [], constants: prog.consts.clone(), helpers: helper_names.clone() }
+                let env = init_state_env(state_vars.clone())
+                // Uppercase constant initializers may reference earlier constants.
+                let lowered = lower_expr(e, env, ctx, mut bag, v.span.clone());
+                IrInit.Value(lowered)
+            },
+            .None => IrInit.Domain(init_dom.clone()),
+        };
+        vars.push(IrVarDecl { name: v.name.clone(), domain: init_dom, init, span: v.span.clone() })
+    }
+
+    let notes: Vec<IrNote> = []
+    for n in bag.notes { notes.push(n.clone()) }
+    if has_error(bag.diags.clone()) {
+        return IrExtractResult { model: .None, diagnostics: bag.diags.clone() }
+    }
+    let model = IrModel {
+        name: module_name.clone(),
+        lang: lang.clone(),
+        source: source.clone(),
+        types: [],
+        vars,
+        helpers,
+        actions,
+        props,
+        options: opts.clone(),
+        notes,
+    }
+    IrExtractResult { model: .Some(model), diagnostics: bag.diags.clone() }
+}
+
+priv fn init_state_env(vars: Vec<str>) -> Map<str, IrExpr> {
+    let env: Map<str, IrExpr> = Map.new()
+    for v in vars {
+        env.insert(v.clone(), IrExpr.Var(v.clone()))
+    }
+    env
+}
+
+priv fn domain_from_bound(b: SBound, v: SVarDecl, lang: IrLang, opts: IrModelOptions) -> IrDomain {
+    if b.kind == "" {
+        if b.strs.len() > 0 {
+            return IrDomain.StrSet(b.strs.clone())
+        }
+        return IrDomain.IntRange(b.lo, b.hi)
+    }
+    let base = match parse_type_domain(v.type_text.clone(), lang.clone(), opts.clone()) {
+        TypeOutcome.Exact(d) => d,
+        _ => IrDomain.IntRange(opts.default_int_lo, opts.default_int_hi),
+    };
+    if b.kind == "len" {
+        let elem = match base.clone() {
+            IrDomain.Seq(e, mn, mx) => e.clone(),
+            _ => base.clone(),
+        };
+        return IrDomain.Seq(elem.clone(), b.lo.to_u64(), b.hi.to_u64())
+    }
+    if b.kind == "size" {
+        let elem = match base.clone() {
+            IrDomain.Set(e, mx) => e.clone(),
+            _ => base.clone(),
+        };
+        return IrDomain.Set(elem.clone(), b.hi.to_u64())
+    }
+    if b.kind == "keys" {
+        let val = match base.clone() {
+            IrDomain.Map(k, vv) => vv.clone(),
+            _ => IrDomain.IntRange(opts.default_int_lo, opts.default_int_hi),
+        };
+        return IrDomain.Map(IrDomain.StrSet(b.strs.clone()), val)
+    }
+    base.clone()
+}
+
+priv fn var_initial_domain(v: SVarDecl, lang: IrLang, opts: IrModelOptions, actions: Vec<IrActionDecl>, override_dom: Option<IrDomain>, mut bag: DiagBag) -> IrDomain {
+    let var_name = v.name.clone()
+    // Determine initial expression lowered for interval seed is handled by
+    // infer_int_domain from the IR var init built later; here use parsed
+    // literal evidence directly.
+    let out = IrDomain.IntRange(opts.default_int_lo, opts.default_int_hi)
+    let t = v.type_text.clone()
+    let outcome = parse_type_domain(t.clone(), lang.clone(), opts.clone())
+    let declared: Option<IrDomain> = match outcome.clone() {
+        TypeOutcome.Exact(d) => .Some(d.clone()),
+        _ => .None,
+    }
+    match outcome {
+        TypeOutcome.Float => {
+            bag.err(IrDiagCode.Float, "${ir_lang_name(lang.clone())}: floating-point type '${t}' has no finite domain", "scale to an integer type or use a small literal union", v.span.clone())
+            out = IrDomain.IntRange(opts.default_int_lo, opts.default_int_hi)
+        },
+        TypeOutcome.Unsupported => {
+            bag.err(IrDiagCode.UnsupportedType, "type '${t}' has no finite TLA+ domain", "use a literal union, enum, or @tla:bound", v.span.clone())
+            out = IrDomain.IntRange(opts.default_int_lo, opts.default_int_hi)
+        },
+        TypeOutcome.Exact(d) => {
+            out = d.clone()
+            // Python `Literal` etc are exact; TS `number`/`string` are exact
+            // declared defaults as per TLA-ts contract. Integer inference is
+            // only applied for InferInt or untyped.
+        },
+        TypeOutcome.InferInt => {
+            if t.len() > 0 {
+                out = infer_var_int(v.clone(), declared, actions.clone(), opts.clone(), override_dom.clone(), mut bag)
+            }
+        },
+        TypeOutcome.InferStr => {
+            let ev = collect_var_string_evidence(var_name.clone(), init_of(v.clone()), actions.clone());
+            if ev.len() > 0 {
+                out = IrDomain.StrSet(ev)
+            } else {
+                bag.note(IrSeverity.Warn, "W_DEFAULT_DOMAIN", "string variable '$var_name' has no literal evidence; using default domain", v.span.clone())
+                out = IrDomain.StrSet(opts.default_strings.clone())
+            }
+        },
+    }
+    if t.len() == 0 {
+        // Untyped: infer from initializer.
+        match v.init.clone() {
+            .Some(e) => {
+                match e {
+                    SExpr.Int(n) => {
+                        out = infer_var_int(v.clone(), .None, actions.clone(), opts.clone(), override_dom.clone(), mut bag)
+                    },
+                    SExpr.Str(s) => {
+                        let ev = collect_var_string_evidence(var_name.clone(), init_of(v.clone()), actions.clone());
+                        if ev.len() > 0 { out = IrDomain.StrSet(ev) } else { out = IrDomain.StrSet([s]) }
+                    },
+                    SExpr.Bool(b) => { out = IrDomain.Bool },
+                    SExpr.Array(items) => {
+                        let elem = infer_collection_elem(items.clone());
+                        out = IrDomain.Seq(elem, 0, opts.max_seq_len)
+                    },
+                    SExpr.SetLit(items) => {
+                        let elem = infer_collection_elem(items.clone());
+                        out = IrDomain.Set(elem, opts.max_set_size)
+                    },
+                    SExpr.Obj(fields) => {
+                        let flds: Vec<IrRecordField> = []
+                        for f in fields.clone() {
+                            let d = infer_value_domain_expr(f.1.clone(), opts.clone());
+                            flds.push(IrRecordField { name: f.0.clone(), domain: d })
+                        }
+                        out = IrDomain.Record(flds)
+                    },
+                    _ => {
+                        out = infer_var_int(v.clone(), .None, actions.clone(), opts.clone(), override_dom.clone(), mut bag)
+                    },
+                }
+            },
+            .None => {
+                // Annotated/uninitialized; if no type, cannot determine.
+                if t.len() == 0 && override_dom is .None {
+                    bag.err(IrDiagCode.NoFiniteDomain, "cannot find a finite domain for '$var_name' of type ''", "annotate it with @tla:bound $var_name ...", v.span.clone())
+                }
+            },
+        }
+    }
+    match override_dom.clone() {
+        .Some(od) => od.clone(),
+        .None => out.clone(),
+    }
+}
+
+priv fn init_of(v: SVarDecl) -> IrInit {
+    match v.init.clone() {
+        .Some(e) => match e.clone() {
+            SExpr.Int(n) => IrInit.Value(IrExpr.Int(n)),
+            SExpr.Str(s) => IrInit.Value(IrExpr.Str(s.clone())),
+            SExpr.Bool(b) => IrInit.Value(IrExpr.Bool(b)),
+            _ => IrInit.Domain(IrDomain.Bool),
+        },
+        .None => IrInit.Domain(IrDomain.Bool),
+    }
+}
+
+priv fn infer_collection_elem(items: Vec<SExpr>) -> IrDomain {
+    for it in items {
+        match it.clone() {
+            SExpr.Int(n) => return IrDomain.IntRange(min_i64_pub(n, n), max_i64_pub(n, n)),
+            SExpr.Str(s) => return IrDomain.StrSet([s.clone()]),
+            SExpr.Bool(b) => return IrDomain.Bool,
+            _ => (),
+        }
+    }
+    IrDomain.IntRange(-3, 3)
+}
+
+priv fn infer_value_domain_expr(move e: SExpr, opts: IrModelOptions) -> IrDomain {
+    match e.clone() {
+        SExpr.Int(n) => IrDomain.IntRange(n, n),
+        SExpr.Str(s) => IrDomain.StrSet([s.clone()]),
+        SExpr.Bool(b) => IrDomain.Bool,
+        SExpr.Array(items) => IrDomain.Seq(infer_collection_elem(items.clone()), 0, opts.max_seq_len),
+        _ => IrDomain.IntRange(opts.default_int_lo, opts.default_int_hi),
+    }
+}
+
+priv fn min_i64_pub(a: i64, b: i64) -> i64 { if a < b { a } else { b } }
+priv fn max_i64_pub(a: i64, b: i64) -> i64 { if a > b { a } else { b } }
+
+priv fn infer_var_int(v: SVarDecl, declared: Option<IrDomain>, actions: Vec<IrActionDecl>, opts: IrModelOptions, override_dom: Option<IrDomain>, mut bag: DiagBag) -> IrDomain {
+    let init = init_of(v.clone());
+    infer_int_domain(v.name.clone(), init, IrDomain.IntRange(opts.default_int_lo, opts.default_int_hi), declared, override_dom, actions, opts, mut bag, v.span.clone())
+}
+
+priv fn param_domain(p: SParam, lang: IrLang, opts: IrModelOptions, mut bag: DiagBag) -> IrDomain {
+    let t = p.type_text.clone()
+    let outcome = parse_type_domain(t.clone(), lang.clone(), opts.clone())
+    match outcome {
+        TypeOutcome.Exact(d) => d,
+        TypeOutcome.InferInt => {
+            bag.note(IrSeverity.Warn, "W_DEFAULT_DOMAIN", "parameter '${p.name}' defaults to ${opts.default_int_lo}..${opts.default_int_hi}", p.span.clone())
+            IrDomain.IntRange(opts.default_int_lo, opts.default_int_hi)
+        },
+        TypeOutcome.InferStr => {
+            bag.note(IrSeverity.Warn, "W_DEFAULT_DOMAIN", "parameter '${p.name}' defaults to the three-string set", p.span.clone())
+            IrDomain.StrSet(opts.default_strings.clone())
+        },
+        TypeOutcome.Float => {
+            bag.err(IrDiagCode.Float, "${ir_lang_name(lang.clone())}: floating-point type '${t}' has no finite domain", "scale to an integer type or use a small literal union", p.span.clone())
+            IrDomain.IntRange(opts.default_int_lo, opts.default_int_hi)
+        },
+        TypeOutcome.Unsupported => {
+            if t.len() == 0 {
+                bag.note(IrSeverity.Warn, "W_DEFAULT_DOMAIN", "parameter '${p.name}' defaults to ${opts.default_int_lo}..${opts.default_int_hi}", p.span.clone())
+                IrDomain.IntRange(opts.default_int_lo, opts.default_int_hi)
+            } else {
+                bag.err(IrDiagCode.UnsupportedType, "type '${t}' has no finite TLA+ domain", "use a literal union, enum, or @tla:bound", p.span.clone())
+                IrDomain.IntRange(opts.default_int_lo, opts.default_int_hi)
+            }
+        },
+    }
+}

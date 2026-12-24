@@ -1,0 +1,459 @@
+/// Language-neutral frontend IR: finite-domain state variables, atomic actions
+/// with guards and functional updates, pure helpers and properties.
+///
+/// This is the Blood rendering of the handoff's `ir.blood`. It lives in the
+/// `tla_blood` namespace (Blood has no imports); types are prefixed `Ir` to
+/// stay clear of the checker's `Expr`/`Module`/`Binder` names.
+namespace tla_blood
+
+pub enum IrLang {
+    Ts
+    Js
+    Py
+    Go
+    Java
+    CSharp
+    Cpp
+    Rust
+    Php
+    Ruby
+    Kotlin
+    Swift
+}
+
+pub struct IrSpan {
+    pub file: str = ""
+    pub start_line: u64 = 1
+    pub start_col: u64 = 1
+    pub end_line: u64 = 1
+    pub end_col: u64 = 1
+}
+
+pub fn ir_span(line: u64, col: u64) -> IrSpan {
+    IrSpan { start_line: line, start_col: col, end_line: line, end_col: col }
+}
+
+pub enum IrDomain {
+    Bool
+    IntRange(i64, i64)
+    IntSet(Vec<i64>)
+    StrSet(Vec<str>)
+    Seq(IrDomain, u64, u64)
+    Set(IrDomain, u64)
+    Map(IrDomain, IrDomain)
+    Record(Vec<IrRecordField>)
+    Tuple(Vec<IrDomain>)
+    Tagged(str, Vec<IrVariantDomain>)
+    Nullable(IrDomain)
+    Ref(str)
+}
+
+pub struct IrRecordField {
+    pub name: str
+    pub domain: IrDomain
+}
+
+pub struct IrVariantDomain {
+    pub name: str
+    pub fields: Vec<IrRecordField>
+}
+
+pub enum IrUnOp {
+    Not
+    Neg
+}
+
+pub enum IrBinOp {
+    Add
+    Sub
+    Mul
+    Div
+    Mod
+    Eq
+    Ne
+    Lt
+    Le
+    Gt
+    Ge
+    And
+    Or
+    Implies
+}
+
+pub enum IrQuantKind {
+    Forall
+    Exists
+}
+
+pub struct IrBinder {
+    pub name: str
+    pub domain: IrExpr
+}
+
+pub struct IrExprField {
+    pub name: str
+    pub value: IrExpr
+}
+
+/// Pure expression AST, one constructor per TLA+ operator the emitter writes.
+pub enum IrExpr {
+    Bool(bool)
+    Int(i64)
+    Str(str)
+    Null
+    Var(str)
+    Prev(str)
+    Param(str)
+    Local(str)
+    Un(IrUnOp, IrExpr)
+    Bin(IrBinOp, IrExpr, IrExpr)
+    If(IrExpr, IrExpr, IrExpr)
+    Let(str, IrExpr, IrExpr)
+    Call(str, Vec<IrExpr>)
+    Field(IrExpr, str)
+    Index(IrExpr, IrExpr)
+    Tuple(Vec<IrExpr>)
+    Record(Vec<IrExprField>)
+    Seq(Vec<IrExpr>)
+    SetEnum(Vec<IrExpr>)
+    Range(IrExpr, IrExpr)
+    In(IrExpr, IrExpr)
+    Subseteq(IrExpr, IrExpr)
+    SetUnion(Vec<IrExpr>)
+    SetIntersect(Vec<IrExpr>)
+    SetMinus(IrExpr, IrExpr)
+    SetOf(str, IrExpr, IrExpr)
+    Cardinality(IrExpr)
+    Len(IrExpr)
+    Append(IrExpr, IrExpr)
+    Concat(IrExpr, IrExpr)
+    Head(IrExpr)
+    Tail(IrExpr)
+    SubSeq(IrExpr, IrExpr, IrExpr)
+    DomainOf(IrExpr)
+    FuncUpdate(IrExpr, IrExpr, IrExpr)
+    Quant(IrQuantKind, Vec<IrBinder>, IrExpr)
+    Variant(str, Vec<IrExprField>)
+    DomainSet(IrDomain)
+}
+
+pub enum IrInit {
+    Value(IrExpr)
+    Domain(IrDomain)
+}
+
+pub struct IrVarDecl {
+    pub name: str
+    pub domain: IrDomain
+    pub init: IrInit
+    pub span: IrSpan
+}
+
+pub struct IrTypeDecl {
+    pub name: str
+    pub domain: IrDomain
+    pub symmetric: bool
+    pub span: IrSpan
+}
+
+pub struct IrParam {
+    pub name: str
+    pub domain: IrDomain
+    pub span: IrSpan
+}
+
+pub struct IrHelperDecl {
+    pub name: str
+    pub params: Vec<IrParam>
+    pub body: IrExpr
+    pub span: IrSpan
+}
+
+pub struct IrUpdate {
+    pub var: str
+    pub value: IrExpr
+    pub span: IrSpan
+}
+
+pub enum IrFairness {
+    None_
+    Weak
+    Strong
+}
+
+pub struct IrActionDecl {
+    pub name: str
+    pub params: Vec<IrParam>
+    pub guard: IrExpr
+    pub updates: Vec<IrUpdate>
+    pub fairness: IrFairness
+    pub span: IrSpan
+}
+
+pub enum IrPropKind {
+    Invariant
+    ActionProperty
+    Eventually
+    AlwaysEventually
+    EventuallyAlways
+    LeadsTo
+    Constraint
+    ActionConstraint
+    View
+    Symmetric
+    Refines
+}
+
+pub struct IrPropDecl {
+    pub name: str
+    pub kind: IrPropKind
+    pub expr: IrExpr
+    pub other: Option<IrExpr>
+    pub prev: Option<str>
+    pub span: IrSpan
+}
+
+pub enum IrSeverity {
+    Info
+    Warn
+    Error
+}
+
+pub struct IrNote {
+    pub severity: IrSeverity
+    pub code: str
+    pub message: str
+    pub span: IrSpan
+}
+
+pub struct IrModelOptions {
+    pub default_int_lo: i64 = -3
+    pub default_int_hi: i64 = 3
+    pub default_strings: Vec<str>
+    pub max_seq_len: u64 = 3
+    pub max_set_size: u64 = 3
+    pub max_unroll: u64 = 32
+    pub max_arg_lists: u64 = 1000000
+    pub check_deadlock: bool = false
+}
+
+pub fn ir_default_options() -> IrModelOptions {
+    IrModelOptions {
+        default_int_lo: -3,
+        default_int_hi: 3,
+        default_strings: ["", "a", "b"],
+        max_seq_len: 3,
+        max_set_size: 3,
+        max_unroll: 32,
+        max_arg_lists: 1000000,
+        check_deadlock: false,
+    }
+}
+
+pub struct IrModel {
+    pub name: str
+    pub lang: IrLang
+    pub source: str
+    pub types: Vec<IrTypeDecl>
+    pub vars: Vec<IrVarDecl>
+    pub helpers: Vec<IrHelperDecl>
+    pub actions: Vec<IrActionDecl>
+    pub props: Vec<IrPropDecl>
+    pub options: IrModelOptions
+    pub notes: Vec<IrNote>
+}
+
+pub enum IrDiagCode {
+    Syntax
+    UnsupportedConstruct
+    UnsupportedType
+    UnsupportedExpr
+    UnsupportedCall
+    NoFiniteDomain
+    BoundContradiction
+    AmbiguousExport
+    UnboundedState
+    ArgSpaceTooBig
+    Recursion
+    Aliasing
+    Concurrency
+    ExceptionFlow
+    Loop
+    Float
+    BadAnnotation
+    Import
+    NoModel
+    EmptyModel
+    BadIr
+}
+
+pub struct IrDiagnostic {
+    pub code: IrDiagCode
+    pub severity: IrSeverity
+    pub message: str
+    pub hint: str
+    pub span: IrSpan
+}
+
+pub struct IrExtractResult {
+    pub model: Option<IrModel>
+    pub diagnostics: Vec<IrDiagnostic>
+}
+
+pub struct IrEmitResult {
+    pub tla: str
+    pub cfg: str
+    pub diagnostics: Vec<IrDiagnostic>
+}
+
+pub fn ir_lang_name(lang: IrLang) -> str {
+    match lang {
+        IrLang.Ts => "ts",
+        IrLang.Js => "js",
+        IrLang.Py => "py",
+        IrLang.Go => "go",
+        IrLang.Java => "java",
+        IrLang.CSharp => "cs",
+        IrLang.Cpp => "cpp",
+        IrLang.Rust => "rust",
+        IrLang.Php => "php",
+        IrLang.Ruby => "rb",
+        IrLang.Kotlin => "kt",
+        IrLang.Swift => "swift",
+    }
+}
+
+pub fn ir_diag_code_name(code: IrDiagCode) -> str {
+    match code {
+        IrDiagCode.Syntax => "E_SYNTAX",
+        IrDiagCode.UnsupportedConstruct => "E_UNSUPPORTED_CONSTRUCT",
+        IrDiagCode.UnsupportedType => "E_UNSUPPORTED_TYPE",
+        IrDiagCode.UnsupportedExpr => "E_UNSUPPORTED_EXPR",
+        IrDiagCode.UnsupportedCall => "E_UNSUPPORTED_CALL",
+        IrDiagCode.NoFiniteDomain => "E_NO_FINITE_DOMAIN",
+        IrDiagCode.BoundContradiction => "E_BOUND_CONTRADICTION",
+        IrDiagCode.AmbiguousExport => "E_AMBIGUOUS_EXPORT",
+        IrDiagCode.UnboundedState => "E_UNBOUNDED_STATE",
+        IrDiagCode.ArgSpaceTooBig => "E_ARG_SPACE_TOO_BIG",
+        IrDiagCode.Recursion => "E_RECURSION",
+        IrDiagCode.Aliasing => "E_ALIASING",
+        IrDiagCode.Concurrency => "E_CONCURRENCY",
+        IrDiagCode.ExceptionFlow => "E_EXCEPTION_FLOW",
+        IrDiagCode.Loop => "E_LOOP",
+        IrDiagCode.Float => "E_FLOAT",
+        IrDiagCode.BadAnnotation => "E_BAD_ANNOTATION",
+        IrDiagCode.Import => "E_IMPORT",
+        IrDiagCode.NoModel => "E_NO_MODEL",
+        IrDiagCode.EmptyModel => "E_EMPTY_MODEL",
+        IrDiagCode.BadIr => "E_BAD_IR",
+    }
+}
+
+pub fn ir_severity_name(s: IrSeverity) -> str {
+    match s {
+        IrSeverity.Info => "info",
+        IrSeverity.Warn => "warn",
+        IrSeverity.Error => "error",
+    }
+}
+
+/// Deterministic external ordering: declaration order is preserved everywhere.
+pub fn ir_model_has_errors(diags: Vec<IrDiagnostic>) -> bool {
+    for d in diags {
+        if d.severity is .Error {
+            return true
+        }
+    }
+    false
+}
+
+pub fn ir_options_with_bounds(base: IrModelOptions, bounds: Vec<IrBoundOverride>) -> IrModelOptions {
+    IrModelOptions {
+        default_int_lo: base.default_int_lo,
+        default_int_hi: base.default_int_hi,
+        default_strings: base.default_strings.clone(),
+        max_seq_len: base.max_seq_len,
+        max_set_size: base.max_set_size,
+        max_unroll: base.max_unroll,
+        max_arg_lists: base.max_arg_lists,
+        check_deadlock: base.check_deadlock,
+    }
+}
+
+/// Explicit bound overrides (annotations and `--bound`). Kept separate from
+/// ModelOptions because they are per-name, not global limits.
+pub struct IrBoundOverride {
+    pub name: str
+    pub kind: str
+    pub lo: i64
+    pub hi: i64
+    pub strs: Vec<str>
+}
+
+pub fn ir_domain_size(d: IrDomain) -> u64 {
+    match d {
+        IrDomain.Bool => 2u64,
+        IrDomain.IntRange(lo, hi) => if hi >= lo { (hi - lo + 1).to_u64() } else { 0u64 },
+        IrDomain.IntSet(items) => items.len(),
+        IrDomain.StrSet(items) => items.len(),
+        IrDomain.Seq(elem, min_len, max_len) => {
+            let total: u64 = 0
+            let es = ir_domain_size(elem)
+            let mut_len = min_len
+            while mut_len <= max_len && mut_len <= 8 {
+                let p: u64 = 1
+                let k: u64 = 0
+                while k < mut_len {
+                    p *= es
+                    k += 1
+                }
+                total += p
+                mut_len += 1
+            }
+            if total > 100000000 { 100000001 } else { total }
+        },
+        IrDomain.Set(elem, max_size) => {
+            let es = ir_domain_size(elem)
+            if es > 30 { return 100000001 }
+            let total: u64 = 0
+            let k: u64 = 0
+            let c: u64 = 1
+            while k <= max_size && k <= es {
+                total += c
+                if es - k > 0 { c = c * (es - k) / (k + 1) }
+                k += 1
+            }
+            if total > 100000000 { 100000001 } else { total }
+        },
+        IrDomain.Map(k, v) => ir_domain_size(k) * ir_domain_size(v),
+        IrDomain.Record(fields) => {
+            let total: u64 = 1
+            for f in fields {
+                total *= ir_domain_size(f.domain)
+                if total > 100000000 { return 100000001 }
+            }
+            total
+        },
+        IrDomain.Tuple(items) => {
+            let total: u64 = 1
+            for it in items {
+                total *= ir_domain_size(it)
+                if total > 100000000 { return 100000001 }
+            }
+            total
+        },
+        IrDomain.Tagged(tag, variants) => {
+            let total: u64 = 0
+            for v in variants {
+                let p: u64 = 1
+                for f in v.fields {
+                    p *= ir_domain_size(f.domain)
+                }
+                total += p
+            }
+            total
+        },
+        IrDomain.Nullable(inner) => ir_domain_size(inner) + 1,
+        IrDomain.Ref(_) => 1,
+    }
+}
