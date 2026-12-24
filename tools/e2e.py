@@ -633,6 +633,14 @@ def pluscal_processes_with_await_goto_define():
     assert d['trace'][-1]['state']['shared'] == '2'
 
 
+@case
+def module_system_extends_nested_instances_and_op_arity():
+    spec = SPEC_DIR / 'ModuleSystem.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'generated': 5, 'distinct': 5, 'depth': 5},
+                        ['--cfg', str(SPEC_DIR / 'ModuleSystem.cfg')])
+    assert r.returncode == 0
+
+
 def main():
     global BINARY
     ap = argparse.ArgumentParser()
