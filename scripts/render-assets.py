@@ -96,11 +96,17 @@ def demo_svg(binary: Path) -> str:
     version = package_version()
     counter_code, counter = run(binary, ["examples/Counter.tla"])
     store_code, store = run(binary, ["examples/Store.tla"])
+    ts_code, ts_out = run(binary, ["check", "examples/counter.ts"])
+    py_code, py_out = run(binary, ["check", "examples/counter.py"])
 
     if counter_code != 0:
         raise SystemExit(f"Counter.tla exited {counter_code}, expected 0")
     if store_code != 12:
         raise SystemExit(f"Store.tla exited {store_code}, expected 12")
+    if ts_code != 0:
+        raise SystemExit(f"counter.ts exited {ts_code}, expected 0")
+    if py_code != 0:
+        raise SystemExit(f"counter.py exited {py_code}, expected 0")
 
     entries: list[tuple[str, str]] = []
     entries.append(("prompt", "$ ./tla-blood examples/Counter.tla"))
@@ -112,6 +118,16 @@ def demo_svg(binary: Path) -> str:
     entries.extend((classify(line, "out"), line) for line in store)
     entries.append(("prompt", "$ echo $?"))
     entries.append(("exit-err", str(store_code)))
+    entries.append(("blank", ""))
+    entries.append(("prompt", "$ ./tla-blood check examples/counter.ts"))
+    entries.extend((classify(line, "out"), line) for line in ts_out)
+    entries.append(("prompt", "$ echo $?"))
+    entries.append(("exit-ok", str(ts_code)))
+    entries.append(("blank", ""))
+    entries.append(("prompt", "$ ./tla-blood check examples/counter.py"))
+    entries.extend((classify(line, "out"), line) for line in py_out)
+    entries.append(("prompt", "$ echo $?"))
+    entries.append(("exit-ok", str(py_code)))
 
     width = 900
     pad_x = 26
@@ -124,7 +140,7 @@ def demo_svg(binary: Path) -> str:
     parts.append(
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
         f'viewBox="0 0 {width} {height}" role="img" '
-        f'aria-label="tla-blood v{version} checking examples/Counter.tla and examples/Store.tla">'
+        f'aria-label="tla-blood v{version} checking examples/Counter.tla, examples/Store.tla and the TS/Python source examples">'
     )
     parts.append(
         """<style>
@@ -158,7 +174,7 @@ def demo_svg(binary: Path) -> str:
     parts.append('<line class="border" x1="0.5" y1="42" x2="%d" y2="42"/>' % (width - 1))
     for i, color in enumerate(["#ff5f56", "#ffbd2e", "#27c93f"]):
         parts.append(f'<circle cx="{22 + i * 20}" cy="21" r="6" fill="{color}"/>')
-    parts.append(f'<text class="title" x="{width // 2}" y="25" text-anchor="middle">tla-blood v{escape(version)} — real output · examples/Counter.tla and examples/Store.tla</text>')
+    parts.append(f'<text class="title" x="{width // 2}" y="25" text-anchor="middle">tla-blood v{escape(version)} — real output · specs and source code</text>')
 
     delay = 0.25
     for idx, (kind, line) in enumerate(entries):
@@ -287,17 +303,17 @@ def architecture_svg() -> str:
     # column 1
     parts.append(box(26, 54, "examples/*.tla", [".tla modules", "TLA+ subset"]))
     parts.append(box(26, 156, "examples/*.cfg", ["SPECIFICATION / INIT", "NEXT / INVARIANT"]))
-    parts.append(box(26, 288, "source files", ["top-10 languages", "planned — not in v0.0.1"], fill="#1c1917", stroke="#9a6700", title_fill="#e3b341", dashed=True))
+    parts.append(box(26, 288, "source files", ["TS/JS + Python today", "more languages next"]))
     # column 2
     parts.append(box(254, 54, "lexer.blood", ["tokens", "comments"]))
     parts.append(box(254, 156, "parser.blood", ["recursive descent", "ast.blood"]))
-    parts.append(box(254, 288, "source frontends", ["extractor → IR → TLA+", "planned — in progress"], fill="#1c1917", stroke="#9a6700", title_fill="#e3b341", dashed=True))
+    parts.append(box(254, 288, "source frontends", ["ts/py frontend → ir.blood", "build_model → tla_emit"]))
     # column 3
     parts.append(box(482, 54, "eval.blood", ["relational actions", "value.blood"]))
     parts.append(box(482, 156, "checker.blood", ["BFS + distinct table", "invariants, parent links"]))
     parts.append(box(482, 288, "cfg.blood", ["SPECIFICATION / INIT", "NEXT / INVARIANT"]))
     # column 4
-    parts.append(box(710, 54, "report.blood", ["TLC-style trace", "everystate JSON"]))
+    parts.append(box(710, 54, "report.blood", ["TLC trace · JSON", "report bundle"]))
     parts.append(box(710, 156, "main.blood", ["CLI flags, exit codes", "0 · 12 · 2 · 75 · 150 · 151"]))
     # arrows
     parts.append(arrow(216, 91, 254, 91))
@@ -307,11 +323,11 @@ def architecture_svg() -> str:
     parts.append(arrow(444, 91, 482, 91))
     parts.append(arrow(672, 91, 710, 91))
     parts.append(arrow(672, 193, 710, 193))
-    parts.append(arrow(216, 325, 254, 325, color="#d29922", dashed=True))
-    parts.append(arrow(349, 288, 349, 230, "emits TLA+", color="#d29922", dashed=True))
+    parts.append(arrow(216, 325, 254, 325))
+    parts.append(arrow(349, 288, 349, 230, "emits TLA+"))
     parts.append(arrow(577, 193, 577, 230))
     parts.append(arrow(577, 230, 577, 288))
-    parts.append('<text x="26" y="428" class="planned">Solid boxes ship in v0.0.1. Dashed boxes are the planned multi-language frontends (extract → finite-state model → TLA+ → same engine).</text>')
+    parts.append('<text x="26" y="428" class="planned">v0.1.0 ships the TS/JS and Python frontends: extract → finite-state model → TLA+ → the same engine.</text>')
     parts.append('<text x="26" y="448" class="boxline">Every .blood file compiles together into one native binary with the Blood 0.0.21 toolchain; no Java, no TLC.</text>')
     parts.append("</svg>")
     return "\n".join(parts) + "\n"
