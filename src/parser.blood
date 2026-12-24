@@ -1125,6 +1125,52 @@ priv fn parse_instance_with(mut p: Parser) -> Vec<(str, Expr)> fails { SyntaxErr
     subs
 }
 
+priv fn parse_const_decls(mut p: Parser) -> Vec<(str, Vec<str>)> fails { SyntaxError } {
+    let out: Vec<(str, Vec<str>)> = []
+    let more = true
+    while more {
+        if looks_like_def_start(p) {
+            more = false
+        } else {
+            let nt = p.peek()
+            if nt.kind is .Ident && !is_decl_keyword(nt.text.clone()) {
+                let cname = nt.text.clone()
+                p.advance()
+                let params: Vec<str> = []
+                if is_sym(p, "(") {
+                    p.advance()
+                    while !(p.peek().kind is .Eof) && !is_sym(p, ")") {
+                        if is_sym(p, ",") {
+                            p.advance()
+                        } else {
+                            let pn = p.peek()
+                            params.push(pn.text.clone())
+                            p.advance()
+                        }
+                    }
+                    if is_sym(p, ")") { p.advance() }
+                } else if cname.len() > 2 && cname[0..1] == "_" && cname[cname.len() - 1..cname.len()] == "_" {
+                    params.push("_".clone())
+                    params.push("_".clone())
+                }
+                out.push((cname, params))
+                if is_sym(p, ",") {
+                    p.advance()
+                    let after = p.peek()
+                    if !(after.kind is .Ident) || looks_like_def_start(p) || is_decl_keyword(after.text.clone()) {
+                        more = false
+                    }
+                } else {
+                    more = false
+                }
+            } else {
+                more = false
+            }
+        }
+    }
+    out
+}
+
 priv fn parse_one_module(mut p: Parser) -> Module fails { SyntaxError } {
     let start_tok = p.advance()
     let name = start_tok.text
@@ -1133,6 +1179,7 @@ priv fn parse_one_module(mut p: Parser) -> Module fails { SyntaxError } {
     let extends: Vec<str> = []
     let instances: Vec<Instance> = []
     let nested: Vec<Module> = []
+    let constants: Vec<(str, Vec<str>)> = []
     while !(p.peek().kind is .Eof) {
         let t = p.peek()
         if t.kind is .ModuleStart {
@@ -1170,7 +1217,10 @@ priv fn parse_one_module(mut p: Parser) -> Module fails { SyntaxError } {
             }
         } else if t.kind is .Ident && (t.text == "CONSTANT" || t.text == "CONSTANTS") {
             p.advance()
-            let _names = parse_decl_names(mut p)?
+            let names = parse_const_decls(mut p)?
+            for c in names {
+                constants.push(c.clone())
+            }
         } else if t.kind is .Ident && (t.text == "VARIABLES" || t.text == "VARIABLE") {
             p.advance()
             let names = parse_decl_names(mut p)?
@@ -1298,7 +1348,7 @@ priv fn parse_one_module(mut p: Parser) -> Module fails { SyntaxError } {
     if name == "" {
         fail SyntaxError { line: 1, message: "no MODULE header found" }
     }
-    Module { name, vars, defs, extends, instances, nested }
+    Module { name, vars, defs, extends, instances, nested, constants }
 }
 
 pub fn parse_module(move toks: Vec<Token>) -> Module fails { SyntaxError } {

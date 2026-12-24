@@ -1527,7 +1527,7 @@ priv fn load_extends(m: Module, dir: str, depth: u64, reg: Vec<Module>) -> Modul
         }
         i += 1
     }
-    Module { name: m.name.clone(), vars: vars.clone(), defs: defs.clone(), extends: m.extends.clone(), instances: m.instances.clone(), nested: m.nested.clone() }
+    Module { name: m.name.clone(), vars: vars.clone(), defs: defs.clone(), extends: m.extends.clone(), instances: m.instances.clone(), nested: m.nested.clone(), constants: m.constants.clone() }
 }
 
 priv fn add_spec_action_def(m: Module, name: str, body: Expr) -> Module {
@@ -1696,6 +1696,14 @@ priv fn strip_cfg_module_override(text: str) -> str {
     text[base..text.len()].clone()
 }
 
+priv fn norm_op_const(name: str) -> str {
+    let out = name.clone()
+    if name.len() > 2 && name[0..1] == "_" && name[name.len() - 1..name.len()] == "_" {
+        out = name[1..name.len() - 1].clone()
+    }
+    out.clone()
+}
+
 priv fn apply_constants(m: Module, constants: Vec<(str, str)>) -> (Module, str) {
     let defs: Vec<Def> = []
     let err = ""
@@ -1704,10 +1712,12 @@ priv fn apply_constants(m: Module, constants: Vec<(str, str)>) -> (Module, str) 
             let cname = c.0.clone()
             let value_text = c.1.clone()
             let stripped_text = strip_cfg_module_override(value_text.clone())
+            let raw_expr: Expr = Expr.Bool(false)
             let parsed = try {
                 let value_toks = lex(stripped_text)?
                 let vp = Parser { toks: value_toks, pos: 0 }
                 let parsed0 = parse_expr(mut vp, 0)?
+                raw_expr = parsed0.clone()
                 match parsed0.clone() {
                     Expr.Var(v) => {
                         if m.find(v.clone()) is .Some(_) {
@@ -1726,7 +1736,60 @@ priv fn apply_constants(m: Module, constants: Vec<(str, str)>) -> (Module, str) 
                 },
             }
             if err.len() == 0 {
-                defs.push(Def { name: cname.clone(), params: [], body: parsed })
+                let raw_ref = raw_expr.clone()
+                let arity: u64 = 0
+                for cd in m.constants.clone() {
+                    if cd.0 == cname || norm_op_const(cd.0.clone()) == cname { arity = cd.1.len() }
+                }
+                if arity == 0 {
+                    match m.find(cname.clone()) {
+                        .Some(d) => arity = d.params.len(),
+                        .None => (),
+                    }
+                }
+                if arity == 0 {
+                    match raw_expr.clone() {
+                        Expr.Var(refname) => {
+                            match m.find(refname.clone()) {
+                                .Some(d) => arity = d.params.len(),
+                                .None => match infix_info(refname.clone()) {
+                                    .Some(_) => arity = 2,
+                                    .None => (),
+                                },
+                            }
+                        },
+                        _ => (),
+                    }
+                }
+                if arity > 0 {
+                    let pnames: Vec<str> = []
+                    let vargs: Vec<Expr> = []
+                    for i in 0..arity {
+                        let pn = "__cfg_p${i}"
+                        pnames.push(pn.clone())
+                        vargs.push(Expr.Var(pn))
+                    }
+                    let body = Expr.Apply(parsed.clone(), vargs.clone())
+                    match raw_ref.clone() {
+                        Expr.Var(refname) => {
+                            let inf = infix_info(refname.clone())
+                            match inf {
+                                .Some(info) => if arity == 2 {
+                                    body = Expr.Binary(info.0, vargs[0].clone(), vargs[1].clone())
+                                } else {
+                                    body = Expr.OpCall(refname.clone(), vargs.clone())
+                                },
+                                .None => {
+                                    body = Expr.OpCall(refname.clone(), vargs.clone())
+                                },
+                            }
+                        },
+                        _ => (),
+                    }
+                    defs.push(Def { name: cname.clone(), params: pnames, body })
+                } else {
+                    defs.push(Def { name: cname.clone(), params: [], body: parsed })
+                }
             }
         }
     }
@@ -1764,7 +1827,7 @@ priv fn apply_constants(m: Module, constants: Vec<(str, str)>) -> (Module, str) 
                 all_defs.push(Def { name: d.name.clone(), params: d.params.clone(), body: subst_expr(d.body.clone(), overrides.clone(), []), op_params: d.op_params.clone() })
             }
         }
-        (Module { name: m.name.clone(), vars: m.vars.clone(), defs: all_defs, extends: m.extends.clone(), instances: m.instances.clone() }, "")
+        (Module { name: m.name.clone(), vars: m.vars.clone(), defs: all_defs, extends: m.extends.clone(), instances: m.instances.clone(), constants: m.constants.clone() }, "")
     }
 }
 
