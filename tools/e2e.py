@@ -676,6 +676,18 @@ def spec_formula_extracts_explicit_init_and_action_expression():
 
 
 @case
+def let_init_under_specification_explores_states():
+    spec = SPEC_DIR / 'LetInitSpec.tla'
+    cfg = ['--cfg', str(SPEC_DIR / 'LetInitSpec.cfg')]
+    r, d = check_counts(spec, {'status': 'ok', 'generated': 8, 'distinct': 8, 'depth': 4}, cfg)
+    assert r.returncode == 0
+    r, d = check_counts(spec, {'status': 'invariant', 'name': 'InvFail', 'depth': 3},
+                        cfg + ['--invariant', 'InvFail'])
+    assert r.returncode == 12
+    assert [s['state']['y'] for s in d['trace']] == ['0', '1', '2']
+
+
+@case
 def unqualified_instance_supplies_init_and_next():
     spec = SPEC_DIR / 'InstanceInit.tla'
     r, d = check_counts(spec, {'status': 'ok', 'generated': 4, 'distinct': 3, 'depth': 3},
@@ -685,17 +697,16 @@ def unqualified_instance_supplies_init_and_next():
 
 
 @case
-def missing_init_and_initless_spec_formula_are_zero_state_models():
+def missing_init_and_initless_spec_formula_report_config_error():
     for name in ('NoInitModel', 'NoInitSpec'):
         spec = SPEC_DIR / f'{name}.tla'
-        r, d = check_counts(spec, {'status': 'ok', 'generated': 0, 'distinct': 0, 'queue': 0},
+        r, d = check_counts(spec, {'status': 'error', 'generated': 0, 'distinct': 0, 'queue': 0},
                             ['--cfg', str(SPEC_DIR / f'{name}.cfg')])
-        assert r.returncode == 0, name
-        if name == 'NoInitModel':
-            assert d['vars'] == ['x']
+        assert r.returncode == 151, name
+        assert 'Init' in d['message'] or 'initial-state' in d['message'], d['message']
     t = run(SPEC_DIR / 'NoInitModel.tla', ['--cfg', str(SPEC_DIR / 'NoInitModel.cfg')])
-    assert t.returncode == 0
-    assert '0 states generated, 0 distinct states found' in t.stdout
+    assert t.returncode == 151
+    assert 'Error: config error:' in t.stderr
 
 
 @case
