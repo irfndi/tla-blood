@@ -77,31 +77,50 @@ priv fn state_from_vars(m: Module, env: Env) -> State fails { EvalError } {
     make_state(m, values)
 }
 
+priv fn walk_spec(e: Expr, init: str, next: str) -> (str, str) {
+    match e {
+        Expr.Binary(BinOp.And, lhs, rhs) => {
+            let (i1, n1) = walk_spec(lhs.clone(), init, next)
+            walk_spec(rhs.clone(), i1, n1)
+        },
+        Expr.ActionOp(inner, _) => {
+            let n = match inner {
+                Expr.Var(v) => v.clone(),
+                _ => "",
+            }
+            let nn = if next.len() == 0 { n } else { next.clone() }
+            (init.clone(), nn)
+        },
+        Expr.Always(inner) => walk_spec(inner.clone(), init.clone(), next.clone()),
+        Expr.Eventually(inner) => walk_spec(inner.clone(), init.clone(), next.clone()),
+        Expr.Var(v) => {
+            if init.len() == 0 {
+                (v.clone(), next.clone())
+            } else if next.len() == 0 {
+                (init.clone(), v.clone())
+            } else {
+                (init.clone(), next.clone())
+            }
+        },
+        _ => (init.clone(), next.clone()),
+    }
+}
+
 pub fn resolve_spec(m: Module, spec_name: str) -> Option<(str, str)> {
     match m.find(spec_name) {
         .None => .None,
-        .Some(d) => match d.body {
-            Expr.Binary(BinOp.And, lhs, rhs) => {
-                let init_name = match lhs.clone() {
-                    Expr.Var(n) => n,
-                    _ => "",
-                }
-                let next_name = match rhs.clone() {
-                    Expr.ActionOp(inner, _) => match inner.clone() {
-                        Expr.Var(n) => n,
-                        _ => "",
-                    },
-                    Expr.Var(n) => n,
-                    _ => "",
-                }
-                if init_name != "" && next_name != "" {
+        .Some(d) => match d.body.clone() {
+            Expr.Var(n) => .Some((n.clone(), "Next")),
+            body => {
+                let (init_name, next_name) = walk_spec(body, "", "")
+                if init_name.len() > 0 && next_name.len() > 0 {
                     .Some((init_name, next_name))
+                } else if init_name.len() > 0 {
+                    .Some((init_name, "Next"))
                 } else {
                     .None
                 }
             },
-            Expr.Var(n) => .Some((n.clone(), "Next")),
-            _ => .None,
         },
     }
 }

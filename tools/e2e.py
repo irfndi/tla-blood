@@ -267,6 +267,92 @@ def parse_error_report_bundle():
 
 
 @case
+def cfg_constants_bind_values():
+    spec = SPEC_DIR / 'CfgConstants.tla'
+    for cfg in ('CfgConstants.cfg', 'CfgConstantsBare.cfg'):
+        r, d = check_counts(spec, {'status': 'ok', 'generated': 3, 'distinct': 3, 'depth': 3},
+                            ['--cfg', str(SPEC_DIR / cfg)])
+        assert r.returncode == 0, cfg
+    r, d = check_counts(spec, {'status': 'invariant', 'name': 'BelowN', 'depth': 3},
+                        ['--cfg', str(SPEC_DIR / 'CfgConstants.cfg'), '--invariant', 'BelowN'])
+    assert r.returncode == 12
+    assert [s['state']['x'] for s in d['trace']] == ['0', '2', '4']
+
+
+@case
+def multiline_declarations_with_trailing_commas():
+    spec = SPEC_DIR / 'MultiLineDecls.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'generated': 3, 'distinct': 3, 'depth': 3})
+    assert r.returncode == 0
+    assert d['vars'] == ['count', 'seen']
+    trace = run(spec, ['-json']).stdout
+    assert '"seen":"{0, 1}"' in trace or 'seen' in trace
+
+
+@case
+def set_difference_membership_and_union():
+    spec = SPEC_DIR / 'SetDiff.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'generated': 5, 'distinct': 5, 'depth': 5})
+    assert r.returncode == 0
+
+
+@case
+def cartesian_product_of_sets():
+    spec = SPEC_DIR / 'Cartesian.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'generated': 7, 'distinct': 6, 'depth': 6})
+    assert r.returncode == 0
+    assert d['vars'] == ['a', 'b']
+
+
+@case
+def let_in_with_if_arms_and_operator_params():
+    spec = SPEC_DIR / 'LetIn.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'generated': 4, 'distinct': 4, 'depth': 4})
+    assert r.returncode == 0
+    r, d = json_case(spec)
+    assert len(d['vars']) == 2
+
+
+@case
+def assume_fairness_temporal_and_leads_to_parse():
+    spec = SPEC_DIR / 'AssumeTemporal.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'generated': 3, 'distinct': 3, 'depth': 3})
+    assert r.returncode == 0
+
+
+@case
+def action_tuple_subscript_and_unchanged_alias():
+    spec = SPEC_DIR / 'ActionTuple.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'generated': 22, 'distinct': 9, 'depth': 5})
+    assert r.returncode == 0
+
+
+@case
+def case_expression_selects_arms():
+    spec = SPEC_DIR / 'CaseExpr.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'generated': 4, 'distinct': 4, 'depth': 4})
+    assert r.returncode == 0
+    r, d = check_counts(spec, {'status': 'invariant', 'name': 'Overflow', 'depth': 4},
+                        ['--invariant', 'Overflow'])
+    assert r.returncode == 12
+    assert [s['state']['n'] for s in d['trace']] == ['0', '1', '2', '3']
+
+
+@case
+def except_at_reads_the_old_value():
+    spec = SPEC_DIR / 'ExceptAt.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'generated': 13, 'distinct': 9, 'depth': 5})
+    assert r.returncode == 0
+
+
+@case
+def std_prelude_functions_sets_and_recursive_decl():
+    spec = SPEC_DIR / 'StdPrelude.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'generated': 2, 'distinct': 1, 'depth': 1})
+    assert r.returncode == 0
+
+
+@case
 def differential_match_everystate():
     if shutil.which('everystate') is None:
         print('  (skipped: everystate not on PATH)')

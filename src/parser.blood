@@ -4,6 +4,7 @@ namespace tla_blood
 pub struct Parser {
     pub toks: Vec<Token>
     pub pos: u64
+    pub stop_bullets: bool = false
 }
 
 priv fn Parser.peek(p: Parser) -> Token {
@@ -64,8 +65,12 @@ priv fn infix_info(text: str) -> Option<(BinOp, u8, bool)> {
     else if text == "\\in" { .Some((BinOp.In, 5, false)) }
     else if text == "\\notin" { .Some((BinOp.NotIn, 5, false)) }
     else if text == "\\subseteq" { .Some((BinOp.Subseteq, 5, false)) }
+    else if text == "~>" { .Some((BinOp.LeadsTo, 1, true)) }
     else if text == "\\cup" || text == "\\union" { .Some((BinOp.Union, 6, false)) }
     else if text == "\\cap" || text == "\\intersect" { .Some((BinOp.Inter, 6, false)) }
+    else if text == "\\" { .Some((BinOp.Diff, 6, false)) }
+    else if text == "\\X" || text == "\\times" { .Some((BinOp.Cartesian, 6, false)) }
+    else if text == "\\o" { .Some((BinOp.SeqConcat, 8, false)) }
     else if text == ".." { .Some((BinOp.Range, 7, false)) }
     else if text == "+" { .Some((BinOp.Add, 8, false)) }
     else if text == "-" { .Some((BinOp.Sub, 8, false)) }
@@ -81,6 +86,12 @@ pub fn parse_expr(mut p: Parser, min_prec: u8) -> Expr fails { SyntaxError } {
         let t = p.peek()
         if !(t.kind is .Symbol) {
             break left
+        }
+        if p.stop_bullets && (t.text == "/\\" || t.text == "\\/") && p.pos > 0 {
+            let prev = p.toks[p.pos - 1].clone()
+            if prev.line < t.line {
+                break left
+            }
         }
         match infix_info(t.text) {
             .Some(info) => {
@@ -99,12 +110,24 @@ pub fn parse_expr(mut p: Parser, min_prec: u8) -> Expr fails { SyntaxError } {
     result
 }
 
+priv fn parse_branch_expr(mut p: Parser) -> Expr fails { SyntaxError } {
+    let prev = p.stop_bullets
+    p.stop_bullets = true
+    let e = parse_expr(mut p, 0)?
+    p.stop_bullets = prev
+    e
+}
+
 priv fn parse_unary(mut p: Parser) -> Expr fails { SyntaxError } {
     let t = p.peek()
     if t.kind is .Symbol && (t.text == "/\\" || t.text == "\\/") {
         // Leading bullet in a multi-line conjunction/disjunction: `== /\ a /\ b`.
         p.advance()
         parse_expr(mut p, 0)?
+    } else if t.kind is .Symbol && t.text == "<>" {
+        p.advance()
+        let inner = parse_unary(mut p)?
+        Expr.Eventually(inner)
     } else if t.kind is .Symbol && t.text == "~" {
         p.advance()
         let inner = parse_unary(mut p)?
@@ -129,6 +152,10 @@ priv fn parse_postfix(mut p: Parser) -> Expr fails { SyntaxError } {
                 _ => fail SyntaxError { line: t.line, message: "prime (') applies only to a variable" },
             }
         } else if t.kind is .Symbol && t.text == "[" {
+            let after = peek_at(p, 1)
+            if after.kind is .Symbol && after.text == "]" {
+                break base
+            }
             p.advance()
             let args: Vec<Expr> = []
             args.push(parse_expr(mut p, 0)?)
@@ -192,8 +219,70 @@ priv fn parse_if(mut p: Parser) -> Expr fails { SyntaxError } {
     if else_tok.text != "ELSE" {
         fail SyntaxError { line: else_tok.line, message: "expected ELSE, found '${else_tok.text}'" }
     }
-    let else_expr = parse_expr(mut p, 0)?
+    let else_expr = parse_branch_expr(mut p)?
     Expr.If(cond, then_expr, else_expr)
+}
+
+priv fn parse_let(mut p: Parser) -> Expr fails { SyntaxError } {
+    p.advance() // LET
+    let defs: Vec<(str, Vec<str>, Expr)> = []
+    let more = true
+    while more {
+        let name = expect_ident(mut p)?
+        let params: Vec<str> = []
+        if is_sym(p, "(") {
+            p.advance()
+            if !is_sym(p, ")") {
+                let first_param = expect_ident(mut p)?
+                params.push(first_param.text)
+                while is_sym(p, ",") {
+                    p.advance()
+                    let next_param = expect_ident(mut p)?
+                    params.push(next_param.text)
+                }
+            }
+            expect_sym(mut p, ")")?
+        }
+        expect_sym(mut p, "==")?
+        let body = parse_expr(mut p, 0)?
+        defs.push((name.text, params, body))
+        let nt = p.peek()
+        if nt.kind is .Ident && nt.text == "IN" {
+            p.advance()
+            more = false
+        }
+    }
+    let body = parse_expr(mut p, 0)?
+    Expr.Let(defs, body)
+}
+
+priv fn parse_case(mut p: Parser) -> Expr fails { SyntaxError } {
+    p.advance() // CASE
+    let arms: Vec<(Expr, Expr)> = []
+    let default: Option<Expr> = .None
+    let done = false
+    while !done {
+        let t = p.peek()
+        if t.kind is .Ident && t.text == "OTHER" {
+            p.advance()
+            expect_sym(mut p, "->")?
+            default = .Some(parse_branch_expr(mut p)?)
+            done = true
+        } else {
+            let cond = parse_expr(mut p, 0)?
+            expect_sym(mut p, "->")?
+            let value = parse_branch_expr(mut p)?
+            arms.push((cond, value))
+            let close = peek_at(p, 1)
+            if is_sym(p, "[") && close.kind is .Symbol && close.text == "]" {
+                p.advance()
+                p.advance()
+            } else {
+                done = true
+            }
+        }
+    }
+    Expr.Case(arms, default)
 }
 
 priv fn parse_set(mut p: Parser) -> Expr fails { SyntaxError } {
@@ -265,9 +354,10 @@ priv fn parse_bracket(mut p: Parser) -> Expr fails { SyntaxError } {
     p.advance() // [
     let t0 = p.peek()
     if t0.kind is .Symbol && t0.text == "]" {
-        // `[]` (always) prefix; parse the action operator that follows.
+        // `[]` (always) prefix; parse the operand that follows.
         p.advance()
-        return parse_bracket(mut p)?
+        let inner = parse_unary(mut p)?
+        return Expr.Always(inner)
     }
     let t1 = peek_at(p, 1)
     if t0.kind is .Ident && t1.kind is .Symbol && t1.text == "|->" {
@@ -298,10 +388,40 @@ priv fn parse_bracket(mut p: Parser) -> Expr fails { SyntaxError } {
     }
     let base = parse_expr(mut p, 0)?
     let after = p.peek()
+    if after.kind is .Symbol && after.text == "->" {
+        p.advance()
+        let codomain = parse_expr(mut p, 0)?
+        expect_sym(mut p, "]")?
+        return Expr.FuncSet(base, codomain)
+    }
     if after.kind is .Symbol && after.text == "]" {
         p.advance()
-        let var_tok = expect_ident(mut p)?
-        return Expr.ActionOp(base, var_tok.text)
+        let subscript: Vec<str> = []
+        let marker = p.peek()
+        if marker.kind is .Ident && marker.text == "_" {
+            p.advance()
+        } else if marker.kind is .Ident && marker.text.starts_with("_") {
+            let merged = p.advance()
+            subscript.push(merged.text[1..].clone())
+        }
+        if is_sym(p, "<<") {
+            p.advance()
+            let more = true
+            while more {
+                let v = expect_ident(mut p)?
+                subscript.push(v.text)
+                if is_sym(p, ",") {
+                    p.advance()
+                } else {
+                    more = false
+                }
+            }
+            expect_sym(mut p, ">>")?
+        } else if subscript.len() == 0 {
+            let var_tok = expect_ident(mut p)?
+            subscript.push(var_tok.text)
+        }
+        return Expr.ActionOp(base, subscript)
     }
     let kw = expect_ident(mut p)?
     if kw.text != "EXCEPT" {
@@ -338,6 +458,10 @@ priv fn parse_primary(mut p: Parser) -> Expr fails { SyntaxError } {
             }
             expect_sym(mut p, ")")?
             return first
+        }
+        if t.text == "@" {
+            p.advance()
+            return Expr.At
         }
         if t.text == "{" {
             return parse_set(mut p)?
@@ -380,6 +504,19 @@ priv fn parse_primary(mut p: Parser) -> Expr fails { SyntaxError } {
         if t.text == "IF" {
             return parse_if(mut p)?
         }
+        if t.text == "LET" {
+            return parse_let(mut p)?
+        }
+        if t.text == "CASE" {
+            return parse_case(mut p)?
+        }
+        if t.text == "DOMAIN" {
+            p.advance()
+            let operand = parse_unary(mut p)?
+            let args: Vec<Expr> = []
+            args.push(operand)
+            return Expr.OpCall("DOMAIN", args)
+        }
         if t.text == "UNCHANGED" {
             p.advance()
             let operand = parse_unary(mut p)?
@@ -395,6 +532,48 @@ priv fn parse_primary(mut p: Parser) -> Expr fails { SyntaxError } {
     fail SyntaxError { line: t.line, message: "unexpected token '${t.text}'" }
 }
 
+priv fn is_decl_keyword(name: str) -> bool {
+    name == "VARIABLES" || name == "VARIABLE" || name == "CONSTANTS" || name == "CONSTANT" || name == "EXTENDS" || name == "ASSUME" || name == "THEOREM" || name == "RECURSIVE" || name == "INSTANCE" || name == "LOCAL"
+}
+
+priv fn looks_like_def_start(p: Parser) -> bool {
+    let t0 = p.peek()
+    if t0.kind is .Ident {
+        let t1 = peek_at(p, 1)
+        t1.kind is .Symbol && (t1.text == "==" || t1.text == "(")
+    } else {
+        false
+    }
+}
+
+priv fn parse_decl_names(mut p: Parser) -> Vec<str> fails { SyntaxError } {
+    let names: Vec<str> = []
+    let more = true
+    while more {
+        if looks_like_def_start(p) {
+            more = false
+        } else {
+            let nt = p.peek()
+            if nt.kind is .Ident && !is_decl_keyword(nt.text.clone()) {
+                names.push(nt.text)
+                p.advance()
+                if is_sym(p, ",") {
+                    p.advance()
+                    let after = p.peek()
+                    if !(after.kind is .Ident) || looks_like_def_start(p) || is_decl_keyword(after.text.clone()) {
+                        more = false
+                    }
+                } else {
+                    more = false
+                }
+            } else {
+                more = false
+            }
+        }
+    }
+    names
+}
+
 pub fn parse_module(move toks: Vec<Token>) -> Module fails { SyntaxError } {
     let p = Parser { toks, pos: 0 }
     let name: str = ""
@@ -407,31 +586,44 @@ pub fn parse_module(move toks: Vec<Token>) -> Module fails { SyntaxError } {
             p.advance()
         } else if t.kind is .ModuleEnd {
             break
-        } else if t.kind is .Ident && (t.text == "EXTENDS" || t.text == "CONSTANT" || t.text == "CONSTANTS") {
+        } else if t.kind is .Ident && t.text == "EXTENDS" {
+            p.advance()
+            let nt = p.peek()
+            if nt.kind is .Ident {
+                p.advance()
+            }
+            while is_sym(p, ",") {
+                p.advance()
+                let partner = p.peek()
+                if partner.kind is .Ident {
+                    p.advance()
+                } else {
+                    fail SyntaxError { line: partner.line, message: "expected a module name after ','" }
+                }
+            }
+        } else if t.kind is .Ident && (t.text == "CONSTANT" || t.text == "CONSTANTS") {
+            p.advance()
+            let _names = parse_decl_names(mut p)?
+        } else if t.kind is .Ident && (t.text == "VARIABLES" || t.text == "VARIABLE") {
+            p.advance()
+            let names = parse_decl_names(mut p)?
+            for v in names {
+                vars.push(v.clone())
+            }
+        } else if t.kind is .Ident && t.text == "RECURSIVE" {
             let ln = t.line
             p.advance()
             while !(p.peek().kind is .Eof) && p.peek().line == ln && !(p.peek().kind is .ModuleEnd) {
                 p.advance()
             }
-        } else if t.kind is .Ident && (t.text == "VARIABLES" || t.text == "VARIABLE") {
-            let ln = t.line
+        } else if t.kind is .Ident && t.text == "ASSUME" {
             p.advance()
-            let more = true
-            while more {
-                let nt = p.peek()
-                if nt.kind is .Ident && nt.line == ln {
-                    vars.push(nt.text)
-                    p.advance()
-                    let sep = p.peek()
-                    if sep.kind is .Symbol && sep.text == "," && sep.line == ln {
-                        p.advance()
-                    } else {
-                        more = false
-                    }
-                } else {
-                    more = false
-                }
+            let t1 = peek_at(p, 1)
+            if p.peek().kind is .Ident && t1.kind is .Symbol && t1.text == "==" {
+                p.advance()
+                p.advance()
             }
+            let _assumption = parse_expr(mut p, 0)?
         } else if t.kind is .Ident {
             let def_name = p.advance()
             let params: Vec<str> = []
