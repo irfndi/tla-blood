@@ -557,6 +557,30 @@ def leads_to_action_safety_and_quantified_temporal():
         assert d['status'] == 'liveness' and d['name'] == prop, d
         assert 'loopTo' in d and len(d['trace']) >= 2, d
 
+@case
+def pluscal_sequential_procedure_macro_either():
+    spec = SPEC_DIR / 'PlusCalSequential.tla'
+    cfg = ['--cfg', str(SPEC_DIR / 'PlusCalSequential.cfg')]
+    r, d = check_counts(spec, {'status': 'ok', 'generated': 19, 'distinct': 15}, cfg)
+    assert r.returncode == 0
+    r, d = check_counts(spec, {'status': 'invariant', 'name': 'NeverDone', 'depth': 8},
+                        cfg + ['--invariant', 'NeverDone'])
+    assert r.returncode == 12
+    assert d['trace'][0]['state']['done'] == 'FALSE'
+
+
+@case
+def pluscal_processes_with_await_goto_define():
+    spec = SPEC_DIR / 'PlusCalProcesses.tla'
+    cfg = ['--cfg', str(SPEC_DIR / 'PlusCalProcesses.cfg')]
+    r, d = check_counts(spec, {'status': 'ok', 'generated': 134, 'distinct': 83}, cfg)
+    assert r.returncode == 0
+    r, d = check_counts(spec, {'status': 'invariant', 'name': 'SharedAtMostOne', 'depth': 2},
+                        cfg + ['--invariant', 'SharedAtMostOne'])
+    assert r.returncode == 12
+    assert d['trace'][-1]['state']['shared'] == '2'
+
+
 def main():
     global BINARY
     ap = argparse.ArgumentParser()
