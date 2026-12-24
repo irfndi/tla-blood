@@ -462,7 +462,20 @@ fn expr_is_temporal(m: Module, e: Expr, depth: u64) -> bool {
                 }
             } else {
                 match find_def_exact(m, name.clone(), args.len()) {
-                    .Some(d) => expr_is_temporal(m, d.body, depth + 1),
+                    .Some(d) => {
+                        let found = expr_is_temporal(m, d.body, depth + 1)
+                        if found {
+                            true
+                        } else {
+                            let any_arg = false
+                            for a in args {
+                                if expr_is_temporal(m, a.clone(), depth) {
+                                    any_arg = true
+                                }
+                            }
+                            any_arg
+                        }
+                    },
                     .None => {
                         let found = false
                         for a in args {
@@ -742,6 +755,57 @@ fn to_ltl(m: Module, e: Expr, neg: bool, ctx: Ctx, depth: u64) -> LFormula fails
     if depth > 40 {
         fail EvalError { message: "temporal formula nesting is too deep" }
     }
+    match e.clone() {
+        Expr.Let(defs, body) => {
+            let mut_lets: Vec<(str, Vec<str>, Expr)> = []
+            for d in ctx.lets.clone() {
+                mut_lets.push(d.clone())
+            }
+            for d in defs {
+                mut_lets.push((d.0.clone(), d.1.clone(), d.2.clone()))
+            }
+            let ctx2 = Ctx { locals: ctx.locals.clone(), lets: mut_lets, env: ctx.env.clone() }
+            let r = to_ltl(m, body, neg, ctx2, depth + 1)?
+            return r
+        },
+        Expr.OpCall(nm, args) => {
+            let found: Option<(Vec<str>, Expr)> = .None
+            for d in ctx.lets.clone() {
+                if d.0 == nm && d.1.len() == args.len() {
+                    found = .Some((d.1.clone(), d.2.clone()))
+                }
+            }
+            match found {
+                .Some((params, body)) => {
+                    let subs: Vec<(str, Expr)> = []
+                    for i in 0..params.len() {
+                        subs.push((params[i].clone(), args[i].clone()))
+                    }
+                    let replaced = subst_expr(body, subs.clone(), [])
+                    let renamed = rename_fairness_subs(replaced, subs, 0)
+                    let r = to_ltl(m, renamed, neg, ctx, depth + 1)?
+                    return r
+                },
+                .None => (),
+            }
+        },
+        Expr.Var(nm) => {
+            let found: Option<Expr> = .None
+            for d in ctx.lets.clone() {
+                if d.0 == nm && d.1.len() == 0 {
+                    found = .Some(d.2.clone())
+                }
+            }
+            match found {
+                .Some(body) => {
+                    let r = to_ltl(m, body, neg, ctx, depth + 1)?
+                    return r
+                },
+                .None => (),
+            }
+        },
+        _ => (),
+    }
     if !expr_is_temporal(m, e.clone(), 0) {
         return make_ltl_leaf(e, neg, ctx)
     }
@@ -1004,12 +1068,18 @@ fn state_env(m: Module, st: State, locals: Vec<(str, Value)>) -> Env {
     for x in locals {
         l.push(x.clone())
     }
+    for x in st.tlc.clone() {
+        l.push(x.clone())
+    }
     Env { vars: state_values_map(m, st), next: Map.new(), locals: l, aliases: [], oplocals: [] }
 }
 
 fn step_env(m: Module, s: State, t: State, locals: Vec<(str, Value)>) -> Env {
     let l: Vec<(str, Value)> = []
     for x in locals {
+        l.push(x.clone())
+    }
+    for x in t.tlc.clone() {
         l.push(x.clone())
     }
     Env { vars: state_values_map(m, s), next: state_values_map(m, t), locals: l, aliases: [], oplocals: [] }
@@ -2314,6 +2384,7 @@ fn split_conjuncts(m: Module, e: Expr, out: Vec<Expr>, depth: u64) -> Vec<Expr> 
 }
 
 pub fn check_temporal_properties(m: Module, graph: StateGraph, properties: Vec<(str, Expr)>, fairness: Vec<FairnessObligation>, product_limit: u64) -> CheckResult fails { EvalError } {
+    let m = with_const_cache(m.clone())
     if graph.limit_hit {
         return CheckResult {
             status: Status.Incomplete,

@@ -4,6 +4,30 @@ namespace tla_blood
 pub struct State {
     pub values: Vec<Value>
     pub key: str
+    pub tlc: Vec<(str, Value)> = []
+}
+
+pub fn state_requests_exit(st: State) -> bool {
+    let ex = false
+    for r in st.tlc.clone() {
+        if r.0 == "__tlc_exit" {
+            match r.1 {
+                Value.Bool(true) => { ex = true },
+                _ => (),
+            }
+        }
+    }
+    ex
+}
+
+pub fn extract_tlc_locals(env: Env) -> Vec<(str, Value)> {
+    let out: Vec<(str, Value)> = []
+    for l in env.locals {
+        if l.0.starts_with("__tlc_") && l.0 != "__tlc_level" && l.0 != "__tlc_stats" && l.0 != "__tlc_generated" && l.0 != "__tlc_distinct" && l.0 != "__tlc_queue" && l.0 != "__tlc_diameter" {
+            out.push(l.clone())
+        }
+    }
+    out
 }
 
 pub enum Status {
@@ -85,7 +109,11 @@ priv fn env_from_state(m: Module, state: State) -> Env {
     for i in 0..m.vars.len() {
         vars.insert(m.vars[i].clone(), state.values[i].clone())
     }
-    Env.with_vars(move vars)
+    let env = Env.with_vars(move vars)
+    for l in state.tlc {
+        env.locals.push(l.clone())
+    }
+    env
 }
 
 priv fn state_env_at(m: Module, state: State, level: u64) -> Env {
@@ -266,6 +294,9 @@ priv fn identity_key(m: Module, st: State, view: str, sym: SymmetryCfg) -> str f
 }
 
 priv fn constraint_holds(m: Module, constraints: Vec<str>, st: State) -> bool fails { EvalError } {
+    if constraints.len() == 0 {
+        return true
+    }
     let ok = true
     for c in constraints {
         if ok && !named_predicate(m, c.clone(), env_from_state(m, st.clone()))? {
@@ -275,8 +306,11 @@ priv fn constraint_holds(m: Module, constraints: Vec<str>, st: State) -> bool fa
     ok
 }
 
-priv fn check_postconditions(m: Module, posts: Vec<str>, generated: u64, distinct: u64, queue: u64, depth: u64) -> str fails { EvalError } {
+priv fn check_postconditions(m: Module, posts: Vec<str>, generated: u64, distinct: u64, queue: u64, depth: u64, tlc_regs: Vec<(str, Value)>) -> str fails { EvalError } {
     let env = Env.new()
+    for r in tlc_regs.clone() {
+        env.locals.push(r.clone())
+    }
     env.locals.push(("__tlc_generated", Value.Int(generated.to_i64())))
     env.locals.push(("__tlc_distinct", Value.Int(distinct.to_i64())))
     env.locals.push(("__tlc_queue", Value.Int(queue.to_i64())))
@@ -429,6 +463,17 @@ priv fn expr_has_temporal(e: Expr) -> bool {
         Expr.Binary(_, l, r) => expr_has_temporal(l.clone()) || expr_has_temporal(r.clone()),
         Expr.Unary(_, inner) => expr_has_temporal(inner.clone()),
         Expr.Quant(_, _, body) => expr_has_temporal(body.clone()),
+        Expr.Let(defs, body) => {
+            if expr_has_temporal(body.clone()) {
+                return true
+            }
+            for d in defs {
+                if expr_has_temporal(d.2.clone()) {
+                    return true
+                }
+            }
+            false
+        },
         Expr.If(c, a, b) => expr_has_temporal(c.clone()) || expr_has_temporal(a.clone()) || expr_has_temporal(b.clone()),
         Expr.OpCall(name, args) => {
             if name.starts_with("WF_") || name.starts_with("SF_") {
@@ -447,7 +492,20 @@ priv fn expr_has_temporal(e: Expr) -> bool {
     }
 }
 
+priv fn name_in_list(names: Vec<str>, name: str) -> bool {
+    for n in names {
+        if n == name {
+            return true
+        }
+    }
+    false
+}
+
 priv fn expr_is_temporal_through(m: Module, e: Expr, depth: u64) -> bool {
+    expr_is_temporal_bound(m, e, depth, [])
+}
+
+priv fn expr_is_temporal_bound(m: Module, e: Expr, depth: u64, bound: Vec<str>) -> bool {
     if depth > 8 {
         return false
     }
@@ -456,35 +514,50 @@ priv fn expr_is_temporal_through(m: Module, e: Expr, depth: u64) -> bool {
     }
     match e.clone() {
         Expr.OpCall(name, args) => {
-            match m.find(name) {
-                .Some(d) => if expr_is_temporal_through(m, d.body.clone(), depth + 1) { return true },
-                .None => (),
+            if !name_in_list(bound.clone(), name.clone()) {
+                match m.find(name) {
+                    .Some(d) => if expr_is_temporal_bound(m, d.body.clone(), depth + 1, bound.clone()) { return true },
+                    .None => (),
+                }
             }
             for a in args {
-                if expr_is_temporal_through(m, a.clone(), depth + 1) { return true }
+                if expr_is_temporal_bound(m, a.clone(), depth + 1, bound.clone()) { return true }
             }
             false
         },
         Expr.Apply(base, args) => {
-            if expr_is_temporal_through(m, base.clone(), depth + 1) {
+            if expr_is_temporal_bound(m, base.clone(), depth + 1, bound.clone()) {
                 return true
             }
             for a in args {
-                if expr_is_temporal_through(m, a.clone(), depth + 1) { return true }
+                if expr_is_temporal_bound(m, a.clone(), depth + 1, bound.clone()) { return true }
             }
             false
         },
-        Expr.Binary(_, l, r) => expr_is_temporal_through(m, l.clone(), depth + 1) || expr_is_temporal_through(m, r.clone(), depth + 1),
-        Expr.Quant(_, _, body) => expr_is_temporal_through(m, body.clone(), depth + 1),
-        Expr.Unary(_, inner) => expr_is_temporal_through(m, inner.clone(), depth + 1),
+        Expr.Binary(_, l, r) => expr_is_temporal_bound(m, l.clone(), depth + 1, bound.clone()) || expr_is_temporal_bound(m, r.clone(), depth + 1, bound),
+        Expr.Quant(_, _, body) => expr_is_temporal_bound(m, body.clone(), depth + 1, bound),
+        Expr.Unary(_, inner) => expr_is_temporal_bound(m, inner.clone(), depth + 1, bound),
         Expr.Var(v) => {
-            match m.find(v.clone()) {
-                .Some(d) => expr_is_temporal_through(m, d.body.clone(), depth + 1),
-                .None => false,
+            if name_in_list(bound.clone(), v.clone()) {
+                false
+            } else {
+                match m.find(v.clone()) {
+                    .Some(d) => expr_is_temporal_bound(m, d.body.clone(), depth + 1, bound),
+                    .None => false,
+                }
             }
         },
-        Expr.Let(_, _) => true,
-        Expr.If(c, a, b) => expr_is_temporal_through(m, c.clone(), depth + 1) || expr_is_temporal_through(m, a.clone(), depth + 1) || expr_is_temporal_through(m, b.clone(), depth + 1),
+        Expr.Let(defs, body) => {
+            let local: Vec<str> = []
+            for d in defs {
+                local.push(d.0.clone())
+            }
+            for d in defs {
+                if expr_is_temporal_bound(m, d.2.clone(), depth + 1, local.clone()) { return true }
+            }
+            expr_is_temporal_bound(m, body, depth + 1, local)
+        },
+        Expr.If(c, a, b) => expr_is_temporal_bound(m, c.clone(), depth + 1, bound.clone()) || expr_is_temporal_bound(m, a.clone(), depth + 1, bound.clone()) || expr_is_temporal_bound(m, b.clone(), depth + 1, bound),
         _ => false,
     }
 }
@@ -565,6 +638,14 @@ priv fn spec_actions_expr(m: Module, e: Expr, depth: u64) -> SpecActions {
         },
         Expr.ActionOp(a, _) => SpecActions { init: .None, next: Option.Some(a.clone()) },
         Expr.Eventually(_) => SpecActions { init: .None, next: .None },
+        Expr.Let(defs, body) => {
+            for d in defs {
+                if d.0 == "Init" || d.0 == "Next" {
+                    return SpecActions { init: .None, next: .None }
+                }
+            }
+            spec_actions_expr(m, body.clone(), depth + 1)
+        },
         other => {
             if expr_is_temporal_through(m, other.clone(), 0) {
                 SpecActions { init: .None, next: .None }
@@ -626,8 +707,10 @@ pub fn initial_states(m: Module, init_name: str) -> Vec<State> fails { EvalError
     for o in outcomes {
         match o.value {
             Value.Bool(true) => {
+                let tl = extract_tlc_locals(o.env.clone())
                 let st = state_from_vars(m, o.env)?
-                states.push(st)
+                let st2 = State { values: st.values.clone(), key: st.key.clone(), tlc: tl }
+                states.push(st2)
             },
             Value.Bool(false) => (),
             _ => fail EvalError { message: "Init must be a boolean predicate" },
@@ -655,7 +738,9 @@ pub fn successors(m: Module, next_name: str, cur: State) -> Vec<State> fails { E
                         .None => values.push(cur.values[i].clone()),
                     }
                 }
-                states.push(make_state(m, values)?)
+                let st0 = make_state(m, values)?
+                let tl = extract_tlc_locals(o.env.clone())
+                states.push(State { values: st0.values.clone(), key: st0.key.clone(), tlc: tl })
             },
             Value.Bool(false) => (),
             _ => fail EvalError { message: "Next must be a boolean action" },
@@ -751,6 +836,17 @@ priv fn trace_value(m: Module, nodes: Vec<Node>, id: u64) -> Value {
     Value.Seq(recs)
 }
 
+priv fn any_invariant_uses_trace(m: Module, invariants: Vec<str>) -> bool {
+    let names: Vec<str> = ["Trace"]
+    for inv in invariants {
+        match m.find(inv.clone()) {
+            .Some(d) => if expr_mentions_any(d.body, names.clone()) { return true },
+            .None => (),
+        }
+    }
+    false
+}
+
 pub fn check(m: Module, invariants: Vec<str>, max_states: Option<u64>, init_name: str, next_name: str) -> CheckResult fails { EvalError } {
     check_with_config(m, invariants, max_states, init_name, next_name, default_check_cfg(false))?
 }
@@ -763,6 +859,12 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
     let view = cfg.view.clone()
     let constraints = cfg.constraints.clone()
     let posts = cfg.postconditions.clone()
+    let roots: Vec<str> = [init_name.clone(), next_name.clone()]
+    for inv in invariants.clone() { roots.push(inv.clone()) }
+    for c in constraints.clone() { roots.push(c.clone()) }
+    for p in posts.clone() { roots.push(p.clone()) }
+    if view.len() > 0 { roots.push(view.clone()) }
+    let m = with_const_cache_roots(m.clone(), roots)
     if view.len() > 0 && m.find(view.clone()) is .None {
         fail EvalError { message: "unknown VIEW operator '$view'" }
     }
@@ -777,6 +879,7 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
         }
     }
     let sym = symmetry_cfg(m, cfg.symmetry.clone())?
+    let need_trace = invariants.len() > 0 && any_invariant_uses_trace(m, invariants.clone())
     let max_depth = cfg.max_depth
     let cont = cfg.continue_on_violation
     let violations: Vec<Violation> = []
@@ -786,15 +889,16 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
     let generated: u64 = 0
     let head: u64 = 0
     let limit_hit = false
+    let stop_loop = false
 
     let inits = initial_states(m, init_name.clone())?
     for st0 in inits {
-        let cok = constraint_holds(m, constraints.clone(), st0.clone())?
+        let cok = constraint_holds(m, constraints.clone(), st0)?
         let st = if cok {
-            let k = identity_key(m, st0.clone(), view.clone(), sym)?
-            State { values: st0.values.clone(), key: k }
+            let k = if view.len() == 0 && sym.perms.len() == 0 { st0.key.clone() } else { identity_key(m, st0.clone(), view.clone(), sym.clone())? }
+            State { values: st0.values.clone(), key: k, tlc: st0.tlc.clone() }
         } else {
-            State { values: st0.values.clone(), key: "" }
+            State { values: st0.values.clone(), key: "", tlc: st0.tlc.clone() }
         }
         let env0 = state_env_at(m, st.clone(), 1u64)
         if cok {
@@ -810,9 +914,9 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
                     queue.push(id)
                 }
             }
-            if added || view.len() > 0 {
+            if (added || view.len() > 0) && invariants.len() > 0 {
                 let inv_env = env0.clone()
-                if added && nodes.len() > id {
+                if need_trace && added && nodes.len() > id {
                     inv_env.locals.push(("Trace", trace_value(m, nodes.clone(), id)))
                 }
                 for inv in invariants.clone() {
@@ -858,7 +962,7 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
         }
     }
 
-    while head < queue.len() && !limit_hit {
+    while head < queue.len() && !limit_hit && !stop_loop {
         let id = queue[head]
         head += 1
         let node = nodes[id].clone()
@@ -877,10 +981,17 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
             }
         }
         for s0 in succs {
-            let cok = constraint_holds(m, constraints.clone(), s0.clone())?
+            if state_requests_exit(s0.clone()) {
+                stop_loop = true
+            }
+            let cok = constraint_holds(m, constraints.clone(), s0)?
             if cok {
-                let k = identity_key(m, s0.clone(), view.clone(), sym)?
-                let s = State { values: s0.values.clone(), key: k }
+                let k = if view.len() == 0 && sym.perms.len() == 0 { s0.key.clone() } else { identity_key(m, s0.clone(), view.clone(), sym.clone())? }
+                let s = if view.len() == 0 && sym.perms.len() == 0 {
+                    s0.clone()
+                } else {
+                    State { values: s0.values.clone(), key: k, tlc: s0.tlc.clone() }
+                }
                 generated += 1
                 let new_id = nodes.len()
                 let added = !seen.contains(s.key.clone()) && !limit_hit
@@ -893,9 +1004,9 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
                         queue.push(new_id)
                     }
                 }
-                if added || view.len() > 0 {
+                if (added || view.len() > 0) && invariants.len() > 0 {
                     let env0 = state_env_at(m, s.clone(), node.depth + 1)
-                    if added && nodes.len() > new_id {
+                    if need_trace && added && nodes.len() > new_id {
                         env0.locals.push(("Trace", trace_value(m, nodes.clone(), new_id)))
                     }
                     for inv in invariants.clone() {
@@ -948,7 +1059,8 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
 
     let status = if limit_hit { Status.Incomplete } else { Status.Ok }
     let message = if limit_hit { "Reached max-states limit" } else { "" }
-    let failed_post = check_postconditions(m, posts.clone(), generated, seen.len(), queue.len() - head, max_depth_of(nodes))?
+    let post_tlc: Vec<(str, Value)> = if nodes.len() > 0 { nodes[nodes.len() - 1].state.tlc.clone() } else { [] }
+    let failed_post = check_postconditions(m, posts.clone(), generated, seen.len(), queue.len() - head, max_depth_of(nodes), post_tlc)?
     if failed_post.len() > 0 {
         return CheckResult {
             status: Status.Invariant,
@@ -985,6 +1097,10 @@ pub struct StateGraph {
 /// Explore the reachable state graph and record its edges (terminal states get a
 /// stuttering self-loop for temporal evaluation).  Invariants are checked separately.
 pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name: str, cfg: CheckCfg) -> StateGraph fails { EvalError } {
+    let gr: Vec<str> = [init_name.clone(), next_name.clone()]
+    for c in cfg.constraints.clone() { gr.push(c.clone()) }
+    if cfg.view.len() > 0 { gr.push(cfg.view.clone()) }
+    let m = with_const_cache_roots(m.clone(), gr)
     let states: Vec<State> = []
     let edges: Vec<Vec<u64>> = []
     let inits: Vec<u64> = []
@@ -999,10 +1115,10 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
 
     let init_states = initial_states(m, init_name.clone())?
     for st0 in init_states {
-        if !constraint_holds(m, constraints.clone(), st0.clone())? {
+        if !constraint_holds(m, constraints.clone(), st0)? {
         } else {
-            let k = identity_key(m, st0.clone(), view.clone(), sym)?
-            let st = State { values: st0.values.clone(), key: k }
+            let k = if view.len() == 0 && sym.perms.len() == 0 { st0.key.clone() } else { identity_key(m, st0.clone(), view.clone(), sym.clone())? }
+            let st = if view.len() == 0 && sym.perms.len() == 0 { st0.clone() } else { State { values: st0.values.clone(), key: k, tlc: st0.tlc.clone() } }
             generated += 1
             if !seen.contains(st.key.clone()) {
                 if max_states is .Some(lim) && seen.len() >= lim {
@@ -1018,16 +1134,20 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
             }
         }
     }
-    while head < queue.len() && !limit_hit {
+    let stop_exit = false
+    while head < queue.len() && !limit_hit && !stop_exit {
         let id = queue[head]
         head += 1
         let cur = states[id].clone()
         let succs = successors(m, next_name.clone(), cur)?
         for s0 in succs {
-            if !constraint_holds(m, constraints.clone(), s0.clone())? {
+            if state_requests_exit(s0.clone()) {
+                stop_exit = true
+            }
+            if !constraint_holds(m, constraints.clone(), s0)? {
             } else {
-                let k = identity_key(m, s0.clone(), view.clone(), sym)?
-                let s = State { values: s0.values.clone(), key: k }
+                let k = if view.len() == 0 && sym.perms.len() == 0 { s0.key.clone() } else { identity_key(m, s0.clone(), view.clone(), sym.clone())? }
+                let s = if view.len() == 0 && sym.perms.len() == 0 { s0.clone() } else { State { values: s0.values.clone(), key: k, tlc: s0.tlc.clone() } }
                 generated += 1
                 match seen.lookup(s.key.clone()) {
                     .Some(sid) => {
@@ -1050,7 +1170,13 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
         }
     }
     for i in 0..edges.len() {
-        if edges[i].len() == 0 {
+        let has_self = false
+        for t in edges[i].clone() {
+            if t == i {
+                has_self = true
+            }
+        }
+        if !has_self {
             edges[i].push(i)
         }
     }
@@ -1064,6 +1190,9 @@ priv fn next_random(seed: u64) -> u64 {
 }
 
 pub fn simulate(m: Module, invariants: Vec<str>, init_name: str, next_name: str, max_depth: u64, seed: u64, traces: u64, check_deadlock: bool, generate: bool) -> CheckResult fails { EvalError } {
+    let sr: Vec<str> = [init_name.clone(), next_name.clone()]
+    for inv in invariants.clone() { sr.push(inv.clone()) }
+    let m = with_const_cache_roots(m.clone(), sr)
     let rng: u64 = if seed == 0 { 88172645463325252 } else { seed }
     let generated: u64 = 0
     let max_reached: u64 = 0
