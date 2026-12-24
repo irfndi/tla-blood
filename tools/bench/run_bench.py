@@ -1,0 +1,339 @@
+#!/usr/bin/env python3
+"""Run the vendored TLA+ corpus through tla-blood and (optionally) everystate.
+
+Usage:
+  python3 tools/bench/run_bench.py --bin ./tla-blood [--no-everystate]
+         [--timeout 5] [--workers 8] [--out tools/bench/results]
+
+For every .cfg in tools/bench/corpus/ a spec is paired by longest sibling
+stem match. Both checkers are invoked with JSON output; verdicts, invariant
+names, distinct-state counts and timings are recorded, then grouped by root
+cause (normalised tla-blood error) in results.md.
+"""
+import argparse, json, os, re, resource, signal, subprocess, sys, time
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+BENCH = Path(__file__).resolve().parent
+CORPUS = BENCH / "corpus"
+
+
+def pair_spec(cfg: Path):
+    d = cfg.parent
+    stems = cfg.stem.split(".")
+    stem = cfg.stem
+    tl = {p.stem: p for p in d.glob("*.tla")}
+    # exact base before first dot, then longest prefix
+    for cand in [".".join(stems[:i]) for i in range(len(stems), 0, -1)]:
+        if cand in tl:
+            return tl[cand]
+    # tla-ts generated test format: <name>.cfg paired with <name>.tla; fall
+    # back to a single sibling spec if unambiguous
+    if len(tl) == 1:
+        return next(iter(tl.values()))
+    # everystate tests sometimes share one spec among several cfgs
+    prefix = [s for s in tl if stem.startswith(s)]
+    if prefix:
+        return tl[max(prefix, key=len)]
+    return None
+
+
+def discover():
+    cases = []
+    for cfg in sorted(CORPUS.rglob("*.cfg")):
+        rel = cfg.relative_to(CORPUS)
+        source = rel.parts[0]
+        spec = pair_spec(cfg)
+        if spec is None:
+            cases.append({"source": source, "cfg": str(cfg.relative_to(BENCH)),
+                          "spec": None})
+        else:
+            cases.append({"source": source, "cfg": str(cfg.relative_to(BENCH)),
+                          "spec": str(spec.relative_to(BENCH))})
+    return cases
+
+
+VERDICT_MAP = {
+    "ok": "ok", "no_error": "ok", "success": "ok", "passed": "ok",
+    "invariant": "violated", "invariant_violated": "violated",
+    "action_property": "violated", "deadlock": "violated",
+    "property": "violated", "temporal": "violated", "error": "error",
+}
+
+
+def mem_limiter(mb):
+    def lim():
+        b = int(mb) * 1024 * 1024
+        resource.setrlimit(resource.RLIMIT_AS, (b, b))
+    return lim
+
+
+def run_checker(cmd, timeout, mem_mb=1200):
+    t0 = time.monotonic()
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                         start_new_session=True, preexec_fn=mem_limiter(mem_mb))
+    try:
+        so, se = p.communicate(timeout=timeout)
+        ms = int((time.monotonic() - t0) * 1000)
+        return p.returncode, so, se, ms
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+        except Exception:
+            p.kill()
+        try:
+            p.communicate(timeout=2)
+        except Exception:
+            pass
+        return None, "", "", int(timeout * 1000)
+
+
+def first_json(text):
+    text = text.strip()
+    for line in reversed(text.splitlines()):
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                return json.loads(line)
+            except Exception:
+                pass
+    return None
+
+
+def norm_err(text):
+    t = text.strip().splitlines()
+    line = t[0] if t else ""
+    line = re.sub(r"at line \d+: ", "", line)
+    line = re.sub(r"'[^']*'", "'X'", line)
+    line = re.sub(r'"[^"]*"', '"X"', line)
+    line = re.sub(r"\b\d+\b", "N", line)
+    line = re.sub(r" at line \d+.*", "", line)
+    return line[:180]
+
+
+def run_case(bin_path, case, timeout, everystate, max_states=20000):
+    out = dict(case)
+    if not case["spec"]:
+        out["tb"] = {"verdict": "no-spec"}
+        return out
+    spec = BENCH / case["spec"]
+    cfg = BENCH / case["cfg"]
+    tb_cmd = [bin_path, str(spec), "--cfg", str(cfg), "-json"]
+    if max_states:
+        tb_cmd += ["--max-states", str(max_states)]
+    rc, so, se, ms = run_checker(tb_cmd, timeout, 700)
+    tb = {"rc": rc, "ms": ms}
+    if rc is None:
+        tb["verdict"] = "timeout"
+    else:
+        j = first_json(so)
+        if j and isinstance(j, dict):
+            tb["verdict"] = VERDICT_MAP.get(j.get("status", ""), j.get("status", "unknown"))
+            tb["name"] = j.get("name") or j.get("invariant") or ""
+            tb["distinct"] = j.get("distinct")
+            tb["generated"] = j.get("generated")
+            if tb["verdict"] == "error":
+                msg = j.get("message", "")
+                tb["error"] = msg[:220]
+                tb["key"] = norm_err(msg)
+        elif rc == 0:
+            tb["verdict"] = "ok"
+        else:
+            tb["verdict"] = "error"
+            msg = (se.strip() or so.strip() or "")
+            tb["error"] = msg.splitlines()[0][:220] if msg else ""
+            tb["key"] = norm_err(msg)
+    out["tb"] = tb
+
+    if everystate:
+        espec = spec
+        # everystate resolves modules in the spec's directory
+        cmd = ["everystate", "-workers", "1", "-json", str(espec), "-config", str(cfg)]
+        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                             cwd=str(spec.parent), start_new_session=True,
+                             preexec_fn=mem_limiter(2200))
+        try:
+            eso, ese = p.communicate(timeout=timeout)
+            erc, ems = p.returncode, 0
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+            except Exception:
+                p.kill()
+            try:
+                p.communicate(timeout=2)
+            except Exception:
+                pass
+            erc, eso, ese, ems = None, "", "", int(timeout * 1000)
+        es = {"rc": erc}
+        if erc is None:
+            es["verdict"] = "timeout"
+        else:
+            j = first_json(eso)
+            if j and isinstance(j, dict):
+                es["verdict"] = VERDICT_MAP.get(j.get("status", ""), j.get("status", "unknown"))
+                es["name"] = j.get("name") or ""
+                es["distinct"] = j.get("distinct")
+            elif erc == 0:
+                es["verdict"] = "ok"
+            else:
+                es["verdict"] = "error"
+                es["error"] = (ese.strip() or eso.strip() or "").splitlines()[0][:200] if (ese.strip() or eso.strip()) else ""
+        out["es"] = es
+    return out
+
+
+def compare(r):
+    tb, es = r.get("tb"), r.get("es")
+    if not es:
+        return "n/a"
+    if tb.get("verdict") == "error" or tb.get("verdict") == "no-spec":
+        return "tb-error"
+    if es.get("verdict") == "error":
+        return "es-error"
+    if tb.get("verdict") != es.get("verdict"):
+        return "verdict-mismatch"
+    if tb.get("verdict") == "violated" and tb.get("name") != es.get("name"):
+        return "name-mismatch"
+    td, ed = tb.get("distinct"), es.get("distinct")
+    if tb.get("verdict") == "ok" and isinstance(td, int) and isinstance(ed, int) and td != ed:
+        return "distinct-mismatch"
+    return "match"
+
+
+def summarize(results):
+    by_source = defaultdict(lambda: {"total": 0, "pass": 0, "violated": 0, "error": 0,
+                                     "timeout": 0, "match": 0, "compared": 0,
+                                     "mismatch": 0, "es_only": 0})
+    groups = defaultdict(lambda: {"count": 0, "repro": None, "sources": defaultdict(int)})
+    for r in results:
+        s = by_source[r["source"]]
+        s["total"] += 1
+        v = r["tb"].get("verdict")
+        if v == "ok":
+            s["pass"] += 1
+        elif v == "violated":
+            s["pass"] += 1
+            s["violated"] += 1
+        elif v == "timeout":
+            s["timeout"] += 1
+        elif v == "no-spec":
+            s["error"] += 1
+        else:
+            s["error"] += 1
+            k = r["tb"].get("key") or "unknown error"
+            g = groups[k]
+            g["count"] += 1
+            g["sources"][r["source"]] += 1
+            if g["repro"] is None:
+                g["repro"] = {"spec": r["spec"], "cfg": r["cfg"], "error": r["tb"].get("error", "")}
+        es = r.get("es")
+        if es:
+            if es.get("verdict") != "error":
+                s["compared"] += 1
+                if r.get("_cmp") == "match":
+                    s["match"] += 1
+                elif r.get("_cmp") in ("verdict-mismatch", "name-mismatch", "distinct-mismatch"):
+                    s["mismatch"] += 1
+            elif v in ("ok", "violated"):
+                s["es_only"] += 1
+    return by_source, groups
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--bin", default="./tla-blood")
+    ap.add_argument("--no-everystate", action="store_true")
+    ap.add_argument("--timeout", type=float, default=3)
+    ap.add_argument("--workers", type=int, default=1)
+    ap.add_argument("--max-states", type=int, default=20000)
+    ap.add_argument("--out", default=str(BENCH / "results"))
+    ap.add_argument("--source", default="")
+    ap.add_argument("--resume", action="store_true")
+    ap.add_argument("--shard", default="", help="k/n: run only cases where index % n == k")
+    args = ap.parse_args()
+    bin_path = str(Path(args.bin).resolve())
+    cases = discover()
+    if args.source:
+        cases = [c for c in cases if c["source"] == args.source]
+    if args.shard:
+        k, n = args.shard.split("/")
+        cases = [c for i, c in enumerate(cases) if i % int(n) == int(k)]
+    use_es = not args.no_everystate and subprocess.run(["which", "everystate"], capture_output=True).returncode == 0
+    print(f"{len(cases)} cases, everystate={'on' if use_es else 'off'}", file=sys.stderr)
+    t0 = time.time()
+    partial = Path(args.out).with_suffix(".partial.jsonl")
+    done = {}
+    if args.resume and partial.exists():
+        for line in partial.read_text().splitlines():
+            try:
+                rec = json.loads(line)
+                done[(rec.get("spec"), rec.get("cfg"))] = rec
+            except Exception:
+                pass
+    todo = [c for c in cases if (c.get("spec"), c.get("cfg")) not in done]
+    print(f"{len(done)} resumed, {len(todo)} to run", file=sys.stderr)
+    results = list(done.values())
+    if not args.resume and partial.exists():
+        partial.unlink()
+    with open(partial, "a") as pf:
+        def work(c):
+            r = run_case(bin_path, c, args.timeout, use_es, args.max_states)
+            if use_es:
+                r["_cmp"] = compare(r)
+            pf.write(json.dumps(r) + "\n")
+            pf.flush()
+            return r
+        if args.workers <= 1:
+            for c in todo:
+                results.append(work(c))
+        else:
+            with ThreadPoolExecutor(max_workers=args.workers) as ex:
+                for r in ex.map(work, todo):
+                    results.append(r)
+    for r in results:
+        if use_es:
+            r["_cmp"] = compare(r)
+    by_source, groups = summarize(results)
+    outdir = Path(args.out)
+    outdir.parent.mkdir(parents=True, exist_ok=True)
+    outjson = outdir.with_suffix(".json")
+    outjson.write_text(json.dumps({"elapsed_s": round(time.time() - t0, 1),
+                                   "everystate": use_es, "results": results}, indent=1))
+    md = []
+    total = sum(s["total"] for s in by_source.values())
+    passing = sum(s["pass"] for s in by_source.values())
+    valid = [r for r in results if r.get("es", {}).get("verdict") in ("ok", "violated")]
+    vtb = [r for r in valid if r["tb"].get("verdict") in ("ok", "violated")]
+    vmatch = [r for r in valid if r.get("_cmp") == "match"]
+    md.append(f"# tla-blood benchmark results\n\nRaw: {passing}/{total} cases produce ok/violated ({100*passing/max(total,1):.1f}%), elapsed {time.time()-t0:.0f}s, everystate={'on' if use_es else 'off'}.")
+    if use_es:
+        md.append(f"Valid-input oracle (everystate returns ok/violated): {len(vtb)}/{len(valid)} produce a verdict ({100*len(vtb)/max(len(valid),1):.1f}%); exact match (verdict, invariant name, distinct count): {len(vmatch)}/{len(valid)} ({100*len(vmatch)/max(len(valid),1):.1f}%).\n")
+    md.append("| source | cases | pass | violated | error | timeout | es compared | match | mismatch | es-error (tb ok) |")
+    md.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    for src in sorted(by_source):
+        s = by_source[src]
+        md.append(f"| {src} | {s['total']} | {s['pass']} | {s['violated']} | {s['error']} | {s['timeout']} | {s['compared']} | {s['match']} | {s['mismatch']} | {s['es_only']} |")
+    md.append("\n## Failure groups (tla-blood errors, normalised)\n")
+    md.append("| count | error | sources | minimal repro |")
+    md.append("|---:|---|---|---|")
+    for key, g in sorted(groups.items(), key=lambda kv: -kv[1]["count"]):
+        srcs = ", ".join(f"{k}({v})" for k, v in sorted(g["sources"].items(), key=lambda x: -x[1]))
+        rp = g["repro"]
+        err = (rp or {}).get("error", key).replace("|", "\\|")
+        md.append(f"| {g['count']} | {err} | {srcs} | `{rp['spec']}` + `{rp['cfg']}` |" if rp else f"| {g['count']} | {err} | {srcs} | |")
+    mismatches = [r for r in results if r.get("_cmp") in ("verdict-mismatch", "name-mismatch", "distinct-mismatch")]
+    if mismatches:
+        md.append("\n## Differentials vs everystate\n")
+        md.append("| cmp | source | spec | cfg | tb | es |")
+        md.append("|---|---|---|---|---|---|")
+        for r in mismatches[:200]:
+            md.append(f"| {r['_cmp']} | {r['source']} | {Path(r['spec']).name} | {Path(r['cfg']).name} | {r['tb'].get('verdict')} {r['tb'].get('name','')} {r['tb'].get('distinct','')} | {r['es'].get('verdict')} {r['es'].get('name','')} {r['es'].get('distinct','')} |")
+    outmd = outdir.with_suffix(".md")
+    outmd.write_text("\n".join(md) + "\n")
+    print(f"wrote {outjson} and {outmd}; pass {passing}/{total}")
+
+
+if __name__ == "__main__":
+    main()

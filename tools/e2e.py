@@ -353,6 +353,27 @@ def std_prelude_functions_sets_and_recursive_decl():
 
 
 @case
+def core_coverage_record_sets_choose_quantifiers_and_hofs():
+    spec = SPEC_DIR / 'CoreCoverage.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'generated': 3, 'distinct': 3, 'depth': 3})
+    assert r.returncode == 0
+
+
+@case
+def reachability_without_invariant():
+    spec = SPEC_DIR / 'Reachability.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'generated': 3, 'distinct': 3, 'depth': 3})
+    assert r.returncode == 0
+
+
+@case
+def specification_formula_split():
+    spec = SPEC_DIR / 'SpecFormula.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'generated': 3, 'distinct': 3, 'depth': 3})
+    assert r.returncode == 0
+
+
+@case
 def differential_match_everystate():
     if shutil.which('everystate') is None:
         print('  (skipped: everystate not on PATH)')
