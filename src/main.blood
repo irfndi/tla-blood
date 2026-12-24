@@ -1469,6 +1469,10 @@ priv fn load_extends(m: Module, dir: str, depth: u64, reg: Vec<Module>) -> Modul
     }
     let defs = m.defs.clone()
     let vars = m.vars.clone()
+    let seen_defs: Map<str, bool> = Map.new()
+    for ex in defs.clone() {
+        seen_defs.insert("${ex.name}#${ex.params.len()}", true)
+    }
     let reg2 = add_registry(reg.clone(), m.clone())
     for ext in m.extends {
         match resolve_module_ast(ext.clone(), dir.clone(), reg2.clone()) {
@@ -1477,11 +1481,11 @@ priv fn load_extends(m: Module, dir: str, depth: u64, reg: Vec<Module>) -> Modul
                     let reg3 = add_registry(reg2.clone(), child.clone())
                     let loaded = load_extends(child.clone(), dir.clone(), depth + 1, reg3)
                     for d in loaded.defs {
-                        let exists = false
-                        for ex in defs.clone() {
-                            if ex.name == d.name && ex.params.len() == d.params.len() { exists = true }
+                        let key = "${d.name}#${d.params.len()}"
+                        if !seen_defs.contains(key.clone()) {
+                            seen_defs.insert(key, true)
+                            defs.push(d.clone())
                         }
-                        if !exists { defs.push(d.clone()) }
                     }
                     for v in loaded.vars {
                         if !vars.contains(v.clone()) { vars.push(v.clone()) }
@@ -1506,11 +1510,11 @@ priv fn load_extends(m: Module, dir: str, depth: u64, reg: Vec<Module>) -> Modul
                 for d in loaded.defs {
                     if inst.alias.len() == 0 {
                         let body1 = subst_expr(d.body.clone(), subs.clone(), d.params.clone())
-                        let exists = false
-                        for ex in defs.clone() {
-                            if ex.name == d.name && ex.params.len() == d.params.len() { exists = true }
+                        let key = "${d.name}#${d.params.len()}"
+                        if !seen_defs.contains(key.clone()) {
+                            seen_defs.insert(key, true)
+                            defs.push(Def { name: d.name.clone(), params: d.params.clone(), body: body1 })
                         }
-                        if !exists { defs.push(Def { name: d.name.clone(), params: d.params.clone(), body: body1 }) }
                     } else {
                         let (rparams, ren) = freshen_def_params(d.params.clone(), inst.params.clone())
                         let b0 = subst_expr(d.body.clone(), ren, [])

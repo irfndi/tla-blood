@@ -12,6 +12,11 @@ release workflow.
 
 ### Added
 
+- Vendored the tla-ts bug corpus (987 formal-verification bug reports from
+  tla-ts.com/bugs): TypeScript models, shown TLA+ slices, the tla-ts ES runtime
+  modules and provenance/manifest, plus `tools/bench/fetch_tla_ts_bugs.py` and
+  `tools/bench/run_tla_ts_bugs.py` (`ts`, `snippet`, `full` modes) — TLAB-43.
+
 - Liveness and fairness checking for `PROPERTY`/`PROPERTIES` configs (#53):
   `[]`, `<>`, `[]<>`, `<>[]`, `~>`, `WF_`/`SF_`, quantified temporal formulas
   and temporal conjunctions are checked on the reachable state graph with a
@@ -31,6 +36,14 @@ release workflow.
 
 
 ### Fixed
+
+- `load_extends` merges inherited definitions through a `Map<name#arity>` set
+  instead of re-cloning and scanning the definition vector for every inherited
+  definition; extending the 1,819-definition tla-ts ES runtime now loads in
+  seconds instead of timing out (>120 s) (#135).
+- The TypeScript/JavaScript frontend accepts tla-ts-style `export const f = ()
+  => { ... };` arrows, expression-bodied arrows with a return type, and no
+  longer traps `utf8_boundary` on non-ASCII string literals (#133, #134).
 
 - `SPECIFICATION` resolution now follows `LET`-bound expressions and `LET`
   bodies instead of treating every `LET` as temporal, so an `Init` wrapped in

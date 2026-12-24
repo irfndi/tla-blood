@@ -18,6 +18,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -47,6 +48,13 @@ def run(spec, extra=None, binary=None, env=None, timeout=30):
     if extra:
         args += extra
     return subprocess.run(args, capture_output=True, text=True, env=env, timeout=timeout)
+
+
+def check_source(spec, extra=None):
+    args = [str(BINARY), 'check', str(spec)]
+    if extra:
+        args += extra
+    return subprocess.run(args, capture_output=True, text=True, timeout=30)
 
 
 def json_case(spec, extra=None):
@@ -881,6 +889,47 @@ def constant_operator_cache_and_property_constraint_deep():
                         ['--cfg', str(SPEC_DIR / 'PropertyConstraintBase.cfg')])
     assert r.returncode == 0
 
+
+
+@case
+def ts_frontend_arrow_and_utf8():
+    spec = SPEC_DIR / 'TsArrowUtf8.ts'
+    r = check_source(spec, ['-json'])
+    assert r.returncode == 0, (r.stdout, r.stderr)
+    d = json.loads(r.stdout.strip().splitlines()[-1])
+    assert d['status'] == 'ok' and d['generated'] == 2 and d['distinct'] == 2, d
+    assert d['vars'] == ['count']
+    t = run(spec, ['--emit-tla'])
+    assert 'bump' in t.stdout and 'small' in t.stdout
+
+
+@case
+def extends_many_definitions_loads_quickly():
+    with tempfile.TemporaryDirectory() as tmp:
+        lib = Path(tmp) / 'BigLib.tla'
+        lines = ['---- MODULE BigLib ----']
+        lines += [f'D{i} == {i}' for i in range(1500)]
+        lines.append('====')
+        lib.write_text('\n'.join(lines) + '\n')
+        spec = Path(tmp) / 'BigSpec.tla'
+        spec.write_text(
+            '---- MODULE BigSpec ----\n'
+            'EXTENDS BigLib\n'
+            'VARIABLE x\n'
+            'Init == x = D1499\n'
+            "Next == x' = x\n"
+            'Inv == x = 1499\n'
+            'Spec == Init /\\ [][Next]_x\n'
+            '====\n'
+        )
+        cfg = Path(tmp) / 'BigSpec.cfg'
+        cfg.write_text('INIT Init\nNEXT Next\nINVARIANT Inv\n')
+        start = time.monotonic()
+        r, d = check_counts(spec, {'status': 'ok', 'distinct': 1},
+                            ['--cfg', str(cfg)])
+        elapsed = time.monotonic() - start
+        assert elapsed < 10, f'extends load took {elapsed:.1f}s for 1500 definitions'
+        assert d['vars'] == ['x']
 
 if __name__ == '__main__':
     sys.exit(main())
