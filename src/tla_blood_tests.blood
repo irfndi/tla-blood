@@ -198,3 +198,73 @@ test "json report quotes values and carries counts and trace" {
     assert json.contains("\"generated\":5,\"distinct\":5,\"queue\":1,\"depth\":5")
     assert json.contains("\"state\":{\"n\":\"4\"}")
 }
+
+test "e2e primed LET, operator primes and UNCHANGED expressions scope correctly" {
+    let m = parse_src(r#"
+---- MODULE PrimeScope ----
+EXTENDS Integers, Sequences
+VARIABLES x, y
+Count == x + y
+Init == x = 0 /\ y = 0
+Next == x < 3 /\ (LET z == y IN z)' = y /\ x' = x + 1 /\ UNCHANGED (y + 1) /\ Count' = Count + 1
+Inv == x <= 3 /\ y = 0
+===="#)?
+    let invs: Vec<str> = ["Inv"]
+    let res = check(m, invs, .None, "Init", "Next")?
+    assert res.status is .Ok
+    assert res.distinct == 4
+}
+
+test "e2e out-of-range tuple and sequence EXCEPT leaves the value unchanged" {
+    let m = parse_src(r#"
+---- MODULE ExceptBounds ----
+EXTENDS Integers, Sequences
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == [<<1, 2>> EXCEPT ![0] = 5][1] = 1
+       /\ [<<1, 2>> EXCEPT ![5] = 7] = <<1, 2>>
+       /\ [<<10, 20>> EXCEPT ![3] = 30] = <<10, 20>>
+===="#)?
+    let invs: Vec<str> = ["Inv"]
+    let res = check(m, invs, .None, "Init", "Next")?
+    assert res.status is .Ok
+    let bad = parse_src(r#"
+---- MODULE BadIndex ----
+EXTENDS Integers, Sequences
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == <<1, 2>>[3] = 1
+===="#)?
+    let caught = try {
+        let _ = check(bad, invs, .None, "Init", "Next")?
+        false
+    } catch {
+        EvalError { message } => message.contains("tuple index") || message.contains("out of domain"),
+    }
+    assert caught
+}
+
+test "e2e cfg operator overrides resolve by declared arity and higher-order params apply" {
+    let m = parse_src(r#"
+---- MODULE Overrides ----
+EXTENDS Integers, Sequences
+CONSTANT B(_, _), P(_, _), PLen(_), S(_)
+VARIABLES x
+Le(a, b) == a <= b
+PRep(a, b) == {a, b}
+MCSeq(a) == {a}
+RECURSIVE Fold(_, _, _)
+Fold(Op(_, _), acc, seq) == IF seq = <<>> THEN acc ELSE Fold(Op, Op(acc, Head(seq)), Tail(seq))
+Keep(a, b) == a
+Init == x = 0 /\ B(x, 2) /\ P(1, 2) = {1, 2} /\ PLen(<<1, 2>>) = 2 /\ S(7) = {7}
+Next == UNCHANGED x
+Inv == Fold(Keep, 3, <<1, 2>>) > 2
+===="#)?
+    let (m2, err) = apply_constants(m, [("B", "Le"), ("P", "PRep"), ("PLen", "Len"), ("S", "MCSeq")])
+    assert err == ""
+    let invs: Vec<str> = ["Inv"]
+    let res = check(m2, invs, .None, "Init", "Next")?
+    assert res.status is .Ok
+}

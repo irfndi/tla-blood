@@ -139,10 +139,418 @@ priv fn is_unbound_var(m: Module, env: Env, name: str) -> bool {
     }
 }
 
+priv fn name_in(bound: Vec<str>, name: str) -> bool {
+    let found = false
+    for b in bound {
+        if b == name {
+            found = true
+        }
+    }
+    found
+}
+
+priv fn add_bound(bound: Vec<str>, name: str) -> Vec<str> {
+    let out = bound.clone()
+    if !name_in(out.clone(), name.clone()) {
+        out.push(name.clone())
+    }
+    out
+}
+
+priv fn prime_paths(m: Module, bound: Vec<str>, path: Vec<ExceptPath>) -> Vec<ExceptPath> {
+    let out: Vec<ExceptPath> = []
+    for p in path {
+        let pc = p.clone()
+        match pc {
+            ExceptPath.Index(e) => {
+                let inner = prime_subst(m, bound.clone(), e.clone())
+                let item = ExceptPath.Index(inner.clone())
+                out.push(item)
+            },
+            ExceptPath.Field(nm) => {
+                let item = ExceptPath.Field(nm.clone())
+                out.push(item)
+            },
+        }
+    }
+    out.clone()
+}
+
+priv fn prime_subst(m: Module, bound: Vec<str>, e: Expr) -> Expr {
+    match e.clone() {
+        Expr.Var(n) => {
+            if !name_in(bound, n.clone()) && is_module_var(m, n.clone()) {
+                Expr.Prime(n)
+            } else {
+                Expr.Var(n)
+            }
+        },
+        Expr.Int(n) => Expr.Int(n),
+        Expr.Bool(b) => Expr.Bool(b),
+        Expr.Str(s) => Expr.Str(s),
+        Expr.At => Expr.At,
+        Expr.Prime(n) => Expr.Prime(n),
+        Expr.OpCall(n, args) => {
+            let a2: Vec<Expr> = []
+            for a in args { a2.push(prime_subst(m, bound.clone(), a)) }
+            Expr.OpCall(n, a2)
+        },
+        Expr.Apply(f, args) => {
+            let a2: Vec<Expr> = []
+            for a in args { a2.push(prime_subst(m, bound.clone(), a)) }
+            Expr.Apply(prime_subst(m, bound.clone(), f), a2)
+        },
+        Expr.Field(b, n) => Expr.Field(prime_subst(m, bound.clone(), b), n),
+        Expr.Unary(op, x) => Expr.Unary(op, prime_subst(m, bound.clone(), x)),
+        Expr.Binary(op, l, r) => Expr.Binary(op, prime_subst(m, bound.clone(), l), prime_subst(m, bound, r)),
+        Expr.Quant(kind, binders, body) => {
+            let nb: Vec<str> = bound.clone()
+            let b2: Vec<Binder> = []
+            for b in binders {
+                let dom = prime_subst(m, nb.clone(), b.domain)
+                nb = add_bound(nb, b.name.clone())
+                b2.push(Binder { name: b.name.clone(), domain: dom })
+            }
+            Expr.Quant(kind, b2, prime_subst(m, nb, body))
+        },
+        Expr.If(c, t, f) => Expr.If(prime_subst(m, bound.clone(), c), prime_subst(m, bound.clone(), t), prime_subst(m, bound, f)),
+        Expr.SetEnum(items) => {
+            let it2: Vec<Expr> = []
+            for i in items { it2.push(prime_subst(m, bound.clone(), i)) }
+            Expr.SetEnum(it2)
+        },
+        Expr.SetFilter(binders, body) => {
+            let nb: Vec<str> = bound.clone()
+            let b2: Vec<Binder> = []
+            for b in binders {
+                let dom = prime_subst(m, nb.clone(), b.domain)
+                nb = add_bound(nb, b.name.clone())
+                b2.push(Binder { name: b.name.clone(), domain: dom })
+            }
+            Expr.SetFilter(b2, prime_subst(m, nb, body))
+        },
+        Expr.SetMap(body, binders) => {
+            let nb: Vec<str> = bound.clone()
+            let b2: Vec<Binder> = []
+            for b in binders {
+                let dom = prime_subst(m, nb.clone(), b.domain)
+                nb = add_bound(nb, b.name.clone())
+                b2.push(Binder { name: b.name.clone(), domain: dom })
+            }
+            Expr.SetMap(prime_subst(m, nb, body), b2)
+        },
+        Expr.Tuple(items) => {
+            let it2: Vec<Expr> = []
+            for i in items { it2.push(prime_subst(m, bound.clone(), i)) }
+            Expr.Tuple(it2)
+        },
+        Expr.Record(fields) => {
+            let f2: Vec<(str, Expr)> = []
+            for f in fields { f2.push((f.0.clone(), prime_subst(m, bound.clone(), f.1))) }
+            Expr.Record(f2)
+        },
+        Expr.FuncCtor(binders, body) => {
+            let nb: Vec<str> = bound.clone()
+            let b2: Vec<Binder> = []
+            for b in binders {
+                let dom = prime_subst(m, nb.clone(), b.domain)
+                nb = add_bound(nb, b.name.clone())
+                b2.push(Binder { name: b.name.clone(), domain: dom })
+            }
+            Expr.FuncCtor(b2, prime_subst(m, nb, body))
+        },
+        Expr.Except(base, updates) => {
+            let u2: Vec<ExceptUpdate> = []
+            for u in updates {
+                u2.push(ExceptUpdate { path: prime_paths(m, bound.clone(), u.path), value: prime_subst(m, bound.clone(), u.value) })
+            }
+            Expr.Except(prime_subst(m, bound, base), u2)
+        },
+        Expr.Unchanged(inner) => Expr.Unchanged(prime_subst(m, bound, inner)),
+        Expr.ActionOp(inner, sub) => Expr.ActionOp(prime_subst(m, bound, inner), sub),
+        Expr.Let(defs, body) => {
+            let nb: Vec<str> = bound.clone()
+            for d in defs.clone() { nb = add_bound(nb, d.0.clone()) }
+            let d2: Vec<(str, Vec<str>, Expr)> = []
+            for d in defs {
+                let db = nb.clone()
+                for pn in d.1.clone() { db = add_bound(db, pn.clone()) }
+                d2.push((d.0.clone(), d.1.clone(), prime_subst(m, db, d.2.clone())))
+            }
+            Expr.Let(d2, prime_subst(m, nb, body))
+        },
+        Expr.Case(arms, default) => {
+            let a2: Vec<(Expr, Expr)> = []
+            for a in arms { a2.push((prime_subst(m, bound.clone(), a.0), prime_subst(m, bound.clone(), a.1))) }
+            let d2: Option<Expr> = match default {
+                .Some(d) => .Some(prime_subst(m, bound, d)),
+                .None => .None,
+            }
+            Expr.Case(a2, d2)
+        },
+        Expr.FuncSet(d, c) => Expr.FuncSet(prime_subst(m, bound.clone(), d), prime_subst(m, bound, c)),
+        Expr.Always(x) => Expr.Always(prime_subst(m, bound, x)),
+        Expr.Eventually(x) => Expr.Eventually(prime_subst(m, bound, x)),
+        Expr.Lambda(params, body) => {
+            let nb: Vec<str> = bound.clone()
+            for pn in params.clone() { nb = add_bound(nb, pn.clone()) }
+            Expr.Lambda(params, prime_subst(m, nb, body))
+        },
+        Expr.PrimeExpr(inner) => Expr.PrimeExpr(prime_subst(m, bound, inner)),
+        Expr.Choose(binders, body) => {
+            let nb: Vec<str> = bound.clone()
+            let b2: Vec<Binder> = []
+            for b in binders {
+                let dom = prime_subst(m, nb.clone(), b.domain)
+                nb = add_bound(nb, b.name.clone())
+                b2.push(Binder { name: b.name.clone(), domain: dom })
+            }
+            Expr.Choose(b2, prime_subst(m, nb, body))
+        },
+        Expr.ChooseAny(name, body) => Expr.ChooseAny(name.clone(), prime_subst(m, add_bound(bound, name), body)),
+        Expr.RecordSet(fields) => {
+            let f2: Vec<(str, Expr)> = []
+            for f in fields { f2.push((f.0.clone(), prime_subst(m, bound.clone(), f.1))) }
+            Expr.RecordSet(f2)
+        },
+    }
+}
+
+priv fn push_var(mut out: Vec<str>, name: str) {
+    if !out.contains(name.clone()) {
+        out.push(name.clone())
+    }
+}
+
+priv fn free_vars_paths(m: Module, env: Env, bound: Vec<str>, path: Vec<ExceptPath>, mut out: Vec<str>) {
+    for p in path {
+        match p {
+            ExceptPath.Index(e) => collect_free_vars(m, env.clone(), bound.clone(), e.clone(), mut out),
+            ExceptPath.Field(_) => (),
+        }
+    }
+}
+
+priv fn collect_free_vars(m: Module, env: Env, bound: Vec<str>, e: Expr, mut out: Vec<str>) {
+    match e.clone() {
+        Expr.Var(n) => {
+            if !name_in(bound.clone(), n.clone()) {
+                let real = canonical_name(env.clone(), n.clone())
+                if is_module_var(m, real.clone()) {
+                    push_var(mut out, real)
+                } else {
+                    match m.find(n.clone()) {
+                        .Some(d) => {
+                            if d.params.len() == 0 && bound.len() < 64 {
+                                collect_free_vars(m, env.clone(), bound.clone(), d.body, mut out)
+                            }
+                        },
+                        .None => (),
+                    }
+                }
+            }
+        },
+        Expr.Prime(n) => {
+            let real = canonical_name(env.clone(), n.clone())
+            if !name_in(bound, n.clone()) && is_module_var(m, real.clone()) {
+                push_var(mut out, real)
+            }
+        },
+        Expr.Int(_) | Expr.Bool(_) | Expr.Str(_) | Expr.At => (),
+        Expr.OpCall(n, args) => {
+            let _ = n;
+            for a in args { collect_free_vars(m, env.clone(), bound.clone(), a, mut out) }
+        },
+        Expr.Apply(f, args) => {
+            collect_free_vars(m, env.clone(), bound.clone(), f, mut out)
+            for a in args { collect_free_vars(m, env.clone(), bound.clone(), a, mut out) }
+        },
+        Expr.Field(b, _) => collect_free_vars(m, env.clone(), bound, b, mut out),
+        Expr.Unary(_, x) => collect_free_vars(m, env.clone(), bound, x, mut out),
+        Expr.Binary(_, l, r) => {
+            collect_free_vars(m, env.clone(), bound.clone(), l, mut out)
+            collect_free_vars(m, env.clone(), bound, r, mut out)
+        },
+        Expr.Quant(_, binders, body) => {
+            let nb: Vec<str> = bound.clone()
+            for b in binders {
+                collect_free_vars(m, env.clone(), nb.clone(), b.domain.clone(), mut out)
+                nb = add_bound(nb, b.name.clone())
+            }
+            collect_free_vars(m, env.clone(), nb, body, mut out)
+        },
+        Expr.If(c, t, f) => {
+            collect_free_vars(m, env.clone(), bound.clone(), c, mut out)
+            collect_free_vars(m, env.clone(), bound.clone(), t, mut out)
+            collect_free_vars(m, env.clone(), bound, f, mut out)
+        },
+        Expr.SetEnum(items) => {
+            for i in items { collect_free_vars(m, env.clone(), bound.clone(), i, mut out) }
+        },
+        Expr.SetFilter(binders, body) => {
+            let nb: Vec<str> = bound.clone()
+            for b in binders {
+                collect_free_vars(m, env.clone(), nb.clone(), b.domain.clone(), mut out)
+                nb = add_bound(nb, b.name.clone())
+            }
+            collect_free_vars(m, env.clone(), nb, body, mut out)
+        },
+        Expr.SetMap(body, binders) => {
+            let nb: Vec<str> = bound.clone()
+            for b in binders {
+                collect_free_vars(m, env.clone(), nb.clone(), b.domain.clone(), mut out)
+                nb = add_bound(nb, b.name.clone())
+            }
+            collect_free_vars(m, env.clone(), nb, body, mut out)
+        },
+        Expr.Tuple(items) => {
+            for i in items { collect_free_vars(m, env.clone(), bound.clone(), i, mut out) }
+        },
+        Expr.Record(fields) => {
+            for f in fields { collect_free_vars(m, env.clone(), bound.clone(), f.1, mut out) }
+        },
+        Expr.FuncCtor(binders, body) => {
+            let nb: Vec<str> = bound.clone()
+            for b in binders {
+                collect_free_vars(m, env.clone(), nb.clone(), b.domain.clone(), mut out)
+                nb = add_bound(nb, b.name.clone())
+            }
+            collect_free_vars(m, env.clone(), nb, body, mut out)
+        },
+        Expr.Except(base, updates) => {
+            collect_free_vars(m, env.clone(), bound.clone(), base, mut out)
+            for u in updates {
+                free_vars_paths(m, env.clone(), bound.clone(), u.path.clone(), mut out)
+                collect_free_vars(m, env.clone(), bound.clone(), u.value, mut out)
+            }
+        },
+        Expr.Unchanged(inner) => collect_free_vars(m, env.clone(), bound, inner, mut out),
+        Expr.ActionOp(inner, _) => collect_free_vars(m, env.clone(), bound, inner, mut out),
+        Expr.Let(defs, body) => {
+            let nb: Vec<str> = bound.clone()
+            for d in defs.clone() { nb = add_bound(nb, d.0.clone()) }
+            for d in defs {
+                let db = nb.clone()
+                for pn in d.1.clone() { db = add_bound(db, pn.clone()) }
+                collect_free_vars(m, env.clone(), db, d.2, mut out)
+            }
+            collect_free_vars(m, env.clone(), nb, body, mut out)
+        },
+        Expr.Case(arms, default) => {
+            for a in arms {
+                collect_free_vars(m, env.clone(), bound.clone(), a.0, mut out)
+                collect_free_vars(m, env.clone(), bound.clone(), a.1, mut out)
+            }
+            match default {
+                .Some(d) => collect_free_vars(m, env.clone(), bound, d, mut out),
+                .None => (),
+            }
+        },
+        Expr.FuncSet(d, c) => {
+            collect_free_vars(m, env.clone(), bound.clone(), d, mut out)
+            collect_free_vars(m, env.clone(), bound, c, mut out)
+        },
+        Expr.Always(x) => collect_free_vars(m, env.clone(), bound, x, mut out),
+        Expr.Eventually(x) => collect_free_vars(m, env.clone(), bound, x, mut out),
+        Expr.Lambda(params, body) => {
+            let nb: Vec<str> = bound.clone()
+            for pn in params { nb = add_bound(nb, pn.clone()) }
+            collect_free_vars(m, env.clone(), nb, body, mut out)
+        },
+        Expr.PrimeExpr(inner) => collect_free_vars(m, env.clone(), bound, inner, mut out),
+        Expr.Choose(binders, body) => {
+            let nb: Vec<str> = bound.clone()
+            for b in binders {
+                collect_free_vars(m, env.clone(), nb.clone(), b.domain.clone(), mut out)
+                nb = add_bound(nb, b.name.clone())
+            }
+            collect_free_vars(m, env.clone(), nb, body, mut out)
+        },
+        Expr.ChooseAny(name, body) => collect_free_vars(m, env.clone(), add_bound(bound, name), body, mut out),
+        Expr.RecordSet(fields) => {
+            for f in fields { collect_free_vars(m, env.clone(), bound.clone(), f.1, mut out) }
+        },
+    }
+}
+
 priv fn outcome(move value: Value, move env: Env) -> Vec<Outcome> {
     let out: Vec<Outcome> = []
     out.push(Outcome { value, env })
     out
+}
+
+priv fn reduce_let_alias(move e: Expr) -> Expr {
+    match e {
+        Expr.Let(defs, body) => {
+            match body.clone() {
+                Expr.Var(v) => {
+                    for d in defs.clone() {
+                        if d.0 == v && d.1.len() == 0 {
+                            return reduce_let_alias(d.2.clone())
+                        }
+                    }
+                    Expr.Let(defs.clone(), body)
+                },
+                _ => Expr.Let(defs.clone(), body),
+            }
+        },
+        other => other,
+    }
+}
+
+priv fn expand_identity(m: Module, e: Expr) -> Expr {
+    match e.clone() {
+        Expr.OpCall(name, args) => {
+            match m.find(name.clone()) {
+                .Some(d) => {
+                    if d.params.len() == args.len() {
+                        match d.body {
+                            Expr.Var(p) => {
+                                for i in 0..d.params.len() {
+                                    if d.params[i] == p {
+                                        return args[i].clone()
+                                    }
+                                }
+                                e.clone()
+                            },
+                            _ => e.clone(),
+                        }
+                    } else {
+                        e.clone()
+                    }
+                },
+                .None => e,
+            }
+        },
+        Expr.Apply(f, args) => {
+            match f.clone() {
+                Expr.Var(name) => {
+                    match m.find(name.clone()) {
+                        .Some(d) => {
+                            if d.params.len() == args.len() {
+                                match d.body {
+                                    Expr.Var(p) => {
+                                        for i in 0..d.params.len() {
+                                            if d.params[i] == p {
+                                                return args[i].clone()
+                                            }
+                                        }
+                                        e.clone()
+                                    },
+                                    _ => e.clone(),
+                                }
+                            } else {
+                                e.clone()
+                            }
+                        },
+                        .None => e,
+                    }
+                },
+                _ => e.clone(),
+            }
+        },
+        _ => e.clone(),
+    }
 }
 
 pub fn eval_expr(m: Module, e: Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
@@ -157,10 +565,22 @@ pub fn eval_expr(m: Module, e: Expr, move env: Env) -> Vec<Outcome> fails { Eval
         },
         Expr.Var(name) => eval_var(m, name, env)?,
         Expr.Prime(name) => {
-            let real = canonical_name(env, resolve_prime_env(m.clone(), env.clone(), name.clone()))
-            match env.next.lookup(real) {
-                .Some(v) => outcome(v, env),
-                .None => fail EvalError { message: "primed variable '$name' is not bound" },
+            let real = canonical_name(env.clone(), resolve_prime_env(m.clone(), env.clone(), name.clone()))
+            if is_module_var(m, real.clone()) || env.next.contains(real.clone()) {
+                match env.next.lookup(real) {
+                    .Some(v) => outcome(v, env),
+                    .None => fail EvalError { message: "primed variable '$name' is not bound" },
+                }
+            } else {
+                match m.find(name.clone()) {
+                    .Some(d) => if d.params.len() == 0 {
+                        let primed = prime_subst(m, [], d.body);
+                        eval_expr(m, primed, env)?
+                    } else {
+                        fail EvalError { message: "primed variable '$name' is not bound" }
+                    },
+                    .None => fail EvalError { message: "primed variable '$name' is not bound" },
+                }
             }
         },
         Expr.OpCall(name, args) => eval_op_call(m, name, args, env)?,
@@ -250,7 +670,7 @@ pub fn eval_expr(m: Module, e: Expr, move env: Env) -> Vec<Outcome> fails { Eval
                     for d in m.defs {
                         local_defs.push(d.clone())
                     }
-                    let extended = Module { name: m.name.clone(), vars: m.vars.clone(), defs: local_defs, extends: [], instances: [] }
+                    let extended = Module { name: m.name.clone(), vars: m.vars.clone(), defs: local_defs, extends: [], instances: [], constants: m.constants.clone() }
                     eval_expr(extended, body, env)?
                 },
             }
@@ -285,13 +705,8 @@ pub fn eval_expr(m: Module, e: Expr, move env: Env) -> Vec<Outcome> fails { Eval
         },
         Expr.ChooseAny(name, body) => eval_choose_any(m, name, body, env)?,
         Expr.PrimeExpr(inner) => {
-            let env2 = Env { vars: env.next.clone(), next: env.next.clone(), locals: env.locals.clone(), aliases: env.aliases.clone(), oplocals: env.oplocals.clone() }
-            let outs = eval_expr(m, inner, env2)?
-            let kept: Vec<Outcome> = []
-            for o in outs {
-                kept.push(Outcome { value: o.value.clone(), env: env.clone() })
-            }
-            kept
+            let primed = prime_subst(m, [], reduce_let_alias(inner.clone()));
+            eval_expr(m, primed, move env)?
         },
         Expr.RecordSet(fields) => eval_record_set(m, fields, env)?,
     }
@@ -1301,7 +1716,7 @@ priv fn eval_op_call(m: Module, name: str, args: Vec<Expr>, move env: Env) -> Ve
         }
         return outcome(make_set(out), bo.env)
     }
-    if name == "Seq" && args.len() == 1 {
+    if name == "Seq" && args.len() == 1 && find_with_arity_idx(m, name.clone(), 1) is .None {
         fail EvalError { message: "Seq(S) is an infinite set; only membership is supported" }
     }
     if name == "Flatten" && args.len() == 1 {
@@ -2213,10 +2628,22 @@ fn eval_single(m: Module, e: Expr, move env: Env) -> Outcome fails { EvalError }
             eval_single_slow(m, Expr.Var(nm.clone()), move env)?
         },
         Expr.Prime(name) => {
-            let nm = canonical_name(env, resolve_prime_env(m.clone(), env.clone(), name.clone()))
-            match env.next.lookup(nm.clone()) {
-                .Some(v) => Outcome { value: v, env },
-                .None => fail EvalError { message: "primed variable '$nm' is not bound" },
+            let nm = canonical_name(env.clone(), resolve_prime_env(m.clone(), env.clone(), name.clone()))
+            if is_module_var(m, nm.clone()) || env.next.contains(nm.clone()) {
+                match env.next.lookup(nm.clone()) {
+                    .Some(v) => Outcome { value: v, env },
+                    .None => fail EvalError { message: "primed variable '$nm' is not bound" },
+                }
+            } else {
+                match m.find(name.clone()) {
+                    .Some(d) => if d.params.len() == 0 {
+                        let primed = prime_subst(m, [], d.body);
+                        eval_single(m, primed, env)?
+                    } else {
+                        fail EvalError { message: "primed variable '$nm' is not bound" }
+                    },
+                    .None => fail EvalError { message: "primed variable '$nm' is not bound" },
+                }
             }
         },
         Expr.Unary(op, inner) => {
@@ -2558,6 +2985,17 @@ priv fn eval_apply(m: Module, f: Expr, args: Vec<Expr>, move env: Env) -> Vec<Ou
             }
         },
         Expr.Var(name) => {
+            if op_local_lookup(env.clone(), name.clone()) is .Some(op) {
+                let vals: Vec<Value> = []
+                let cur = env.clone()
+                for a in args.clone() {
+                    let o = eval_single(m, a, move cur)?
+                    vals.push(o.value)
+                    cur = o.env
+                }
+                let v = apply_operator(m, op, vals, cur.clone())?
+                return outcome(v, cur)
+            }
             let bound = has_local(env, name.clone()) || env.vars.contains(name.clone());
             if !bound {
                 match m.find(name.clone()) {
@@ -2671,7 +3109,7 @@ pub fn eval_value(m: Module, e: Expr, env: Env) -> Value fails { EvalError, NotP
                         let e2 = bump_depth(env.clone())?
                         eval_value(m, m.defs[idx].body, e2)?
                     } else {
-                        fail EvalError { message: "operator '$name' expects ${m.defs[idx].params.len()} arguments" }
+                        fail NotPure {}
                     }
                 },
                 .None => {
@@ -2698,10 +3136,22 @@ pub fn eval_value(m: Module, e: Expr, env: Env) -> Value fails { EvalError, NotP
             }
         },
         Expr.Prime(name) => {
-            let nm = canonical_name(env, name.clone())
-            match env.next.lookup(nm.clone()) {
-                .Some(v) => v,
-                .None => fail EvalError { message: "primed variable '$nm' is not bound" },
+            let nm = canonical_name(env.clone(), name.clone())
+            if is_module_var(m, nm.clone()) || env.next.contains(nm.clone()) {
+                match env.next.lookup(nm.clone()) {
+                    .Some(v) => v,
+                    .None => fail EvalError { message: "primed variable '$nm' is not bound" },
+                }
+            } else {
+                match m.find(name.clone()) {
+                    .Some(d) => if d.params.len() == 0 {
+                        let primed = prime_subst(m, [], d.body);
+                        eval_value(m, primed, env)?
+                    } else {
+                        fail EvalError { message: "primed variable '$nm' is not bound" }
+                    },
+                    .None => fail EvalError { message: "primed variable '$nm' is not bound" },
+                }
             }
         },
         Expr.Unary(op, inner) => {
@@ -2782,7 +3232,7 @@ pub fn eval_value(m: Module, e: Expr, env: Env) -> Value fails { EvalError, NotP
             }
             if name == "Head" && args.len() == 1 {
                 let v = eval_value(m, args[0].clone(), env)?
-                match seq_items(v) {
+                match seq_items(v.clone()) {
                     .Some(items) => if items.len() > 0 { return items[0].clone() } else { fail EvalError { message: "Head of empty sequence" } },
                     .None => fail EvalError { message: "Head requires a sequence" },
                 }
@@ -3140,6 +3590,12 @@ priv fn eval_value_quant(m: Module, kind: QuantKind, binders: Vec<Binder>, idx: 
 
 
 priv fn eval_binary(m: Module, op: BinOp, left: Expr, right: Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+    if op is .SeqConcat && find_with_arity_idx(m, "\\o".clone(), 2) is .Some(_) {
+        let args: Vec<Expr> = []
+        args.push(left.clone())
+        args.push(right.clone())
+        return eval_op_call(m, "\\o".clone(), args, move env)?
+    }
     match op {
         BinOp.And => {
             let outs: Vec<Outcome> = []
@@ -3480,7 +3936,16 @@ priv fn var_of(e: Expr) -> Option<str> {
     }
 }
 
+priv fn normalize_prime_expr(m: Module, e: Expr) -> Expr {
+    match e.clone() {
+        Expr.PrimeExpr(inner) => prime_subst(m, [], reduce_let_alias(inner.clone())),
+        other => other,
+    }
+}
+
 priv fn eval_eq(m: Module, left: Expr, right: Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+    let left = normalize_prime_expr(m, expand_identity(m, left.clone()))
+    let right = normalize_prime_expr(m, expand_identity(m, right.clone()))
     let lp = prime_of(left.clone())
     if lp is .Some(pn) {
         let target = canonical_name(env, resolve_prime_env(m.clone(), env.clone(), pn.clone()))
@@ -3872,8 +4337,7 @@ priv fn apply_path(move base: Value, path: Vec<ExceptPath>, value_expr: Expr, m:
                             updated.push(p)
                         }
                     }
-                    if !found {
-                    }
+                    let _ = found;
                     make_func(updated)
                 },
                 Value.Rec(fields) => match key {
@@ -3910,7 +4374,7 @@ priv fn apply_path(move base: Value, path: Vec<ExceptPath>, value_expr: Expr, m:
                             }
                             Value.Seq(updated)
                         } else {
-                            fail EvalError { message: "sequence EXCEPT index out of bounds" }
+                            Value.Seq(items)
                         }
                     },
                     _ => fail EvalError { message: "sequence EXCEPT index out of bounds" },
@@ -3929,7 +4393,7 @@ priv fn apply_path(move base: Value, path: Vec<ExceptPath>, value_expr: Expr, m:
                             }
                             Value.Tuple(updated)
                         } else {
-                            fail EvalError { message: "tuple EXCEPT index out of bounds" }
+                            Value.Tuple(items)
                         }
                     },
                     _ => fail EvalError { message: "tuple EXCEPT index out of bounds" },
@@ -4030,94 +4494,33 @@ fn eval_action_op(m: Module, inner: Expr, subscript: Vec<str>, move env: Env) ->
 }
 
 priv fn eval_unchanged(m: Module, inner: Expr, env: Env) -> Vec<Outcome> fails { EvalError } {
-    match inner {
-        Expr.Var(name) => {
-            if !is_module_var(m, name.clone()) {
-                match alias_target(env.clone(), name.clone()) {
-                    .Some(t) => return unchanged_var(m, env.clone(), t)?,
-                    .None => (),
+    let vars: Vec<str> = []
+    collect_free_vars(m, env.clone(), [], inner.clone(), mut vars)
+    let e2 = env.clone()
+    let conflict = false
+    for n in vars {
+        let real = canonical_name(env.clone(), n.clone())
+        if !is_module_var(m, real.clone()) {
+            fail EvalError { message: "UNCHANGED applies to a state variable" }
+        }
+        let cur = match e2.vars.lookup(real.clone()) {
+            .Some(v) => v,
+            .None => fail EvalError { message: "UNCHANGED '${real}' is not bound in the current state" },
+        }
+        match e2.next.lookup(real.clone()) {
+            .Some(old) => {
+                if !value_eq(old, cur) {
+                    conflict = true
                 }
-                match m.find(name.clone()) {
-                    .Some(d) => {
-                        if d.params.len() == 0 {
-                            eval_unchanged(m, d.body, env)?
-                        } else {
-                            fail EvalError { message: "UNCHANGED applies to a state variable" }
-                        }
-                    },
-                    .None => fail EvalError { message: "UNCHANGED applies to a state variable" },
-                }
-            } else {
-                unchanged_var(m, env.clone(), name.clone())?
-            }
-        },
-        Expr.Tuple(items) => {
-            let all_vars = true
-            for item in items.clone() {
-                match item {
-                    Expr.Var(n) => {
-                        if !is_module_var(m, n.clone()) {
-                            all_vars = false
-                        }
-                    },
-                    _ => {
-                        all_vars = false
-                    },
-                }
-            }
-            if all_vars {
-                let e2 = env.clone()
-                let conflict = false
-                for item in items {
-                    match item {
-                        Expr.Var(n) => {
-                            let cur = match e2.vars.lookup(n.clone()) {
-                                .Some(v) => v,
-                                .None => fail EvalError { message: "UNCHANGED '$n' is not bound in the current state" },
-                            }
-                            match e2.next.lookup(n.clone()) {
-                                .Some(old) => {
-                                    if !value_eq(old, cur.clone()) {
-                                        conflict = true
-                                    }
-                                },
-                                .None => {
-                                    e2.next.insert(n.clone(), cur)
-                                },
-                            }
-                        },
-                        _ => (),
-                    }
-                }
-                if conflict {
-                    outcome(Value.Bool(false), e2)
-                } else {
-                    outcome(Value.Bool(true), e2)
-                }
-            } else {
-                let outs: Vec<Outcome> = []
-                outs.push(Outcome { value: Value.Bool(true), env: env.clone() })
-                for item in items {
-                    let nexts: Vec<Outcome> = []
-                    for o in outs {
-                        let still_true = match o.value.clone() {
-                            Value.Bool(true) => true,
-                            _ => false,
-                        }
-                        if still_true {
-                            let bs = eval_unchanged(m, item.clone(), o.env)?
-                            for b in bs {
-                                nexts.push(b.clone())
-                            }
-                        } else {
-                            nexts.push(o.clone())
-                        }
-                    }
-                    outs = nexts
-                }
-                outs
-            }
-        },
-        _ => fail EvalError { message: "UNCHANGED applies to a state variable" },
+            },
+            .None => {
+                e2.next.insert(real.clone(), cur)
+            },
+        }
+    }
+    if conflict {
+        outcome(Value.Bool(false), e2)
+    } else {
+        outcome(Value.Bool(true), e2)
     }
 }
