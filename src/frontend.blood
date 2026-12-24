@@ -362,6 +362,66 @@ pub fn parse_type_domain(type_text: str, lang: IrLang, opts: IrModelOptions) -> 
     if starts_with_str(t.clone(), "readonly ") {
         t = t[9..t.len()].clone()
     }
+    if starts_with_str(t.clone(), "java.util.") {
+        t = t[10..t.len()].clone()
+    }
+    if starts_with_str(t.clone(), "java.lang.") {
+        t = t[10..t.len()].clone()
+    }
+    // Go composite types: slices, arrays, maps.
+    if lang is .Go && starts_with_str(t.clone(), "[]") {
+        let inner = parse_type_domain(t[2..t.len()].clone(), lang, opts.clone())
+        match inner {
+            TypeOutcome.Exact(d) => return TypeOutcome.Exact(IrDomain.Seq(d.clone(), 0, opts.max_seq_len)),
+            _ => return inner.clone(),
+        }
+    }
+    if lang is .Go && starts_with_str(t.clone(), "map[") {
+        let depth: i64 = 1
+        let i: u64 = 4
+        let close: i64 = -1
+        while i < t.len() && close < 0 {
+            let c = t[i..i + 1].clone()
+            if c == "[" { depth += 1 }
+            if c == "]" {
+                depth -= 1
+                if depth == 0 { close = i.to_i64() }
+            }
+            i += 1
+        }
+        if close > 0 {
+            let cu = close.to_u64()
+            let kd = parse_type_domain(t[4..cu].clone(), lang.clone(), opts.clone())
+            let vd = parse_type_domain(t[cu + 1..t.len()].clone(), lang.clone(), opts.clone())
+            match kd {
+                TypeOutcome.Exact(k) => match vd {
+                    TypeOutcome.Exact(v) => return TypeOutcome.Exact(IrDomain.Map(k.clone(), v.clone())),
+                    _ => return vd.clone(),
+                },
+                _ => return kd.clone(),
+            }
+        }
+        return TypeOutcome.Unsupported
+    }
+    if lang is .Go && starts_with_str(t.clone(), "[") && !starts_with_str(t.clone(), "[]") {
+        let close = find_sub(t.clone(), "]")
+        if close > 0 {
+            let cu = close.to_u64()
+            let ntext = t[1..cu].clone()
+            let inner = parse_type_domain(t[cu + 1..t.len()].clone(), lang.clone(), opts.clone())
+            match parse_int_literal(ntext.clone()) {
+                .Some(n) => match inner {
+                    TypeOutcome.Exact(d) => {
+                        let nu = if n < 0 { 0u64 } else { n.to_u64() }
+                        return TypeOutcome.Exact(IrDomain.Seq(d.clone(), nu, nu))
+                    },
+                    _ => return inner.clone(),
+                },
+                .None => return TypeOutcome.Unsupported,
+            }
+        }
+        return TypeOutcome.Unsupported
+    }
     let parts = split_top_level(t.clone(), "|")
     if parts.len() > 1 {
         let nullable = false
@@ -431,10 +491,18 @@ pub fn parse_type_domain(type_text: str, lang: IrLang, opts: IrModelOptions) -> 
         ("frozenset[", "]"),
         ("Set<", ">"),
         ("ReadonlySet<", ">"),
+        ("HashSet<", ">"),
+        ("LinkedHashSet<", ">"),
+        ("List<", ">"),
+        ("ArrayList<", ">"),
+        ("LinkedList<", ">"),
+        ("Collection<", ">"),
+        ("Iterable<", ">"),
         ("dict[", "]"),
         ("Dict[", "]"),
         ("Mapping[", "]"),
         ("Map<", ">"),
+        ("HashMap<", ">"),
         ("Record<", ">"),
         ("Optional[", "]"),
         ("Optional<", ">"),
@@ -443,14 +511,14 @@ pub fn parse_type_domain(type_text: str, lang: IrLang, opts: IrModelOptions) -> 
         if starts_with_str(t.clone(), g.0) && ends_with_str(t.clone(), g.1) {
             let inner_text = t[g.0.len()..tlen - g.1.len()].clone()
             let args = split_top_level(inner_text.clone(), ",")
-            if g.0 == "set[" || g.0 == "Set[" || g.0 == "frozenset[" || g.0 == "Set<" || g.0 == "ReadonlySet<" {
+            if g.0 == "set[" || g.0 == "Set[" || g.0 == "frozenset[" || g.0 == "Set<" || g.0 == "ReadonlySet<" || g.0 == "HashSet<" || g.0 == "LinkedHashSet<" {
                 let inner = parse_type_domain(args[0].clone(), lang, opts.clone())
                 match inner {
                     TypeOutcome.Exact(d) => return TypeOutcome.Exact(IrDomain.Set(d.clone(), opts.max_set_size)),
                     _ => return inner.clone(),
                 }
             }
-            if g.0 == "dict[" || g.0 == "Dict[" || g.0 == "Mapping[" || g.0 == "Map<" {
+            if g.0 == "dict[" || g.0 == "Dict[" || g.0 == "Mapping[" || g.0 == "Map<" || g.0 == "HashMap<" {
                 if args.len() == 2 {
                     let kd = parse_type_domain(args[0].clone(), lang, opts.clone())
                     let vd = parse_type_domain(args[1].clone(), lang, opts.clone())
@@ -556,22 +624,22 @@ pub fn parse_type_domain(type_text: str, lang: IrLang, opts: IrModelOptions) -> 
     if t == "number" {
         return TypeOutcome.Exact(IrDomain.IntRange(opts.default_int_lo, opts.default_int_hi))
     }
-    if t == "int" || t == "integer" || t == "i64" || t == "u64" {
-        if lang is .Py {
+    if t == "int" || t == "integer" || t == "i64" || t == "u64" || t == "int8" || t == "int16" || t == "int32" || t == "int64" || t == "uint" || t == "uint8" || t == "uint16" || t == "uint32" || t == "uint64" || t == "byte" || t == "rune" || t == "long" || t == "short" || t == "Integer" || t == "Long" || t == "Short" || t == "Byte" || t == "Character" {
+        if lang is .Py || lang is .Go || lang is .Java {
             return TypeOutcome.InferInt
         }
         return TypeOutcome.Exact(IrDomain.IntRange(opts.default_int_lo, opts.default_int_hi))
     }
     if t == "string" || t == "str" || t == "String" {
-        if lang is .Py {
+        if lang is .Py || lang is .Go || lang is .Java {
             return TypeOutcome.InferStr
         }
         return TypeOutcome.Exact(IrDomain.StrSet(opts.default_strings.clone()))
     }
-    if t == "float" || t == "number_float" || t == "double" || t == "f64" || t == "f32" {
+    if t == "float" || t == "number_float" || t == "double" || t == "f64" || t == "f32" || t == "float32" || t == "float64" || t == "Double" || t == "Float" {
         return TypeOutcome.Float
     }
-    if t == "any" || t == "unknown" || t == "Any" || t == "object" || t == "Callable" || t == "void" || t == "None" {
+    if t == "any" || t == "unknown" || t == "Any" || t == "object" || t == "Object" || t == "Callable" || t == "void" || t == "None" {
         return TypeOutcome.Unsupported
     }
     // Literal single value type, e.g. `5` or `"a"`.
@@ -622,6 +690,11 @@ pub struct LowerCtx {
     pub params: Vec<str>
     pub constants: Vec<SConst>
     pub helpers: Vec<str>
+    pub var_types: Vec<(str, str)> = []
+}
+
+priv fn is_seq_like_type(t: str) -> bool {
+    contains_str(t.clone(), "List") || contains_str(t.clone(), "Queue") || contains_str(t.clone(), "Deque") || ends_with_str(t.clone(), "[]") || starts_with_str(t.clone(), "[]")
 }
 
 pub fn lower_expr(move e: SExpr, env: Map<str, IrExpr>, ctx: LowerCtx, mut bag: DiagBag, span: IrSpan) -> IrExpr {
@@ -796,6 +869,9 @@ priv fn lower_call(move callee: SExpr, move args: Vec<SExpr>, env: Map<str, IrEx
             if name == "len" || name == "length" || name == "size" {
                 if lowered_args.len() == 1 { return IrExpr.Len(lowered_args[0].clone()) }
             }
+            if name == "append" {
+                if lowered_args.len() == 2 { return IrExpr.Append(lowered_args[0].clone(), lowered_args[1].clone()) }
+            }
             if name == "abs" {
                 if lowered_args.len() == 1 {
                     let x = lowered_args[0].clone()
@@ -831,6 +907,18 @@ priv fn lower_call(move callee: SExpr, move args: Vec<SExpr>, env: Map<str, IrEx
         SExpr.Field(target, method) => {
             match target {
                 SExpr.Ident(v) => {
+                    if v == "Math" {
+                        if method == "abs" && lowered_args.len() == 1 {
+                            let x = lowered_args[0].clone()
+                            return IrExpr.If(IrExpr.Bin(IrBinOp.Lt, x.clone(), IrExpr.Int(0)), IrExpr.Un(IrUnOp.Neg, x.clone()), x)
+                        }
+                        if (method == "min" || method == "max") && lowered_args.len() == 2 {
+                            let a = lowered_args[0].clone()
+                            let b = lowered_args[1].clone()
+                            let cmp = if method == "min" { IrBinOp.Lt } else { IrBinOp.Gt }
+                            return IrExpr.If(IrExpr.Bin(cmp, a.clone(), b.clone()), a, b)
+                        }
+                    }
                     if method == "append" || method == "push" {
                         if lowered_args.len() == 1 {
                             let base = lookup_ident(v.clone(), env.clone(), ctx.clone(), mut bag, span.clone())
@@ -840,6 +928,13 @@ priv fn lower_call(move callee: SExpr, move args: Vec<SExpr>, env: Map<str, IrEx
                     if method == "add" {
                         if lowered_args.len() == 1 {
                             let base = lookup_ident(v.clone(), env.clone(), ctx.clone(), mut bag, span.clone())
+                            let seq_like = false
+                            for vt in ctx.var_types.clone() {
+                                if vt.0 == v && is_seq_like_type(vt.1.clone()) { seq_like = true }
+                            }
+                            if seq_like {
+                                return IrExpr.Append(base, lowered_args[0].clone())
+                            }
                             return IrExpr.SetUnion([base, IrExpr.SetEnum([lowered_args[0].clone()])])
                         }
                     }
@@ -1254,7 +1349,7 @@ priv fn mutate_from_call(move e: SExpr, p: PathState, state_vars: Vec<str>, writ
             let mm = method.clone()
             let nm = name.clone()
             let aargs = args.clone()
-            let is_mut = mm == "append" || mm == "push" || mm == "add" || mm == "pop" || mm == "remove" || mm == "discard" || mm == "clear" || mm == "insert";
+            let is_mut = mm == "append" || mm == "push" || mm == "add" || mm == "pop" || mm == "remove" || mm == "discard" || mm == "clear" || mm == "insert" || mm == "put";
             if !is_mut {
                 return .None
             }
@@ -1271,7 +1366,15 @@ priv fn mutate_from_call(move e: SExpr, p: PathState, state_vars: Vec<str>, writ
             } else if mm == "add" {
                 if aargs.len() == 1 {
                     let v = lower_expr(aargs[0].clone(), p.env.clone(), ctx.clone(), mut bag, span.clone())
-                    q.env.insert(nm.clone(), IrExpr.SetUnion([old.clone(), IrExpr.SetEnum([v])]))
+                    let seq_like = false
+                    for vt in ctx.var_types.clone() {
+                        if vt.0 == nm && is_seq_like_type(vt.1.clone()) { seq_like = true }
+                    }
+                    if seq_like {
+                        q.env.insert(nm.clone(), IrExpr.Append(old.clone(), v))
+                    } else {
+                        q.env.insert(nm.clone(), IrExpr.SetUnion([old.clone(), IrExpr.SetEnum([v])]))
+                    }
                 }
             } else if mm == "pop" {
                 q.env.insert(nm.clone(), IrExpr.Tail(old.clone()))
@@ -1284,6 +1387,12 @@ priv fn mutate_from_call(move e: SExpr, p: PathState, state_vars: Vec<str>, writ
                 q.env.insert(nm.clone(), IrExpr.Seq([]))
             } else if mm == "insert" {
                 bag.err(IrDiagCode.UnsupportedCall, "${ctx.lang}: call to 'insert' is not a known pure helper or state operation", "inline it, annotate it, or move it out of the model", span.clone())
+            } else if mm == "put" {
+                if aargs.len() == 2 {
+                    let k = lower_expr(aargs[0].clone(), p.env.clone(), ctx.clone(), mut bag, span.clone())
+                    let v = lower_expr(aargs[1].clone(), p.env.clone(), ctx.clone(), mut bag, span.clone())
+                    q.env.insert(nm.clone(), IrExpr.FuncUpdate(old.clone(), k, v))
+                }
             }
             return .Some(q)
         },

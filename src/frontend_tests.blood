@@ -427,3 +427,383 @@ export function reachesTwo(): boolean {
     assert emitted.cfg.contains("PROPERTY reachesTwo")
     assert emitted.tla.contains("monotonic == [][(n') >= (n)]_vars")
 }
+
+priv fn sample_counter_go() -> str {
+    r#"package counter
+
+var count int = 0
+
+func Increment() {
+	if count >= 2 {
+		return
+	}
+	count += 1
+}
+
+func Small() bool {
+	return count < 3
+}
+"#
+}
+
+priv fn sample_lost_update_go() -> str {
+    r#"package lostupdate
+
+var shared int = 0
+var r1 int = 0
+var r2 int = 0
+var p1 int = 0
+var p2 int = 0
+
+func Read1() {
+	if p1 != 0 {
+		return
+	}
+	r1 = shared
+	p1 = 1
+}
+
+func Write1() {
+	if p1 != 1 {
+		return
+	}
+	shared = r1 + 1
+	p1 = 2
+}
+
+func Read2() {
+	if p2 != 0 {
+		return
+	}
+	r2 = shared
+	p2 = 1
+}
+
+func Write2() {
+	if p2 != 1 {
+		return
+	}
+	shared = r2 + 1
+	p2 = 2
+}
+
+func NoLostUpdate() bool {
+	return p1 != 2 || p2 != 2 || shared == 2
+}
+"#
+}
+
+priv fn sample_counter_java() -> str {
+    r#"public class Counter {
+    static int count = 0;
+
+    public static void increment() {
+        if (count >= 2) {
+            return;
+        }
+        count += 1;
+    }
+
+    public static boolean small() {
+        return count < 3;
+    }
+}
+"#
+}
+
+priv fn sample_lost_update_java() -> str {
+    r#"public class LostUpdate {
+    static int shared = 0;
+    static int r1 = 0;
+    static int r2 = 0;
+    static int p1 = 0;
+    static int p2 = 0;
+
+    public static void read1() {
+        if (p1 != 0) {
+            return;
+        }
+        r1 = shared;
+        p1 = 1;
+    }
+
+    public static void write1() {
+        if (p1 != 1) {
+            return;
+        }
+        shared = r1 + 1;
+        p1 = 2;
+    }
+
+    public static void read2() {
+        if (p2 != 0) {
+            return;
+        }
+        r2 = shared;
+        p2 = 1;
+    }
+
+    public static void write2() {
+        if (p2 != 1) {
+            return;
+        }
+        shared = r2 + 1;
+        p2 = 2;
+    }
+
+    public static boolean noLostUpdate() {
+        return p1 != 2 || p2 != 2 || shared == 2;
+    }
+}
+"#
+}
+
+test "e2e go counter and lost_update extract, emit and check" {
+    let cres = extract_go(sample_counter_go(), "examples/counter.go", ir_default_options(), [])
+    let cm = unwrap_model(cres)?
+    assert cm.name == "Counter"
+    assert cm.actions.len() == 1
+    assert cm.props.len() == 1
+    let cemit = emit_model(cm.clone())
+    assert has_error(cemit.diagnostics.clone()) == false
+    assert cemit.tla.contains("---- MODULE Counter ----")
+    assert cemit.tla.contains("Increment ==")
+    assert cemit.tla.contains("count' = count + 1")
+    assert cemit.cfg.contains("INVARIANT Small")
+    let cresult = check_emitted(cemit.clone())?
+    assert cresult.status is .Ok
+    assert cresult.distinct == 3
+
+    let lres = extract_go(sample_lost_update_go(), "examples/lost_update.go", ir_default_options(), [])
+    let lm = unwrap_model(lres)?
+    assert lm.name == "LostUpdate"
+    assert lm.actions.len() == 4
+    let lemit = emit_model(lm.clone())
+    assert has_error(lemit.diagnostics.clone()) == false
+    assert lemit.tla.contains("NoLostUpdate ==")
+    assert lemit.cfg.contains("INVARIANT NoLostUpdate")
+    let lresult = check_emitted(lemit.clone())?
+    assert lresult.status is .Invariant
+    assert lresult.invariant == "NoLostUpdate"
+    assert lresult.distinct == 12
+    assert lresult.trace.len() == 5
+    assert value_eq(lresult.trace[4].values[0].clone(), Value.Int(1))
+}
+
+test "go zero values, iota constants, helpers, annotations and switch lower through the IR" {
+    let src = r#"package phase
+
+type Phase int
+
+const (
+	Idle Phase = iota
+	Read
+	Done
+)
+
+var phase Phase = Idle
+var note string
+var armed bool
+
+// @tla:fair
+func Advance() {
+	switch phase {
+	case Idle:
+		phase = Read
+	case Read:
+		phase = Done
+	}
+	if phase == Done {
+		return
+	}
+	note = "phase"
+	armed = helper(phase)
+}
+
+func InRange() bool {
+	return phase >= Idle && phase <= Done
+}
+
+func helper(n Phase) bool {
+	return n >= 0
+}
+
+func main() {
+}
+"#
+    let res = extract_go(src, "phase.go", ir_default_options(), [])
+    let m = unwrap_model(res)?
+    assert m.vars.len() == 3
+    assert m.actions.len() == 1
+    assert m.helpers.len() == 1
+    assert m.props.len() == 1
+    assert m.actions[0].fairness is .Weak
+    let emitted = emit_model(m.clone())
+    assert has_error(emitted.diagnostics.clone()) == false
+    assert emitted.tla.contains("phase = 0")
+    assert emitted.tla.contains("note = \"\"")
+    assert emitted.tla.contains("armed = FALSE")
+    assert emitted.tla.contains("helper(n) == n >= 0")
+    assert emitted.tla.contains("fairness: weak on Advance")
+    assert emitted.tla.contains("InRange ==")
+    let result = check_emitted(emitted.clone())?
+    assert result.status is .Ok
+}
+
+test "go out-of-scope constructs report concurrency and type diagnostics" {
+    let src = r#"package race
+
+var count int
+
+func Start() {
+	go func() {
+		count += 1
+	}()
+}
+
+func Listen() {
+	var ch chan int
+	_ = ch
+}
+
+func Any() interface{} {
+	var x interface{}
+	return x
+}
+
+func (c *Counter) Inc() {
+	count += 1
+}
+"#
+    let res = extract_go(src, "race.go", ir_default_options(), [])
+    assert res.model is .None
+    let has_go = false
+    let has_chan = false
+    let has_iface = false
+    let has_method = false
+    for d in res.diagnostics.clone() {
+        if d.code is .Concurrency && d.message.contains("'go'") { has_go = true }
+        if d.code is .Concurrency && d.message.contains("'chan'") { has_chan = true }
+        if d.code is .UnsupportedType { has_iface = true }
+        if d.code is .UnsupportedConstruct && d.message.contains("method") { has_method = true }
+    }
+    assert has_go
+    assert has_chan
+    assert has_iface
+    assert has_method
+}
+
+test "e2e java counter and lost_update extract, emit and check" {
+    let cres = extract_java(sample_counter_java(), "examples/Counter.java", ir_default_options(), [])
+    let cm = unwrap_model(cres)?
+    assert cm.name == "Counter"
+    assert cm.actions.len() == 1
+    assert cm.props.len() == 1
+    let cemit = emit_model(cm.clone())
+    assert has_error(cemit.diagnostics.clone()) == false
+    assert cemit.tla.contains("---- MODULE Counter ----")
+    assert cemit.tla.contains("increment ==")
+    assert cemit.tla.contains("count' = count + 1")
+    assert cemit.cfg.contains("INVARIANT small")
+    let cresult = check_emitted(cemit.clone())?
+    assert cresult.status is .Ok
+    assert cresult.distinct == 3
+
+    let lres = extract_java(sample_lost_update_java(), "examples/lost_update.java", ir_default_options(), [])
+    let lm = unwrap_model(lres)?
+    assert lm.name == "LostUpdate"
+    assert lm.actions.len() == 4
+    let lemit = emit_model(lm.clone())
+    assert has_error(lemit.diagnostics.clone()) == false
+    assert lemit.tla.contains("noLostUpdate ==")
+    assert lemit.cfg.contains("INVARIANT noLostUpdate")
+    let lresult = check_emitted(lemit.clone())?
+    assert lresult.status is .Invariant
+    assert lresult.invariant == "noLostUpdate"
+    assert lresult.distinct == 12
+    assert lresult.trace.len() == 5
+    assert value_eq(lresult.trace[4].values[0].clone(), Value.Int(1))
+}
+
+test "java static finals, switches, asserts, mutation methods and helpers lower through the IR" {
+    let src = r#"public class Machine {
+    static final int LIMIT = 2;
+    static int state = 0;
+
+    public static void step() {
+        switch (state) {
+            case 0:
+                state = 1;
+                break;
+            case 1:
+                state = 2;
+                break;
+            default:
+                state = 0;
+        }
+        assert state <= LIMIT;
+        state++;
+        state--;
+    }
+
+    public static boolean safe() {
+        return state <= LIMIT;
+    }
+
+    private static int helper(int x) {
+        return x + 1;
+    }
+}
+"#
+    let res = extract_java(src, "Machine.java", ir_default_options(), [])
+    let m = unwrap_model(res)?
+    assert m.vars.len() == 1
+    assert m.actions.len() == 1
+    assert m.helpers.len() == 1
+    let emitted = emit_model(m.clone())
+    assert has_error(emitted.diagnostics.clone()) == false
+    assert emitted.tla.contains("state = 0")
+    assert emitted.tla.contains("LIMIT") == false
+    assert emitted.tla.contains("safe == state <= 2")
+    assert emitted.tla.contains("helper(x) == x + 1")
+    let result = check_emitted(emitted.clone())?
+    assert result.status is .Ok
+    assert result.distinct == 3
+}
+
+test "java out-of-scope constructs report instance, concurrency and import diagnostics" {
+    let src = r#"import java.util.concurrent.atomic.AtomicInteger;
+
+public class Bad {
+    int instance = 0;
+    static volatile int v = 0;
+
+    public synchronized static void step() {
+        v += 1;
+    }
+
+    public void tick() {
+        instance += 1;
+    }
+}
+"#
+    let res = extract_java(src, "Bad.java", ir_default_options(), [])
+    assert res.model is .None
+    let has_import = false
+    let has_instance_field = false
+    let has_volatile = false
+    let has_sync = false
+    let has_instance_method = false
+    for d in res.diagnostics.clone() {
+        if d.code is .Import { has_import = true }
+        if d.code is .UnsupportedConstruct && d.message.contains("instance field") { has_instance_field = true }
+        if d.code is .Concurrency && d.message.contains("volatile") { has_volatile = true }
+        if d.code is .Concurrency && d.message.contains("synchronized") { has_sync = true }
+        if d.code is .UnsupportedConstruct && d.message.contains("instance method") { has_instance_method = true }
+    }
+    assert has_import
+    assert has_instance_field
+    assert has_volatile
+    assert has_sync
+    assert has_instance_method
+}

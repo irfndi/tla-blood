@@ -1,0 +1,1238 @@
+/// Java frontend: one class, `static` fields as state, `public static`
+/// methods as actions/invariants, and helpers for the rest.
+namespace tla_blood
+
+pub struct JavaTok {
+    pub kind: str
+    pub text: str
+    pub int_v: i64
+    pub line: u64
+}
+
+pub struct JavaParser {
+    pub toks: Vec<JavaTok>
+    pub pos: u64
+}
+
+priv fn jv_is_digit(c: str) -> bool { c >= "0" && c <= "9" }
+priv fn jv_is_ident_start(c: str) -> bool { (c >= "a" && c <= "z") || (c >= "A" && c <= "Z") || c == "_" || c == "$" }
+priv fn jv_is_ident_char(c: str) -> bool { jv_is_ident_start(c.clone()) || jv_is_digit(c.clone()) }
+priv fn jv_is_word_char(c: str) -> bool { jv_is_ident_char(c.clone()) }
+
+pub fn java_tokenize(text: str, mut bag: DiagBag) -> Vec<JavaTok> {
+    let out: Vec<JavaTok> = []
+    let n = text.len()
+    let i: u64 = 0
+    let line: u64 = 1
+    while i < n {
+        let c = text[i..i + 1].clone()
+        if c == "\n" {
+            line += 1
+            i += 1
+        } else if c == " " || c == "\t" || c == "\r" {
+            i += 1
+        } else if c == "/" && i + 1 < n && text[i + 1..i + 2] == "/" {
+            while i < n && text[i..i + 1] != "\n" { i += 1 }
+        } else if c == "/" && i + 1 < n && text[i + 1..i + 2] == "*" {
+            i += 2
+            let open = true
+            while open && i + 1 < n {
+                if text[i..i + 1] == "*" && text[i + 1..i + 2] == "/" {
+                    i += 2
+                    open = false
+                } else {
+                    if text[i..i + 1] == "\n" { line += 1 }
+                    i += 1
+                }
+            }
+            if open { i = n }
+        } else if c == "\"" {
+            let start_line = line
+            i += 1
+            let s: str = ""
+            let open = true
+            while open && i < n {
+                let ch = text[i..i + 1].clone()
+                if ch == "\\" && i + 1 < n {
+                    let nx = text[i + 1..i + 2].clone()
+                    if nx == "n" { s.push("\n") }
+                    else if nx == "t" { s.push("\t") }
+                    else { s.push(nx.clone()) }
+                    i += 2
+                } else if ch == "\"" {
+                    i += 1
+                    open = false
+                } else {
+                    if ch == "\n" { line += 1 }
+                    s.push(ch.clone())
+                    i += 1
+                }
+            }
+            out.push(JavaTok { kind: "str", text: s, int_v: 0, line: start_line })
+        } else if c == "'" {
+            let start_line = line
+            i += 1
+            let val: i64 = 0
+            if i < n {
+                let ch = text[i..i + 1].clone()
+                if ch == "\\" && i + 1 < n {
+                    let nx = text[i + 1..i + 2].clone()
+                    if nx == "n" { val = 10 } else if nx == "t" { val = 9 } else { val = 0 }
+                    i += 2
+                } else {
+                    let code = ch[0..1].clone()
+                    if code == "a" { val = 97 } else if code == "b" { val = 98 } else if code == "c" { val = 99 }
+                    else if code == "A" { val = 65 } else if code == "B" { val = 66 } else if code == "C" { val = 67 }
+                    else if code == "0" { val = 48 } else if code == "1" { val = 49 } else if code == "2" { val = 50 }
+                    else { val = 0 }
+                    i += 1
+                }
+            }
+            if i < n && text[i..i + 1] == "'" { i += 1 }
+            out.push(JavaTok { kind: "int", text: "0", int_v: val, line: start_line })
+        } else if jv_is_digit(c.clone()) {
+            let start = i
+            let start_line = line
+            while i < n && jv_is_digit(text[i..i + 1].clone()) { i += 1 }
+            let is_float = false
+            if i + 1 < n && text[i..i + 1] == "." && jv_is_digit(text[i + 1..i + 2].clone()) {
+                is_float = true
+                i += 1
+                while i < n && jv_is_digit(text[i..i + 1].clone()) { i += 1 }
+            }
+            if i < n && (text[i..i + 1] == "f" || text[i..i + 1] == "F" || text[i..i + 1] == "d" || text[i..i + 1] == "D" || text[i..i + 1] == "L" || text[i..i + 1] == "l") {
+                let suffix = text[i..i + 1].clone()
+                if suffix == "f" || suffix == "F" || suffix == "d" || suffix == "D" { is_float = true }
+                i += 1
+            }
+            let lit = text[start..i].clone()
+            if is_float {
+                bag.err(IrDiagCode.Float, "java: floating-point type 'float' has no finite domain", "scale to an integer type or use a small literal union", ir_span(start_line, 1))
+                out.push(JavaTok { kind: "int", text: "0", int_v: 0, line: start_line })
+            } else {
+                let raw = if ends_with_str(lit.clone(), "L") || ends_with_str(lit.clone(), "l") { lit[0..lit.len() - 1].clone() } else { lit.clone() }
+                let v = match parse_int_literal(raw.clone()) { .Some(x) => x, .None => 0 }
+                out.push(JavaTok { kind: "int", text: raw, int_v: v, line: start_line })
+            }
+        } else if jv_is_ident_start(c.clone()) {
+            let start = i
+            let start_line = line
+            while i < n && jv_is_ident_char(text[i..i + 1].clone()) { i += 1 }
+            out.push(JavaTok { kind: "ident", text: text[start..i].clone(), int_v: 0, line: start_line })
+        } else {
+            let three = if i + 3 <= n { text[i..i + 3].clone() } else { "" }
+            let two = if i + 2 <= n { text[i..i + 2].clone() } else { "" }
+            let op = c.clone()
+            if three == ">>>" || three == "<<=" || three == ">>=" || three == "..." {
+                op = three.clone()
+                i += 3
+            } else if two == "==" || two == "!=" || two == "<=" || two == ">=" || two == "&&" || two == "||" || two == "++" || two == "--" || two == "+=" || two == "-=" || two == "*=" || two == "/=" || two == "%=" || two == "->" || two == "::" || two == "<<" || two == ">>" {
+                op = two.clone()
+                i += 2
+            } else {
+                i += 1
+            }
+            out.push(JavaTok { kind: "op", text: op, int_v: 0, line })
+        }
+    }
+    out.push(JavaTok { kind: "eof", text: "", int_v: 0, line })
+    out
+}
+
+priv fn jv_peek(p: JavaParser) -> JavaTok {
+    if p.pos < p.toks.len() { p.toks[p.pos].clone() } else { JavaTok { kind: "eof", text: "", int_v: 0, line: 0 } }
+}
+
+priv fn jv_at(p: JavaParser, off: u64) -> JavaTok {
+    let i = p.pos + off
+    if i < p.toks.len() { p.toks[i].clone() } else { JavaTok { kind: "eof", text: "", int_v: 0, line: 0 } }
+}
+
+priv fn jv_advance(mut p: JavaParser) -> JavaTok {
+    let t = jv_peek(p.clone())
+    if p.pos + 1 < p.toks.len() { p.pos += 1 }
+    t
+}
+
+priv fn jv_is_op(p: JavaParser, op: str) -> bool {
+    let t = jv_at(p, 0)
+    t.kind == "op" && t.text == op
+}
+
+priv fn jv_is_ident(p: JavaParser, word: str) -> bool {
+    let t = jv_at(p, 0)
+    t.kind == "ident" && t.text == word
+}
+
+priv fn jv_at_is_op(p: JavaParser, off: u64, op: str) -> bool {
+    let t = jv_at(p, off)
+    t.kind == "op" && t.text == op
+}
+
+priv fn jv_expect_op(mut p: JavaParser, op: str, mut bag: DiagBag) -> bool {
+    if jv_is_op(p.clone(), op) {
+        jv_advance(mut p)
+        true
+    } else {
+        let t = jv_peek(p.clone())
+        bag.err(IrDiagCode.Syntax, "java: cannot parse '${op}' at line ${t.line}, column 1", "the frontend supports the subset in 02-frontends.md", ir_span(t.line, 1))
+        false
+    }
+}
+
+priv fn java_annotations_for_line(source: str, decl_line: u64) -> Vec<str> {
+    let lines = split_lines(source)
+    let out: Vec<str> = []
+    if decl_line <= 1 { return out }
+    let i: i64 = decl_line.to_i64() - 2
+    let collected: Vec<str> = []
+    let go = true
+    while go && i >= 0 {
+        let l = trim_str(lines[i.to_u64()].clone())
+        if l.len() == 0 {
+            if collected.len() > 0 { go = false } else { i -= 1 }
+        } else if l.starts_with("//") || l.starts_with("/*") || l.starts_with("*") || l.ends_with("*/") {
+            collected.push(l.clone())
+            i -= 1
+        } else {
+            go = false
+        }
+    }
+    let j = collected.len()
+    while j > 0 {
+        out.push(collected[j - 1].clone())
+        j -= 1
+    }
+    out
+}
+
+priv fn java_resolve_alias(t_in: str, aliases: Vec<(str, str)>) -> str {
+    let t = trim_str(t_in.clone())
+    for a in aliases {
+        if a.0 == t { return a.1.clone() }
+    }
+    t
+}
+
+priv fn java_check_type_scope(type_text: str, span: IrSpan, mut bag: DiagBag) {
+    let t = trim_str(type_text.clone())
+    if contains_str(t.clone(), "Thread") || contains_str(t.clone(), "Runnable") || contains_str(t.clone(), "Callable") || contains_str(t.clone(), "CompletableFuture") || contains_str(t.clone(), "Future") || contains_str(t.clone(), "Atomic") {
+        bag.err(IrDiagCode.Concurrency, "concurrency primitive '${t}' is not interpreted", "export each interleaving point as its own action; one exported function is one atomic step", span.clone())
+    } else if starts_with_str(t.clone(), "interface") {
+        bag.err(IrDiagCode.UnsupportedType, "type '${t}' has no finite TLA+ domain", "use a literal union, enum, or @tla:bound", span.clone())
+    }
+}
+
+priv fn java_is_primitive_type(t: str) -> bool {
+    t == "int" || t == "long" || t == "short" || t == "byte" || t == "boolean" || t == "Boolean" || t == "String"
+}
+
+priv fn java_default_value(type_text: str) -> Option<SExpr> {
+    let t = trim_str(type_text.clone())
+    if t == "boolean" || t == "Boolean" { return .Some(SExpr.Bool(false)) }
+    if t == "String" { return .Some(SExpr.Str("")) }
+    if t == "int" || t == "long" || t == "short" || t == "byte" { return .Some(SExpr.Int(0)) }
+    .None
+}
+
+priv fn java_join_tokens(toks: Vec<JavaTok>) -> str {
+    let out: str = ""
+    let prev_word = false
+    for t in toks {
+        let piece = if t.kind == "str" { "\"${t.text}\"" } else { t.text.clone() }
+        let first_w = piece.len() > 0 && jv_is_word_char(piece[0..1].clone())
+        if prev_word && first_w { out.push(" ") }
+        out.push(piece.clone())
+        let last_char = if piece.len() > 0 { piece[piece.len() - 1..piece.len()].clone() } else { "" }
+        prev_word = last_char.len() > 0 && jv_is_word_char(last_char)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Expressions
+// ---------------------------------------------------------------------------
+
+priv fn jv_parse_expr(mut p: JavaParser, mut bag: DiagBag) -> SExpr {
+    jv_parse_cond(mut p, mut bag)
+}
+
+priv fn jv_parse_cond(mut p: JavaParser, mut bag: DiagBag) -> SExpr {
+    let c = jv_parse_or(mut p, mut bag)
+    if jv_is_op(p.clone(), "?") {
+        jv_advance(mut p)
+        let t = jv_parse_cond(mut p, mut bag)
+        if jv_is_op(p.clone(), ":") { jv_advance(mut p) }
+        let f = jv_parse_cond(mut p, mut bag)
+        return SExpr.Cond(c, t, f)
+    }
+    c
+}
+
+priv fn jv_parse_or(mut p: JavaParser, mut bag: DiagBag) -> SExpr {
+    let cur = jv_parse_and(mut p, mut bag)
+    while jv_is_op(p.clone(), "||") {
+        jv_advance(mut p)
+        let r = jv_parse_and(mut p, mut bag)
+        cur = SExpr.Binary("||", cur, r)
+    }
+    cur
+}
+
+priv fn jv_parse_and(mut p: JavaParser, mut bag: DiagBag) -> SExpr {
+    let cur = jv_parse_eq(mut p, mut bag)
+    while jv_is_op(p.clone(), "&&") {
+        jv_advance(mut p)
+        let r = jv_parse_eq(mut p, mut bag)
+        cur = SExpr.Binary("&&", cur, r)
+    }
+    cur
+}
+
+priv fn jv_parse_eq(mut p: JavaParser, mut bag: DiagBag) -> SExpr {
+    let cur = jv_parse_rel(mut p, mut bag)
+    let go = true
+    while go {
+        if jv_is_op(p.clone(), "==") {
+            jv_advance(mut p)
+            let r = jv_parse_rel(mut p, mut bag)
+            cur = SExpr.Binary("==", cur, r)
+        } else if jv_is_op(p.clone(), "!=") {
+            jv_advance(mut p)
+            let r = jv_parse_rel(mut p, mut bag)
+            cur = SExpr.Binary("!=", cur, r)
+        } else {
+            go = false
+        }
+    }
+    cur
+}
+
+priv fn jv_parse_rel(mut p: JavaParser, mut bag: DiagBag) -> SExpr {
+    let cur = jv_parse_add(mut p, mut bag)
+    let go = true
+    while go {
+        if jv_is_ident(p.clone(), "instanceof") {
+            let t = jv_peek(p.clone())
+            jv_advance(mut p)
+            if jv_peek(p.clone()).kind == "ident" { jv_advance(mut p) }
+            bag.err(IrDiagCode.UnsupportedExpr, "java: expression 'instanceof' cannot be lowered to TLA+", "extract it into a local statement or a pure helper", ir_span(t.line, 1))
+            cur = SExpr.Bool(false)
+        } else {
+            let op = if jv_is_op(p.clone(), "<") { "<" }
+                else if jv_is_op(p.clone(), "<=") { "<=" }
+                else if jv_is_op(p.clone(), ">") { ">" }
+                else if jv_is_op(p.clone(), ">=") { ">=" }
+                else { "" }
+            if op.len() > 0 {
+                jv_advance(mut p)
+                let r = jv_parse_add(mut p, mut bag)
+                cur = SExpr.Binary(op, cur, r)
+            } else {
+                go = false
+            }
+        }
+    }
+    cur
+}
+
+priv fn jv_parse_add(mut p: JavaParser, mut bag: DiagBag) -> SExpr {
+    let cur = jv_parse_mul(mut p, mut bag)
+    let go = true
+    while go {
+        if jv_is_op(p.clone(), "+") {
+            jv_advance(mut p)
+            let r = jv_parse_mul(mut p, mut bag)
+            cur = SExpr.Binary("+", cur, r)
+        } else if jv_is_op(p.clone(), "-") {
+            jv_advance(mut p)
+            let r = jv_parse_mul(mut p, mut bag)
+            cur = SExpr.Binary("-", cur, r)
+        } else {
+            go = false
+        }
+    }
+    cur
+}
+
+priv fn jv_parse_mul(mut p: JavaParser, mut bag: DiagBag) -> SExpr {
+    let cur = jv_parse_unary(mut p, mut bag)
+    let go = true
+    while go {
+        if jv_is_op(p.clone(), "*") || jv_is_op(p.clone(), "/") || jv_is_op(p.clone(), "%") {
+            let op = jv_advance(mut p).text
+            let r = jv_parse_unary(mut p, mut bag)
+            cur = SExpr.Binary(op, cur, r)
+        } else {
+            go = false
+        }
+    }
+    cur
+}
+
+priv fn jv_parse_unary(mut p: JavaParser, mut bag: DiagBag) -> SExpr {
+    let t = jv_peek(p.clone())
+    if t.kind == "op" && (t.text == "!" || t.text == "-" || t.text == "+") {
+        jv_advance(mut p)
+        let inner = jv_parse_unary(mut p, mut bag)
+        if t.text == "!" { return SExpr.Unary("!", inner) }
+        if t.text == "-" { return SExpr.Unary("-", inner) }
+        return inner
+    }
+    if t.kind == "op" && t.text == "~" {
+        jv_advance(mut p)
+        bag.err(IrDiagCode.UnsupportedExpr, "java: expression '~' cannot be lowered to TLA+", "extract it into a local statement or a pure helper", ir_span(t.line, 1))
+        return jv_parse_unary(mut p, mut bag)
+    }
+    if t.kind == "op" && (t.text == "++" || t.text == "--") {
+        jv_advance(mut p)
+        let inner = jv_parse_unary(mut p, mut bag)
+        if t.text == "++" { return SExpr.Unary("preinc", inner) }
+        return SExpr.Unary("predec", inner)
+    }
+    // Cast to a numeric/primitive type: `(int) expr`.
+    if t.kind == "op" && t.text == "(" {
+        let t1 = jv_at(p.clone(), 1)
+        let t2 = jv_at(p.clone(), 2)
+        if t1.kind == "ident" && t2.kind == "op" && t2.text == ")" {
+            let tn = t1.text.clone()
+            if java_is_primitive_type(tn.clone()) || tn == "double" || tn == "float" {
+                if tn == "double" || tn == "float" {
+                    bag.err(IrDiagCode.Float, "java: floating-point type '${tn}' has no finite domain", "scale to an integer type or use a small literal union", ir_span(t.line, 1))
+                }
+                jv_advance(mut p)
+                jv_advance(mut p)
+                jv_advance(mut p)
+                return jv_parse_unary(mut p, mut bag)
+            }
+        }
+    }
+    jv_parse_postfix(mut p, mut bag)
+}
+
+priv fn jv_parse_postfix(mut p: JavaParser, mut bag: DiagBag) -> SExpr {
+    let cur = jv_parse_atom(mut p, mut bag)
+    let go = true
+    while go {
+        if jv_is_op(p.clone(), "(") {
+            jv_advance(mut p)
+            let args: Vec<SExpr> = []
+            if !jv_is_op(p.clone(), ")") {
+                args.push(jv_parse_expr(mut p, mut bag))
+                while jv_is_op(p.clone(), ",") {
+                    jv_advance(mut p)
+                    if jv_is_op(p.clone(), ")") { break }
+                    args.push(jv_parse_expr(mut p, mut bag))
+                }
+            }
+            if jv_is_op(p.clone(), ")") { jv_advance(mut p) } else {
+                let t = jv_peek(p.clone())
+                bag.err(IrDiagCode.Syntax, "java: cannot parse call arguments at line ${t.line}, column 1", "the frontend supports the subset in 02-frontends.md", ir_span(t.line, 1))
+            }
+            cur = SExpr.Call(cur, args)
+        } else if jv_is_op(p.clone(), "[") {
+            jv_advance(mut p)
+            let idx = jv_parse_expr(mut p, mut bag)
+            if jv_is_op(p.clone(), "]") { jv_advance(mut p) }
+            cur = SExpr.Index(cur, idx)
+        } else if jv_is_op(p.clone(), ".") {
+            jv_advance(mut p)
+            let f = jv_advance(mut p)
+            cur = SExpr.Field(cur, f.text.clone())
+        } else if jv_is_op(p.clone(), "++") {
+            jv_advance(mut p)
+            cur = SExpr.Unary("post++", cur)
+        } else if jv_is_op(p.clone(), "--") {
+            jv_advance(mut p)
+            cur = SExpr.Unary("post--", cur)
+        } else if jv_is_op(p.clone(), "::") {
+            let t = jv_peek(p.clone())
+            bag.err(IrDiagCode.UnsupportedExpr, "java: expression 'method reference' cannot be lowered to TLA+", "extract it into a local statement or a pure helper", ir_span(t.line, 1))
+            jv_advance(mut p)
+            if jv_peek(p.clone()).kind == "ident" { jv_advance(mut p) }
+            cur = SExpr.Bool(false)
+        } else {
+            go = false
+        }
+    }
+    cur
+}
+
+priv fn jv_parse_new(mut p: JavaParser, mut bag: DiagBag) -> SExpr {
+    let nt = jv_advance(mut p)
+    let type_name: str = ""
+    while jv_peek(p.clone()).kind != "eof" && !jv_is_op(p.clone(), "(") && !jv_is_op(p.clone(), "[") && !jv_is_op(p.clone(), "{") {
+        let t = jv_advance(mut p)
+        if t.kind == "ident" { type_name.push(t.text.clone()) }
+    }
+    if jv_is_op(p.clone(), "[") {
+        jv_advance(mut p)
+        if jv_is_op(p.clone(), "]") {
+            jv_advance(mut p)
+            if jv_is_op(p.clone(), "{") {
+                jv_advance(mut p)
+                let items: Vec<SExpr> = []
+                while !jv_is_op(p.clone(), "}") && jv_peek(p.clone()).kind != "eof" {
+                    if jv_is_op(p.clone(), ",") {
+                        jv_advance(mut p)
+                    } else {
+                        items.push(jv_parse_expr(mut p, mut bag))
+                    }
+                }
+                if jv_is_op(p.clone(), "}") { jv_advance(mut p) }
+                return SExpr.Array(items)
+            }
+            return SExpr.Array([])
+        }
+        while !jv_is_op(p.clone(), "]") && jv_peek(p.clone()).kind != "eof" { jv_advance(mut p) }
+        if jv_is_op(p.clone(), "]") { jv_advance(mut p) }
+        bag.err(IrDiagCode.UnsupportedExpr, "java: expression 'array allocation' cannot be lowered to TLA+", "extract it into a local statement or a pure helper", ir_span(nt.line, 1))
+        return SExpr.Array([])
+    }
+    if jv_is_op(p.clone(), "{") {
+        jv_advance(mut p)
+        let items: Vec<SExpr> = []
+        while !jv_is_op(p.clone(), "}") && jv_peek(p.clone()).kind != "eof" {
+            if jv_is_op(p.clone(), ",") {
+                jv_advance(mut p)
+            } else {
+                items.push(jv_parse_expr(mut p, mut bag))
+            }
+        }
+        if jv_is_op(p.clone(), "}") { jv_advance(mut p) }
+        return SExpr.Array(items)
+    }
+    if jv_is_op(p.clone(), "(") {
+        jv_skip_parens(mut p)
+        if contains_str(type_name.clone(), "Map") {
+            return SExpr.Obj([])
+        }
+        if contains_str(type_name.clone(), "List") || contains_str(type_name.clone(), "Set") || contains_str(type_name.clone(), "Array") || contains_str(type_name.clone(), "Queue") || contains_str(type_name.clone(), "Deque") {
+            return SExpr.Array([])
+        }
+        bag.err(IrDiagCode.UnsupportedExpr, "java: expression 'new ${type_name}' cannot be lowered to TLA+", "extract it into a local statement or a pure helper", ir_span(nt.line, 1))
+        return SExpr.Bool(false)
+    }
+    bag.err(IrDiagCode.Syntax, "java: cannot parse expression 'new' at line ${nt.line}, column 1", "the frontend supports the subset in 02-frontends.md", ir_span(nt.line, 1))
+    SExpr.Bool(false)
+}
+
+priv fn jv_parse_atom(mut p: JavaParser, mut bag: DiagBag) -> SExpr {
+    let t = jv_peek(p.clone())
+    if t.kind == "int" {
+        jv_advance(mut p)
+        return SExpr.Int(t.int_v)
+    }
+    if t.kind == "str" {
+        jv_advance(mut p)
+        return SExpr.Str(t.text.clone())
+    }
+    if t.kind == "ident" {
+        if t.text == "true" { jv_advance(mut p); return SExpr.Bool(true) }
+        if t.text == "false" { jv_advance(mut p); return SExpr.Bool(false) }
+        if t.text == "null" { jv_advance(mut p); return SExpr.Null }
+        if t.text == "new" { return jv_parse_new(mut p, mut bag) }
+        if t.text == "this" || t.text == "super" {
+            jv_advance(mut p)
+            bag.err(IrDiagCode.UnsupportedConstruct, "java construct '${t.text}' is outside the modelable subset", "make the state and methods `static`", ir_span(t.line, 1))
+            return SExpr.Bool(false)
+        }
+        jv_advance(mut p)
+        return SExpr.Ident(t.text.clone())
+    }
+    if t.kind == "op" && t.text == "(" {
+        jv_advance(mut p)
+        let e = jv_parse_expr(mut p, mut bag)
+        if jv_is_op(p.clone(), ")") { jv_advance(mut p) }
+        return e
+    }
+    bag.err(IrDiagCode.Syntax, "java: cannot parse expression '${t.text}' at line ${t.line}, column 1", "the frontend supports the subset in 02-frontends.md", ir_span(t.line, 1))
+    jv_advance(mut p)
+    SExpr.Bool(false)
+}
+
+priv fn jv_skip_parens(mut p: JavaParser) {
+    let depth: i64 = 0
+    let go = true
+    while go && jv_peek(p.clone()).kind != "eof" {
+        let t = jv_advance(mut p)
+        if t.kind == "op" && t.text == "(" { depth += 1 }
+        if t.kind == "op" && t.text == ")" {
+            depth -= 1
+            if depth <= 0 { go = false }
+        }
+    }
+}
+
+priv fn jv_skip_brace_block(mut p: JavaParser) {
+    let depth: i64 = 0
+    let go = true
+    while go && jv_peek(p.clone()).kind != "eof" {
+        let t = jv_advance(mut p)
+        if t.kind == "op" && t.text == "{" { depth += 1 }
+        if t.kind == "op" && t.text == "}" {
+            depth -= 1
+            if depth <= 0 { go = false }
+        }
+    }
+}
+
+priv fn jv_skip_to_semicolon(mut p: JavaParser) {
+    let depth: i64 = 0
+    let go = true
+    while go && jv_peek(p.clone()).kind != "eof" {
+        let t = jv_peek(p.clone())
+        if depth == 0 && t.kind == "op" && t.text == ";" {
+            jv_advance(mut p)
+            go = false
+        } else if depth == 0 && t.kind == "op" && t.text == "}" {
+            go = false
+        } else {
+            jv_advance(mut p)
+            if t.kind == "op" && (t.text == "(" || t.text == "[" || t.text == "{") { depth += 1 }
+            if t.kind == "op" && (t.text == ")" || t.text == "]" || t.text == "}") { depth -= 1 }
+        }
+    }
+}
+
+priv fn jv_skip_statement(mut p: JavaParser) {
+    let depth: i64 = 0
+    let go = true
+    while go && jv_peek(p.clone()).kind != "eof" {
+        let t = jv_peek(p.clone())
+        if depth == 0 && t.kind == "op" && t.text == ";" {
+            jv_advance(mut p)
+            go = false
+        } else if depth == 0 && t.kind == "op" && t.text == "}" {
+            go = false
+        } else {
+            jv_advance(mut p)
+            if t.kind == "op" && (t.text == "(" || t.text == "[" || t.text == "{") { depth += 1 }
+            if t.kind == "op" && (t.text == ")" || t.text == "]" || t.text == "}") { depth -= 1 }
+        }
+    }
+}
+
+priv fn jv_skip_until_block_and_block(mut p: JavaParser) {
+    let go = true
+    while go && jv_peek(p.clone()).kind != "eof" {
+        if jv_is_op(p.clone(), "{") {
+            jv_skip_brace_block(mut p)
+            go = false
+        } else if jv_is_op(p.clone(), "(") {
+            jv_skip_parens(mut p)
+        } else {
+            jv_advance(mut p)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Statements
+// ---------------------------------------------------------------------------
+
+priv fn jv_parse_block_stmts(mut p: JavaParser, mut bag: DiagBag) -> Vec<SStmt> {
+    let out: Vec<SStmt> = []
+    if !jv_expect_op(mut p, "{", mut bag) { return out }
+    let go = true
+    while go {
+        while jv_is_op(p.clone(), ";") { jv_advance(mut p) }
+        if jv_is_op(p.clone(), "}") {
+            jv_advance(mut p)
+            go = false
+        } else if jv_peek(p.clone()).kind == "eof" {
+            go = false
+        } else {
+            let st = jv_parse_stmt(mut p, mut bag)
+            for s in st { out.push(s.clone()) }
+        }
+    }
+    out
+}
+
+priv fn jv_looks_like_local_decl(p: JavaParser) -> bool {
+    let t = jv_at(p.clone(), 0)
+    let t1 = jv_at(p.clone(), 1)
+    if t.kind != "ident" { return false }
+    if t.text == "final" { return true }
+    if t.text == "var" && t1.kind == "ident" { return true }
+    if t.text == "int" || t.text == "long" || t.text == "short" || t.text == "byte" || t.text == "boolean" || t.text == "char" || t.text == "double" || t.text == "float" || t.text == "String" {
+        return true
+    }
+    if t.text == "List" || t.text == "ArrayList" || t.text == "LinkedList" || t.text == "Set" || t.text == "HashSet" || t.text == "Map" || t.text == "HashMap" || t.text == "Optional" {
+        return true
+    }
+    t1.kind == "ident"
+}
+
+priv fn jv_parse_arm_stmts(mut p: JavaParser, mut bag: DiagBag) -> Vec<SStmt> {
+    let out: Vec<SStmt> = []
+    let go = true
+    while go {
+        while jv_is_op(p.clone(), ";") { jv_advance(mut p) }
+        if jv_peek(p.clone()).kind == "eof" { go = false }
+        else if jv_is_op(p.clone(), "}") { go = false }
+        else if jv_is_ident(p.clone(), "case") || jv_is_ident(p.clone(), "default") { go = false }
+        else {
+            let st = jv_parse_stmt(mut p, mut bag)
+            for s in st { out.push(s.clone()) }
+        }
+    }
+    out
+}
+
+priv fn JavaCaseCond(vals: Vec<SExpr>, tag: SExpr) -> SExpr {
+    let cond: Option<SExpr> = .None
+    for v in vals {
+        let one = SExpr.Binary("==", tag.clone(), v.clone())
+        match cond.clone() {
+            .Some(c) => cond = .Some(SExpr.Binary("||", c, one)),
+            .None => cond = .Some(one),
+        }
+    }
+    match cond {
+        .Some(c) => c,
+        .None => SExpr.Bool(false),
+    }
+}
+
+priv fn jv_parse_switch(mut p: JavaParser, mut bag: DiagBag) -> Vec<SStmt> {
+    jv_advance(mut p)
+    let tag = if jv_is_op(p.clone(), "(") {
+        jv_advance(mut p)
+        let e = jv_parse_expr(mut p, mut bag)
+        if jv_is_op(p.clone(), ")") { jv_advance(mut p) }
+        e
+    } else {
+        SExpr.Bool(true)
+    }
+    while !jv_is_op(p.clone(), "{") && jv_peek(p.clone()).kind != "eof" { jv_advance(mut p) }
+    if !jv_is_op(p.clone(), "{") { return [] }
+    jv_advance(mut p)
+    let arms: Vec<(Vec<SExpr>, Vec<SStmt>)> = []
+    let default_stmts: Vec<SStmt> = []
+    let go = true
+    while go && jv_peek(p.clone()).kind != "eof" {
+        while jv_is_op(p.clone(), ";") { jv_advance(mut p) }
+        if jv_is_op(p.clone(), "}") {
+            jv_advance(mut p)
+            go = false
+        } else if jv_is_ident(p.clone(), "case") {
+            jv_advance(mut p)
+            let vals: Vec<SExpr> = []
+            vals.push(jv_parse_expr(mut p, mut bag))
+            while jv_is_op(p.clone(), ",") {
+                jv_advance(mut p)
+                vals.push(jv_parse_expr(mut p, mut bag))
+            }
+            if jv_is_op(p.clone(), ":") { jv_advance(mut p) }
+            let body = jv_parse_arm_stmts(mut p, mut bag)
+            arms.push((vals, body))
+        } else if jv_is_ident(p.clone(), "default") {
+            jv_advance(mut p)
+            if jv_is_op(p.clone(), ":") { jv_advance(mut p) }
+            default_stmts = jv_parse_arm_stmts(mut p, mut bag)
+        } else {
+            jv_advance(mut p)
+        }
+    }
+    let acc: Vec<SStmt> = default_stmts.clone()
+    let idx = arms.len()
+    while idx > 0 {
+        let arm = arms[idx - 1].clone()
+        let cond = JavaCaseCond(arm.0.clone(), tag.clone())
+        let next_stmts: Vec<SStmt> = [SStmt.If(cond, arm.1.clone(), acc.clone())]
+        acc = next_stmts
+        idx -= 1
+    }
+    acc
+}
+
+priv fn jv_parse_local_decl(mut p: JavaParser, mut bag: DiagBag) -> Vec<SStmt> {
+    let out: Vec<SStmt> = []
+    if jv_is_ident(p.clone(), "final") { jv_advance(mut p) }
+    // Collect type tokens until an identifier that is followed by = ; or ,.
+    let toks: Vec<JavaTok> = []
+    let go = true
+    while go && jv_peek(p.clone()).kind != "eof" {
+        let t = jv_peek(p.clone())
+        if t.kind == "ident" && (jv_at_is_op(p.clone(), 1, "=") || jv_at_is_op(p.clone(), 1, ";") || jv_at_is_op(p.clone(), 1, ",")) {
+            go = false
+        } else if t.kind == "op" && (t.text == "=" || t.text == ";" || t.text == ",") {
+            go = false
+        } else {
+            toks.push(jv_advance(mut p))
+        }
+    }
+    let name = if jv_peek(p.clone()).kind == "ident" { jv_advance(mut p).text.clone() } else { "" }
+    if name == "" {
+        jv_skip_to_semicolon(mut p)
+        return out
+    }
+    if jv_is_op(p.clone(), "=") {
+        jv_advance(mut p)
+        let init = jv_parse_expr(mut p, mut bag)
+        out.push(SStmt.Assign(SExpr.Ident(name.clone()), "=", init))
+    }
+    while jv_is_op(p.clone(), ",") {
+        jv_advance(mut p)
+        let nm = jv_advance(mut p).text.clone()
+        if jv_is_op(p.clone(), "=") {
+            jv_advance(mut p)
+            let init = jv_parse_expr(mut p, mut bag)
+            out.push(SStmt.Assign(SExpr.Ident(nm.clone()), "=", init))
+        }
+    }
+    if jv_is_op(p.clone(), ";") { jv_advance(mut p) }
+    out
+}
+
+priv fn jv_parse_stmt(mut p: JavaParser, mut bag: DiagBag) -> Vec<SStmt> {
+    let t = jv_peek(p.clone())
+    let line = t.line
+    if t.kind == "op" && t.text == "{" {
+        return jv_parse_block_stmts(mut p, mut bag)
+    }
+    if t.kind == "op" && t.text == ";" {
+        jv_advance(mut p)
+        let empty: Vec<SStmt> = []
+        return empty
+    }
+    if t.kind == "ident" && t.text == "if" {
+        jv_advance(mut p)
+        let _ = jv_expect_op(mut p, "(", mut bag)
+        let cond = jv_parse_expr(mut p, mut bag)
+        let _ = jv_expect_op(mut p, ")", mut bag)
+        let then_stmts: Vec<SStmt> = []
+        if jv_is_op(p.clone(), "{") {
+            then_stmts = jv_parse_block_stmts(mut p, mut bag)
+        } else {
+            let one = jv_parse_stmt(mut p, mut bag)
+            for s in one { then_stmts.push(s.clone()) }
+        }
+        let else_stmts: Vec<SStmt> = []
+        if jv_is_ident(p.clone(), "else") {
+            jv_advance(mut p)
+            if jv_is_ident(p.clone(), "if") {
+                else_stmts = jv_parse_stmt(mut p, mut bag)
+            } else if jv_is_op(p.clone(), "{") {
+                else_stmts = jv_parse_block_stmts(mut p, mut bag)
+            } else {
+                else_stmts = jv_parse_stmt(mut p, mut bag)
+            }
+        }
+        let out: Vec<SStmt> = [SStmt.If(cond, then_stmts, else_stmts)]
+        return out
+    }
+    if t.kind == "ident" && t.text == "return" {
+        jv_advance(mut p)
+        if jv_is_op(p.clone(), ";") {
+            jv_advance(mut p)
+            let out: Vec<SStmt> = [SStmt.Return(.None)]
+            return out
+        }
+        if jv_is_op(p.clone(), "}") || jv_peek(p.clone()).kind == "eof" {
+            let out: Vec<SStmt> = [SStmt.Return(.None)]
+            return out
+        }
+        let e = jv_parse_expr(mut p, mut bag)
+        if jv_is_op(p.clone(), ";") { jv_advance(mut p) }
+        let out: Vec<SStmt> = [SStmt.Return(.Some(e))]
+        return out
+    }
+    if t.kind == "ident" && t.text == "assert" {
+        jv_advance(mut p)
+        let cond = jv_parse_expr(mut p, mut bag)
+        if jv_is_op(p.clone(), ":") {
+            jv_advance(mut p)
+            let _ = jv_parse_expr(mut p, mut bag)
+        }
+        if jv_is_op(p.clone(), ";") { jv_advance(mut p) }
+        let out: Vec<SStmt> = [SStmt.Assert(cond)]
+        return out
+    }
+    if t.kind == "ident" && (t.text == "for" || t.text == "while" || t.text == "do") {
+        bag.err(IrDiagCode.Loop, "loop at line $line has no constant bound", "use a constant range up to 32, or move the iteration into an invariant", ir_span(line, 1))
+        jv_advance(mut p)
+        if t.text == "do" {
+            if jv_is_op(p.clone(), "{") { jv_skip_brace_block(mut p) }
+            jv_skip_statement(mut p)
+        } else {
+            jv_skip_until_block_and_block(mut p)
+        }
+        let empty: Vec<SStmt> = []
+        return empty
+    }
+    if t.kind == "ident" && t.text == "switch" {
+        return jv_parse_switch(mut p, mut bag)
+    }
+    if t.kind == "ident" && (t.text == "try" || t.text == "throw" || t.text == "catch" || t.text == "finally") {
+        bag.err(IrDiagCode.ExceptionFlow, "exception control flow '${t.text}' is not modeled", "use guards and asserts instead of try/catch/throw", ir_span(line, 1))
+        jv_advance(mut p)
+        if jv_is_op(p.clone(), "(") { jv_skip_parens(mut p) }
+        if jv_is_op(p.clone(), "{") { jv_skip_brace_block(mut p) }
+        if t.text == "try" {
+            // Skip following catch/finally clauses structurally.
+            let more = true
+            while more && (jv_is_ident(p.clone(), "catch") || jv_is_ident(p.clone(), "finally")) {
+                jv_advance(mut p)
+                if jv_is_op(p.clone(), "(") { jv_skip_parens(mut p) }
+                if jv_is_op(p.clone(), "{") { jv_skip_brace_block(mut p) } else { more = false }
+            }
+        }
+        let empty: Vec<SStmt> = []
+        return empty
+    }
+    if t.kind == "ident" && t.text == "synchronized" {
+        bag.err(IrDiagCode.Concurrency, "concurrency primitive 'synchronized' is not interpreted", "export each interleaving point as its own action; one exported function is one atomic step", ir_span(line, 1))
+        jv_advance(mut p)
+        if jv_is_op(p.clone(), "(") { jv_skip_parens(mut p) }
+        if jv_is_op(p.clone(), "{") { jv_skip_brace_block(mut p) }
+        let empty: Vec<SStmt> = []
+        return empty
+    }
+    if t.kind == "ident" && (t.text == "break" || t.text == "continue") {
+        jv_advance(mut p)
+        jv_skip_to_semicolon(mut p)
+        let empty: Vec<SStmt> = []
+        return empty
+    }
+    if t.kind == "ident" && t.text == "System" {
+        bag.err(IrDiagCode.UnsupportedCall, "java: call to 'System' is not a known pure helper or state operation", "inline it, annotate it, or move it out of the model", ir_span(line, 1))
+        jv_skip_to_semicolon(mut p)
+        let empty: Vec<SStmt> = []
+        return empty
+    }
+    if jv_looks_like_local_decl(p.clone()) {
+        return jv_parse_local_decl(mut p, mut bag)
+    }
+    if t.kind == "op" && (t.text == "++" || t.text == "--") {
+        jv_advance(mut p)
+        let target = jv_parse_expr(mut p, mut bag)
+        if jv_is_op(p.clone(), ";") { jv_advance(mut p) }
+        let opv = if t.text == "--" { "-=" } else { "+=" }
+        let out: Vec<SStmt> = [SStmt.Assign(target, opv, SExpr.Int(1))]
+        return out
+    }
+    let lhs = jv_parse_expr(mut p, mut bag)
+    match lhs.clone() {
+        SExpr.Unary(uop, target) => {
+            if uop == "post++" || uop == "post--" || uop == "preinc" || uop == "predec" {
+                if jv_is_op(p.clone(), ";") { jv_advance(mut p) }
+                let opv = if uop == "post--" || uop == "predec" { "-=" } else { "+=" }
+                let out: Vec<SStmt> = [SStmt.Assign(target, opv, SExpr.Int(1))]
+                return out
+            }
+        },
+        _ => (),
+    }
+    let op = if jv_is_op(p.clone(), "=") { "=" }
+        else if jv_is_op(p.clone(), "+=") { "+=" }
+        else if jv_is_op(p.clone(), "-=") { "-=" }
+        else if jv_is_op(p.clone(), "*=") { "*=" }
+        else if jv_is_op(p.clone(), "/=") { "/=" }
+        else if jv_is_op(p.clone(), "%=") { "%=" }
+        else { "" }
+    if op.len() > 0 {
+        jv_advance(mut p)
+        let rhs = jv_parse_expr(mut p, mut bag)
+        if jv_is_op(p.clone(), ";") { jv_advance(mut p) }
+        let out: Vec<SStmt> = [SStmt.Assign(lhs, op, rhs)]
+        return out
+    }
+    if jv_is_op(p.clone(), ";") { jv_advance(mut p) }
+    let out: Vec<SStmt> = [SStmt.ExprStmt(lhs)]
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Class members
+// ---------------------------------------------------------------------------
+
+priv fn jv_parse_params(mut p: JavaParser, mut bag: DiagBag, aliases: Vec<(str, str)>) -> Vec<SParam> {
+    let out: Vec<SParam> = []
+    if !jv_is_op(p.clone(), "(") { return out }
+    jv_advance(mut p)
+    while !jv_is_op(p.clone(), ")") && jv_peek(p.clone()).kind != "eof" {
+        while jv_is_op(p.clone(), ",") { jv_advance(mut p) }
+        if jv_is_op(p.clone(), ")") { break }
+        // Skip parameter annotations and final.
+        let skip = true
+        while skip && jv_is_op(p.clone(), "@") {
+            jv_advance(mut p)
+            if jv_peek(p.clone()).kind == "ident" { jv_advance(mut p) }
+            if jv_is_op(p.clone(), "(") { jv_skip_parens(mut p) }
+        }
+        if jv_is_ident(p.clone(), "final") { jv_advance(mut p) }
+        let toks: Vec<JavaTok> = []
+        let depth: i64 = 0
+        let go = true
+        while go && jv_peek(p.clone()).kind != "eof" {
+            let t = jv_peek(p.clone())
+            if depth == 0 && t.kind == "op" && (t.text == "," || t.text == ")") {
+                go = false
+            } else {
+                jv_advance(mut p)
+                if t.kind == "op" && (t.text == "<" || t.text == "[" || t.text == "(") { depth += 1 }
+                if t.kind == "op" && (t.text == ">" || t.text == "]" || t.text == ")") { depth -= 1 }
+                toks.push(t)
+            }
+        }
+        if toks.len() >= 2 {
+            let line = toks[toks.len() - 1].line
+            let nm = toks[toks.len() - 1].text.clone()
+            let mut_ty: Vec<JavaTok> = []
+            for i in 0..toks.len() - 1 { mut_ty.push(toks[i].clone()) }
+            let type_text = java_resolve_alias(java_join_tokens(mut_ty.clone()), aliases.clone())
+            java_check_type_scope(type_text.clone(), ir_span(line, 1), mut bag)
+            out.push(SParam { name: nm, type_text, default: .None, span: ir_span(line, 1) })
+        } else if toks.len() == 1 {
+            let line = toks[0].line
+            out.push(SParam { name: toks[0].text.clone(), type_text: "", default: .None, span: ir_span(line, 1) })
+        }
+    }
+    if jv_is_op(p.clone(), ")") { jv_advance(mut p) }
+    out
+}
+
+priv fn java_is_modifier(w: str) -> bool {
+    w == "public" || w == "private" || w == "protected" || w == "static" || w == "final" || w == "abstract" || w == "native" || w == "synchronized" || w == "volatile" || w == "transient" || w == "strictfp" || w == "default"
+}
+
+priv fn java_skip_annotation(mut p: JavaParser) {
+    if jv_is_op(p.clone(), "@") { jv_advance(mut p) }
+    while jv_peek(p.clone()).kind == "ident" {
+        jv_advance(mut p)
+        if !jv_is_op(p.clone(), ".") { break }
+        jv_advance(mut p)
+    }
+    if jv_is_op(p.clone(), "(") { jv_skip_parens(mut p) }
+}
+
+priv fn java_parse_member(mut p: JavaParser, mut bag: DiagBag, source: str, class_name: str, mut vars: Vec<SVarDecl>, mut fns: Vec<SFn>, mut consts: Vec<SConst>, aliases: Vec<(str, str)>) {
+    while jv_is_op(p.clone(), "@") { java_skip_annotation(mut p) }
+    let is_public = false
+    let is_static = false
+    let is_final = false
+    let is_abstract = false
+    let is_native = false
+    let is_sync = false
+    let is_volatile = false
+    let mut_mods = true
+    while mut_mods && jv_peek(p.clone()).kind == "ident" && java_is_modifier(jv_peek(p.clone()).text.clone()) {
+        let m = jv_advance(mut p).text.clone()
+        if m == "public" { is_public = true }
+        else if m == "static" { is_static = true }
+        else if m == "final" { is_final = true }
+        else if m == "abstract" { is_abstract = true }
+        else if m == "native" { is_native = true }
+        else if m == "synchronized" { is_sync = true }
+        else if m == "volatile" { is_volatile = true }
+    }
+    if jv_peek(p.clone()).kind == "eof" { return }
+    if jv_is_op(p.clone(), ";") { jv_advance(mut p); return }
+    if jv_is_op(p.clone(), "{") {
+        jv_skip_brace_block(mut p)
+        return
+    }
+    // Nested type declarations.
+    let kw = jv_peek(p.clone()).text.clone()
+    if jv_peek(p.clone()).kind == "ident" && (kw == "class" || kw == "interface" || kw == "enum" || kw == "record") {
+        bag.err(IrDiagCode.UnsupportedConstruct, "java construct 'nested ${kw}' is outside the modelable subset", "use a literal union, enum, or @tla:bound", ir_span(jv_peek(p.clone()).line, 1))
+        while !jv_is_op(p.clone(), "{") && jv_peek(p.clone()).kind != "eof" { jv_advance(mut p) }
+        if jv_is_op(p.clone(), "{") { jv_skip_brace_block(mut p) }
+        return
+    }
+    // Constructor: `ClassName(` after modifiers.
+    if jv_peek(p.clone()).kind == "ident" && jv_peek(p.clone()).text == class_name && jv_at_is_op(p.clone(), 1, "(") {
+        bag.err(IrDiagCode.UnsupportedConstruct, "java construct 'constructor' is outside the modelable subset", "use static methods over static fields", ir_span(jv_peek(p.clone()).line, 1))
+        jv_advance(mut p)
+        jv_skip_parens(mut p)
+        while !jv_is_op(p.clone(), "{") && !jv_is_op(p.clone(), ";") && jv_peek(p.clone()).kind != "eof" { jv_advance(mut p) }
+        if jv_is_op(p.clone(), "{") { jv_skip_brace_block(mut p) } else if jv_is_op(p.clone(), ";") { jv_advance(mut p) }
+        return
+    }
+    // Field or method head: collect type and name tokens.
+    let toks: Vec<JavaTok> = []
+    let depth: i64 = 0
+    let stop = ""
+    let go = true
+    while go && jv_peek(p.clone()).kind != "eof" {
+        let t = jv_peek(p.clone())
+        if depth == 0 && t.kind == "op" && (t.text == "(" || t.text == "=" || t.text == ";" || t.text == ",") {
+            stop = t.text.clone()
+            go = false
+        } else {
+            if t.kind == "op" && (t.text == "<" || t.text == "[") { depth += 1 }
+            if t.kind == "op" && (t.text == ">" || t.text == "]") { depth -= 1 }
+            toks.push(jv_advance(mut p))
+        }
+    }
+    // Find the last identifier: it is the declared name.
+    let name_idx: i64 = -1
+    let i: u64 = 0
+    while i < toks.len() {
+        if toks[i].kind == "ident" { name_idx = i.to_i64() }
+        i += 1
+    }
+    if name_idx < 0 {
+        if stop.len() > 0 && stop == "(" { jv_skip_parens(mut p); jv_skip_until_block_and_block(mut p) } else { jv_skip_to_semicolon(mut p) }
+        bag.err(IrDiagCode.Syntax, "java: cannot parse member declaration at line ${jv_peek(p.clone()).line}, column 1", "the frontend supports the subset in 02-frontends.md", ir_span(jv_peek(p.clone()).line, 1))
+        return
+    }
+    let ni = name_idx.to_u64()
+    let name = toks[ni].text.clone()
+    let line = toks[ni].line
+    let type_toks: Vec<JavaTok> = []
+    for k in 0..ni { type_toks.push(toks[k].clone()) }
+    for k in ni + 1..toks.len() { type_toks.push(toks[k].clone()) }
+    let type_text = java_resolve_alias(java_join_tokens(type_toks.clone()), aliases.clone())
+    if stop == "(" {
+        let params = jv_parse_params(mut p, mut bag, aliases.clone())
+        // Skip `throws ...` and find the body or semicolon.
+        while !jv_is_op(p.clone(), "{") && !jv_is_op(p.clone(), ";") && jv_peek(p.clone()).kind != "eof" { jv_advance(mut p) }
+        if is_sync {
+            bag.err(IrDiagCode.Concurrency, "concurrency primitive 'synchronized' is not interpreted", "export each interleaving point as its own action; one exported function is one atomic step", ir_span(line, 1))
+        }
+        if is_native {
+            bag.err(IrDiagCode.UnsupportedConstruct, "java construct 'native' is outside the modelable subset", "rewrite it as ... or move it out of exported functions", ir_span(line, 1))
+        }
+        if !is_static {
+            bag.err(IrDiagCode.UnsupportedConstruct, "java construct 'instance method ${name}' is outside the modelable subset", "make the state and methods `static`", ir_span(line, 1))
+            if jv_is_op(p.clone(), "{") { jv_skip_brace_block(mut p) } else if jv_is_op(p.clone(), ";") { jv_advance(mut p) }
+            return
+        }
+        if is_abstract || jv_is_op(p.clone(), ";") {
+            if jv_is_op(p.clone(), ";") { jv_advance(mut p) }
+            return
+        }
+        let body = jv_parse_block_stmts(mut p, mut bag)
+        fns.push(SFn {
+            name: name.clone(),
+            params,
+            ret_type: type_text.clone(),
+            body,
+            exported: is_public,
+            annotations: java_annotations_for_line(source.clone(), line),
+            globals: [],
+            span: ir_span(line, 1),
+            is_async: false,
+            is_static_method_of_class: true,
+        })
+    } else {
+        let init: Option<SExpr> = .None
+        if stop == "=" {
+            jv_advance(mut p)
+            init = .Some(jv_parse_expr(mut p, mut bag))
+        }
+        if jv_is_op(p.clone(), ";") { jv_advance(mut p) } else { jv_skip_to_semicolon(mut p) }
+        if is_volatile {
+            bag.err(IrDiagCode.Concurrency, "concurrency primitive 'volatile' is not interpreted", "export each interleaving point as its own action; one exported function is one atomic step", ir_span(line, 1))
+            return
+        }
+        if !is_static {
+            bag.err(IrDiagCode.UnsupportedConstruct, "java construct 'instance field ${name}' is outside the modelable subset", "make the state `static`", ir_span(line, 1))
+            return
+        }
+        java_check_type_scope(type_text.clone(), ir_span(line, 1), mut bag)
+        if is_final && java_is_primitive_type(type_text.clone()) {
+            let val = match init.clone() {
+                .Some(e) => e.clone(),
+                .None => match java_default_value(type_text.clone()) {
+                    .Some(z) => z.clone(),
+                    .None => SExpr.Int(0),
+                },
+            }
+            consts.push(SConst { name: name.clone(), value: val, type_text: type_text.clone() })
+        } else {
+            vars.push(SVarDecl {
+                name: name.clone(),
+                type_text: type_text.clone(),
+                init,
+                annotations: java_annotations_for_line(source.clone(), line),
+                span: ir_span(line, 1),
+                is_const: false,
+            })
+        }
+    }
+}
+
+priv fn java_parse_members(mut p: JavaParser, mut bag: DiagBag, source: str, class_name: str, mut vars: Vec<SVarDecl>, mut fns: Vec<SFn>, mut consts: Vec<SConst>, aliases: Vec<(str, str)>) {
+    let go = true
+    while go && jv_peek(p.clone()).kind != "eof" {
+        while jv_is_op(p.clone(), ";") { jv_advance(mut p) }
+        if jv_is_op(p.clone(), "}") {
+            jv_advance(mut p)
+            go = false
+        } else if jv_is_op(p.clone(), "@") {
+            java_skip_annotation(mut p)
+        } else {
+            let before = p.pos
+            java_parse_member(mut p, mut bag, source.clone(), class_name.clone(), mut vars, mut fns, mut consts, aliases.clone())
+            if p.pos == before { jv_advance(mut p) }
+        }
+    }
+}
+
+pub fn java_parse_program(source: str, path: str) -> SProgram {
+    let bag = diag_bag()
+    let toks = java_tokenize(source.clone(), mut bag)
+    let p = JavaParser { toks, pos: 0 }
+    let vars: Vec<SVarDecl> = []
+    let fns: Vec<SFn> = []
+    let consts: Vec<SConst> = []
+    let aliases: Vec<(str, str)> = []
+    let go = true
+    while go {
+        while jv_is_op(p.clone(), ";") { jv_advance(mut p) }
+        while jv_is_op(p.clone(), "@") { java_skip_annotation(mut p) }
+        let t = jv_peek(p.clone())
+        if t.kind == "eof" {
+            go = false
+        } else if t.kind == "ident" && t.text == "package" {
+            jv_advance(mut p)
+            jv_skip_to_semicolon(mut p)
+        } else if t.kind == "ident" && t.text == "import" {
+            jv_advance(mut p)
+            let nm = "module"
+            if jv_peek(p.clone()).kind == "ident" { nm = jv_advance(mut p).text.clone() }
+            jv_skip_to_semicolon(mut p)
+            bag.err(IrDiagCode.Import, "import of '${nm}' is outside the single-file model", "inline the used functions or pass --allow-import to extend scope", ir_span(t.line, 1))
+        } else if t.kind == "ident" && (t.text == "public" || t.text == "private" || t.text == "protected" || t.text == "static" || t.text == "final" || t.text == "abstract" || t.text == "strictfp") {
+            jv_advance(mut p)
+        } else if t.kind == "ident" && t.text == "class" {
+            jv_advance(mut p)
+            let cname = if jv_peek(p.clone()).kind == "ident" { jv_advance(mut p).text.clone() } else { "" }
+            // Skip extends/implements/generic parameters until `{`.
+            while !jv_is_op(p.clone(), "{") && jv_peek(p.clone()).kind != "eof" {
+                if jv_is_op(p.clone(), "(") { jv_skip_parens(mut p) } else { jv_advance(mut p) }
+            }
+            if jv_is_op(p.clone(), "{") {
+                jv_advance(mut p)
+                java_parse_members(mut p, mut bag, source.clone(), cname.clone(), mut vars, mut fns, mut consts, aliases.clone())
+            }
+        } else if t.kind == "ident" && (t.text == "interface" || t.text == "enum" || t.text == "record") {
+            bag.err(IrDiagCode.UnsupportedConstruct, "java construct '${t.text}' is outside the modelable subset", "use a single class with static fields and methods", ir_span(t.line, 1))
+            while !jv_is_op(p.clone(), "{") && jv_peek(p.clone()).kind != "eof" { jv_advance(mut p) }
+            if jv_is_op(p.clone(), "{") { jv_skip_brace_block(mut p) }
+        } else {
+            bag.err(IrDiagCode.Syntax, "java: cannot parse '${t.text}' at line ${t.line}, column 1", "the frontend supports the subset in 02-frontends.md", ir_span(t.line, 1))
+            jv_advance(mut p)
+        }
+    }
+    SProgram {
+        module_name: "",
+        vars,
+        fns,
+        consts,
+        annotations: [],
+        diagnostics: bag.diags,
+        notes: bag.notes,
+        class_state_rejected: false,
+    }
+}
+
+pub fn extract_java(source: str, path: str, opts: IrModelOptions, bounds: Vec<SBound>) -> IrExtractResult {
+    let prog = java_parse_program(source.clone(), path.clone())
+    build_model(prog, IrLang.Java, source, path, opts, bounds)
+}
