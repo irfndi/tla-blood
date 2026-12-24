@@ -10,12 +10,40 @@ release workflow.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-24
+
+### Added
+
+- Go and Java source frontends on the shared IR (#9): `tla-blood check` accepts
+  `.go` and `.java` files, extracts finite-state models, and checks them with
+  the same native engine. New examples: `examples/counter.go`,
+  `examples/lost_update.go`, `examples/Counter.java`,
+  `examples/lost_update.java`; supported subsets and diagnostics are documented
+  in `docs/frontends-notes.md`.
+- Broader TLA+ input: `LET ... IN` (#13), `ASSUME` declarations (#14),
+  Cartesian product `\X` (#15), tuple literals `<<...>>` in `[][Next]_<<...>>`
+  (#16), sequence concatenation `\o` and leads-to `~>` (#17), old-value `@`
+  references inside `EXCEPT` (#19), temporal prefix operators `[]` and `<>`
+  (#20), function-set notation `[S -> T]` (#21), `DOMAIN` (#22), `RECURSIVE`
+  operator declarations (#23), and `UNCHANGED` on defined tuple aliases (#24).
+- Standard module prelude (#27): `BOOLEAN`, `Nat`, `Int`, `Len`, `Head`, `Tail`,
+  `Append`, `SubSeq`, `Cardinality`, and related constants/operators from the
+  common standard modules are bound without `EXTENDS` wiring.
+- TLC `.cfg` `CONSTANT` values are bound as definitions before checking (#10).
+
 ### Changed
 
+- Multi-line `VARIABLES` / `VARIABLE` / `CONSTANTS` / `CONSTANT` declaration
+  lists parse as declarations (#11), and `\in`-style infix expressions are
+  accepted in more positions (#12).
+- `IF ... THEN ... ELSE ...` (#25) and `CASE` arms (#26) no longer swallow a
+  following `/\` conjunct.
 - Replaced the MIT license with the PolyForm Noncommercial License 1.0.0
   (`LICENSE`): free to use for non-commercial purposes; commercial or monetizing
   use now requires a paid commercial license from Irfandi M
   <join.mantap@gmail.com>. README, license badge and badge generator updated.
+- README, demo/badge/architecture assets and the roadmap now reflect the Go and
+  Java frontends and the broader TLA+ subset.
 
 ## [0.1.0] - 2026-12-24
 
@@ -81,6 +109,7 @@ release workflow.
 - README with a terminal demo and architecture diagram generated from real runs,
   `CHANGELOG.md`, release script and CI/release workflows.
 
-[Unreleased]: https://github.com/irfndi/tla-blood/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/irfndi/tla-blood/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/irfndi/tla-blood/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/irfndi/tla-blood/compare/v0.0.1...v0.1.0
 [0.0.1]: https://github.com/irfndi/tla-blood/releases/tag/v0.0.1

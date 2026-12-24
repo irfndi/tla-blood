@@ -1,4 +1,4 @@
-# Source frontends notes (TS/JS + Python)
+# Source frontends notes (TS/JS, Python, Go and Java)
 
 Implementation of the design handoff in
 `handoffs/frontend-design/` (shared IR, TLA+ emitter, bounds inference,
@@ -31,14 +31,14 @@ TypeScript/JavaScript and Python extractors, CLI dispatch).
    not-equal. The core's lexer/parser only accepts `/=` (the README table lists
    `=` and `/=`). The emitter writes `/=`; semantics are identical, but the
    handoff sample text cannot be parsed by this core as-is.
-2. **`UNCHANGED` tuples.** The core implements `UNCHANGED x` for a single
-   variable only; `UNCHANGED <<a, b>>` evaluates to an error. The emitter
-   writes one `/\ UNCHANGED v` conjunct per unchanged variable.
-3. **Domain sets are concrete.** The core does not parse `SUBSET`, `[S -> T]`,
-   Cartesian `\X`, `Cardinality`, or `UNION`. `DomainSet` is emitted as an
-   explicit finite set literal enumerated from the `IrDomain` (capped at 4096
-   values), which is semantically the same finite set for the small default
-   domains and accepted by the core and standard TLA+ tools.
+2. **`UNCHANGED` tuples.** The emitter writes one `/\ UNCHANGED v` conjunct per
+   unchanged variable rather than a tuple; the core accepts both forms, so
+   semantics are identical.
+3. **Domain sets are concrete.** The core does not parse `SUBSET` or `UNION`.
+   `DomainSet` is emitted as an explicit finite set literal enumerated from the
+   `IrDomain` (capped at 4096 values), which is semantically the same finite set
+   for the small default domains and accepted by the core and standard TLA+
+   tools.
 4. **Fairness.** `@fair` / `@strong_fair` are recorded on the action and noted
    in the emitted module as a comment; the core does not parse `WF_`/`SF_`, so
    the `Spec` definition omits fairness conjuncts.
