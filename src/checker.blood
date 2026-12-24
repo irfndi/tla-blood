@@ -10,6 +10,7 @@ pub enum Status {
     Ok
     Invariant
     Deadlock
+    Liveness
     Incomplete
     Error
 }
@@ -23,6 +24,7 @@ pub struct CheckResult {
     pub queue: u64
     pub depth: u64
     pub trace: Vec<State>
+    pub loop_to: Option<u64> = .None
 }
 
 pub fn status_name(s: Status) -> str {
@@ -30,6 +32,7 @@ pub fn status_name(s: Status) -> str {
         Status.Ok => "ok",
         Status.Invariant => "invariant",
         Status.Deadlock => "deadlock",
+        Status.Liveness => "liveness",
         Status.Incomplete => "incomplete",
         Status.Error => "error",
     }
@@ -40,6 +43,7 @@ pub fn status_exit_code(r: CheckResult) -> u8 {
         Status.Ok => 0u8,
         Status.Invariant => 12u8,
         Status.Deadlock => 11u8,
+        Status.Liveness => 13u8,
         Status.Incomplete => 0u8,
         Status.Error => 75u8,
     }
@@ -748,4 +752,80 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
         depth: max_depth_of(nodes),
         trace: [],
     }
+}
+
+pub struct StateGraph {
+    pub states: Vec<State>
+    pub edges: Vec<Vec<u64>>
+    pub inits: Vec<u64>
+    pub limit_hit: bool
+    pub generated: u64
+}
+
+/// Explore the reachable state graph and record its edges (terminal states get a
+/// stuttering self-loop for temporal evaluation).  Invariants are checked separately.
+pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name: str) -> StateGraph fails { EvalError } {
+    let states: Vec<State> = []
+    let edges: Vec<Vec<u64>> = []
+    let inits: Vec<u64> = []
+    let queue: Vec<u64> = []
+    let seen: Map<str, u64> = Map.new()
+    let generated: u64 = 0
+    let head: u64 = 0
+    let limit_hit = false
+
+    let init_states = initial_states(m, init_name)?
+    for st in init_states {
+        generated += 1
+        if !seen.contains(st.key.clone()) {
+            if max_states is .Some(lim) && seen.len() >= lim {
+                limit_hit = true
+            } else {
+                let id = states.len()
+                states.push(st.clone())
+                edges.push([])
+                inits.push(id)
+                seen.insert(st.key.clone(), id)
+                queue.push(id)
+            }
+        }
+    }
+    while head < queue.len() && !limit_hit {
+        let id = queue[head]
+        head += 1
+        let cur = states[id].clone()
+        let succs = successors(m, next_name, cur)?
+        for s in succs {
+            generated += 1
+            match seen.lookup(s.key.clone()) {
+                .Some(sid) => {
+                    edges[id].push(sid)
+                },
+                .None => {
+                    if max_states is .Some(lim) && seen.len() >= lim {
+                        limit_hit = true
+                    } else {
+                        let sid = states.len()
+                        states.push(s.clone())
+                        edges.push([])
+                        seen.insert(s.key.clone(), sid)
+                        queue.push(sid)
+                        edges[id].push(sid)
+                    }
+                },
+            }
+        }
+    }
+    for i in 0..edges.len() {
+        let has_self = false
+        for e in edges[i].clone() {
+            if e == i {
+                has_self = true
+            }
+        }
+        if !has_self {
+            edges[i].push(i)
+        }
+    }
+    StateGraph { states, edges, inits, limit_hit, generated }
 }

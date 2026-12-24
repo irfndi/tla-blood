@@ -10,6 +10,18 @@ release workflow.
 
 ## [Unreleased]
 
+### Added
+
+- Liveness and fairness checking for `PROPERTY`/`PROPERTIES` configs (#53):
+  `[]`, `<>`, `[]<>`, `<>[]`, `~>`, `WF_`/`SF_`, quantified temporal formulas
+  and temporal conjunctions are checked on the reachable state graph with a
+  tableau product and SCC acceptance; violations report a lasso trace with
+  `loopTo`. Safety action properties such as `[][A]_vars` and `[]A` with primed
+  variables are classified as safety and checked on the transition graph (#69).
+  `ENABLED` now evaluates against a fresh next-state binding so nested
+  `ENABLED` inside actions no longer observes outer primed assignments.
+
+
 ## [0.3.0] - 2026-12-24
 
 ### Added

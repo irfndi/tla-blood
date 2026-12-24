@@ -161,7 +161,7 @@ pub fn eval_expr(m: Module, e: Expr, move env: Env) -> Vec<Outcome> fails { Eval
         Expr.FuncCtor(binders, body) => eval_func_ctor(m, binders, body, env)?,
         Expr.Except(base, updates) => eval_except(m, base, updates, env)?,
         Expr.Unchanged(inner) => eval_unchanged(m, inner, env)?,
-        Expr.ActionOp(_, _) => fail EvalError { message: "temporal operator [A]_v cannot be evaluated" },
+        Expr.ActionOp(inner, sub) => eval_action_op(m, inner, sub, env)?,
         Expr.Let(defs, body) => {
             let simple = true
             for d in defs {
@@ -759,7 +759,8 @@ priv fn set_intersect_value(a: Value, b: Value) -> Value {
 
 priv fn eval_op_call(m: Module, name: str, args: Vec<Expr>, move env: Env) -> Vec<Outcome> fails { EvalError } {
     if name == "ENABLED" && args.len() == 1 {
-        let outs = eval_expr(m, args[0].clone(), env.clone())?
+        let env2 = Env { vars: env.vars.clone(), next: Map.new(), locals: env.locals.clone(), aliases: env.aliases.clone() }
+        let outs = eval_expr(m, args[0].clone(), env2)?
         let any = false
         for o in outs {
             match o.value {
@@ -3357,6 +3358,52 @@ priv fn unchanged_var(m: Module, move env: Env, name: str) -> Vec<Outcome> fails
         .None => fail EvalError { message: "UNCHANGED '$name' is not bound in the current state" },
     }
     bind_next(move env, real, current)
+}
+
+fn eval_action_op(m: Module, inner: Expr, subscript: Vec<str>, move env: Env) -> Vec<Outcome> fails { EvalError } {
+    let act: Expr = match inner.clone() {
+        Expr.Tuple(items) => {
+            if items.len() == 1 {
+                items[0].clone()
+            } else if items.len() == 0 {
+                Expr.Bool(true)
+            } else {
+                let acc = items[0].clone()
+                for i in 1..items.len() {
+                    acc = Expr.Binary(BinOp.And, acc, items[i].clone())
+                }
+                acc
+            }
+        },
+        _ => inner.clone(),
+    }
+    let angle = inner is Expr.Tuple
+    let outs = eval_expr(m, act, env.clone())?
+    let holds = false
+    for o in outs {
+        match o.value {
+            Value.Bool(true) => { holds = true },
+            _ => (),
+        }
+    }
+    let same = true
+    if subscript.len() > 0 {
+        let names: Vec<Expr> = []
+        for n in subscript {
+            names.push(Expr.Var(n.clone()))
+        }
+        let sub_expr = if names.len() == 1 { names[0].clone() } else { Expr.Tuple(names) }
+        let uo = eval_unchanged(m, sub_expr, env.clone())?
+        same = false
+        for o in uo {
+            match o.value {
+                Value.Bool(true) => { same = true },
+                _ => (),
+            }
+        }
+    }
+    let res = if angle { holds && !same } else { holds || same }
+    outcome(Value.Bool(res), move env)
 }
 
 priv fn eval_unchanged(m: Module, inner: Expr, env: Env) -> Vec<Outcome> fails { EvalError } {

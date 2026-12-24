@@ -824,6 +824,7 @@ priv fn issue_title(ctx: ReportContext, result: CheckResult) -> str {
         Status.Deadlock => "tla-blood: deadlock reached in ${name}",
         Status.Incomplete => "tla-blood: check incomplete (max states reached) on ${name}",
         Status.Error => "tla-blood: ${result.message} in ${name}",
+        Status.Liveness => "tla-blood: temporal property ${result.invariant} violated in ${name}",
         Status.Ok => "tla-blood: report for ${name}",
     }
 }
@@ -843,6 +844,10 @@ priv fn build_issue_body(ctx: ReportContext, result: CheckResult, module: Module
         },
         Status.Deadlock => {
             out.push("- Result: deadlock reached\n")
+            out.push("- States: ${result.generated} generated, ${result.distinct} distinct, depth ${result.depth}\n")
+        },
+        Status.Liveness => {
+            out.push("- Result: temporal property `${result.invariant}` violated\n")
             out.push("- States: ${result.generated} generated, ${result.distinct} distinct, depth ${result.depth}\n")
         },
         Status.Incomplete => {
@@ -1225,7 +1230,30 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall,
             151u8
         } else {
             let result = if cfg.properties.len() > 0 {
-                error_result("liveness properties are not supported: ${cfg.properties[0]}")
+                try {
+                    let base = check_with_options(module.clone(), invariants.clone(), opts.max_states, init_name.clone(), next_name.clone(), cfg.check_deadlock && !opts.disable_deadlock)?
+                    if base.status is .Ok {
+                        let props: Vec<(str, Expr)> = []
+                        for pname in cfg.properties.clone() {
+                            match module.find(pname.clone()) {
+                                .Some(d) => props.push((pname.clone(), d.body.clone())),
+                                .None => fail EvalError { message: "unknown property '$pname'" },
+                            }
+                        }
+                        let graph = build_graph(module.clone(), opts.max_states, init_name.clone(), next_name.clone())?
+                        let fairness = extract_fairness(module.clone(), cfg.spec.clone(), graph.clone())?
+                        let plimit = match opts.max_states {
+                            .Some(lim) => lim * 4,
+                            .None => 200000u64,
+                        }
+                        let lr = check_temporal_properties(module.clone(), graph, props, fairness, plimit)?
+                        if lr.status is .Ok { base } else { lr }
+                    } else {
+                        base
+                    }
+                } catch {
+                    EvalError { message } => error_result(message),
+                }
             } else {
                 try {
                     let ccfg = CheckCfg {

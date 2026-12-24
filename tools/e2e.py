@@ -515,6 +515,48 @@ def standard_modules_evaluate_and_load_text():
     r, d = check_counts(spec, {'status': 'ok', 'distinct': 1})
     assert r.returncode == 0
 
+
+@case
+def liveness_lasso_counterexample():
+    spec = SPEC_DIR / 'LivenessLasso.tla'
+    r, d = check_counts(spec, {'status': 'liveness', 'name': 'Live', 'distinct': 3, 'generated': 4})
+    assert r.returncode == 13, r.returncode
+    assert d['loopTo'] == 1, d
+    xs = [st['state']['x'] for st in d['trace']]
+    assert xs == ['0', '1', '2'], xs
+    txt = run(spec).stdout
+    assert 'Temporal property Live is violated' in txt
+    assert 'State 3:' in txt
+
+
+@case
+def weak_and_strong_fairness_rescue_liveness():
+    spec = SPEC_DIR / 'LivenessFair.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'LivenessFair.cfg')])
+    assert r.returncode == 0
+    r2, d2 = check_counts(spec, {'status': 'ok', 'distinct': 3},
+                          ['--cfg', str(SPEC_DIR / 'LivenessStrong.cfg')])
+    assert r2.returncode == 0
+    r3, d3 = json_case(spec, ['--cfg', str(SPEC_DIR / 'LivenessUnfair.cfg')])
+    assert r3.returncode == 13
+    assert d3['status'] == 'liveness' and d3['name'] == 'Live' and d3['loopTo'] == 0, d3
+    assert [st['state']['x'] for st in d3['trace']] == ['0']
+
+
+@case
+def leads_to_action_safety_and_quantified_temporal():
+    spec = SPEC_DIR / 'LivenessLeadsTo.tla'
+    for name in ['LivenessLeadsTo', 'LivenessAlways', 'LivenessActionProperty', 'LivenessQuantified']:
+        r, d = check_counts(spec, {'status': 'ok'},
+                            ['--cfg', str(SPEC_DIR / f'{name}.cfg')])
+        assert r.returncode == 0, name
+    for name, prop in [('LivenessBadLeads', 'Bad'), ('LivenessBadAction', 'BadAction')]:
+        r, d = json_case(spec, ['--cfg', str(SPEC_DIR / f'{name}.cfg')])
+        assert r.returncode == 13, name
+        assert d['status'] == 'liveness' and d['name'] == prop, d
+        assert 'loopTo' in d and len(d['trace']) >= 2, d
+
 def main():
     global BINARY
     ap = argparse.ArgumentParser()
