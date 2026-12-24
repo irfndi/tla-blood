@@ -368,6 +368,17 @@ tla-blood check <source> [--lang ts|js|py|go|java|cs|cpp|rust|php|rb] [--bound N
 | `--emit-tla` | With `check`, print the generated TLA+ module (and config) instead of checking. |
 | `--emit-cfg` | With `check`, print only the generated `.cfg`. |
 | `-h`, `--help` | Print the usage summary and exit `0`. |
+| `-deadlock` | Do not report states with no successors as deadlocks (TLC/everystate semantics; deadlock exit code is 11). |
+| `-depth N` | Cap the search or simulation depth at `N` states (simulation default 100). |
+| `-simulate [num=N]` | Random-walk simulation of `N` traces (default 1000) with `-depth`, checking invariants and deadlocks. |
+| `-generate [num=N]` | TLC's generator mode framing for random behaviours (`mode: "generate"`, reports as implemented via one random successor per step). |
+| `-seed N` | Seed random simulation/generation; the same seed repeats the run. |
+| `-continue` | Report every invariant violation and keep searching; exits `0` when the search completes ("No error has been found"). |
+| `-tool` | Wrap output in TLC's `@!@!@STARTMSG`/`@!@!@ENDMSG` framing. |
+| `-dump [dot\|projected:VAR] FILE` | Write the explored state graph as DOT or a value-projected JSON graph. |
+| `-workers N\|auto` | Accepted for TLC/everystate compatibility; the search is sequential. |
+| `-XmxSIZE`, `-DTLA-Library=DIR`, `-store`, `-lncheck`, `-fp`, `-metadir` | Accepted and ignored (TLC/everystate compatibility). |
+| unknown flags | Print `Error: unknown option '...'` plus the usage summary and exit `2`. |
 
 > The built-in `--help` text lists the core-mode flags; the `check` subcommand and the
 > source-mode flags above are accepted by the binary. There is no `--version` flag yet; the

@@ -15,6 +15,13 @@ pub enum Status {
     Error
 }
 
+pub struct Violation {
+    pub kind: str
+    pub name: str
+    pub message: str
+    pub trace: Vec<State>
+}
+
 pub struct CheckResult {
     pub status: Status
     pub invariant: str
@@ -25,6 +32,10 @@ pub struct CheckResult {
     pub depth: u64
     pub trace: Vec<State>
     pub loop_to: Option<u64> = .None
+    pub violations: Vec<Violation> = []
+    pub mode: str = ""
+    pub traces: u64 = 0
+    pub seed: u64 = 0
 }
 
 pub fn status_name(s: Status) -> str {
@@ -80,6 +91,8 @@ pub struct CheckCfg {
     pub constraints: Vec<str>
     pub postconditions: Vec<str>
     pub symmetry: str
+    pub max_depth: u64 = 0
+    pub continue_on_violation: bool = false
 }
 
 priv fn default_check_cfg(check_deadlock: bool) -> CheckCfg {
@@ -621,6 +634,9 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
         }
     }
     let sym = symmetry_cfg(m.clone(), cfg.symmetry.clone())?
+    let max_depth = cfg.max_depth
+    let cont = cfg.continue_on_violation
+    let violations: Vec<Violation> = []
     let nodes: Vec<Node> = []
     let queue: Vec<u64> = []
     let seen: Map<str, u64> = Map.new()
@@ -654,16 +670,20 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
             if added || view.len() > 0 {
                 for inv in invariants.clone() {
                     if !invariant_holds_env(m.clone(), inv.clone(), env0.clone())? {
-                        let trace: Vec<State> = if nodes.len() > id { build_trace(nodes, id) } else { let one: Vec<State> = []; one.push(st.clone()); one }
-                        return CheckResult {
-                            status: Status.Invariant,
-                            invariant: inv.clone(),
-                            message: "Invariant violation",
-                            generated,
-                            distinct: seen.len(),
-                            queue: queue.len() - head,
-                            depth: 1,
-                            trace,
+                        let trace: Vec<State> = if nodes.len() > id { build_trace(nodes.clone(), id) } else { let one: Vec<State> = []; one.push(st.clone()); one }
+                        if cont {
+                            violations.push(Violation { kind: "invariant", name: inv.clone(), message: "Invariant violation", trace: trace.clone() })
+                        } else {
+                            return CheckResult {
+                                status: Status.Invariant,
+                                invariant: inv.clone(),
+                                message: "Invariant violation",
+                                generated,
+                                distinct: seen.len(),
+                                queue: queue.len() - head,
+                                depth: 1,
+                                trace,
+                            }
                         }
                     }
                 }
@@ -675,6 +695,7 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
         let id = queue[head]
         head += 1
         let node = nodes[id].clone()
+        if !(max_depth > 0 && node.depth >= max_depth) {
         let succs = successors(m.clone(), next_name.clone(), node.state.clone())?
         if succs.len() == 0 && cfg.check_deadlock {
             return CheckResult {
@@ -709,21 +730,26 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
                     let env0 = env_from_state(m.clone(), s.clone())
                     for inv in invariants.clone() {
                         if !invariant_holds_env(m.clone(), inv.clone(), env0.clone())? {
-                            let trace = if nodes.len() > new_id { build_trace(nodes, new_id) } else { build_trace(nodes, id) }
-                            return CheckResult {
-                                status: Status.Invariant,
-                                invariant: inv.clone(),
-                                message: "Invariant violation",
-                                generated,
-                                distinct: seen.len(),
-                                queue: queue.len() - head,
-                                depth: node.depth + 1,
-                                trace,
+                            let trace = if nodes.len() > new_id { build_trace(nodes.clone(), new_id) } else { build_trace(nodes.clone(), id) }
+                            if cont {
+                                violations.push(Violation { kind: "invariant", name: inv.clone(), message: "Invariant violation", trace: trace.clone() })
+                            } else {
+                                return CheckResult {
+                                    status: Status.Invariant,
+                                    invariant: inv.clone(),
+                                    message: "Invariant violation",
+                                    generated,
+                                    distinct: seen.len(),
+                                    queue: queue.len() - head,
+                                    depth: node.depth + 1,
+                                    trace,
+                                }
                             }
                         }
                     }
                 }
             }
+        }
         }
     }
 
@@ -751,6 +777,7 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
         queue: queue.len() - head,
         depth: max_depth_of(nodes),
         trace: [],
+        violations: violations,
     }
 }
 
@@ -828,4 +855,120 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
         }
     }
     StateGraph { states, edges, inits, limit_hit, generated }
+}
+
+priv fn next_random(seed: u64) -> u64 {
+    let s = seed % 2147483647
+    let n = (s * 48271) % 2147483647
+    if n == 0 { 1 } else { n }
+}
+
+pub fn simulate(m: Module, invariants: Vec<str>, init_name: str, next_name: str, max_depth: u64, seed: u64, traces: u64, check_deadlock: bool, generate: bool) -> CheckResult fails { EvalError } {
+    let rng: u64 = if seed == 0 { 88172645463325252 } else { seed }
+    let generated: u64 = 0
+    let max_reached: u64 = 0
+    let depth_cap = if max_depth > 0 { max_depth } else { 100 }
+    let t: u64 = 0
+    let stop = false
+    while t < traces && !stop {
+        t += 1
+        let inits = initial_states(m, init_name)?
+        if inits.len() == 0 {
+            fail EvalError { message: "initial predicate produced no states" }
+        }
+        rng = next_random(rng)
+        let pick = rng % inits.len()
+        let cur = inits[pick].clone()
+        let trace: Vec<State> = [cur.clone()]
+        generated += 1
+        let cur_depth: u64 = 1
+        if cur_depth > max_reached {
+            max_reached = cur_depth
+        }
+        // check invariants on the initial state
+        let env0 = env_from_state(m, cur.clone())
+        for inv in invariants {
+            if !invariant_holds_env(m, inv, env0.clone())? {
+                return CheckResult {
+                    status: Status.Invariant,
+                    invariant: inv.clone(),
+                    message: "Invariant violation",
+                    generated,
+                    distinct: 0,
+                    queue: 0,
+                    depth: cur_depth,
+                    trace: trace.clone(),
+                    mode: if generate { "generate" } else { "simulate" },
+                    traces: t,
+                    seed: seed,
+                }
+            }
+        }
+        let steps: u64 = 0
+        let alive = true
+        while alive && steps < depth_cap {
+            let succs = successors(m, next_name, cur.clone())?
+            if succs.len() == 0 {
+                if check_deadlock {
+                    return CheckResult {
+                        status: Status.Deadlock,
+                        invariant: "",
+                        message: "Deadlock reached",
+                        generated,
+                        distinct: 0,
+                        queue: 0,
+                        depth: cur_depth,
+                        trace: trace.clone(),
+                        mode: if generate { "generate" } else { "simulate" },
+                        traces: t,
+                        seed: seed,
+                    }
+                }
+                alive = false
+            } else {
+                rng = next_random(rng)
+                let idx = rng % succs.len()
+                let nxt = succs[idx].clone()
+                trace.push(nxt.clone())
+                cur = nxt
+                generated += 1
+                steps += 1
+                cur_depth = steps + 1
+                if cur_depth > max_reached {
+                    max_reached = cur_depth
+                }
+                let env1 = env_from_state(m, cur.clone())
+                for inv in invariants {
+                    if !invariant_holds_env(m, inv, env1.clone())? {
+                        return CheckResult {
+                            status: Status.Invariant,
+                            invariant: inv.clone(),
+                            message: "Invariant violation",
+                            generated,
+                            distinct: 0,
+                            queue: 0,
+                            depth: cur_depth,
+                            trace: trace.clone(),
+                            mode: if generate { "generate" } else { "simulate" },
+                            traces: t,
+                            seed: seed,
+                        }
+                    }
+                }
+            }
+        }
+    }
+    CheckResult {
+        status: Status.Ok,
+        invariant: "",
+        message: "",
+        generated,
+        distinct: 0,
+        queue: 0,
+        depth: max_reached,
+        trace: [],
+        mode: if generate { "generate" } else { "simulate" },
+        traces: t,
+        seed: seed,
+    }
 }

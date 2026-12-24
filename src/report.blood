@@ -36,9 +36,20 @@ pub fn result_json(m: Module, r: CheckResult) -> str {
         o.push(json_quoted(r.message))
     }
     o.push(",\"generated\":${r.generated}")
-    o.push(",\"distinct\":${r.distinct}")
-    o.push(",\"queue\":${r.queue}")
+    if r.mode.len() > 0 {
+        o.push(",\"distinct\":-1")
+        o.push(",\"queue\":-1")
+    } else {
+        o.push(",\"distinct\":${r.distinct}")
+        o.push(",\"queue\":${r.queue}")
+    }
     o.push(",\"depth\":${r.depth}")
+    if r.mode.len() > 0 {
+        o.push(",\"mode\":")
+        o.push(json_quoted(r.mode))
+        o.push(",\"traces\":${r.traces}")
+        o.push(",\"seed\":${r.seed}")
+    }
     o.push(",\"vars\":[")
     for i in 0..m.vars.len() {
         if i > 0 {
@@ -73,6 +84,38 @@ pub fn result_json(m: Module, r: CheckResult) -> str {
         }
         o.push("]")
     }
+    if r.violations.len() > 0 {
+        o.push(",\"violations\":[")
+        for i in 0..r.violations.len() {
+            if i > 0 {
+                o.push(",")
+            }
+            let v = r.violations[i].clone()
+            o.push("{\"kind\":")
+            o.push(json_quoted(v.kind))
+            o.push(",\"name\":")
+            o.push(json_quoted(v.name))
+            o.push(",\"trace\":[")
+            for k in 0..v.trace.len() {
+                if k > 0 {
+                    o.push(",")
+                }
+                o.push("{\"action\":null,\"state\":{")
+                let st = v.trace[k].clone()
+                for j in 0..m.vars.len() {
+                    if j > 0 {
+                        o.push(",")
+                    }
+                    o.push(json_quoted(m.vars[j]))
+                    o.push(":")
+                    o.push(json_quoted(value_show(st.values[j].clone())))
+                }
+                o.push("}}")
+            }
+            o.push("]}")
+        }
+        o.push("]")
+    }
     o.push("}")
     o
 }
@@ -104,9 +147,34 @@ pub fn result_text(m: Module, r: CheckResult) -> str {
     let out: str = ""
     match r.status {
         Status.Ok => {
-            out.push("Model checking completed. No error has been found.\n")
-            out.push(counts_line(r.clone()))
-            out.push("\n")
+            if r.violations.len() > 0 {
+                for v in r.violations {
+                    out.push("Error: Invariant ${v.name} is violated.\n")
+                    out.push("The behavior up to this point is:\n")
+                    let one = CheckResult {
+                        status: Status.Invariant,
+                        invariant: v.name.clone(),
+                        message: v.message.clone(),
+                        generated: 0,
+                        distinct: 0,
+                        queue: 0,
+                        depth: v.trace.len(),
+                        trace: v.trace.clone(),
+                    }
+                    out.push(trace_text(m.clone(), one))
+                    out.push("\n")
+                }
+                out.push("Model checking completed. No error has been found.\n")
+                out.push(counts_line(r.clone()))
+                out.push("\n")
+            } else if r.mode.len() > 0 {
+                out.push("Model checking completed. No error has been found.\n")
+                out.push("${r.generated} states generated, ${r.traces} traces run, depth ${r.depth}, seed ${r.seed}.\n")
+            } else {
+                out.push("Model checking completed. No error has been found.\n")
+                out.push(counts_line(r.clone()))
+                out.push("\n")
+            }
         },
         Status.Invariant => {
             out.push("Error: Invariant ${r.invariant} is violated.\n")
