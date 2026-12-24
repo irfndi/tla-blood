@@ -14,6 +14,7 @@ pub struct Env {
     pub next: Map<str, Value>
     pub locals: Vec<(str, Value)>
     pub aliases: Vec<(str, str)>
+    pub oplocals: Vec<(str, Expr)>
 }
 
 pub struct Outcome {
@@ -22,11 +23,11 @@ pub struct Outcome {
 }
 
 pub fn Env.new() -> Env {
-    Env { vars: Map.new(), next: Map.new(), locals: [], aliases: [] }
+    Env { vars: Map.new(), next: Map.new(), locals: [], aliases: [], oplocals: [] }
 }
 
 pub fn Env.with_vars(move vars: Map<str, Value>) -> Env {
-    Env { vars, next: Map.new(), locals: [], aliases: [] }
+    Env { vars, next: Map.new(), locals: [], aliases: [], oplocals: [] }
 }
 
 priv fn has_local(env: Env, name: str) -> bool {
@@ -228,7 +229,7 @@ pub fn eval_expr(m: Module, e: Expr, move env: Env) -> Vec<Outcome> fails { Eval
         },
         Expr.ChooseAny(name, body) => eval_choose_any(m, name, body, env)?,
         Expr.PrimeExpr(inner) => {
-            let env2 = Env { vars: env.next.clone(), next: env.next.clone(), locals: env.locals.clone(), aliases: env.aliases.clone() }
+            let env2 = Env { vars: env.next.clone(), next: env.next.clone(), locals: env.locals.clone(), aliases: env.aliases.clone(), oplocals: env.oplocals.clone() }
             let outs = eval_expr(m, inner, env2)?
             let kept: Vec<Outcome> = []
             for o in outs {
@@ -431,7 +432,9 @@ pub fn apply_operator(m: Module, op: Expr, values: Vec<Value>, env: Env) -> Valu
             o.value
         },
         Expr.Var(name) => {
-            if m.find(name) is .None && values.len() == 2 {
+            if op_local_lookup(env.clone(), name.clone()) is .Some(inner) {
+                apply_operator(m, inner, values, env)?
+            } else if m.find(name) is .None && values.len() == 2 {
                 apply_binop_value(name, values[0].clone(), values[1].clone())?
             } else {
                 match m.find(name) {
@@ -757,7 +760,46 @@ priv fn set_intersect_value(a: Value, b: Value) -> Value {
     }
 }
 
+priv fn op_local_lookup(env: Env, name: str) -> Option<Expr> {
+    for i in 0..env.oplocals.len() {
+        if env.oplocals[i].0 == name {
+            return .Some(env.oplocals[i].1.clone())
+        }
+    }
+    .None
+}
+
+priv fn op_arg_expr(m: Module, env: Env, a: Expr) -> Option<Expr> {
+    match a.clone() {
+        Expr.Lambda(_, _) => .Some(a.clone()),
+        Expr.Var(v) => {
+            if op_local_lookup(env.clone(), v.clone()) is .Some(op) {
+                .Some(op)
+            } else if local_lookup(env.clone(), v.clone()) is .None && env.vars.lookup(v.clone()) is .None {
+                match m.find(v.clone()) {
+                    .Some(d) => if d.params.len() > 0 { .Some(Expr.Var(v)) } else { .None },
+                    .None => .None,
+                }
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
+}
+
 priv fn eval_op_call(m: Module, name: str, args: Vec<Expr>, move env: Env) -> Vec<Outcome> fails { EvalError } {
+    if op_local_lookup(env.clone(), name.clone()) is .Some(opexpr) {
+        let vals: Vec<Value> = []
+        let cur = env.clone()
+        for a in args {
+            let o = eval_single(m, a, move cur)?
+            vals.push(o.value)
+            cur = o.env
+        }
+        let v = apply_operator(m, opexpr, vals, cur.clone())?
+        return outcome(v, cur)
+    }
     if name == "ENABLED" && args.len() == 1 {
         let outs = eval_expr(m, args[0].clone(), env.clone())?
         let any = false
@@ -1706,16 +1748,30 @@ priv fn eval_op_call(m: Module, name: str, args: Vec<Expr>, move env: Env) -> Ve
                 fail EvalError { message: "'$name' takes ${m.defs[idx].params.len()} arguments, got ${args.len()}" }
             }
             let values: Vec<Value> = []
+            let opexprs: Vec<Option<Expr>> = []
             let argexprs = args.clone()
             let cur = env
             for a in args {
-                let o = eval_single(m, a, move cur)?
-                values.push(o.value)
-                cur = o.env
+                match op_arg_expr(m, cur.clone(), a.clone()) {
+                    .Some(op) => {
+                        opexprs.push(.Some(op))
+                        values.push(Value.Bool(false))
+                    },
+                    .None => {
+                        let o = eval_single(m, a, move cur)?
+                        values.push(o.value)
+                        cur = o.env
+                        opexprs.push(.None)
+                    },
+                }
             }
             let e2 = cur
             for i in 0..m.defs[idx].params.len() {
-                e2.locals.push((m.defs[idx].params[i].clone(), values[i].clone()))
+                let pname = m.defs[idx].params[i].clone()
+                match opexprs[i].clone() {
+                    .Some(op) => e2.oplocals.push((pname.clone(), op)),
+                    .None => e2.locals.push((pname.clone(), values[i].clone())),
+                }
                 if i < argexprs.len() {
                     match argexprs[i].clone() {
                         Expr.Var(av) => {
@@ -1918,6 +1974,15 @@ priv fn find_with_arity_idx(m: Module, name: str, n: u64) -> Option<u64> {
             }
             if m.defs[i].params.len() == n && exact is .None {
                 exact = .Some(i)
+            }
+        }
+    }
+    if exact is .None && n == 2 {
+        let alt1 = "infix:${name}"
+        let alt2 = "infix:(${name})"
+        for i in 0..m.defs.len() {
+            if m.defs[i].name == alt1 || m.defs[i].name == alt2 {
+                return .Some(i)
             }
         }
     }
@@ -3172,7 +3237,17 @@ priv fn eval_set_filter(m: Module, binders: Vec<Binder>, body: Expr, move env: E
         let o = eval_single(m, body.clone(), e2.clone())?
         match o.value {
             Value.Bool(true) => {
-                if local_lookup(e2, first_name) is .Some(v) {
+                if first_name.contains(",") {
+                    let names = first_name.split(",")
+                    let parts: Vec<Value> = []
+                    for nm in names {
+                        match local_lookup(e2.clone(), nm.clone()) {
+                            .Some(v) => parts.push(v),
+                            .None => (),
+                        }
+                    }
+                    items.push(Value.Tuple(parts))
+                } else if local_lookup(e2, first_name) is .Some(v) {
                     items.push(v)
                 }
             },
@@ -3199,7 +3274,17 @@ priv fn eval_func_ctor(m: Module, binders: Vec<Binder>, body: Expr, move env: En
     let pairs: Vec<(Value, Value)> = []
     for e2 in envs {
         let o = eval_single(m, body.clone(), e2.clone())?
-        if local_lookup(e2, key_name) is .Some(k) {
+        if key_name.contains(",") {
+            let names = key_name.split(",")
+            let parts: Vec<Value> = []
+            for nm in names {
+                match local_lookup(e2.clone(), nm.clone()) {
+                    .Some(v) => parts.push(v),
+                    .None => (),
+                }
+            }
+            pairs.push((Value.Tuple(parts), o.value))
+        } else if local_lookup(e2, key_name) is .Some(k) {
             pairs.push((k, o.value))
         }
     }

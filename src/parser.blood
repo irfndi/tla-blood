@@ -92,7 +92,9 @@ priv fn infix_prec_below(text: str, limit: u8) -> bool {
 }
 
 priv fn is_infix_sym(text: str) -> bool {
-    if text == "+" || text == "-" || text == "*" || text == "/" || text == "%" || text == "\\o" || text == "\\circ" || text == "\\cup" || text == "\\cap" || text == "\\union" || text == "\\intersect" || text == "\\X" || text == "\\times" || text == "\\subseteq" || text == "\\subset" || text == "\\supset" || text == "\\div" || text == "\\bmod" || text == "\\cdot" || text == "\\star" || text == "\\bullet" || text == "\\prec" || text == "\\leq" || text == "\\geq" || text == "<=" || text == ">=" || text == "<" || text == ">" || text == "/=" || text == "=" || text == "#" || text == "~>" || text == "=>" || text == "<=>" {
+    if text == "&" || text == "|" || text == "." || text == ":=" || text.starts_with("$") || text == "\\oslash" || text == "\\mod" || text == "\\uplus" || text == "\\prec" || text == "\\sqsubseteq" || text == "\\sqsupseteq" || text == "\\sqsubset" || text == "\\sqsupset" || text == "\\odot" || text == "\\otimes" || text == "\\oplus" || text == "\\ominus" || text == "\\star" || text == "\\bullet" || text == "\\prec" || text == "\\succ" || text == "\\preceq" || text == "\\succeq" || text == "\\sim" || text == "\\simeq" || text == "\\approx" || text == "\\equiv" || text == "\\ll" || text == "\\gg" || text == "\\wr" || text == "\\cong" || text == "\\propto" || text == "\\asymp" || text == "\\bowtie" || text == "\\models" || text == "\\vdash" || text == "\\dashv" || text == "\\sqcap" || text == "\\sqcup" || text == "\\subset" || text == "\\supset" || text == "\\subsetneq" || text == "\\supsetneq" {
+        true
+    } else if text == "+" || text == "-" || text == "*" || text == "/" || text == "%" || text == "\\o" || text == "\\circ" || text == "\\cup" || text == "\\cap" || text == "\\union" || text == "\\intersect" || text == "\\X" || text == "\\times" || text == "\\subseteq" || text == "\\subset" || text == "\\supset" || text == "\\div" || text == "\\bmod" || text == "\\cdot" || text == "\\star" || text == "\\bullet" || text == "\\prec" || text == "\\leq" || text == "\\geq" || text == "<=" || text == ">=" || text == "<" || text == ">" || text == "/=" || text == "=" || text == "#" || text == "~>" || text == "=>" || text == "<=>" {
         true
     } else if text == "\\oplus" || text == "\\ominus" || text == "\\circ" || text == "\\star" || text == "\\bullet" || text == "\\sqcap" || text == "\\sqcup" || text == "\\prec" || text == "\\succ" || text == "\\preceq" || text == "\\succeq" || text == "\\sim" || text == "\\simeq" || text == "\\approx" || text == "\\equiv" || text == "\\subset" || text == "\\supset" || text == "\\subsetneq" || text == "\\supsetneq" || text == "\\ll" || text == "\\gg" || text == "\\otimes" || text == "\\odot" || text == "\\wr" || text == "\\cong" || text == "\\propto" || text == "\\asymp" || text == "\\bowtie" || text == "\\models" || text == "\\vdash" || text == "\\dashv" {
         true
@@ -308,12 +310,23 @@ priv fn parse_postfix(mut p: Parser) -> Expr fails { SyntaxError } {
                 break base
             }
         } else if t.kind is .Symbol && t.text == "(" {
-            let args = parse_args(mut p)?
-            base = Expr.Apply(base, args)
-        } else if t.kind is .Ident && t.text.starts_with("_") && t.text.len() > 1 {
+            let a1 = peek_at(p, 1)
+            let a2 = peek_at(p, 2)
+            if a1.kind is .Symbol && a2.kind is .Symbol && a2.text == ")" && is_infix_sym(a1.text.clone()) {
+                let opname = "(${a1.text})"
+                p.advance()
+                p.advance()
+                p.advance()
+                let right = parse_expr(mut p, 9)?
+                base = Expr.OpCall(opname, [base, right])
+            } else {
+                let args = parse_args(mut p)?
+                base = Expr.Apply(base, args)
+            }
+        } else if t.kind is .Ident && t.text.starts_with("_") && t.text.len() > 1 && p.pos > 0 && p.toks[p.pos - 1].line == t.line {
             let tok = p.advance()
             base = Expr.ActionOp(base, [tok.text[1..].clone()])
-        } else if t.kind is .Ident && t.text == "_" {
+        } else if t.kind is .Ident && t.text == "_" && p.pos > 0 && p.toks[p.pos - 1].line == t.line {
             p.advance()
             if is_sym(p, "(") {
                 p.advance()
@@ -322,13 +335,7 @@ priv fn parse_postfix(mut p: Parser) -> Expr fails { SyntaxError } {
                 base = Expr.ActionOp(base, [])
             } else if is_sym(p, "<<") {
                 p.advance()
-                let names: Vec<str> = []
-                while !(p.peek().kind is .Eof) && !is_sym(p, ">>") {
-                    let v = expect_ident(mut p)?
-                    names.push(v.text)
-                    if is_sym(p, ",") { p.advance() }
-                }
-                expect_sym(mut p, ">>")?
+                let names = skip_action_tuple(mut p)?
                 base = Expr.ActionOp(base, names)
             } else if p.peek().kind is .Ident {
                 let v = expect_ident(mut p)?
@@ -341,6 +348,67 @@ priv fn parse_postfix(mut p: Parser) -> Expr fails { SyntaxError } {
         }
     }
     result
+}
+
+priv fn skip_action_tuple(mut p: Parser) -> Vec<str> fails { SyntaxError } {
+    let names: Vec<str> = []
+    let depth: u64 = 1
+    while !(p.peek().kind is .Eof) && depth > 0 {
+        let t = p.peek()
+        if t.kind is .Symbol && t.text == "<<" {
+            depth += 1
+            p.advance()
+        } else if t.kind is .Symbol && t.text == ">>" {
+            depth -= 1
+            p.advance()
+        } else {
+            if depth == 1 && t.kind is .Ident && t.text != "_" {
+                names.push(t.text.clone())
+            }
+            p.advance()
+        }
+    }
+    names
+}
+
+priv fn looks_like_binders(p: Parser) -> bool {
+    let i: u64 = 0
+    let t = peek_at(p, i)
+    if t.kind is .Symbol && t.text == "<<" {
+        i += 1
+        while true {
+            let x = peek_at(p, i)
+            if x.kind is .Eof { return false }
+            if x.kind is .Symbol && x.text == ">>" {
+                i += 1
+                break
+            }
+            i += 1
+        }
+        let after = peek_at(p, i)
+        return after.kind is .Symbol && after.text == "\\in"
+    }
+    if !(t.kind is .Ident) {
+        return false
+    }
+    i += 1
+    loop {
+        let x = peek_at(p, i)
+        if x.kind is .Symbol && x.text == "\\in" {
+            return true
+        }
+        if x.kind is .Symbol && x.text == "," {
+            i += 1
+            let y = peek_at(p, i)
+            if !(y.kind is .Ident) {
+                return false
+            }
+            i += 1
+        } else {
+            return false
+        }
+    }
+    false
 }
 
 priv fn parse_binders(mut p: Parser) -> Vec<Binder> fails { SyntaxError } {
@@ -422,6 +490,17 @@ priv fn parse_if(mut p: Parser) -> Expr fails { SyntaxError } {
     Expr.If(cond, then_expr, else_expr)
 }
 
+priv fn skip_op_arity(mut p: Parser) -> bool fails { SyntaxError } {
+    if is_sym(p, "(") {
+        p.advance()
+        while !(p.peek().kind is .Eof) && !is_sym(p, ")") {
+            p.advance()
+        }
+        expect_sym(mut p, ")")?
+    }
+    true
+}
+
 priv fn parse_def_params(mut p: Parser) -> Vec<str> fails { SyntaxError } {
     let params: Vec<str> = []
     if is_sym(p, "(") {
@@ -429,10 +508,12 @@ priv fn parse_def_params(mut p: Parser) -> Vec<str> fails { SyntaxError } {
         if !is_sym(p, ")") {
             let first_param = expect_ident(mut p)?
             params.push(first_param.text.clone())
+            skip_op_arity(mut p)?
             while is_sym(p, ",") {
                 p.advance()
                 let next_param = expect_ident(mut p)?
                 params.push(next_param.text.clone())
+                skip_op_arity(mut p)?
             }
         }
         expect_sym(mut p, ")")?
@@ -441,8 +522,18 @@ priv fn parse_def_params(mut p: Parser) -> Vec<str> fails { SyntaxError } {
         if !is_sym(p, "]") {
             let more = true
             while more {
-                let nm = expect_ident(mut p)?
-                params.push(nm.text.clone())
+                if is_sym(p, "<<") {
+                    p.advance()
+                    while !(p.peek().kind is .Eof) && !is_sym(p, ">>") {
+                        let nm = expect_ident(mut p)?
+                        params.push(nm.text.clone())
+                        if is_sym(p, ",") { p.advance() }
+                    }
+                    expect_sym(mut p, ">>")?
+                } else {
+                    let nm = expect_ident(mut p)?
+                    params.push(nm.text.clone())
+                }
                 if is_sym(p, "\\in") {
                     p.advance()
                     let _dom = parse_expr(mut p, 0)?
@@ -464,17 +555,39 @@ priv fn parse_let(mut p: Parser) -> Expr fails { SyntaxError } {
     let defs: Vec<(str, Vec<str>, Expr)> = []
     let more = true
     while more {
-        let name = expect_ident(mut p)?
-        let params = parse_def_params(mut p)?
-        expect_sym(mut p, "==")?
-        let b0 = p.peek()
-        if b0.kind is .Ident && b0.text == "INSTANCE" {
+        if p.peek().kind is .Ident && p.peek().text == "RECURSIVE" {
             p.advance()
-            let mn = expect_ident(mut p)?
-            defs.push((name.text, params, Expr.OpCall("__INSTANCE__", [Expr.Str(mn.text)])))
-        } else {
+            let _rname = expect_ident(mut p)?
+            if is_sym(p, "(") {
+                p.advance()
+                while !(p.peek().kind is .Eof) && !is_sym(p, ")") {
+                    p.advance()
+                }
+                expect_sym(mut p, ")")?
+            }
+        }
+        let cur = p.peek()
+        let nxt = peek_at(p, 1)
+        if cur.kind is .Ident && nxt.kind is .Symbol && is_infix_sym(nxt.text.clone()) {
+            let a = p.advance()
+            let op = p.advance()
+            let b = expect_ident(mut p)?
+            expect_sym(mut p, "==")?
             let body = parse_expr(mut p, 0)?
-            defs.push((name.text, params, body))
+            defs.push(("infix:${op.text}", [a.text, b.text], body))
+        } else {
+            let name = expect_ident(mut p)?
+            let params = parse_def_params(mut p)?
+            expect_sym(mut p, "==")?
+            let b0 = p.peek()
+            if b0.kind is .Ident && b0.text == "INSTANCE" {
+                p.advance()
+                let mn = expect_ident(mut p)?
+                defs.push((name.text, params, Expr.OpCall("__INSTANCE__", [Expr.Str(mn.text)])))
+            } else {
+                let body = parse_expr(mut p, 0)?
+                defs.push((name.text, params, body))
+            }
         }
         let nt = p.peek()
         if nt.kind is .Ident && nt.text == "IN" {
@@ -529,9 +642,7 @@ priv fn parse_set(mut p: Parser) -> Expr fails { SyntaxError } {
         p.advance()
         return Expr.SetEnum([])
     }
-    let t0 = p.peek()
-    let t1 = peek_at(p, 1)
-    if t0.kind is .Ident && t1.kind is .Symbol && t1.text == "\\in" {
+    if looks_like_binders(p) {
         let binders = parse_binders(mut p)?
         expect_sym(mut p, ":")?
         let body = parse_expr(mut p, 0)?
@@ -569,8 +680,19 @@ priv fn parse_except_updates(mut p: Parser) -> Vec<ExceptUpdate> fails { SyntaxE
             if is_sym(p, "[") {
                 p.advance()
                 let key = parse_expr(mut p, 0)?
-                expect_sym(mut p, "]")?
-                path.push(ExceptPath.Index(key))
+                if is_sym(p, ",") {
+                    let keys: Vec<Expr> = []
+                    keys.push(key)
+                    while is_sym(p, ",") {
+                        p.advance()
+                        keys.push(parse_expr(mut p, 0)?)
+                    }
+                    expect_sym(mut p, "]")?
+                    path.push(ExceptPath.Index(Expr.Tuple(keys)))
+                } else {
+                    expect_sym(mut p, "]")?
+                    path.push(ExceptPath.Index(key))
+                }
             } else if is_sym(p, ".") {
                 p.advance()
                 let field = expect_ident(mut p)?
@@ -641,7 +763,7 @@ priv fn parse_bracket(mut p: Parser) -> Expr fails { SyntaxError } {
         p.stop_bullets = saved
         return Expr.Record(fields)
     }
-    if t0.kind is .Ident && t1.kind is .Symbol && t1.text == "\\in" {
+    if looks_like_binders(p) {
         // Function constructor: [c \in S |-> e]
         let binders = parse_binders(mut p)?
         expect_sym(mut p, "|->")?
@@ -671,17 +793,10 @@ priv fn parse_bracket(mut p: Parser) -> Expr fails { SyntaxError } {
         }
         if is_sym(p, "<<") {
             p.advance()
-            let more = true
-            while more {
-                let v = expect_ident(mut p)?
-                subscript.push(v.text)
-                if is_sym(p, ",") {
-                    p.advance()
-                } else {
-                    more = false
-                }
+            let names = skip_action_tuple(mut p)?
+            for nm in names {
+                subscript.push(nm.clone())
             }
-            expect_sym(mut p, ">>")?
         } else if is_sym(p, "(") {
             p.advance()
             let sub_expr = parse_expr(mut p, 0)?
@@ -761,9 +876,9 @@ priv fn parse_primary(mut p: Parser) -> Expr fails { SyntaxError } {
             p.advance()
             return Expr.Var(t.text)
         }
-        if t.text == "\\E" || t.text == "\\A" {
+        if t.text == "\\E" || t.text == "\\A" || t.text == "\\exists" || t.text == "\\forall" {
             p.advance()
-            let kind = if t.text == "\\E" { QuantKind.Exists } else { QuantKind.Forall }
+            let kind = if t.text == "\\E" || t.text == "\\exists" { QuantKind.Exists } else { QuantKind.Forall }
             let binders = parse_binders(mut p)?
             expect_sym(mut p, ":")?
             let body = parse_branch_expr(mut p)?
@@ -868,6 +983,11 @@ priv fn parse_primary(mut p: Parser) -> Expr fails { SyntaxError } {
         }
         p.advance()
         if is_sym(p, "(") {
+            let a1 = peek_at(p, 1)
+            let a2 = peek_at(p, 2)
+            if a1.kind is .Symbol && a2.kind is .Symbol && a2.text == ")" && is_infix_sym(a1.text.clone()) {
+                return Expr.Var(t.text)
+            }
             let args = parse_args(mut p)?
             return Expr.OpCall(t.text, args)
         }
@@ -959,6 +1079,16 @@ pub fn parse_module(move toks: Vec<Token>) -> Module fails { SyntaxError } {
             p.advance()
         } else if t.kind is .ModuleEnd {
             break
+        } else if t.kind is .Symbol && t.text == "<" {
+            while !(p.peek().kind is .Eof) && p.peek().line == t.line {
+                p.advance()
+            }
+        } else if t.kind is .Ident && (t.text == "QED" || t.text == "BY" || t.text == "OBVIOUS" || t.text == "OMITTED" || t.text == "PROOF" || t.text == "DEF" || t.text == "USE" || t.text == "HIDE" || t.text == "HAVE" || t.text == "TAKE" || t.text == "WITNESS" || t.text == "PICK" || t.text == "SUFFICES" || t.text == "PROVE") {
+            while !(p.peek().kind is .Eof) && p.peek().line == t.line && !(p.peek().kind is .ModuleEnd) {
+                p.advance()
+            }
+        } else if t.kind is .Ident && t.text == "LOCAL" {
+            p.advance()
         } else if t.kind is .Ident && t.text == "EXTENDS" {
             p.advance()
             let nt = p.peek()
@@ -1016,6 +1146,10 @@ pub fn parse_module(move toks: Vec<Token>) -> Module fails { SyntaxError } {
                 } else {
                     p.advance()
                 }
+            }
+        } else if t.kind is .Ident && (t.text == "ASSUMPTION" || t.text == "AXIOM") {
+            while !(p.peek().kind is .Eof) && p.peek().line == t.line && !(p.peek().kind is .ModuleEnd) {
+                p.advance()
             }
         } else if t.kind is .Ident && t.text == "ASSUME" {
             p.advance()
