@@ -1,12 +1,22 @@
 /// `tla-blood` command line: parse a TLA+ module, read its .cfg, and model check it.
 namespace tla_blood
 
+extern service SysCall {
+    fn system(cmd: std.ffi.CStr) -> i32 = "system";
+}
+
+const TOOL_VERSION: str = "0.1.0"
+const DEFAULT_REPORT_DIR: str = "tla-blood-report"
+
 pub struct CliOptions {
     pub spec_path: str = ""
     pub cfg_path: str = ""
     pub json: bool = false
     pub invariants: Vec<str>
     pub max_states: Option<u64> = .None
+    pub report_dir: str = ""
+    pub github_issue: bool = false
+    pub repo: str = ""
     pub help: bool = false
 }
 
@@ -14,7 +24,16 @@ pub struct UsageError {
     pub message: str
 }
 
-const USAGE: str = "Usage: tla-blood <spec.tla> [--cfg file] [-json] [--invariant NAME] [--max-states N]\n"
+pub struct ReportContext {
+    pub spec_path: str
+    pub spec_text: str
+    pub cfg_path: str
+    pub cfg_text: str
+    pub command: str
+    pub repro: str
+}
+
+const USAGE: str = "Usage: tla-blood <spec.tla> [--cfg file] [-json] [--invariant NAME] [--max-states N]\n       [--report DIR] [--github-issue] [--repo owner/repo]\n"
 
 priv fn parse_cli(args: Vec<str>) -> CliOptions fails { UsageError } {
     let opts = CliOptions { invariants: [] }
@@ -50,6 +69,21 @@ priv fn parse_cli(args: Vec<str>) -> CliOptions fails { UsageError } {
             }
             opts.max_states = .Some(parsed)
             i += 2
+        } else if a == "--report" {
+            if i + 1 >= args.len() {
+                fail UsageError { message: "missing value for --report" }
+            }
+            opts.report_dir = args[i + 1].clone()
+            i += 2
+        } else if a == "--github-issue" {
+            opts.github_issue = true
+            i += 1
+        } else if a == "--repo" {
+            if i + 1 >= args.len() {
+                fail UsageError { message: "missing value for --repo" }
+            }
+            opts.repo = args[i + 1].clone()
+            i += 2
         } else if a.starts_with("-") {
             fail UsageError { message: "unknown option '$a'" }
         } else if opts.spec_path == "" {
@@ -84,9 +118,371 @@ priv fn error_result(message: str) -> CheckResult {
     }
 }
 
+priv fn empty_module() -> Module {
+    Module { name: "", vars: [], defs: [] }
+}
+
+priv fn shell_quote(s: str) -> str {
+    let out: str = "'"
+    for c in s.chars() {
+        if c == 39u32 {
+            out.push("'\\''")
+        } else {
+            out.push(std.text.from_scalar(c))
+        }
+    }
+    out.push("'")
+    out
+}
+
+priv fn url_encode(s: str) -> str {
+    let out: str = ""
+    let hex = "0123456789ABCDEF"
+    for c in s.chars() {
+        let keep = (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32) || (c >= 48u32 && c <= 57u32) || c == 45u32 || c == 95u32 || c == 46u32 || c == 126u32
+        if keep {
+            out.push(std.text.from_scalar(c))
+        } else if c < 128u32 {
+            push_pct_byte(mut out, c.to_u8())
+        } else if c < 2048u32 {
+            push_pct_byte(mut out, (192u32 | (c >> 6u32)).to_u8())
+            push_pct_byte(mut out, (128u32 | (c & 63u32)).to_u8())
+        } else if c < 65536u32 {
+            push_pct_byte(mut out, (224u32 | (c >> 12u32)).to_u8())
+            push_pct_byte(mut out, (128u32 | ((c >> 6u32) & 63u32)).to_u8())
+            push_pct_byte(mut out, (128u32 | (c & 63u32)).to_u8())
+        } else {
+            push_pct_byte(mut out, (240u32 | (c >> 18u32)).to_u8())
+            push_pct_byte(mut out, (128u32 | ((c >> 12u32) & 63u32)).to_u8())
+            push_pct_byte(mut out, (128u32 | ((c >> 6u32) & 63u32)).to_u8())
+            push_pct_byte(mut out, (128u32 | (c & 63u32)).to_u8())
+        }
+    }
+    out
+}
+
+priv fn push_pct_byte(mut out: str, b: u8) {
+    out.push("%")
+    out.push(hex_char((b >> 4u8).to_u32()))
+    out.push(hex_char((b & 15u8).to_u32()))
+}
+
+priv fn hex_char(v: u32) -> str {
+    let hex = "0123456789ABCDEF"
+    let out: str = ""
+    let i: u64 = 0
+    for c in hex.chars() {
+        if i == v.to_u64() {
+            out.push(std.text.from_scalar(c))
+        }
+        i += 1
+    }
+    if out.len() == 0 {
+        out.push("0")
+    }
+    out
+}
+
+priv fn base_name(path: str) -> str {
+    let last = path.clone()
+    for part in path.split("/") {
+        if part.len() > 0 {
+            last = part.clone()
+        }
+    }
+    last
+}
+
+priv fn run_shell(cmd: str) -> i32 needs { SysCall, std.mem.Arena } {
+    let c = try { std.ffi.CStr.from_str(cmd)? } catch {
+        std.Malformed { .. } => return 127i32,
+    }
+    SysCall.system(c)
+}
+
+priv fn run_capture(cmd: str, out_path: str) -> i32 needs { SysCall, std.mem.Arena } {
+    let full = "${cmd} > ${shell_quote(out_path)} 2>/dev/null"
+    run_shell(full)
+}
+
+priv fn timestamp_now(dir: str) -> str needs { SysCall, std.mem.Arena, std.sys.Fs } {
+    let path = std.path.join(dir, ".timestamp")
+    let code = run_capture("date -u +%Y-%m-%dT%H:%M:%SZ", path)
+    if code == 0 {
+        match read_file(path.clone()) {
+            .Some(t) => t.trim().clone(),
+            .None => "1970-01-01T00:00:00Z",
+        }
+    } else {
+        "1970-01-01T00:00:00Z"
+    }
+}
+
+priv fn first_line_file(path: str) -> str needs { std.sys.Fs } {
+    match read_file(path) {
+        .Some(t) => {
+            let first = ""
+            for line in t.lines() {
+                if first.len() == 0 {
+                    first = line.trim().clone()
+                }
+            }
+            first
+        },
+        .None => "",
+    }
+}
+
+priv fn parse_github_repo(url: str) -> str {
+    let s = url.trim().clone()
+    if s.ends_with(".git") {
+        s = s[0..s.len() - 4].clone()
+    }
+    let rest = ""
+    if s.starts_with("git@github.com:") {
+        rest = s[15..s.len()].clone()
+    } else if s.contains("github.com/") {
+        let idx = s.find("github.com/") ?? 0
+        rest = s[idx + 11..s.len()].clone()
+    } else {
+        rest = ""
+    }
+    rest
+}
+
+priv fn resolve_repo(dir: str, explicit: str) -> str needs { SysCall, std.mem.Arena, std.sys.Fs } {
+    if explicit.len() > 0 {
+        return explicit.clone()
+    }
+    let out = std.path.join(dir, ".repo")
+    let from_gh = run_capture("gh repo view --json nameWithOwner -q .nameWithOwner", out.clone())
+    if from_gh == 0 {
+        let r = first_line_file(out.clone())
+        if r.contains("/") {
+            return r
+        }
+    }
+    let from_git = run_capture("git config --get remote.origin.url", out.clone())
+    if from_git == 0 {
+        let r = parse_github_repo(first_line_file(out.clone()))
+        if r.len() > 0 {
+            return r
+        }
+    }
+    ""
+}
+
+priv fn with_report_pointer(json: str, path: str) -> str {
+    if path.len() == 0 {
+        return json.clone()
+    }
+    let out = json[0..json.len() - 1].clone()
+    out.push(",\"report\":")
+    out.push(json_quoted(path))
+    out.push("}")
+    out
+}
+
+priv fn issue_title(ctx: ReportContext, result: CheckResult) -> str {
+    let name = base_name(ctx.spec_path)
+    match result.status {
+        Status.Invariant => "tla-blood: invariant ${result.invariant} violated in ${name}",
+        Status.Incomplete => "tla-blood: check incomplete (max states reached) on ${name}",
+        Status.Error => "tla-blood: ${result.message} in ${name}",
+        Status.Ok => "tla-blood: report for ${name}",
+    }
+}
+
+priv fn build_issue_body(ctx: ReportContext, result: CheckResult, module: Module, report_path: str) -> str {
+    let out: str = ""
+    out.push("## Summary\n\n")
+    out.push("- Tool: `tla-blood ${TOOL_VERSION}`\n")
+    out.push("- Spec: `${ctx.spec_path}`\n")
+    if ctx.cfg_path.len() > 0 {
+        out.push("- Config: `${ctx.cfg_path}`\n")
+    }
+    match result.status {
+        Status.Invariant => {
+            out.push("- Result: invariant `${result.invariant}` violated\n")
+            out.push("- States: ${result.generated} generated, ${result.distinct} distinct, depth ${result.depth}\n")
+        },
+        Status.Incomplete => {
+            out.push("- Result: incomplete (max states reached)\n")
+            out.push("- States: ${result.generated} generated, ${result.distinct} distinct\n")
+        },
+        Status.Error => {
+            out.push("- Result: ${result.message}\n")
+        },
+        Status.Ok => {
+            out.push("- Result: no error\n")
+        },
+    }
+    out.push("\n## Reproduction\n\n```sh\n")
+    out.push("tla-blood spec.tla --cfg report.cfg\n")
+    out.push("```\n\n")
+    out.push("The bundle in this report contains `spec.tla`, `report.cfg`, `report.json` and `report.md`.\n\n")
+    out.push("## Trace\n\n")
+    out.push("```\n")
+    out.push(result_text(module, result.clone()))
+    out.push("```\n\n")
+    out.push("## Spec\n\n```tla\n")
+    out.push(ctx.spec_text.clone())
+    out.push("```\n")
+    if ctx.cfg_text.len() > 0 {
+        out.push("\n## Config\n\n```\n")
+        out.push(ctx.cfg_text.clone())
+        out.push("```\n")
+    }
+    out.push("\n## Environment\n\n")
+    out.push("- tla-blood version: `${TOOL_VERSION}`\n")
+    out.push("- Command: `${ctx.command}`\n")
+    out.push("- Bundle: `${report_path}`\n")
+    out
+}
+
+priv fn build_report_json(ctx: ReportContext, result: CheckResult, module: Module, ts: str) -> str {
+    let base = result_json(module, result.clone())
+    let inner = base[1..base.len() - 1].clone()
+    let o: str = "{\"tool\":\"tla-blood\",\"version\":\"${TOOL_VERSION}\",\"timestamp\":"
+    o.push(json_quoted(ts))
+    o.push(",\"spec_path\":"); o.push(json_quoted(ctx.spec_path))
+    o.push(",\"cfg_path\":"); o.push(json_quoted(ctx.cfg_path))
+    o.push(",\"command\":"); o.push(json_quoted(ctx.command))
+    o.push(",\"repro\":"); o.push(json_quoted(ctx.repro))
+    o.push(",\"spec\":"); o.push(json_quoted(ctx.spec_text))
+    o.push(",\"cfg\":"); o.push(json_quoted(ctx.cfg_text))
+    o.push(",\"stats\":{\"generated\":${result.generated},\"distinct\":${result.distinct},\"queue\":${result.queue},\"depth\":${result.depth}}")
+    o.push(",")
+    o.push(inner)
+    o.push("}")
+    o
+}
+
+pub fn failure_bundle(ctx: ReportContext, opts: CliOptions, m: Option<Module>, result: CheckResult) -> str needs { SysCall, std.mem.Arena, std.sys.Fs, std.sys.Stdio } {
+    let module = match m {
+        .Some(x) => x,
+        .None => empty_module(),
+    }
+    let dir = opts.report_dir.clone()
+    if dir.len() == 0 {
+        if opts.github_issue {
+            dir = DEFAULT_REPORT_DIR
+        }
+    }
+    if dir.len() == 0 {
+        return ""
+    }
+    std.sys.Fs.make_dir_all(dir.clone()) ?? ()
+    let spec_copy = std.path.join(dir.clone(), "spec.tla")
+    let report_json_path = std.path.join(dir.clone(), "report.json")
+    let report_md_path = std.path.join(dir.clone(), "report.md")
+    let issue_md_path = std.path.join(dir.clone(), "issue.md")
+    let ts = timestamp_now(dir.clone())
+    std.sys.write_text(spec_copy.clone(), ctx.spec_text.clone()) ?? ()
+    if ctx.cfg_text.len() > 0 {
+        let cfg_copy = std.path.join(dir.clone(), "report.cfg")
+        std.sys.write_text(cfg_copy, ctx.cfg_text.clone()) ?? ()
+    }
+    let report_json = build_report_json(ctx.clone(), result.clone(), module.clone(), ts.clone())
+    std.sys.write_text(report_json_path.clone(), report_json) ?? ()
+
+    let md: str = "# tla-blood report\n\n"
+    md.push("- Tool: `tla-blood ${TOOL_VERSION}`\n")
+    md.push("- Timestamp (UTC): `${ts}`\n")
+    md.push("- Spec: `${ctx.spec_path}`\n")
+    if ctx.cfg_path.len() > 0 {
+        md.push("- Config: `${ctx.cfg_path}`\n")
+    }
+    md.push("- Status: `${status_name(result.status)}`\n")
+    if result.invariant.len() > 0 {
+        md.push("- Violated invariant: `${result.invariant}`\n")
+    }
+    md.push("- Stats: ${result.generated} generated, ${result.distinct} distinct, ${result.queue} queued, depth ${result.depth}\n\n")
+    md.push("## Reproduction\n\n```sh\n")
+    md.push("./tla-blood spec.tla")
+    if ctx.cfg_text.len() > 0 {
+        md.push(" --cfg report.cfg")
+    }
+    md.push("\n```\n\n")
+    md.push("## Output\n\n```\n")
+    md.push(result_text(module.clone(), result.clone()))
+    md.push("```\n\n")
+    md.push("## Spec (spec.tla)\n\n```tla\n")
+    md.push(ctx.spec_text.clone())
+    md.push("```\n")
+    if ctx.cfg_text.len() > 0 {
+        md.push("\n## Config (report.cfg)\n\n```\n")
+        md.push(ctx.cfg_text.clone())
+        md.push("```\n")
+    }
+    std.sys.write_text(report_md_path.clone(), md) ?? ()
+
+    let title = issue_title(ctx.clone(), result.clone())
+    let body = build_issue_body(ctx.clone(), result.clone(), module.clone(), report_json_path.clone())
+    let issue_doc: str = "# ${title}\n\n${body}"
+    std.sys.write_text(issue_md_path.clone(), issue_doc.clone()) ?? ()
+
+    if opts.github_issue {
+        file_github_issue(ctx.clone(), opts.clone(), dir.clone(), title, issue_doc, report_json_path.clone())
+    }
+    report_json_path
+}
+
+priv fn file_github_issue(ctx: ReportContext, opts: CliOptions, dir: str, title: str, issue_doc: str, report_path: str) needs { SysCall, std.mem.Arena, std.sys.Fs, std.sys.Stdio } {
+    let probe = std.path.join(dir.clone(), ".probe.txt")
+    let gh_present = run_capture("gh --version", probe.clone()) == 0
+    let gh_auth = false
+    if gh_present {
+        gh_auth = run_capture("gh auth status", probe.clone()) == 0
+    }
+    let repo = resolve_repo(dir.clone(), opts.repo.clone())
+    let body_path = std.path.join(dir.clone(), "issue.md")
+    let cmd: str = "gh issue create"
+    if repo.len() > 0 {
+        cmd.push(" --repo ${shell_quote(repo.clone())}")
+    }
+    cmd.push(" --title ${shell_quote(title.clone())}")
+    cmd.push(" --body-file ${shell_quote(body_path.clone())}")
+    if gh_present && gh_auth {
+        std.sys.Stdio.eprintln("Filing GitHub issue from report bundle...")
+        let code = run_shell(cmd.clone())
+        if code == 0 {
+            std.sys.Stdio.eprintln("GitHub issue filed. Bundle: ${report_path}")
+        } else {
+            std.sys.Stdio.eprintln("gh issue create failed (exit $code). Run it manually:")
+            std.sys.Stdio.eprintln("  ${cmd}")
+        }
+    } else {
+        std.sys.Stdio.eprintln("gh is unavailable or not authenticated; no issue was filed.")
+        std.sys.Stdio.eprintln("Run this command to file the issue:")
+        std.sys.Stdio.eprintln("  ${cmd}")
+        let repo_part = if repo.len() > 0 { repo.clone() } else { "OWNER/REPO" }
+        let url = "https://github.com/${repo_part}/issues/new?title=${url_encode(title.clone())}&body=${url_encode(issue_doc.clone())}"
+        std.sys.Stdio.eprintln("Or open this prefilled new-issue URL:")
+        std.sys.Stdio.eprintln("  ${url}")
+    }
+    std.sys.Stdio.eprintln("Report bundle: ${report_path}")
+}
+
+priv fn default_repro(spec_path: str, cfg_path: str) -> str {
+    let out: str = "./tla-blood ${shell_quote(spec_path.clone())}"
+    if cfg_path.len() > 0 {
+        out.push(" --cfg ${shell_quote(cfg_path.clone())}")
+    }
+    out
+}
+
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    provide { SysCall } {
+        provide { std.mem.Arena } {
+            run_cli()
+        }
+    }
+}
+
+priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall, std.mem.Arena } {
     let args = std.os.args()
-    let opts = try { parse_cli(args)? } catch {
+    let opts = try { parse_cli(args.clone())? } catch {
         UsageError { message } => {
             std.sys.Stdio.eprintln("Error: $message")
             return 2u8
@@ -101,6 +497,14 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
         return 2u8
     }
 
+    let command = ""
+    for a in args {
+        if command.len() > 0 {
+            command.push(" ")
+        }
+        command.push(shell_quote(a.clone()))
+    }
+
     let spec_text = match read_file(opts.spec_path.clone()) {
         .Some(t) => t,
         .None => {
@@ -109,36 +513,81 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
         },
     }
 
-    let toks = try { lex(spec_text)? } catch {
-        SyntaxError { line, message } => {
-            std.sys.Stdio.eprintln("Error: parse error at line $line: $message")
-            return 150u8
-        },
-    }
-    let module = try { parse_module(move toks)? } catch {
-        SyntaxError { line, message } => {
-            std.sys.Stdio.eprintln("Error: parse error at line $line: $message")
-            return 150u8
-        },
-    }
-
+    let cfg_path_resolved = opts.cfg_path.clone()
     let cfg_text: Option<str> = .None
     let cfg_given = opts.cfg_path.len() > 0
-    let cfg_path = opts.cfg_path.clone()
     if cfg_given {
-        match read_file(cfg_path.clone()) {
+        match read_file(opts.cfg_path.clone()) {
             .Some(t) => cfg_text = .Some(t),
             .None => {
-                std.sys.Stdio.eprintln("Error: cannot read config '$cfg_path'")
+                let msg = "cannot read config '${opts.cfg_path}'"
+                let ctx = ReportContext {
+                    spec_path: opts.spec_path.clone(),
+                    spec_text: spec_text.clone(),
+                    cfg_path: opts.cfg_path.clone(),
+                    cfg_text: "",
+                    command: command.clone(),
+                    repro: default_repro(opts.spec_path.clone(), opts.cfg_path.clone()),
+                }
+                let r = error_result(msg.clone())
+                let rp = failure_bundle(ctx, opts.clone(), .None, r.clone())
+                if opts.json {
+                    let out = with_report_pointer(result_json(empty_module(), r), rp.clone())
+                    std.sys.Stdio.write_out("${out}\n") ?? ()
+                }
+                std.sys.Stdio.eprintln("Error: $msg")
                 return 151u8
             },
         }
     } else if opts.spec_path.ends_with(".tla") {
         let derived = "${opts.spec_path[0..opts.spec_path.len() - 4]}.cfg"
         match read_file(derived.clone()) {
-            .Some(t) => cfg_text = .Some(t),
+            .Some(t) => {
+                cfg_text = .Some(t)
+                cfg_path_resolved = derived
+            },
             .None => (),
         }
+    }
+
+    let parsed_cfg = match cfg_text {
+        .Some(t) => t.clone(),
+        .None => "",
+    }
+    let ctx = ReportContext {
+        spec_path: opts.spec_path.clone(),
+        spec_text: spec_text.clone(),
+        cfg_path: cfg_path_resolved.clone(),
+        cfg_text: parsed_cfg.clone(),
+        command: command.clone(),
+        repro: default_repro(opts.spec_path.clone(), cfg_path_resolved.clone()),
+    }
+
+    let toks = try { lex(spec_text.clone())? } catch {
+        SyntaxError { line, message } => {
+            let msg = "parse error at line $line: $message"
+            let r = error_result(msg.clone())
+            let rp = failure_bundle(ctx.clone(), opts.clone(), .None, r.clone())
+            if opts.json {
+                let out = with_report_pointer(result_json(empty_module(), r), rp)
+                std.sys.Stdio.write_out("${out}\n") ?? ()
+            }
+            std.sys.Stdio.eprintln("Error: $msg")
+            return 150u8
+        },
+    }
+    let module = try { parse_module(move toks)? } catch {
+        SyntaxError { line, message } => {
+            let msg = "parse error at line $line: $message"
+            let r = error_result(msg.clone())
+            let rp = failure_bundle(ctx.clone(), opts.clone(), .None, r.clone())
+            if opts.json {
+                let out = with_report_pointer(result_json(empty_module(), r), rp)
+                std.sys.Stdio.write_out("${out}\n") ?? ()
+            }
+            std.sys.Stdio.eprintln("Error: $msg")
+            return 150u8
+        },
     }
     let cfg = match cfg_text {
         .Some(t) => parse_cfg(t),
@@ -174,14 +623,14 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     }
     if invariants.len() == 0 {
         let msg = "no invariant specified (add INVARIANT NAME to the .cfg or pass --invariant NAME)"
+        let r = error_result(msg.clone())
+        let rp = failure_bundle(ctx.clone(), opts.clone(), .Some(module.clone()), r.clone())
         if opts.json {
-            let out = result_json(module, error_result(msg))
+            let out = with_report_pointer(result_json(module, r), rp)
             out.push("\n")
             std.sys.Stdio.write_out(out) ?? ()
-            std.sys.Stdio.eprintln("Error: $msg")
-        } else {
-            std.sys.Stdio.eprintln("Error: $msg")
         }
+        std.sys.Stdio.eprintln("Error: $msg")
         151u8
     } else {
         let missing = ""
@@ -192,14 +641,15 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
         }
         if missing.len() > 0 {
             let msg = "unknown invariant '$missing'"
+            let r = error_result(msg.clone())
+            let rp = failure_bundle(ctx.clone(), opts.clone(), .Some(module.clone()), r.clone())
+            let out = result_json(module, r)
             if opts.json {
-                let out = result_json(module, error_result(msg))
-            out.push("\n")
-            std.sys.Stdio.write_out(out) ?? ()
-                std.sys.Stdio.eprintln("Error: $msg")
-            } else {
-                std.sys.Stdio.eprintln("Error: $msg")
+                let with_ptr = with_report_pointer(out, rp)
+                with_ptr.push("\n")
+                std.sys.Stdio.write_out(with_ptr) ?? ()
             }
+            std.sys.Stdio.eprintln("Error: $msg")
             151u8
         } else {
             let result = try {
@@ -207,8 +657,17 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
             } catch {
                 EvalError { message } => error_result(message),
             }
+            let failed = !(result.status is .Ok)
+            let rp = if failed {
+                failure_bundle(ctx.clone(), opts.clone(), .Some(module.clone()), result.clone())
+            } else {
+                ""
+            }
+            if result.status is .Ok && opts.github_issue {
+                std.sys.Stdio.eprintln("No failure to report.")
+            }
             let output = if opts.json {
-                let j = result_json(module, result.clone())
+                let j = with_report_pointer(result_json(module, result.clone()), rp.clone())
                 j.push("\n")
                 j
             } else {

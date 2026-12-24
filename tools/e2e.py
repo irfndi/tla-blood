@@ -1,0 +1,313 @@
+#!/usr/bin/env python3
+"""Deep end-to-end tests for the tla-blood binary on real specs.
+
+Each case runs the built binary on a spec under tests/e2e and asserts real output:
+verdict, violated invariant, state counts, trace shape and text report lines. It also
+exercises the reproduction bundle (`--report`) and the GitHub issue channel
+(`--github-issue`) without touching the network: a fake `gh` shim records the command,
+and a stripped PATH verifies the fallback that prints the exact `gh` command and a
+prefilled new-issue URL.
+
+Usage: python3 tools/e2e.py [--binary ./tla-blood] [--build] [--differential]
+"""
+import argparse
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SPEC_DIR = ROOT / 'tests' / 'e2e'
+BINARY = ROOT / 'tla-blood'
+
+
+def build():
+    blood = shutil.which('blood')
+    if blood is None:
+        candidate = Path.home() / '.blood' / 'bin' / 'blood'
+        if candidate.exists():
+            blood = str(candidate)
+    if blood is None:
+        raise SystemExit('blood toolchain not found on PATH; install from https://blood-lang.org')
+    r = subprocess.run([blood, 'build', 'tla_blood.main', '-o', str(BINARY)], cwd=ROOT,
+                       capture_output=True, text=True)
+    if r.returncode != 0:
+        print(r.stdout)
+        print(r.stderr)
+        raise SystemExit(f'blood build failed with exit {r.returncode}')
+
+
+def run(spec, extra=None, binary=None, env=None, timeout=30):
+    binary = binary or BINARY
+    args = [str(binary), str(spec)]
+    if extra:
+        args += extra
+    return subprocess.run(args, capture_output=True, text=True, env=env, timeout=timeout)
+
+
+def json_case(spec, extra=None):
+    r = run(spec, (extra or []) + ['-json'])
+    try:
+        data = json.loads(r.stdout.strip().splitlines()[-1])
+    except Exception:
+        raise AssertionError(f'non-JSON output for {spec}: stdout={r.stdout!r} stderr={r.stderr!r}')
+    return r, data
+
+
+def check_counts(spec, expected, extra=None):
+    r, d = json_case(spec, extra)
+    for k, v in expected.items():
+        assert d.get(k) == v, f'{spec.name}: {k} expected {v!r}, got {d.get(k)!r} ({d})'
+    return r, d
+
+
+CASES = []
+
+
+def case(fn):
+    CASES.append(fn)
+    return fn
+
+
+@case
+def counter_ok_and_violation():
+    spec = SPEC_DIR / 'Counter.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'generated': 16, 'distinct': 15, 'depth': 15})
+    assert r.returncode == 0
+    t = run(spec)
+    assert t.returncode == 0
+    assert 'Model checking completed. No error has been found.' in t.stdout
+    assert '16 states generated, 15 distinct states found, 0 states left on queue.' in t.stdout
+
+    r, d = check_counts(spec, {'status': 'invariant', 'name': 'NeverFour', 'depth': 5},
+                        ['--invariant', 'NeverFour'])
+    assert r.returncode == 12
+    trace = d['trace']
+    assert len(trace) == 5
+    assert trace[0]['state'] == {'n': '0', 'steps': '0'}
+    assert trace[4]['state']['n'] == '4'
+    steps = [int(s['state']['n']) for s in trace]
+    assert steps == [0, 1, 2, 3, 4]
+    t = run(spec, ['--invariant', 'NeverFour'])
+    assert t.returncode == 12
+    assert 'Error: Invariant NeverFour is violated.' in t.stdout
+    assert 'State 5:' in t.stdout
+    assert '/\\ n = 4' in t.stdout
+
+
+@case
+def queue_ok_and_incomplete():
+    spec = SPEC_DIR / 'Queue.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'generated': 19, 'distinct': 12, 'depth': 8})
+    assert r.returncode == 0
+    t = run(spec)
+    assert 'Model checking completed. No error has been found.' in t.stdout
+    assert '19 states generated, 12 distinct states found, 0 states left on queue.' in t.stdout
+
+    with tempfile.TemporaryDirectory() as tmp:
+        bundle = Path(tmp) / 'queue-incomplete'
+        r, d = check_counts(spec, {'status': 'incomplete', 'distinct': 5},
+                            ['--max-states', '5', '--report', str(bundle), '--json'])
+        assert r.returncode == 0
+        assert (bundle / 'report.json').exists()
+        assert (bundle / 'report.md').exists()
+        assert (bundle / 'spec.tla').exists()
+        rep = json.loads((bundle / 'report.json').read_text())
+        assert rep['status'] == 'incomplete'
+        assert rep['tool'] == 'tla-blood'
+        assert rep['version']
+        assert rep['stats']['distinct'] == 5
+        assert 'MODULE Queue' in rep['spec']
+        assert 'INVARIANT Bounds' in rep['cfg']
+        assert rep['timestamp'].endswith('Z')
+        assert d.get('report', '').endswith('queue-incomplete/report.json')
+        md = (bundle / 'report.md').read_text()
+        assert '## Reproduction' in md
+        assert 'report.cfg' in md
+        assert 'Model checking incomplete' in md
+
+
+@case
+def peterson_mutual_exclusion():
+    spec = SPEC_DIR / 'Peterson.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'generated': 21, 'distinct': 17, 'depth': 7})
+    assert r.returncode == 0 and 'trace' not in d
+    t = run(spec)
+    assert 'Model checking completed. No error has been found.' in t.stdout
+    assert '21 states generated, 17 distinct states found, 0 states left on queue.' in t.stdout
+
+
+@case
+def ledger_quantifiers_except_and_violation_bundle():
+    spec = SPEC_DIR / 'Ledger.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'generated': 148, 'distinct': 28, 'depth': 5})
+    assert r.returncode == 0
+
+    with tempfile.TemporaryDirectory() as tmp:
+        bundle = Path(tmp) / 'ledger'
+        r, d = check_counts(spec, {'status': 'invariant', 'name': 'NoZero', 'distinct': 8, 'depth': 3},
+                            ['--invariant', 'NoZero', '--report', str(bundle), '--json'])
+        assert r.returncode == 12
+        trace = d['trace']
+        assert len(trace) == 3
+        assert trace[0]['state']['balance'] == '[1 |-> 2, 2 |-> 2, 3 |-> 2]'
+        assert '0' in trace[-1]['state']['balance']
+        assert d.get('report', '').endswith('ledger/report.json')
+
+        rep_path = bundle / 'report.json'
+        assert rep_path.exists()
+        rep = json.loads(rep_path.read_text())
+        assert rep['tool'] == 'tla-blood'
+        assert rep['status'] == 'invariant'
+        assert rep['name'] == 'NoZero'
+        assert rep['spec_path'] == str(spec) or rep['spec_path'].endswith('Ledger.tla')
+        assert rep['spec'].lstrip().startswith('---- MODULE Ledger ----')
+        assert 'INVARIANT Total Balanced' in rep['cfg']
+        assert rep['stats']['distinct'] == 8
+        assert rep['generated'] == 8
+        assert len(rep['trace']) == 3
+        assert rep['timestamp'].endswith('Z')
+        # the bundle is local-first and must not carry environment secrets
+        text = rep_path.read_text()
+        for key in ('PATH', 'HOME', 'TOKEN', 'SECRET', 'AWS_'):
+            assert f'"{key}' not in text, f'report.json unexpectedly contains {key}'
+        md = (bundle / 'report.md').read_text()
+        assert 'Error: Invariant NoZero is violated.' in md
+        assert '/\\ balance = [1 |-> 0, 2 |-> 4, 3 |-> 2]' in md
+        assert '(spec.tla)' in md
+        issue = (bundle / 'issue.md').read_text()
+        assert 'NoZero' in issue
+        assert '## Reproduction' in issue
+
+        # successful checks do not write a bundle
+        ok_bundle = Path(tmp) / 'should-not-exist'
+        r = run(spec, ['--report', str(ok_bundle)])
+        assert r.returncode == 0
+        assert not ok_bundle.exists()
+
+
+@case
+def quantifier_choice_regression():
+    spec = SPEC_DIR / 'QuantifierChoice.tla'
+    # An existential over a disjunct must keep every successor, not just the first
+    # outcome for each binder (fixed in the evaluator after differential fuzzing).
+    r, d = check_counts(spec, {'status': 'ok', 'generated': 13, 'distinct': 3, 'depth': 2})
+    assert r.returncode == 0
+
+
+@case
+def github_issue_fallback_without_gh():
+    spec = SPEC_DIR / 'Ledger.tla'
+    with tempfile.TemporaryDirectory() as tmp:
+        bundle = Path(tmp) / 'bundle'
+        env = dict(os.environ)
+        env['PATH'] = '/nonexistent'
+        r = run(spec, ['--invariant', 'NoZero', '--report', str(bundle),
+                       '--github-issue', '--repo', 'acme/widget'], env=env)
+        assert r.returncode == 12
+        err = r.stderr
+        assert 'gh is unavailable or not authenticated' in err
+        assert "gh issue create --repo 'acme/widget'" in err
+        assert "--title 'tla-blood: invariant NoZero violated in Ledger.tla'" in err
+        assert f"--body-file '{bundle / 'issue.md'}'" in err
+        assert 'https://github.com/acme/widget/issues/new?title=tla-blood%3A%20invariant%20NoZero%20violated%20in%20Ledger.tla' in err
+        assert (bundle / 'issue.md').exists()
+
+
+@case
+def github_issue_via_gh_shim():
+    spec = SPEC_DIR / 'Counter.tla'
+    with tempfile.TemporaryDirectory() as tmp:
+        fakebin = Path(tmp) / 'bin'
+        fakebin.mkdir()
+        log = Path(tmp) / 'gh.log'
+        gh = fakebin / 'gh'
+        gh.write_text('#!/bin/sh\necho "$@" >> ' + str(log) + '\nexit 0\n')
+        gh.chmod(gh.stat().st_mode | stat.S_IXUSR)
+        bundle = Path(tmp) / 'bundle'
+        env = dict(os.environ)
+        env['PATH'] = str(fakebin) + ':' + env.get('PATH', '/usr/bin:/bin')
+        r = run(spec, ['--invariant', 'NeverFour', '--report', str(bundle),
+                       '--github-issue', '--repo', 'acme/widget'], env=env)
+        assert r.returncode == 12
+        assert 'Filing GitHub issue from report bundle' in r.stderr
+        assert 'GitHub issue filed' in r.stderr
+        calls = log.read_text().splitlines()
+        assert any(c.startswith('--version') for c in calls)
+        assert any(c.startswith('auth status') for c in calls)
+        create = [c for c in calls if c.startswith('issue create')]
+        assert len(create) == 1
+        assert "--repo acme/widget" in create[0]
+        assert "--title tla-blood: invariant NeverFour violated in Counter.tla" in create[0]
+        assert "--body-file " + str(bundle / 'issue.md') in create[0]
+        assert (bundle / 'issue.md').read_text().startswith('# tla-blood: invariant NeverFour violated in Counter.tla')
+
+
+@case
+def parse_error_report_bundle():
+    with tempfile.TemporaryDirectory() as tmp:
+        bad = Path(tmp) / 'Broken.tla'
+        bad.write_text('---- MODULE Broken ----\nVARIABLE x\nInit == x =\n====\n')
+        bundle = Path(tmp) / 'parse-bundle'
+        r = run(bad, ['--report', str(bundle), '--json'])
+        assert r.returncode == 150
+        assert 'parse error' in r.stderr
+        d = json.loads(r.stdout.strip())
+        assert d['status'] == 'error'
+        assert d['report'].endswith('parse-bundle/report.json')
+        rep = json.loads((bundle / 'report.json').read_text())
+        assert rep['status'] == 'error'
+        assert 'parse error' in rep['message']
+        assert rep['spec'].startswith('---- MODULE Broken ----')
+        assert (bundle / 'report.md').exists()
+
+
+@case
+def differential_match_everystate():
+    if shutil.which('everystate') is None:
+        print('  (skipped: everystate not on PATH)')
+        return
+    for name, cfg in [('Counter', 'Counter.cfg'), ('Queue', 'Queue.cfg'),
+                      ('Peterson', 'Peterson.cfg'), ('Ledger', 'Ledger.cfg'),
+                      ('QuantifierChoice', 'QuantifierChoice.cfg')]:
+        spec = SPEC_DIR / f'{name}.tla'
+        r = subprocess.run(['everystate', str(spec), '-json', '-deadlock',
+                            '-config', str(SPEC_DIR / cfg)], capture_output=True, text=True)
+        ev = json.loads(r.stdout.strip())
+        _, tb = json_case(spec)
+        assert ev['distinct'] == tb['distinct'], f'{name}: everystate {ev["distinct"]} vs tla-blood {tb["distinct"]}'
+        ev_status = 'ok' if ev['status'] == 'ok' else 'invariant'
+        assert ev_status == tb['status']
+
+
+def main():
+    global BINARY
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--binary', default=str(BINARY))
+    ap.add_argument('--build', action='store_true')
+    args = ap.parse_args()
+    BINARY = Path(args.binary).resolve()
+    if args.build or not BINARY.exists():
+        build()
+
+    failed = 0
+    for fn in CASES:
+        try:
+            fn()
+            print(f'PASS {fn.__name__}')
+        except AssertionError as e:
+            failed += 1
+            print(f'FAIL {fn.__name__}: {e}')
+        except Exception as e:
+            failed += 1
+            print(f'ERROR {fn.__name__}: {type(e).__name__}: {e}')
+    print(f'\n{len(CASES) - failed}/{len(CASES)} e2e cases passed')
+    return 1 if failed else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())
