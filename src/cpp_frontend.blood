@@ -1,0 +1,1294 @@
+/// Java frontend: one class, `static` fields as state, `public static`
+/// methods as actions/invariants, and helpers for the rest.
+namespace tla_blood
+
+pub struct CppTok {
+    pub kind: str
+    pub text: str
+    pub int_v: i64
+    pub line: u64
+}
+
+pub struct CppParser {
+    pub toks: Vec<CppTok>
+    pub pos: u64
+}
+
+priv fn cv_is_digit(c: str) -> bool { c >= "0" && c <= "9" }
+priv fn cv_is_ident_start(c: str) -> bool { (c >= "a" && c <= "z") || (c >= "A" && c <= "Z") || c == "_" || c == "$" }
+priv fn cv_is_ident_char(c: str) -> bool { cv_is_ident_start(c.clone()) || cv_is_digit(c.clone()) }
+priv fn cv_is_word_char(c: str) -> bool { cv_is_ident_char(c.clone()) }
+
+pub fn cpp_tokenize(text: str, mut bag: DiagBag) -> Vec<CppTok> {
+    let out: Vec<CppTok> = []
+    let n = text.len()
+    let i: u64 = 0
+    let line: u64 = 1
+    while i < n {
+        let c = text[i..i + 1].clone()
+        if c == "\n" {
+            line += 1
+            i += 1
+        } else if c == " " || c == "\t" || c == "\r" {
+            i += 1
+        } else if c == "/" && i + 1 < n && text[i + 1..i + 2] == "/" {
+            while i < n && text[i..i + 1] != "\n" { i += 1 }
+        } else if c == "/" && i + 1 < n && text[i + 1..i + 2] == "*" {
+            i += 2
+            let open = true
+            while open && i + 1 < n {
+                if text[i..i + 1] == "*" && text[i + 1..i + 2] == "/" {
+                    i += 2
+                    open = false
+                } else {
+                    if text[i..i + 1] == "\n" { line += 1 }
+                    i += 1
+                }
+            }
+            if open { i = n }
+        } else if c == "\"" {
+            let start_line = line
+            i += 1
+            let s: str = ""
+            let open = true
+            while open && i < n {
+                let ch = text[i..i + 1].clone()
+                if ch == "\\" && i + 1 < n {
+                    let nx = text[i + 1..i + 2].clone()
+                    if nx == "n" { s.push("\n") }
+                    else if nx == "t" { s.push("\t") }
+                    else { s.push(nx.clone()) }
+                    i += 2
+                } else if ch == "\"" {
+                    i += 1
+                    open = false
+                } else {
+                    if ch == "\n" { line += 1 }
+                    s.push(ch.clone())
+                    i += 1
+                }
+            }
+            out.push(CppTok { kind: "str", text: s, int_v: 0, line: start_line })
+        } else if c == "'" {
+            let start_line = line
+            i += 1
+            let val: i64 = 0
+            if i < n {
+                let ch = text[i..i + 1].clone()
+                if ch == "\\" && i + 1 < n {
+                    let nx = text[i + 1..i + 2].clone()
+                    if nx == "n" { val = 10 } else if nx == "t" { val = 9 } else { val = 0 }
+                    i += 2
+                } else {
+                    let code = ch[0..1].clone()
+                    if code == "a" { val = 97 } else if code == "b" { val = 98 } else if code == "c" { val = 99 }
+                    else if code == "A" { val = 65 } else if code == "B" { val = 66 } else if code == "C" { val = 67 }
+                    else if code == "0" { val = 48 } else if code == "1" { val = 49 } else if code == "2" { val = 50 }
+                    else { val = 0 }
+                    i += 1
+                }
+            }
+            if i < n && text[i..i + 1] == "'" { i += 1 }
+            out.push(CppTok { kind: "int", text: "0", int_v: val, line: start_line })
+        } else if cv_is_digit(c.clone()) {
+            let start = i
+            let start_line = line
+            while i < n && cv_is_digit(text[i..i + 1].clone()) { i += 1 }
+            let is_float = false
+            if i + 1 < n && text[i..i + 1] == "." && cv_is_digit(text[i + 1..i + 2].clone()) {
+                is_float = true
+                i += 1
+                while i < n && cv_is_digit(text[i..i + 1].clone()) { i += 1 }
+            }
+            if i < n && (text[i..i + 1] == "f" || text[i..i + 1] == "F" || text[i..i + 1] == "d" || text[i..i + 1] == "D" || text[i..i + 1] == "L" || text[i..i + 1] == "l") {
+                let suffix = text[i..i + 1].clone()
+                if suffix == "f" || suffix == "F" || suffix == "d" || suffix == "D" { is_float = true }
+                i += 1
+            }
+            let lit = text[start..i].clone()
+            if is_float {
+                bag.err(IrDiagCode.Float, "cpp: floating-point type 'float' has no finite domain", "scale to an integer type or use a small literal union", ir_span(start_line, 1))
+                out.push(CppTok { kind: "int", text: "0", int_v: 0, line: start_line })
+            } else {
+                let raw = if ends_with_str(lit.clone(), "L") || ends_with_str(lit.clone(), "l") { lit[0..lit.len() - 1].clone() } else { lit.clone() }
+                let v = match parse_int_literal(raw.clone()) { .Some(x) => x, .None => 0 }
+                out.push(CppTok { kind: "int", text: raw, int_v: v, line: start_line })
+            }
+        } else if cv_is_ident_start(c.clone()) {
+            let start = i
+            let start_line = line
+            while i < n && cv_is_ident_char(text[i..i + 1].clone()) { i += 1 }
+            out.push(CppTok { kind: "ident", text: text[start..i].clone(), int_v: 0, line: start_line })
+        } else {
+            let three = if i + 3 <= n { text[i..i + 3].clone() } else { "" }
+            let two = if i + 2 <= n { text[i..i + 2].clone() } else { "" }
+            let op = c.clone()
+            if three == ">>>" || three == "<<=" || three == ">>=" || three == "..." {
+                op = three.clone()
+                i += 3
+            } else if two == "==" || two == "!=" || two == "<=" || two == ">=" || two == "&&" || two == "||" || two == "++" || two == "--" || two == "+=" || two == "-=" || two == "*=" || two == "/=" || two == "%=" || two == "->" || two == "::" || two == "<<" || two == ">>" {
+                op = two.clone()
+                i += 2
+            } else {
+                i += 1
+            }
+            out.push(CppTok { kind: "op", text: op, int_v: 0, line })
+        }
+    }
+    out.push(CppTok { kind: "eof", text: "", int_v: 0, line })
+    out
+}
+
+priv fn cv_peek(p: CppParser) -> CppTok {
+    if p.pos < p.toks.len() { p.toks[p.pos].clone() } else { CppTok { kind: "eof", text: "", int_v: 0, line: 0 } }
+}
+
+priv fn cv_at(p: CppParser, off: u64) -> CppTok {
+    let i = p.pos + off
+    if i < p.toks.len() { p.toks[i].clone() } else { CppTok { kind: "eof", text: "", int_v: 0, line: 0 } }
+}
+
+priv fn cv_advance(mut p: CppParser) -> CppTok {
+    let t = cv_peek(p.clone())
+    if p.pos + 1 < p.toks.len() { p.pos += 1 }
+    t
+}
+
+priv fn cv_is_op(p: CppParser, op: str) -> bool {
+    let t = cv_at(p, 0)
+    t.kind == "op" && t.text == op
+}
+
+priv fn cv_is_ident(p: CppParser, word: str) -> bool {
+    let t = cv_at(p, 0)
+    t.kind == "ident" && t.text == word
+}
+
+priv fn cv_at_is_op(p: CppParser, off: u64, op: str) -> bool {
+    let t = cv_at(p, off)
+    t.kind == "op" && t.text == op
+}
+
+priv fn cv_expect_op(mut p: CppParser, op: str, mut bag: DiagBag) -> bool {
+    if cv_is_op(p.clone(), op) {
+        cv_advance(mut p)
+        true
+    } else {
+        let t = cv_peek(p.clone())
+        bag.err(IrDiagCode.Syntax, "cpp: cannot parse '${op}' at line ${t.line}, column 1", "the frontend supports the subset in 02-frontends.md", ir_span(t.line, 1))
+        false
+    }
+}
+
+priv fn cpp_annotations_for_line(source: str, decl_line: u64) -> Vec<str> {
+    let lines = split_lines(source)
+    let out: Vec<str> = []
+    if decl_line <= 1 { return out }
+    let i: i64 = decl_line.to_i64() - 2
+    let collected: Vec<str> = []
+    let go = true
+    while go && i >= 0 {
+        let l = trim_str(lines[i.to_u64()].clone())
+        if l.len() == 0 {
+            if collected.len() > 0 { go = false } else { i -= 1 }
+        } else if l.starts_with("//") || l.starts_with("/*") || l.starts_with("*") || l.ends_with("*/") {
+            collected.push(l.clone())
+            i -= 1
+        } else {
+            go = false
+        }
+    }
+    let j = collected.len()
+    while j > 0 {
+        out.push(collected[j - 1].clone())
+        j -= 1
+    }
+    out
+}
+
+priv fn cpp_resolve_alias(t_in: str, aliases: Vec<(str, str)>) -> str {
+    let t = trim_str(t_in.clone())
+    for a in aliases {
+        if a.0 == t { return a.1.clone() }
+    }
+    t
+}
+
+priv fn cpp_check_type_scope(type_text: str, span: IrSpan, mut bag: DiagBag) {
+    let t = trim_str(type_text.clone())
+    if contains_str(t.clone(), "thread") || contains_str(t.clone(), "mutex") || contains_str(t.clone(), "atomic") || contains_str(t.clone(), "std::function") || contains_str(t.clone(), "volatile") || contains_str(t.clone(), "*") {
+        bag.err(IrDiagCode.Concurrency, "concurrency primitive '${t}' is not interpreted", "export each interleaving point as its own action; one exported function is one atomic step", span.clone())
+    } else if starts_with_str(t.clone(), "interface") {
+        bag.err(IrDiagCode.UnsupportedType, "type '${t}' has no finite TLA+ domain", "use a literal union, enum, or @tla:bound", span.clone())
+    }
+}
+
+priv fn cpp_is_primitive_type(t: str) -> bool {
+    t == "int" || t == "long" || t == "short" || t == "byte" || t == "bool" || t == "boolean" || t == "string" || t == "std::string" || t == "int32_t" || t == "int64_t" || t == "uint32_t" || t == "uint64_t" || t == "size_t" || t == "long long" || t == "unsigned int" || t == "unsigned"
+}
+
+priv fn cpp_default_value(type_text: str) -> Option<SExpr> {
+    let t = trim_str(type_text.clone())
+    if t == "bool" || t == "boolean" { return .Some(SExpr.Bool(false)) }
+    if t == "string" || t == "std::string" { return .Some(SExpr.Str("")) }
+    if t == "int" || t == "long" || t == "short" || t == "byte" || t == "int32_t" || t == "int64_t" || t == "uint32_t" || t == "uint64_t" || t == "size_t" || t == "long long" || t == "unsigned int" || t == "unsigned" { return .Some(SExpr.Int(0)) }
+    .None
+}
+
+priv fn cpp_join_tokens(toks: Vec<CppTok>) -> str {
+    let out: str = ""
+    let prev_word = false
+    for t in toks {
+        let piece = if t.kind == "str" { "\"${t.text}\"" } else { t.text.clone() }
+        let first_w = piece.len() > 0 && cv_is_word_char(piece[0..1].clone())
+        if prev_word && first_w { out.push(" ") }
+        out.push(piece.clone())
+        let last_char = if piece.len() > 0 { piece[piece.len() - 1..piece.len()].clone() } else { "" }
+        prev_word = last_char.len() > 0 && cv_is_word_char(last_char)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Expressions
+// ---------------------------------------------------------------------------
+
+priv fn cv_parse_expr(mut p: CppParser, mut bag: DiagBag) -> SExpr {
+    cv_parse_cond(mut p, mut bag)
+}
+
+priv fn cv_parse_cond(mut p: CppParser, mut bag: DiagBag) -> SExpr {
+    let c = cv_parse_or(mut p, mut bag)
+    if cv_is_op(p.clone(), "?") {
+        cv_advance(mut p)
+        let t = cv_parse_cond(mut p, mut bag)
+        if cv_is_op(p.clone(), ":") { cv_advance(mut p) }
+        let f = cv_parse_cond(mut p, mut bag)
+        return SExpr.Cond(c, t, f)
+    }
+    c
+}
+
+priv fn cv_parse_or(mut p: CppParser, mut bag: DiagBag) -> SExpr {
+    let cur = cv_parse_and(mut p, mut bag)
+    while cv_is_op(p.clone(), "||") {
+        cv_advance(mut p)
+        let r = cv_parse_and(mut p, mut bag)
+        cur = SExpr.Binary("||", cur, r)
+    }
+    cur
+}
+
+priv fn cv_parse_and(mut p: CppParser, mut bag: DiagBag) -> SExpr {
+    let cur = cv_parse_eq(mut p, mut bag)
+    while cv_is_op(p.clone(), "&&") {
+        cv_advance(mut p)
+        let r = cv_parse_eq(mut p, mut bag)
+        cur = SExpr.Binary("&&", cur, r)
+    }
+    cur
+}
+
+priv fn cv_parse_eq(mut p: CppParser, mut bag: DiagBag) -> SExpr {
+    let cur = cv_parse_rel(mut p, mut bag)
+    let go = true
+    while go {
+        if cv_is_op(p.clone(), "==") {
+            cv_advance(mut p)
+            let r = cv_parse_rel(mut p, mut bag)
+            cur = SExpr.Binary("==", cur, r)
+        } else if cv_is_op(p.clone(), "!=") {
+            cv_advance(mut p)
+            let r = cv_parse_rel(mut p, mut bag)
+            cur = SExpr.Binary("!=", cur, r)
+        } else {
+            go = false
+        }
+    }
+    cur
+}
+
+priv fn cv_parse_rel(mut p: CppParser, mut bag: DiagBag) -> SExpr {
+    let cur = cv_parse_add(mut p, mut bag)
+    let go = true
+    while go {
+        if cv_is_ident(p.clone(), "instanceof") {
+            let t = cv_peek(p.clone())
+            cv_advance(mut p)
+            if cv_peek(p.clone()).kind == "ident" { cv_advance(mut p) }
+            bag.err(IrDiagCode.UnsupportedExpr, "cpp: expression 'instanceof' cannot be lowered to TLA+", "extract it into a local statement or a pure helper", ir_span(t.line, 1))
+            cur = SExpr.Bool(false)
+        } else {
+            let op = if cv_is_op(p.clone(), "<") { "<" }
+                else if cv_is_op(p.clone(), "<=") { "<=" }
+                else if cv_is_op(p.clone(), ">") { ">" }
+                else if cv_is_op(p.clone(), ">=") { ">=" }
+                else { "" }
+            if op.len() > 0 {
+                cv_advance(mut p)
+                let r = cv_parse_add(mut p, mut bag)
+                cur = SExpr.Binary(op, cur, r)
+            } else {
+                go = false
+            }
+        }
+    }
+    cur
+}
+
+priv fn cv_parse_add(mut p: CppParser, mut bag: DiagBag) -> SExpr {
+    let cur = cv_parse_mul(mut p, mut bag)
+    let go = true
+    while go {
+        if cv_is_op(p.clone(), "+") {
+            cv_advance(mut p)
+            let r = cv_parse_mul(mut p, mut bag)
+            cur = SExpr.Binary("+", cur, r)
+        } else if cv_is_op(p.clone(), "-") {
+            cv_advance(mut p)
+            let r = cv_parse_mul(mut p, mut bag)
+            cur = SExpr.Binary("-", cur, r)
+        } else {
+            go = false
+        }
+    }
+    cur
+}
+
+priv fn cv_parse_mul(mut p: CppParser, mut bag: DiagBag) -> SExpr {
+    let cur = cv_parse_unary(mut p, mut bag)
+    let go = true
+    while go {
+        if cv_is_op(p.clone(), "*") || cv_is_op(p.clone(), "/") || cv_is_op(p.clone(), "%") {
+            let op = cv_advance(mut p).text
+            let r = cv_parse_unary(mut p, mut bag)
+            cur = SExpr.Binary(op, cur, r)
+        } else {
+            go = false
+        }
+    }
+    cur
+}
+
+priv fn cv_parse_unary(mut p: CppParser, mut bag: DiagBag) -> SExpr {
+    let t = cv_peek(p.clone())
+    if t.kind == "op" && (t.text == "!" || t.text == "-" || t.text == "+") {
+        cv_advance(mut p)
+        let inner = cv_parse_unary(mut p, mut bag)
+        if t.text == "!" { return SExpr.Unary("!", inner) }
+        if t.text == "-" { return SExpr.Unary("-", inner) }
+        return inner
+    }
+    if t.kind == "op" && t.text == "~" {
+        cv_advance(mut p)
+        bag.err(IrDiagCode.UnsupportedExpr, "cpp: expression '~' cannot be lowered to TLA+", "extract it into a local statement or a pure helper", ir_span(t.line, 1))
+        return cv_parse_unary(mut p, mut bag)
+    }
+    if t.kind == "op" && (t.text == "++" || t.text == "--") {
+        cv_advance(mut p)
+        let inner = cv_parse_unary(mut p, mut bag)
+        if t.text == "++" { return SExpr.Unary("preinc", inner) }
+        return SExpr.Unary("predec", inner)
+    }
+    // Cast to a numeric/primitive type: `(int) expr`.
+    if t.kind == "op" && t.text == "(" {
+        let t1 = cv_at(p.clone(), 1)
+        let t2 = cv_at(p.clone(), 2)
+        if t1.kind == "ident" && t2.kind == "op" && t2.text == ")" {
+            let tn = t1.text.clone()
+            if cpp_is_primitive_type(tn.clone()) || tn == "double" || tn == "float" {
+                if tn == "double" || tn == "float" {
+                    bag.err(IrDiagCode.Float, "cpp: floating-point type '${tn}' has no finite domain", "scale to an integer type or use a small literal union", ir_span(t.line, 1))
+                }
+                cv_advance(mut p)
+                cv_advance(mut p)
+                cv_advance(mut p)
+                return cv_parse_unary(mut p, mut bag)
+            }
+        }
+    }
+    cv_parse_postfix(mut p, mut bag)
+}
+
+priv fn cv_parse_postfix(mut p: CppParser, mut bag: DiagBag) -> SExpr {
+    let cur = cv_parse_atom(mut p, mut bag)
+    let go = true
+    while go {
+        if cv_is_op(p.clone(), "(") {
+            cv_advance(mut p)
+            let args: Vec<SExpr> = []
+            if !cv_is_op(p.clone(), ")") {
+                args.push(cv_parse_expr(mut p, mut bag))
+                while cv_is_op(p.clone(), ",") {
+                    cv_advance(mut p)
+                    if cv_is_op(p.clone(), ")") { break }
+                    args.push(cv_parse_expr(mut p, mut bag))
+                }
+            }
+            if cv_is_op(p.clone(), ")") { cv_advance(mut p) } else {
+                let t = cv_peek(p.clone())
+                bag.err(IrDiagCode.Syntax, "cpp: cannot parse call arguments at line ${t.line}, column 1", "the frontend supports the subset in 02-frontends.md", ir_span(t.line, 1))
+            }
+            cur = SExpr.Call(cur, args)
+        } else if cv_is_op(p.clone(), "[") {
+            cv_advance(mut p)
+            let idx = cv_parse_expr(mut p, mut bag)
+            if cv_is_op(p.clone(), "]") { cv_advance(mut p) }
+            cur = SExpr.Index(cur, idx)
+        } else if cv_is_op(p.clone(), ".") {
+            cv_advance(mut p)
+            let f = cv_advance(mut p)
+            cur = SExpr.Field(cur, f.text.clone())
+        } else if cv_is_op(p.clone(), "++") {
+            cv_advance(mut p)
+            cur = SExpr.Unary("post++", cur)
+        } else if cv_is_op(p.clone(), "--") {
+            cv_advance(mut p)
+            cur = SExpr.Unary("post--", cur)
+        } else if cv_is_op(p.clone(), "::") {
+            let t = cv_peek(p.clone())
+            bag.err(IrDiagCode.UnsupportedExpr, "cpp: expression 'method reference' cannot be lowered to TLA+", "extract it into a local statement or a pure helper", ir_span(t.line, 1))
+            cv_advance(mut p)
+            if cv_peek(p.clone()).kind == "ident" { cv_advance(mut p) }
+            cur = SExpr.Bool(false)
+        } else {
+            go = false
+        }
+    }
+    cur
+}
+
+priv fn cv_parse_new(mut p: CppParser, mut bag: DiagBag) -> SExpr {
+    let nt = cv_advance(mut p)
+    let type_name: str = ""
+    while cv_peek(p.clone()).kind != "eof" && !cv_is_op(p.clone(), "(") && !cv_is_op(p.clone(), "[") && !cv_is_op(p.clone(), "{") {
+        let t = cv_advance(mut p)
+        if t.kind == "ident" { type_name.push(t.text.clone()) }
+    }
+    if cv_is_op(p.clone(), "[") {
+        cv_advance(mut p)
+        if cv_is_op(p.clone(), "]") {
+            cv_advance(mut p)
+            if cv_is_op(p.clone(), "{") {
+                cv_advance(mut p)
+                let items: Vec<SExpr> = []
+                while !cv_is_op(p.clone(), "}") && cv_peek(p.clone()).kind != "eof" {
+                    if cv_is_op(p.clone(), ",") {
+                        cv_advance(mut p)
+                    } else {
+                        items.push(cv_parse_expr(mut p, mut bag))
+                    }
+                }
+                if cv_is_op(p.clone(), "}") { cv_advance(mut p) }
+                return SExpr.Array(items)
+            }
+            return SExpr.Array([])
+        }
+        while !cv_is_op(p.clone(), "]") && cv_peek(p.clone()).kind != "eof" { cv_advance(mut p) }
+        if cv_is_op(p.clone(), "]") { cv_advance(mut p) }
+        bag.err(IrDiagCode.UnsupportedExpr, "cpp: expression 'array allocation' cannot be lowered to TLA+", "extract it into a local statement or a pure helper", ir_span(nt.line, 1))
+        return SExpr.Array([])
+    }
+    if cv_is_op(p.clone(), "{") {
+        cv_advance(mut p)
+        let items: Vec<SExpr> = []
+        while !cv_is_op(p.clone(), "}") && cv_peek(p.clone()).kind != "eof" {
+            if cv_is_op(p.clone(), ",") {
+                cv_advance(mut p)
+            } else {
+                items.push(cv_parse_expr(mut p, mut bag))
+            }
+        }
+        if cv_is_op(p.clone(), "}") { cv_advance(mut p) }
+        return SExpr.Array(items)
+    }
+    if cv_is_op(p.clone(), "(") {
+        cv_skip_parens(mut p)
+        if contains_str(type_name.clone(), "Map") {
+            return SExpr.Obj([])
+        }
+        if contains_str(type_name.clone(), "List") || contains_str(type_name.clone(), "Set") || contains_str(type_name.clone(), "Array") || contains_str(type_name.clone(), "Queue") || contains_str(type_name.clone(), "Deque") {
+            return SExpr.Array([])
+        }
+        bag.err(IrDiagCode.UnsupportedExpr, "cpp: expression 'new ${type_name}' cannot be lowered to TLA+", "extract it into a local statement or a pure helper", ir_span(nt.line, 1))
+        return SExpr.Bool(false)
+    }
+    bag.err(IrDiagCode.Syntax, "cpp: cannot parse expression 'new' at line ${nt.line}, column 1", "the frontend supports the subset in 02-frontends.md", ir_span(nt.line, 1))
+    SExpr.Bool(false)
+}
+
+priv fn cv_parse_atom(mut p: CppParser, mut bag: DiagBag) -> SExpr {
+    let t = cv_peek(p.clone())
+    if t.kind == "int" {
+        cv_advance(mut p)
+        return SExpr.Int(t.int_v)
+    }
+    if t.kind == "str" {
+        cv_advance(mut p)
+        return SExpr.Str(t.text.clone())
+    }
+    if t.kind == "ident" {
+        if t.text == "true" { cv_advance(mut p); return SExpr.Bool(true) }
+        if t.text == "false" { cv_advance(mut p); return SExpr.Bool(false) }
+        if t.text == "null" { cv_advance(mut p); return SExpr.Null }
+        if t.text == "new" {
+            cv_advance(mut p)
+            bag.err(IrDiagCode.UnsupportedExpr, "cpp: expression 'new' cannot be lowered to TLA+", "use namespace-level state values instead of dynamic allocation", ir_span(t.line, 1))
+            return cv_parse_unary(mut p, mut bag)
+        }
+        if t.text == "this" || t.text == "super" {
+            cv_advance(mut p)
+            bag.err(IrDiagCode.UnsupportedConstruct, "cpp construct '${t.text}' is outside the modelable subset", "make the state and methods `static`", ir_span(t.line, 1))
+            return SExpr.Bool(false)
+        }
+        cv_advance(mut p)
+        return SExpr.Ident(t.text.clone())
+    }
+    if t.kind == "op" && t.text == "(" {
+        cv_advance(mut p)
+        let e = cv_parse_expr(mut p, mut bag)
+        if cv_is_op(p.clone(), ")") { cv_advance(mut p) }
+        return e
+    }
+    bag.err(IrDiagCode.Syntax, "cpp: cannot parse expression '${t.text}' at line ${t.line}, column 1", "the frontend supports the subset in 02-frontends.md", ir_span(t.line, 1))
+    cv_advance(mut p)
+    SExpr.Bool(false)
+}
+
+priv fn cv_skip_parens(mut p: CppParser) {
+    let depth: i64 = 0
+    let go = true
+    while go && cv_peek(p.clone()).kind != "eof" {
+        let t = cv_advance(mut p)
+        if t.kind == "op" && t.text == "(" { depth += 1 }
+        if t.kind == "op" && t.text == ")" {
+            depth -= 1
+            if depth <= 0 { go = false }
+        }
+    }
+}
+
+priv fn cv_skip_brace_block(mut p: CppParser) {
+    let depth: i64 = 0
+    let go = true
+    while go && cv_peek(p.clone()).kind != "eof" {
+        let t = cv_advance(mut p)
+        if t.kind == "op" && t.text == "{" { depth += 1 }
+        if t.kind == "op" && t.text == "}" {
+            depth -= 1
+            if depth <= 0 { go = false }
+        }
+    }
+}
+
+priv fn cv_skip_to_semicolon(mut p: CppParser) {
+    let depth: i64 = 0
+    let go = true
+    while go && cv_peek(p.clone()).kind != "eof" {
+        let t = cv_peek(p.clone())
+        if depth == 0 && t.kind == "op" && t.text == ";" {
+            cv_advance(mut p)
+            go = false
+        } else if depth == 0 && t.kind == "op" && t.text == "}" {
+            go = false
+        } else {
+            cv_advance(mut p)
+            if t.kind == "op" && (t.text == "(" || t.text == "[" || t.text == "{") { depth += 1 }
+            if t.kind == "op" && (t.text == ")" || t.text == "]" || t.text == "}") { depth -= 1 }
+        }
+    }
+}
+
+priv fn cv_skip_statement(mut p: CppParser) {
+    let depth: i64 = 0
+    let go = true
+    while go && cv_peek(p.clone()).kind != "eof" {
+        let t = cv_peek(p.clone())
+        if depth == 0 && t.kind == "op" && t.text == ";" {
+            cv_advance(mut p)
+            go = false
+        } else if depth == 0 && t.kind == "op" && t.text == "}" {
+            go = false
+        } else {
+            cv_advance(mut p)
+            if t.kind == "op" && (t.text == "(" || t.text == "[" || t.text == "{") { depth += 1 }
+            if t.kind == "op" && (t.text == ")" || t.text == "]" || t.text == "}") { depth -= 1 }
+        }
+    }
+}
+
+priv fn cv_skip_until_block_and_block(mut p: CppParser) {
+    let go = true
+    while go && cv_peek(p.clone()).kind != "eof" {
+        if cv_is_op(p.clone(), "{") {
+            cv_skip_brace_block(mut p)
+            go = false
+        } else if cv_is_op(p.clone(), "(") {
+            cv_skip_parens(mut p)
+        } else {
+            cv_advance(mut p)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Statements
+// ---------------------------------------------------------------------------
+
+priv fn cv_parse_block_stmts(mut p: CppParser, mut bag: DiagBag) -> Vec<SStmt> {
+    let out: Vec<SStmt> = []
+    if !cv_expect_op(mut p, "{", mut bag) { return out }
+    let go = true
+    while go {
+        while cv_is_op(p.clone(), ";") { cv_advance(mut p) }
+        if cv_is_op(p.clone(), "}") {
+            cv_advance(mut p)
+            go = false
+        } else if cv_peek(p.clone()).kind == "eof" {
+            go = false
+        } else {
+            let st = cv_parse_stmt(mut p, mut bag)
+            for s in st { out.push(s.clone()) }
+        }
+    }
+    out
+}
+
+priv fn cv_looks_like_local_decl(p: CppParser) -> bool {
+    let t = cv_at(p.clone(), 0)
+    let t1 = cv_at(p.clone(), 1)
+    if t.kind != "ident" { return false }
+    if t.text == "final" { return true }
+    if t.text == "var" && t1.kind == "ident" { return true }
+    if t.text == "int" || t.text == "long" || t.text == "short" || t.text == "byte" || t.text == "bool" || t.text == "boolean" || t.text == "char" || t.text == "double" || t.text == "float" || t.text == "string" || t.text == "const" || t.text == "auto" || t.text == "int32_t" || t.text == "uint32_t" || t.text == "size_t" {
+        return true
+    }
+    if t.text == "vector" || t.text == "set" || t.text == "map" || t.text == "array" || t.text == "optional" || t.text == "tuple" || t.text == "std" {
+        return true
+    }
+    t1.kind == "ident"
+}
+
+priv fn cv_parse_arm_stmts(mut p: CppParser, mut bag: DiagBag) -> Vec<SStmt> {
+    let out: Vec<SStmt> = []
+    let go = true
+    while go {
+        while cv_is_op(p.clone(), ";") { cv_advance(mut p) }
+        if cv_peek(p.clone()).kind == "eof" { go = false }
+        else if cv_is_op(p.clone(), "}") { go = false }
+        else if cv_is_ident(p.clone(), "case") || cv_is_ident(p.clone(), "default") { go = false }
+        else {
+            let st = cv_parse_stmt(mut p, mut bag)
+            for s in st { out.push(s.clone()) }
+        }
+    }
+    out
+}
+
+priv fn CppCaseCond(vals: Vec<SExpr>, tag: SExpr) -> SExpr {
+    let cond: Option<SExpr> = .None
+    for v in vals {
+        let one = SExpr.Binary("==", tag.clone(), v.clone())
+        match cond.clone() {
+            .Some(c) => cond = .Some(SExpr.Binary("||", c, one)),
+            .None => cond = .Some(one),
+        }
+    }
+    match cond {
+        .Some(c) => c,
+        .None => SExpr.Bool(false),
+    }
+}
+
+priv fn cv_parse_switch(mut p: CppParser, mut bag: DiagBag) -> Vec<SStmt> {
+    cv_advance(mut p)
+    let tag = if cv_is_op(p.clone(), "(") {
+        cv_advance(mut p)
+        let e = cv_parse_expr(mut p, mut bag)
+        if cv_is_op(p.clone(), ")") { cv_advance(mut p) }
+        e
+    } else {
+        SExpr.Bool(true)
+    }
+    while !cv_is_op(p.clone(), "{") && cv_peek(p.clone()).kind != "eof" { cv_advance(mut p) }
+    if !cv_is_op(p.clone(), "{") { return [] }
+    cv_advance(mut p)
+    let arms: Vec<(Vec<SExpr>, Vec<SStmt>)> = []
+    let default_stmts: Vec<SStmt> = []
+    let go = true
+    while go && cv_peek(p.clone()).kind != "eof" {
+        while cv_is_op(p.clone(), ";") { cv_advance(mut p) }
+        if cv_is_op(p.clone(), "}") {
+            cv_advance(mut p)
+            go = false
+        } else if cv_is_ident(p.clone(), "case") {
+            cv_advance(mut p)
+            let vals: Vec<SExpr> = []
+            vals.push(cv_parse_expr(mut p, mut bag))
+            while cv_is_op(p.clone(), ",") {
+                cv_advance(mut p)
+                vals.push(cv_parse_expr(mut p, mut bag))
+            }
+            if cv_is_op(p.clone(), ":") { cv_advance(mut p) }
+            let body = cv_parse_arm_stmts(mut p, mut bag)
+            arms.push((vals, body))
+        } else if cv_is_ident(p.clone(), "default") {
+            cv_advance(mut p)
+            if cv_is_op(p.clone(), ":") { cv_advance(mut p) }
+            default_stmts = cv_parse_arm_stmts(mut p, mut bag)
+        } else {
+            cv_advance(mut p)
+        }
+    }
+    let acc: Vec<SStmt> = default_stmts.clone()
+    let idx = arms.len()
+    while idx > 0 {
+        let arm = arms[idx - 1].clone()
+        let cond = CppCaseCond(arm.0.clone(), tag.clone())
+        let next_stmts: Vec<SStmt> = [SStmt.If(cond, arm.1.clone(), acc.clone())]
+        acc = next_stmts
+        idx -= 1
+    }
+    acc
+}
+
+priv fn cv_parse_local_decl(mut p: CppParser, mut bag: DiagBag) -> Vec<SStmt> {
+    let out: Vec<SStmt> = []
+    if cv_is_ident(p.clone(), "final") { cv_advance(mut p) }
+    // Collect type tokens until an identifier that is followed by = ; or ,.
+    let toks: Vec<CppTok> = []
+    let go = true
+    while go && cv_peek(p.clone()).kind != "eof" {
+        let t = cv_peek(p.clone())
+        if t.kind == "ident" && (cv_at_is_op(p.clone(), 1, "=") || cv_at_is_op(p.clone(), 1, ";") || cv_at_is_op(p.clone(), 1, ",")) {
+            go = false
+        } else if t.kind == "op" && (t.text == "=" || t.text == ";" || t.text == ",") {
+            go = false
+        } else {
+            toks.push(cv_advance(mut p))
+        }
+    }
+    let name = if cv_peek(p.clone()).kind == "ident" { cv_advance(mut p).text.clone() } else { "" }
+    if name == "" {
+        cv_skip_to_semicolon(mut p)
+        return out
+    }
+    if cv_is_op(p.clone(), "=") {
+        cv_advance(mut p)
+        let init = cv_parse_expr(mut p, mut bag)
+        out.push(SStmt.Assign(SExpr.Ident(name.clone()), "=", init))
+    }
+    while cv_is_op(p.clone(), ",") {
+        cv_advance(mut p)
+        let nm = cv_advance(mut p).text.clone()
+        if cv_is_op(p.clone(), "=") {
+            cv_advance(mut p)
+            let init = cv_parse_expr(mut p, mut bag)
+            out.push(SStmt.Assign(SExpr.Ident(nm.clone()), "=", init))
+        }
+    }
+    if cv_is_op(p.clone(), ";") { cv_advance(mut p) }
+    out
+}
+
+priv fn cv_parse_stmt(mut p: CppParser, mut bag: DiagBag) -> Vec<SStmt> {
+    let t = cv_peek(p.clone())
+    let line = t.line
+    if t.kind == "op" && t.text == "{" {
+        return cv_parse_block_stmts(mut p, mut bag)
+    }
+    if t.kind == "op" && t.text == ";" {
+        cv_advance(mut p)
+        let empty: Vec<SStmt> = []
+        return empty
+    }
+    if t.kind == "ident" && t.text == "if" {
+        cv_advance(mut p)
+        let _ = cv_expect_op(mut p, "(", mut bag)
+        let cond = cv_parse_expr(mut p, mut bag)
+        let _ = cv_expect_op(mut p, ")", mut bag)
+        let then_stmts: Vec<SStmt> = []
+        if cv_is_op(p.clone(), "{") {
+            then_stmts = cv_parse_block_stmts(mut p, mut bag)
+        } else {
+            let one = cv_parse_stmt(mut p, mut bag)
+            for s in one { then_stmts.push(s.clone()) }
+        }
+        let else_stmts: Vec<SStmt> = []
+        if cv_is_ident(p.clone(), "else") {
+            cv_advance(mut p)
+            if cv_is_ident(p.clone(), "if") {
+                else_stmts = cv_parse_stmt(mut p, mut bag)
+            } else if cv_is_op(p.clone(), "{") {
+                else_stmts = cv_parse_block_stmts(mut p, mut bag)
+            } else {
+                else_stmts = cv_parse_stmt(mut p, mut bag)
+            }
+        }
+        let out: Vec<SStmt> = [SStmt.If(cond, then_stmts, else_stmts)]
+        return out
+    }
+    if t.kind == "ident" && t.text == "return" {
+        cv_advance(mut p)
+        if cv_is_op(p.clone(), ";") {
+            cv_advance(mut p)
+            let out: Vec<SStmt> = [SStmt.Return(.None)]
+            return out
+        }
+        if cv_is_op(p.clone(), "}") || cv_peek(p.clone()).kind == "eof" {
+            let out: Vec<SStmt> = [SStmt.Return(.None)]
+            return out
+        }
+        let e = cv_parse_expr(mut p, mut bag)
+        if cv_is_op(p.clone(), ";") { cv_advance(mut p) }
+        let out: Vec<SStmt> = [SStmt.Return(.Some(e))]
+        return out
+    }
+    if t.kind == "ident" && t.text == "assert" {
+        cv_advance(mut p)
+        let cond = cv_parse_expr(mut p, mut bag)
+        if cv_is_op(p.clone(), ":") {
+            cv_advance(mut p)
+            let _ = cv_parse_expr(mut p, mut bag)
+        }
+        if cv_is_op(p.clone(), ";") { cv_advance(mut p) }
+        let out: Vec<SStmt> = [SStmt.Assert(cond)]
+        return out
+    }
+    if t.kind == "ident" && t.text == "assert" && cv_at_is_op(p.clone(), 1, "(") {
+        cv_advance(mut p)
+        cv_advance(mut p)
+        let cond = cv_parse_expr(mut p, mut bag)
+        if cv_is_op(p.clone(), ")") { cv_advance(mut p) }
+        if cv_is_op(p.clone(), ";") { cv_advance(mut p) }
+        let out: Vec<SStmt> = [SStmt.Assert(cond)]
+        return out
+    }
+    if t.kind == "ident" && (t.text == "delete" || t.text == "throw") {
+        bag.err(IrDiagCode.UnsupportedConstruct, "cpp construct '${t.text}' is outside the modelable subset", "rewrite it as ... or move it out of exported functions", ir_span(line, 1))
+        cv_skip_to_semicolon(mut p)
+        let empty: Vec<SStmt> = []
+        return empty
+    }
+    if t.kind == "ident" && (t.text == "printf" || t.text == "puts" || t.text == "cout") {
+        bag.err(IrDiagCode.UnsupportedCall, "cpp: call to '${t.text}' is not a known pure helper or state operation", "inline it, annotate it, or move it out of the model", ir_span(line, 1))
+        cv_skip_to_semicolon(mut p)
+        let empty: Vec<SStmt> = []
+        return empty
+    }
+    if t.kind == "ident" && t.text == "std" && cv_at_is_op(p.clone(), 1, "::") && cv_at(p.clone(), 2).text == "cout" {
+        bag.err(IrDiagCode.UnsupportedCall, "cpp: call to 'std::cout' is not a known pure helper or state operation", "inline it, annotate it, or move it out of the model", ir_span(line, 1))
+        cv_skip_to_semicolon(mut p)
+        let empty: Vec<SStmt> = []
+        return empty
+    }
+    if t.kind == "ident" && t.text == "try" {
+        bag.err(IrDiagCode.ExceptionFlow, "exception control flow 'try' is not modeled", "use guards and asserts instead of try/catch/throw", ir_span(line, 1))
+        cv_advance(mut p)
+        if cv_is_op(p.clone(), "{") { cv_skip_brace_block(mut p) }
+        let more = true
+        while more && cv_is_ident(p.clone(), "catch") {
+            cv_advance(mut p)
+            if cv_is_op(p.clone(), "(") { cv_skip_parens(mut p) }
+            if cv_is_op(p.clone(), "{") { cv_skip_brace_block(mut p) } else { more = false }
+        }
+        let empty: Vec<SStmt> = []
+        return empty
+    }
+    if t.kind == "ident" && (t.text == "for" || t.text == "while" || t.text == "do") {
+        bag.err(IrDiagCode.Loop, "loop at line $line has no constant bound", "use a constant range up to 32, or move the iteration into an invariant", ir_span(line, 1))
+        cv_advance(mut p)
+        if t.text == "do" {
+            if cv_is_op(p.clone(), "{") { cv_skip_brace_block(mut p) }
+            cv_skip_statement(mut p)
+        } else {
+            cv_skip_until_block_and_block(mut p)
+        }
+        let empty: Vec<SStmt> = []
+        return empty
+    }
+    if t.kind == "ident" && t.text == "switch" {
+        return cv_parse_switch(mut p, mut bag)
+    }
+    if t.kind == "ident" && (t.text == "try" || t.text == "throw" || t.text == "catch" || t.text == "finally") {
+        bag.err(IrDiagCode.ExceptionFlow, "exception control flow '${t.text}' is not modeled", "use guards and asserts instead of try/catch/throw", ir_span(line, 1))
+        cv_advance(mut p)
+        if cv_is_op(p.clone(), "(") { cv_skip_parens(mut p) }
+        if cv_is_op(p.clone(), "{") { cv_skip_brace_block(mut p) }
+        if t.text == "try" {
+            // Skip following catch/finally clauses structurally.
+            let more = true
+            while more && (cv_is_ident(p.clone(), "catch") || cv_is_ident(p.clone(), "finally")) {
+                cv_advance(mut p)
+                if cv_is_op(p.clone(), "(") { cv_skip_parens(mut p) }
+                if cv_is_op(p.clone(), "{") { cv_skip_brace_block(mut p) } else { more = false }
+            }
+        }
+        let empty: Vec<SStmt> = []
+        return empty
+    }
+    if t.kind == "ident" && t.text == "synchronized" {
+        bag.err(IrDiagCode.Concurrency, "concurrency primitive 'synchronized' is not interpreted", "export each interleaving point as its own action; one exported function is one atomic step", ir_span(line, 1))
+        cv_advance(mut p)
+        if cv_is_op(p.clone(), "(") { cv_skip_parens(mut p) }
+        if cv_is_op(p.clone(), "{") { cv_skip_brace_block(mut p) }
+        let empty: Vec<SStmt> = []
+        return empty
+    }
+    if t.kind == "ident" && (t.text == "break" || t.text == "continue") {
+        cv_advance(mut p)
+        cv_skip_to_semicolon(mut p)
+        let empty: Vec<SStmt> = []
+        return empty
+    }
+    if t.kind == "ident" && t.text == "System" {
+        bag.err(IrDiagCode.UnsupportedCall, "cpp: call to 'System' is not a known pure helper or state operation", "inline it, annotate it, or move it out of the model", ir_span(line, 1))
+        cv_skip_to_semicolon(mut p)
+        let empty: Vec<SStmt> = []
+        return empty
+    }
+    if cv_looks_like_local_decl(p.clone()) {
+        return cv_parse_local_decl(mut p, mut bag)
+    }
+    if t.kind == "op" && (t.text == "++" || t.text == "--") {
+        cv_advance(mut p)
+        let target = cv_parse_expr(mut p, mut bag)
+        if cv_is_op(p.clone(), ";") { cv_advance(mut p) }
+        let opv = if t.text == "--" { "-=" } else { "+=" }
+        let out: Vec<SStmt> = [SStmt.Assign(target, opv, SExpr.Int(1))]
+        return out
+    }
+    let lhs = cv_parse_expr(mut p, mut bag)
+    match lhs.clone() {
+        SExpr.Unary(uop, target) => {
+            if uop == "post++" || uop == "post--" || uop == "preinc" || uop == "predec" {
+                if cv_is_op(p.clone(), ";") { cv_advance(mut p) }
+                let opv = if uop == "post--" || uop == "predec" { "-=" } else { "+=" }
+                let out: Vec<SStmt> = [SStmt.Assign(target, opv, SExpr.Int(1))]
+                return out
+            }
+        },
+        _ => (),
+    }
+    let op = if cv_is_op(p.clone(), "=") { "=" }
+        else if cv_is_op(p.clone(), "+=") { "+=" }
+        else if cv_is_op(p.clone(), "-=") { "-=" }
+        else if cv_is_op(p.clone(), "*=") { "*=" }
+        else if cv_is_op(p.clone(), "/=") { "/=" }
+        else if cv_is_op(p.clone(), "%=") { "%=" }
+        else { "" }
+    if op.len() > 0 {
+        cv_advance(mut p)
+        let rhs = cv_parse_expr(mut p, mut bag)
+        if cv_is_op(p.clone(), ";") { cv_advance(mut p) }
+        let out: Vec<SStmt> = [SStmt.Assign(lhs, op, rhs)]
+        return out
+    }
+    if cv_is_op(p.clone(), ";") { cv_advance(mut p) }
+    let out: Vec<SStmt> = [SStmt.ExprStmt(lhs)]
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Class members
+// ---------------------------------------------------------------------------
+
+priv fn cv_parse_params(mut p: CppParser, mut bag: DiagBag, aliases: Vec<(str, str)>) -> Vec<SParam> {
+    let out: Vec<SParam> = []
+    if !cv_is_op(p.clone(), "(") { return out }
+    cv_advance(mut p)
+    while !cv_is_op(p.clone(), ")") && cv_peek(p.clone()).kind != "eof" {
+        while cv_is_op(p.clone(), ",") { cv_advance(mut p) }
+        if cv_is_op(p.clone(), ")") { break }
+        // Skip parameter annotations and final.
+        let skip = true
+        while skip && cv_is_op(p.clone(), "@") {
+            cv_advance(mut p)
+            if cv_peek(p.clone()).kind == "ident" { cv_advance(mut p) }
+            if cv_is_op(p.clone(), "(") { cv_skip_parens(mut p) }
+        }
+        if cv_is_ident(p.clone(), "final") { cv_advance(mut p) }
+        let toks: Vec<CppTok> = []
+        let depth: i64 = 0
+        let go = true
+        while go && cv_peek(p.clone()).kind != "eof" {
+            let t = cv_peek(p.clone())
+            if depth == 0 && t.kind == "op" && (t.text == "," || t.text == ")") {
+                go = false
+            } else {
+                cv_advance(mut p)
+                if t.kind == "op" && (t.text == "<" || t.text == "[" || t.text == "(") { depth += 1 }
+                if t.kind == "op" && (t.text == ">" || t.text == "]" || t.text == ")") { depth -= 1 }
+                toks.push(t)
+            }
+        }
+        if toks.len() >= 2 {
+            let line = toks[toks.len() - 1].line
+            let nm = toks[toks.len() - 1].text.clone()
+            let mut_ty: Vec<CppTok> = []
+            for i in 0..toks.len() - 1 { mut_ty.push(toks[i].clone()) }
+            let type_text = cpp_resolve_alias(cpp_join_tokens(mut_ty.clone()), aliases.clone())
+            cpp_check_type_scope(type_text.clone(), ir_span(line, 1), mut bag)
+            out.push(SParam { name: nm, type_text, default: .None, span: ir_span(line, 1) })
+        } else if toks.len() == 1 {
+            let line = toks[0].line
+            out.push(SParam { name: toks[0].text.clone(), type_text: "", default: .None, span: ir_span(line, 1) })
+        }
+    }
+    if cv_is_op(p.clone(), ")") { cv_advance(mut p) }
+    out
+}
+
+priv fn cpp_is_modifier(w: str) -> bool {
+    w == "public" || w == "private" || w == "protected" || w == "static" || w == "final" || w == "abstract" || w == "native" || w == "synchronized" || w == "volatile" || w == "transient" || w == "strictfp" || w == "default"
+}
+
+priv fn cpp_skip_annotation(mut p: CppParser) {
+    if cv_is_op(p.clone(), "@") { cv_advance(mut p) }
+    while cv_peek(p.clone()).kind == "ident" {
+        cv_advance(mut p)
+        if !cv_is_op(p.clone(), ".") { break }
+        cv_advance(mut p)
+    }
+    if cv_is_op(p.clone(), "(") { cv_skip_parens(mut p) }
+}
+
+priv fn cpp_normalize_type(t_in: str) -> str {
+    let t = trim_str(t_in.clone())
+    if starts_with_str(t.clone(), "const ") { t = trim_str(t[6..t.len()].clone()) }
+    if starts_with_str(t.clone(), "volatile ") { t = trim_str(t[9..t.len()].clone()) }
+    while ends_with_str(t.clone(), "&") {
+        t = trim_str(t[0..t.len() - 1].clone())
+    }
+    if ends_with_str(t.clone(), " const") { t = trim_str(t[0..t.len() - 6].clone()) }
+    t
+}
+
+priv fn cpp_preprocess(source: str, mut bag: DiagBag) -> str {
+    let lines = split_lines(source)
+    let out: str = ""
+    for line in lines {
+        let l = trim_str(line.clone())
+        if starts_with_str(l.clone(), "#") {
+            let rest = trim_str(l[1..l.len()].clone())
+            if starts_with_str(rest.clone(), "include") {
+                let after = trim_str(rest[7..rest.len()].clone())
+                let name = if after.len() >= 2 && (after.starts_with("<") || after.starts_with("\"")) { after[1..after.len() - 1].clone() } else { after.clone() }
+                let ok = name == "cstdint" || name == "string" || name == "vector" || name == "array" || name == "set" || name == "map" || name == "optional" || name == "tuple" || name == "cassert" || name == "iostream" || name == "cstdio" || name == "unordered_set" || name == "unordered_map"
+                if name == "thread" || name == "mutex" || name == "atomic" || name == "future" {
+                    bag.err(IrDiagCode.Concurrency, "concurrency primitive '<${name}>' is not interpreted", "export each interleaving point as its own action; one exported function is one atomic step", ir_span(1, 1))
+                } else if !ok {
+                    bag.err(IrDiagCode.Import, "import of '${name}' is outside the single-file model", "inline the used functions or pass --allow-import to extend scope", ir_span(1, 1))
+                }
+                out.push("\n")
+            } else if starts_with_str(rest.clone(), "define") {
+                let body = trim_str(rest[6..rest.len()].clone())
+                let sp = find_sub(body.clone(), " ")
+                if sp > 0 {
+                    let spu = sp.to_u64()
+                    let nm = trim_str(body[0..spu].clone())
+                    let val = trim_str(body[spu..body.len()].clone())
+                    let isnum = val[0..1] == "0" || val[0..1] == "1" || val[0..1] == "2" || val[0..1] == "3" || val[0..1] == "4" || val[0..1] == "5" || val[0..1] == "6" || val[0..1] == "7" || val[0..1] == "8" || val[0..1] == "9" || val[0..1] == "-"
+                    if isnum {
+                        out.push("constexpr int ${nm} = ${val};\n")
+                    } else if starts_with_str(val.clone(), "\"") {
+                        out.push("constexpr std::string ${nm} = ${val};\n")
+                    } else {
+                        bag.err(IrDiagCode.UnsupportedConstruct, "cpp construct '#define ${nm}' is outside the modelable subset", "use a constexpr constant or a literal macro", ir_span(1, 1))
+                        out.push("\n")
+                    }
+                }
+            } else if starts_with_str(rest.clone(), "if") || starts_with_str(rest.clone(), "elif") || starts_with_str(rest.clone(), "else") || starts_with_str(rest.clone(), "endif") || starts_with_str(rest.clone(), "pragma") || starts_with_str(rest.clone(), "undef") {
+                bag.err(IrDiagCode.UnsupportedConstruct, "cpp construct '${l}' is outside the modelable subset", "remove conditional compilation from model files", ir_span(1, 1))
+                out.push("\n")
+            } else {
+                bag.err(IrDiagCode.UnsupportedConstruct, "cpp construct '${l}' is outside the modelable subset", "remove preprocessor directives from model files", ir_span(1, 1))
+                out.push("\n")
+            }
+        } else {
+            out.push(line.clone())
+            out.push("\n")
+        }
+    }
+    out
+}
+
+priv fn cpp_parse_top(mut p: CppParser, mut bag: DiagBag, source: str, mut vars: Vec<SVarDecl>, mut fns: Vec<SFn>, mut consts: Vec<SConst>, aliases: Vec<(str, str)>) {
+    let is_static = false
+    let is_const = false
+    let is_constexpr = false
+    let is_extern = false
+    let go_mods = true
+    while go_mods && cv_peek(p.clone()).kind == "ident" {
+        let m = cv_peek(p.clone()).text.clone()
+        if m == "static" { is_static = true }
+        else if m == "const" { is_const = true }
+        else if m == "constexpr" { is_constexpr = true }
+        else if m == "extern" { is_extern = true }
+        else if m == "inline" { }
+        else { go_mods = false; break }
+        cv_advance(mut p)
+    }
+    let t = cv_peek(p.clone())
+    if t.kind == "eof" { return }
+    if t.kind == "ident" && (t.text == "using" || t.text == "namespace") {
+        bag.err(IrDiagCode.UnsupportedConstruct, "cpp construct '${t.text}' is outside the modelable subset", "use plain namespace-level declarations", ir_span(t.line, 1))
+        cv_skip_until_block_and_block(mut p)
+        return
+    }
+    if t.kind == "ident" && (t.text == "class" || t.text == "struct") {
+        // Support plain record structs only as type declarations? Reject with hint.
+        bag.err(IrDiagCode.UnsupportedConstruct, "cpp construct '${t.text}' is outside the modelable subset", "use namespace-level variables and free functions", ir_span(t.line, 1))
+        while !cv_is_op(p.clone(), "{") && cv_peek(p.clone()).kind != "eof" { cv_advance(mut p) }
+        if cv_is_op(p.clone(), "{") { cv_skip_brace_block(mut p) }
+        if cv_is_op(p.clone(), ";") { cv_advance(mut p) }
+        return
+    }
+    let toks: Vec<CppTok> = []
+    let depth: i64 = 0
+    let stop = ""
+    let go = true
+    while go && cv_peek(p.clone()).kind != "eof" {
+        let tk = cv_peek(p.clone())
+        if depth == 0 && tk.kind == "op" && (tk.text == "(" || tk.text == "=" || tk.text == ";" || tk.text == "," || tk.text == "{") {
+            stop = tk.text.clone()
+            go = false
+        } else {
+            if tk.kind == "op" && (tk.text == "<" || tk.text == "[") { depth += 1 }
+            if tk.kind == "op" && (tk.text == ">" || tk.text == "]") { depth -= 1 }
+            toks.push(cv_advance(mut p))
+        }
+    }
+    let name_idx: i64 = -1
+    let i: u64 = 0
+    while i < toks.len() {
+        if toks[i].kind == "ident" { name_idx = i.to_i64() }
+        i += 1
+    }
+    if name_idx < 0 {
+        bag.err(IrDiagCode.Syntax, "cpp: cannot parse declaration at line ${t.line}, column 1", "the frontend supports the subset in 02-frontends.md", ir_span(t.line, 1))
+        cv_skip_to_semicolon(mut p)
+        return
+    }
+    let ni = name_idx.to_u64()
+    let name = toks[ni].text.clone()
+    let line = toks[ni].line
+    let type_toks: Vec<CppTok> = []
+    for k in 0..ni { type_toks.push(toks[k].clone()) }
+    for k in ni + 1..toks.len() { type_toks.push(toks[k].clone()) }
+    let type_text = cpp_normalize_type(cpp_resolve_alias(cpp_join_tokens(type_toks.clone()), aliases.clone()))
+    if is_extern {
+        bag.err(IrDiagCode.Import, "import of 'extern declaration' is outside the single-file model", "inline the used functions or pass --allow-import to extend scope", ir_span(line, 1))
+        if stop == "(" { cv_skip_parens(mut p) }
+        cv_skip_to_semicolon(mut p)
+        return
+    }
+    if stop == "(" {
+        let params = cv_parse_params(mut p, mut bag, aliases.clone())
+        if name == "main" {
+            if cv_is_op(p.clone(), "{") { cv_skip_brace_block(mut p) }
+            return
+        }
+        if cv_is_op(p.clone(), ";") {
+            cv_advance(mut p)
+            return
+        }
+        let body = cv_parse_block_stmts(mut p, mut bag)
+        fns.push(SFn {
+            name: name.clone(),
+            params,
+            ret_type: type_text.clone(),
+            body,
+            exported: !is_static,
+            annotations: cpp_annotations_for_line(source.clone(), line),
+            globals: [],
+            span: ir_span(line, 1),
+            is_async: false,
+            is_static_method_of_class: false,
+        })
+    } else {
+        let init: Option<SExpr> = .None
+        if stop == "=" {
+            cv_advance(mut p)
+            if cv_is_op(p.clone(), "{") {
+                cv_advance(mut p)
+                let items: Vec<SExpr> = []
+                while !cv_is_op(p.clone(), "}") && cv_peek(p.clone()).kind != "eof" {
+                    if cv_is_op(p.clone(), ",") { cv_advance(mut p) } else { items.push(cv_parse_expr(mut p, mut bag)) }
+                }
+                if cv_is_op(p.clone(), "}") { cv_advance(mut p) }
+                init = .Some(SExpr.Array(items))
+            } else {
+                init = .Some(cv_parse_expr(mut p, mut bag))
+            }
+        }
+        if stop == "{" {
+            // Brace initializer list: `int x{0};` or `std::vector<int> v{1,2};`
+            cv_advance(mut p)
+            let items: Vec<SExpr> = []
+            while !cv_is_op(p.clone(), "}") && cv_peek(p.clone()).kind != "eof" {
+                if cv_is_op(p.clone(), ",") { cv_advance(mut p) } else { items.push(cv_parse_expr(mut p, mut bag)) }
+            }
+            if cv_is_op(p.clone(), "}") { cv_advance(mut p) }
+            if items.len() == 1 { init = .Some(items[0].clone()) } else { init = .Some(SExpr.Array(items)) }
+        }
+        if cv_is_op(p.clone(), ";") { cv_advance(mut p) } else { cv_skip_to_semicolon(mut p) }
+        cpp_check_type_scope(type_text.clone(), ir_span(line, 1), mut bag)
+        if is_const || is_constexpr {
+            let val = match init.clone() {
+                .Some(e) => e.clone(),
+                .None => match cpp_default_value(type_text.clone()) {
+                    .Some(z) => z.clone(),
+                    .None => SExpr.Int(0),
+                },
+            }
+            consts.push(SConst { name: name.clone(), value: val, type_text: type_text.clone() })
+        } else {
+            vars.push(SVarDecl {
+                name: name.clone(),
+                type_text: type_text.clone(),
+                init,
+                annotations: cpp_annotations_for_line(source.clone(), line),
+                span: ir_span(line, 1),
+                is_const: false,
+            })
+        }
+    }
+}
+
+pub fn cpp_parse_program(source: str, path: str) -> SProgram {
+    let bag = diag_bag()
+    let clean = cpp_preprocess(source.clone(), mut bag)
+    let toks = cpp_tokenize(clean, mut bag)
+    let p = CppParser { toks, pos: 0 }
+    let vars: Vec<SVarDecl> = []
+    let fns: Vec<SFn> = []
+    let consts: Vec<SConst> = []
+    let aliases: Vec<(str, str)> = []
+    let go = true
+    while go && cv_peek(p.clone()).kind != "eof" {
+        while cv_is_op(p.clone(), ";") { cv_advance(mut p) }
+        if cv_peek(p.clone()).kind == "eof" {
+            go = false
+        } else {
+            let before = p.pos
+            cpp_parse_top(mut p, mut bag, source.clone(), mut vars, mut fns, mut consts, aliases.clone())
+            if p.pos == before { cv_advance(mut p) }
+        }
+    }
+    SProgram {
+        module_name: "",
+        vars,
+        fns,
+        consts,
+        annotations: [],
+        diagnostics: bag.diags,
+        notes: bag.notes,
+        class_state_rejected: false,
+    }
+}
+
+pub fn extract_cpp(source: str, path: str, opts: IrModelOptions, bounds: Vec<SBound>) -> IrExtractResult {
+    let prog = cpp_parse_program(source.clone(), path.clone())
+    build_model(prog, IrLang.Cpp, source, path, opts, bounds)
+}
