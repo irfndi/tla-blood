@@ -84,6 +84,12 @@ priv fn env_from_state(m: Module, state: State) -> Env {
     Env.with_vars(move vars)
 }
 
+priv fn state_env_at(m: Module, state: State, level: u64) -> Env {
+    let env = env_from_state(m, state)
+    env.locals.push(("__tlc_level", Value.Int(level.to_i64())))
+    env
+}
+
 pub struct CheckCfg {
     pub check_deadlock: bool
     pub view: str
@@ -711,6 +717,19 @@ priv fn max_depth_of(nodes: Vec<Node>) -> u64 {
     best
 }
 
+priv fn trace_value(m: Module, nodes: Vec<Node>, id: u64) -> Value {
+    let tr = build_trace(nodes, id)
+    let recs: Vec<Value> = []
+    for st in tr {
+        let fields: Vec<(str, Value)> = []
+        for i in 0..m.vars.len() {
+            fields.push((m.vars[i].clone(), st.values[i].clone()))
+        }
+        recs.push(make_rec(fields))
+    }
+    Value.Seq(recs)
+}
+
 pub fn check(m: Module, invariants: Vec<str>, max_states: Option<u64>, init_name: str, next_name: str) -> CheckResult fails { EvalError } {
     check_with_config(m, invariants, max_states, init_name, next_name, default_check_cfg(false))?
 }
@@ -749,16 +768,16 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
 
     let inits = initial_states(m.clone(), init_name.clone())?
     for st0 in inits {
-        let st = if constraint_holds(m.clone(), constraints.clone(), st0.clone())? {
+        let cok = constraint_holds(m.clone(), constraints.clone(), st0.clone())?
+        let st = if cok {
             let k = identity_key(m.clone(), st0.clone(), view.clone(), sym.clone())?
             State { values: st0.values.clone(), key: k }
         } else {
             State { values: st0.values.clone(), key: "" }
         }
-        if st.key.len() == 0 {
-        } else {
+        let env0 = state_env_at(m.clone(), st.clone(), 1u64)
+        if cok {
             generated += 1
-            let env0 = env_from_state(m.clone(), st.clone())
             let id = nodes.len()
             let added = !seen.contains(st.key.clone()) && !limit_hit
             if added {
@@ -771,8 +790,12 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
                 }
             }
             if added || view.len() > 0 {
+                let inv_env = env0.clone()
+                if added && nodes.len() > id {
+                    inv_env.locals.push(("Trace", trace_value(m.clone(), nodes.clone(), id)))
+                }
                 for inv in invariants.clone() {
-                    if !invariant_holds_env(m.clone(), inv.clone(), env0.clone())? {
+                    if !invariant_holds_env(m.clone(), inv.clone(), inv_env.clone())? {
                         let trace: Vec<State> = if nodes.len() > id { build_trace(nodes.clone(), id) } else { let one: Vec<State> = []; one.push(st.clone()); one }
                         if cont {
                             violations.push(Violation { kind: "invariant", name: inv.clone(), message: "Invariant violation", trace: trace.clone() })
@@ -787,6 +810,26 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
                                 depth: 1,
                                 trace,
                             }
+                        }
+                    }
+                }
+            }
+        } else {
+            for inv in invariants.clone() {
+                if !invariant_holds_env(m.clone(), inv.clone(), env0.clone())? {
+                    let trace: Vec<State> = [st.clone()]
+                    if cont {
+                        violations.push(Violation { kind: "invariant", name: inv.clone(), message: "Invariant violation", trace: trace.clone() })
+                    } else {
+                        return CheckResult {
+                            status: Status.Invariant,
+                            invariant: inv.clone(),
+                            message: "Invariant violation",
+                            generated,
+                            distinct: seen.len(),
+                            queue: queue.len() - head,
+                            depth: 1,
+                            trace,
                         }
                     }
                 }
@@ -813,8 +856,8 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
             }
         }
         for s0 in succs {
-            if !constraint_holds(m.clone(), constraints.clone(), s0.clone())? {
-            } else {
+            let cok = constraint_holds(m.clone(), constraints.clone(), s0.clone())?
+            if cok {
                 let k = identity_key(m.clone(), s0.clone(), view.clone(), sym.clone())?
                 let s = State { values: s0.values.clone(), key: k }
                 generated += 1
@@ -830,7 +873,10 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
                     }
                 }
                 if added || view.len() > 0 {
-                    let env0 = env_from_state(m.clone(), s.clone())
+                    let env0 = state_env_at(m.clone(), s.clone(), node.depth + 1)
+                    if added && nodes.len() > new_id {
+                        env0.locals.push(("Trace", trace_value(m.clone(), nodes.clone(), new_id)))
+                    }
                     for inv in invariants.clone() {
                         if !invariant_holds_env(m.clone(), inv.clone(), env0.clone())? {
                             let trace = if nodes.len() > new_id { build_trace(nodes.clone(), new_id) } else { build_trace(nodes.clone(), id) }
@@ -847,6 +893,29 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
                                     depth: node.depth + 1,
                                     trace,
                                 }
+                            }
+                        }
+                    }
+                }
+            } else {
+                let env0 = state_env_at(m.clone(), s0.clone(), node.depth + 1)
+                for inv in invariants.clone() {
+                    if !invariant_holds_env(m.clone(), inv.clone(), env0.clone())? {
+                        let base: Vec<State> = build_trace(nodes.clone(), id)
+                        let trace: Vec<State> = base.clone()
+                        trace.push(s0.clone())
+                        if cont {
+                            violations.push(Violation { kind: "invariant", name: inv.clone(), message: "Invariant violation", trace: trace.clone() })
+                        } else {
+                            return CheckResult {
+                                status: Status.Invariant,
+                                invariant: inv.clone(),
+                                message: "Invariant violation",
+                                generated,
+                                distinct: seen.len(),
+                                queue: queue.len() - head,
+                                depth: node.depth + 1,
+                                trace,
                             }
                         }
                     }
@@ -894,7 +963,7 @@ pub struct StateGraph {
 
 /// Explore the reachable state graph and record its edges (terminal states get a
 /// stuttering self-loop for temporal evaluation).  Invariants are checked separately.
-pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name: str) -> StateGraph fails { EvalError } {
+pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name: str, cfg: CheckCfg) -> StateGraph fails { EvalError } {
     let states: Vec<State> = []
     let edges: Vec<Vec<u64>> = []
     let inits: Vec<u64> = []
@@ -903,20 +972,28 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
     let generated: u64 = 0
     let head: u64 = 0
     let limit_hit = false
+    let view = cfg.view.clone()
+    let constraints = cfg.constraints.clone()
+    let sym = symmetry_cfg(m.clone(), cfg.symmetry.clone())?
 
-    let init_states = initial_states(m, init_name)?
-    for st in init_states {
-        generated += 1
-        if !seen.contains(st.key.clone()) {
-            if max_states is .Some(lim) && seen.len() >= lim {
-                limit_hit = true
-            } else {
-                let id = states.len()
-                states.push(st.clone())
-                edges.push([])
-                inits.push(id)
-                seen.insert(st.key.clone(), id)
-                queue.push(id)
+    let init_states = initial_states(m.clone(), init_name.clone())?
+    for st0 in init_states {
+        if !constraint_holds(m.clone(), constraints.clone(), st0.clone())? {
+        } else {
+            let k = identity_key(m.clone(), st0.clone(), view.clone(), sym.clone())?
+            let st = State { values: st0.values.clone(), key: k }
+            generated += 1
+            if !seen.contains(st.key.clone()) {
+                if max_states is .Some(lim) && seen.len() >= lim {
+                    limit_hit = true
+                } else {
+                    let id = states.len()
+                    states.push(st.clone())
+                    edges.push([])
+                    inits.push(id)
+                    seen.insert(st.key.clone(), id)
+                    queue.push(id)
+                }
             }
         }
     }
@@ -924,36 +1001,35 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
         let id = queue[head]
         head += 1
         let cur = states[id].clone()
-        let succs = successors(m, next_name, cur)?
-        for s in succs {
-            generated += 1
-            match seen.lookup(s.key.clone()) {
-                .Some(sid) => {
-                    edges[id].push(sid)
-                },
-                .None => {
-                    if max_states is .Some(lim) && seen.len() >= lim {
-                        limit_hit = true
-                    } else {
-                        let sid = states.len()
-                        states.push(s.clone())
-                        edges.push([])
-                        seen.insert(s.key.clone(), sid)
-                        queue.push(sid)
+        let succs = successors(m.clone(), next_name.clone(), cur)?
+        for s0 in succs {
+            if !constraint_holds(m.clone(), constraints.clone(), s0.clone())? {
+            } else {
+                let k = identity_key(m.clone(), s0.clone(), view.clone(), sym.clone())?
+                let s = State { values: s0.values.clone(), key: k }
+                generated += 1
+                match seen.lookup(s.key.clone()) {
+                    .Some(sid) => {
                         edges[id].push(sid)
-                    }
-                },
+                    },
+                    .None => {
+                        if max_states is .Some(lim) && seen.len() >= lim {
+                            limit_hit = true
+                        } else {
+                            let sid = states.len()
+                            states.push(s.clone())
+                            edges.push([])
+                            seen.insert(s.key.clone(), sid)
+                            queue.push(sid)
+                            edges[id].push(sid)
+                        }
+                    },
+                }
             }
         }
     }
     for i in 0..edges.len() {
-        let has_self = false
-        for e in edges[i].clone() {
-            if e == i {
-                has_self = true
-            }
-        }
-        if !has_self {
+        if edges[i].len() == 0 {
             edges[i].push(i)
         }
     }

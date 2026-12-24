@@ -262,6 +262,86 @@ priv fn subst_lookup(subs: Vec<(str, Expr)>, shadow: Vec<str>, name: str) -> Opt
     }
 }
 
+priv fn expr_mentions(e: Expr, name: str) -> bool {
+    match e {
+        Expr.Var(n) => n == name,
+        Expr.Prime(n) => n == name,
+        Expr.Binary(_, l, r) => expr_mentions(l, name) || expr_mentions(r, name),
+        Expr.Unary(_, x) => expr_mentions(x, name),
+        Expr.OpCall(_, args) => {
+            for a in args { if expr_mentions(a.clone(), name) { return true } }
+            false
+        },
+        Expr.Apply(f, args) => {
+            if expr_mentions(f, name) { return true }
+            for a in args { if expr_mentions(a.clone(), name) { return true } }
+            false
+        },
+        Expr.Field(b, _) => expr_mentions(b, name),
+        Expr.If(c, a, b) => expr_mentions(c.clone(), name) || expr_mentions(a, name) || expr_mentions(b, name),
+        Expr.Lambda(_, b) => expr_mentions(b, name),
+        Expr.Tuple(items) => {
+            for x in items { if expr_mentions(x, name) { return true } }
+            false
+        },
+        Expr.Record(fields) => {
+            for f in fields { if expr_mentions(f.1, name) { return true } }
+            false
+        },
+        Expr.Except(b, _) => expr_mentions(b, name),
+        Expr.Quant(_, _, b) => expr_mentions(b, name),
+        Expr.Let(_, b) => expr_mentions(b, name),
+        _ => false,
+    }
+}
+
+priv fn subs_mention(subs: Vec<(str, Expr)>, name: str) -> bool {
+    for s in subs {
+        if expr_mentions(s.1.clone(), name) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn protect_enabled_primes(e: Expr) -> Expr {
+    match e {
+        Expr.Prime(n) => Expr.Prime("__en_${n}"),
+        Expr.PrimeExpr(inner) => Expr.PrimeExpr(protect_enabled_primes(inner)),
+        Expr.Binary(op, l, r) => Expr.Binary(op, protect_enabled_primes(l), protect_enabled_primes(r)),
+        Expr.Unary(op, x) => Expr.Unary(op, protect_enabled_primes(x)),
+        Expr.OpCall(n, args) => {
+            let out: Vec<Expr> = []
+            for a in args { out.push(protect_enabled_primes(a)) }
+            Expr.OpCall(n.clone(), out)
+        },
+        Expr.Apply(f, args) => {
+            let out: Vec<Expr> = []
+            for a in args { out.push(protect_enabled_primes(a)) }
+            Expr.Apply(protect_enabled_primes(f), out)
+        },
+        Expr.Field(b, n) => Expr.Field(protect_enabled_primes(b), n.clone()),
+        Expr.If(c, a, b) => Expr.If(protect_enabled_primes(c), protect_enabled_primes(a), protect_enabled_primes(b)),
+        Expr.Tuple(items) => {
+            let out: Vec<Expr> = []
+            for x in items { out.push(protect_enabled_primes(x)) }
+            Expr.Tuple(out)
+        },
+        Expr.SetEnum(items) => {
+            let out: Vec<Expr> = []
+            for x in items { out.push(protect_enabled_primes(x)) }
+            Expr.SetEnum(out)
+        },
+        Expr.Quant(k, binders, body) => Expr.Quant(k, binders.clone(), protect_enabled_primes(body)),
+        Expr.Let(defs, body) => {
+            let nd: Vec<(str, Vec<str>, Expr)> = []
+            for d in defs { nd.push((d.0.clone(), d.1.clone(), protect_enabled_primes(d.2.clone()))) }
+            Expr.Let(nd, protect_enabled_primes(body))
+        },
+        other => other.clone(),
+    }
+}
+
 priv fn subst_expr(e: Expr, subs: Vec<(str, Expr)>, shadow: Vec<str>) -> Expr {
     match e.clone() {
         Expr.Var(name) => match subst_lookup(subs.clone(), shadow.clone(), name.clone()) {
@@ -273,6 +353,12 @@ priv fn subst_expr(e: Expr, subs: Vec<(str, Expr)>, shadow: Vec<str>) -> Expr {
             _ => Expr.Prime(name.clone()),
         },
         Expr.OpCall(name, args) => {
+            if name == "ENABLED" && args.len() == 1 {
+                let parg = protect_enabled_primes(args[0].clone())
+                let out: Vec<Expr> = []
+                out.push(subst_expr(parg, subs.clone(), shadow.clone()))
+                return Expr.OpCall(name.clone(), out)
+            }
             let out: Vec<Expr> = []
             for a in args {
                 out.push(subst_expr(a.clone(), subs.clone(), shadow.clone()))
@@ -286,11 +372,7 @@ priv fn subst_expr(e: Expr, subs: Vec<(str, Expr)>, shadow: Vec<str>) -> Expr {
                             lsubs.push((lps[i].clone(), out[i].clone()))
                         }
                     }
-                    let lsh = shadow.clone()
-                    for prm in lps.clone() {
-                        lsh.push(prm.clone())
-                    }
-                    subst_expr(lbody.clone(), lsubs, lsh)
+                    subst_expr(lbody.clone(), lsubs, shadow.clone())
                 },
                 .Some(other) => Expr.Apply(other.clone(), out),
                 .None => Expr.OpCall(name.clone(), out),
@@ -307,47 +389,82 @@ priv fn subst_expr(e: Expr, subs: Vec<(str, Expr)>, shadow: Vec<str>) -> Expr {
         Expr.SetFilter(binders, body) => {
             let out: Vec<Binder> = []
             let sh: Vec<str> = shadow.clone()
+            let body_subs: Vec<(str, Expr)> = subs.clone()
             for b in binders {
                 out.push(Binder { name: b.name.clone(), domain: subst_expr(b.domain.clone(), subs.clone(), shadow.clone()) })
-                sh.push(b.name.clone())
+                if subs_mention(subs.clone(), b.name.clone()) {
+                    let fresh = "${b.name}_r"
+                    body_subs.push((b.name.clone(), Expr.Var(fresh.clone())))
+                    sh.push(fresh)
+                } else {
+                    sh.push(b.name.clone())
+                }
             }
-            Expr.SetFilter(out, subst_expr(body.clone(), subs.clone(), sh))
+            Expr.SetFilter(out, subst_expr(body.clone(), body_subs, sh))
         },
         Expr.SetMap(body, binders) => {
             let out: Vec<Binder> = []
             let sh: Vec<str> = shadow.clone()
+            let body_subs: Vec<(str, Expr)> = subs.clone()
             for b in binders {
                 out.push(Binder { name: b.name.clone(), domain: subst_expr(b.domain.clone(), subs.clone(), shadow.clone()) })
-                sh.push(b.name.clone())
+                if subs_mention(subs.clone(), b.name.clone()) {
+                    let fresh = "${b.name}_r"
+                    body_subs.push((b.name.clone(), Expr.Var(fresh.clone())))
+                    sh.push(fresh)
+                } else {
+                    sh.push(b.name.clone())
+                }
             }
-            Expr.SetMap(subst_expr(body.clone(), subs.clone(), sh), out)
+            Expr.SetMap(subst_expr(body.clone(), body_subs, sh), out)
         },
         Expr.FuncCtor(binders, body) => {
             let out: Vec<Binder> = []
             let sh: Vec<str> = shadow.clone()
+            let body_subs: Vec<(str, Expr)> = subs.clone()
             for b in binders {
                 out.push(Binder { name: b.name.clone(), domain: subst_expr(b.domain.clone(), subs.clone(), shadow.clone()) })
-                sh.push(b.name.clone())
+                if subs_mention(subs.clone(), b.name.clone()) {
+                    let fresh = "${b.name}_r"
+                    body_subs.push((b.name.clone(), Expr.Var(fresh.clone())))
+                    sh.push(fresh)
+                } else {
+                    sh.push(b.name.clone())
+                }
             }
-            Expr.FuncCtor(out, subst_expr(body.clone(), subs.clone(), sh))
+            Expr.FuncCtor(out, subst_expr(body.clone(), body_subs, sh))
         },
         Expr.Quant(kind, binders, body) => {
             let out: Vec<Binder> = []
             let sh: Vec<str> = shadow.clone()
+            let body_subs: Vec<(str, Expr)> = subs.clone()
             for b in binders {
                 out.push(Binder { name: b.name.clone(), domain: subst_expr(b.domain.clone(), subs.clone(), shadow.clone()) })
-                sh.push(b.name.clone())
+                if subs_mention(subs.clone(), b.name.clone()) {
+                    let fresh = "${b.name}_r"
+                    body_subs.push((b.name.clone(), Expr.Var(fresh.clone())))
+                    sh.push(fresh)
+                } else {
+                    sh.push(b.name.clone())
+                }
             }
-            Expr.Quant(kind, out, subst_expr(body.clone(), subs.clone(), sh))
+            Expr.Quant(kind, out, subst_expr(body.clone(), body_subs, sh))
         },
         Expr.Choose(binders, body) => {
             let out: Vec<Binder> = []
             let sh: Vec<str> = shadow.clone()
+            let body_subs: Vec<(str, Expr)> = subs.clone()
             for b in binders {
                 out.push(Binder { name: b.name.clone(), domain: subst_expr(b.domain.clone(), subs.clone(), shadow.clone()) })
-                sh.push(b.name.clone())
+                if subs_mention(subs.clone(), b.name.clone()) {
+                    let fresh = "${b.name}_r"
+                    body_subs.push((b.name.clone(), Expr.Var(fresh.clone())))
+                    sh.push(fresh)
+                } else {
+                    sh.push(b.name.clone())
+                }
             }
-            Expr.Choose(out, subst_expr(body.clone(), subs.clone(), sh))
+            Expr.Choose(out, subst_expr(body.clone(), body_subs, sh))
         },
         Expr.ChooseAny(name, body) => {
             let sh = shadow.clone()
@@ -356,8 +473,20 @@ priv fn subst_expr(e: Expr, subs: Vec<(str, Expr)>, shadow: Vec<str>) -> Expr {
         },
         Expr.Lambda(params, body) => {
             let sh = shadow.clone()
-            for prm in params.clone() { sh.push(prm.clone()) }
-            Expr.Lambda(params.clone(), subst_expr(body.clone(), subs.clone(), sh))
+            let body_subs: Vec<(str, Expr)> = subs.clone()
+            let new_params: Vec<str> = []
+            for prm in params.clone() {
+                if subs_mention(subs.clone(), prm.clone()) {
+                    let fresh = "${prm}_r"
+                    body_subs.push((prm.clone(), Expr.Var(fresh.clone())))
+                    sh.push(fresh.clone())
+                    new_params.push(fresh)
+                } else {
+                    sh.push(prm.clone())
+                    new_params.push(prm.clone())
+                }
+            }
+            Expr.Lambda(new_params, subst_expr(body.clone(), body_subs, sh))
         },
         Expr.Tuple(items) => {
             let out: Vec<Expr> = []
@@ -1579,7 +1708,16 @@ priv fn apply_constants(m: Module, constants: Vec<(str, str)>) -> (Module, str) 
                 let value_toks = lex(stripped_text)?
                 let vp = Parser { toks: value_toks, pos: 0 }
                 let parsed0 = parse_expr(mut vp, 0)?
-                model_value_expr(parsed0, m.clone(), [])
+                match parsed0.clone() {
+                    Expr.Var(v) => {
+                        if m.find(v.clone()) is .Some(_) {
+                            parsed0
+                        } else {
+                            model_value_expr(parsed0, m.clone(), [])
+                        }
+                    },
+                    _ => model_value_expr(parsed0, m.clone(), []),
+                }
             } catch {
                 SyntaxError { line, message } => {
                     let _ = line
@@ -1595,12 +1733,36 @@ priv fn apply_constants(m: Module, constants: Vec<(str, str)>) -> (Module, str) 
     if err.len() > 0 {
         (m.clone(), err)
     } else {
+        let overrides: Vec<(str, Expr)> = []
+        for d in defs.clone() {
+            match d.body.clone() {
+                Expr.Var(target) => {
+                    if m.find(target.clone()) is .Some(_) {
+                        overrides.push((d.name.clone(), Expr.Var(target.clone())))
+                    }
+                },
+                _ => (),
+            }
+        }
         let all_defs: Vec<Def> = []
-        for d in defs {
+        for d in defs.clone() {
             all_defs.push(d.clone())
         }
-        for d in m.defs {
-            all_defs.push(d.clone())
+        for d in m.defs.clone() {
+            let is_override_source = false
+            for ov in overrides.clone() {
+                match ov.1.clone() {
+                    Expr.Var(target) => {
+                        if d.name == target || d.name == ov.0 { is_override_source = true }
+                    },
+                    _ => (),
+                }
+            }
+            if is_override_source || overrides.len() == 0 {
+                all_defs.push(d.clone())
+            } else {
+                all_defs.push(Def { name: d.name.clone(), params: d.params.clone(), body: subst_expr(d.body.clone(), overrides.clone(), []), op_params: d.op_params.clone() })
+            }
         }
         (Module { name: m.name.clone(), vars: m.vars.clone(), defs: all_defs, extends: m.extends.clone(), instances: m.instances.clone() }, "")
     }
@@ -2411,6 +2573,16 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall,
                 }
             } else if cfg.properties.len() > 0 {
                 try {
+                    let ccfg = CheckCfg {
+                        check_deadlock: deadlock_check,
+                        view: cfg.view.clone(),
+                        alias: cfg.alias.clone(),
+                        constraints: cfg.constraints.clone(),
+                        postconditions: cfg.postcondition.clone(),
+                        symmetry: if cfg.symmetry.len() > 0 { cfg.symmetry[0].clone() } else { "" },
+                        max_depth: opts.depth,
+                        continue_on_violation: opts.continue_flag,
+                    }
                     let base = check_with_options(module.clone(), invariants.clone(), opts.max_states, init_name.clone(), next_name.clone(), deadlock_check)?
                     if base.status is .Ok {
                         let props: Vec<(str, Expr)> = []
@@ -2420,7 +2592,7 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall,
                                 .None => fail EvalError { message: "unknown property '$pname'" },
                             }
                         }
-                        let graph = build_graph(module.clone(), opts.max_states, init_name.clone(), next_name.clone())?
+                        let graph = build_graph(module.clone(), opts.max_states, init_name.clone(), next_name.clone(), ccfg)?
                         let fairness = extract_fairness(module.clone(), cfg.spec.clone(), graph.clone())?
                         let plimit = match opts.max_states {
                             .Some(lim) => lim * 4,
@@ -2453,7 +2625,17 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall,
             }
             let dump_error = if opts.dump.len() > 0 {
                 try {
-                    let graph = build_graph(module.clone(), opts.max_states, init_name.clone(), next_name.clone())?
+                    let dcfg = CheckCfg {
+                        check_deadlock: false,
+                        view: cfg.view.clone(),
+                        alias: cfg.alias.clone(),
+                        constraints: cfg.constraints.clone(),
+                        postconditions: [],
+                        symmetry: if cfg.symmetry.len() > 0 { cfg.symmetry[0].clone() } else { "" },
+                        max_depth: opts.depth,
+                        continue_on_violation: false,
+                    }
+                    let graph = build_graph(module.clone(), opts.max_states, init_name.clone(), next_name.clone(), dcfg)?
                     write_dump(module.clone(), graph, opts.dump_mode.clone(), opts.dump.clone())
                 } catch {
                     EvalError { message } => message,
