@@ -73,7 +73,8 @@ Run on a 1-vCPU machine, 2 s timeout per checker, `--max-states 20000`.
 |---|---|---:|---|
 | `results-pre-28.md` | `bf75fa9` (before #28) | 29 / 2063 (1.4%) | dogfood-era reference |
 | `results-before.md` | main `1130718` (after #28) | 210 / 2063 (10.2%) | tla-blood only |
-| `results-after.md` | this PR | 545 / 2063 (26.4%) | with everystate oracle |
+| `results-after.md` | PR #47 | 545 / 2063 (26.4%) | with everystate oracle |
+| `results-v030.md` | v0.3.0 (`ed9f043` + release prep) | 568 / 2063 (27.5%) | oracle: 421/1212 verdicts, 355 exact matches |
 
 Differential vs everystate on `results-after`: of 1230 cases where everystate
 returns a verdict (`ok` / `violated`), tla-blood produces a verdict on 398
@@ -85,5 +86,9 @@ Bags operators (`:>`, `@@`, `\oplus`), `INSTANCE ... WITH`, `Seq(S)`, unknown
 `Init` for specs whose `SPECIFICATION` is a formula, missing extended-module
 definitions, LET bounded parameters, `CONSTANT Op(_)`, and stack overflows on
 the kafka specs; these are filed as issues #31-#40.
+
+`results-v030` (2 s timeout, 8 workers, 190 s) is the newest sweep: 568/2063 configs reach a
+verdict, 421 of the 1212 configs everystate can verdict also get one from tla-blood, and 355
+match everystate exactly on verdict + violated invariant + distinct-state count.
 
 Regenerate after any core change and diff the failure groups.
