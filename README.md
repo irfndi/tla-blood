@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/assets/badges.svg" alt="tla-blood badges: version v0.1.0, language Blood 0.0.21, license MIT, status pre-alpha" width="430">
+<img src="docs/assets/badges.svg" alt="tla-blood badges: version v0.1.0, language Blood 0.0.21, license PolyForm NC 1.0.0, status pre-alpha" width="503">
 
 # tla-blood
 
@@ -482,4 +482,9 @@ built on [Blood](https://blood-lang.org).
 
 ## License
 
-[MIT](LICENSE)
+[PolyForm Noncommercial License 1.0.0](LICENSE) — free to use for non-commercial purposes.
+
+Commercial or monetizing use requires a paid commercial license from
+Irfandi M <join.mantap@gmail.com>.
+
+Third-party material, including any vendored corpus, keeps its own license.

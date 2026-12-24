@@ -222,7 +222,7 @@ def badges_svg() -> str:
     specs = [
         ("version", f"v{version}", "#1f6feb"),
         ("language", f"Blood {BLOOD_VERSION}", "#b62324"),
-        ("license", "MIT", "#238636"),
+        ("license", "PolyForm NC 1.0.0", "#238636"),
         ("status", "pre-alpha", "#9a6700"),
     ]
     gap = 8
