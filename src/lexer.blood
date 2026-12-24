@@ -1,0 +1,239 @@
+/// Lexer for the TLA+ subset accepted by tla-blood.
+namespace tla_blood
+
+@derive(Copy, Eq)
+pub enum TokenKind {
+    Ident
+    Int
+    Str
+    Symbol
+    ModuleStart
+    ModuleEnd
+    Eof
+}
+
+pub struct Token {
+    pub kind: TokenKind
+    pub text: str
+    pub int_value: i64 = 0
+    pub line: u64 = 1
+}
+
+pub struct SyntaxError {
+    pub line: u64
+    pub message: str
+}
+
+priv fn starts_with(src: str, at: u64, pat: str) -> bool {
+    if at + pat.len() > src.len() {
+        false
+    } else {
+        src[at..at + pat.len()] == pat
+    }
+}
+
+priv fn is_letter(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_digit(b: u8) -> bool {
+    b >= '0' && b <= '9'
+}
+
+priv fn is_ident_start(b: u8) -> bool {
+    is_letter(b) || b == '_'
+}
+
+priv fn is_ident_cont(b: u8) -> bool {
+    is_letter(b) || is_digit(b) || b == '_'
+}
+
+priv fn module_name_from_header(header: str) -> Option<str> {
+    let words = header.split(" ")
+    let seen_module = false
+    let name: Option<str> = .None
+    for w in words {
+        if w.len() > 0 {
+            if seen_module {
+                name = .Some(w.clone())
+                break
+            }
+            if w == "MODULE" {
+                seen_module = true
+            }
+        }
+    }
+    name
+}
+
+/// Lexes `src` into a flat token stream. Whitespace is insignificant; line numbers on tokens
+/// let the parser skip `EXTENDS`/`VARIABLES` lines and find module boundaries.
+pub fn lex(src: str) -> Vec<Token> fails { SyntaxError } {
+    let toks: Vec<Token> = []
+    let n: u64 = src.len()
+    let i: u64 = 0
+    let line: u64 = 1
+    while i < n {
+        let c: u8 = src.byte(i)
+        if c == '\n' {
+            line += 1
+            i += 1
+        } else if c == ' ' || c == '\t' || c == '\r' {
+            i += 1
+        } else if c == '\\' && i + 1 < n && src.byte(i + 1) == '*' {
+            i += 2
+            while i < n && src.byte(i) != '\n' {
+                i += 1
+            }
+        } else if c == '(' && i + 1 < n && src.byte(i + 1) == '*' {
+            i += 2
+            let closed = false
+            while i < n && !closed {
+                if src.byte(i) == '*' && i + 1 < n && src.byte(i + 1) == ')' {
+                    i += 2
+                    closed = true
+                } else {
+                    if src.byte(i) == '\n' {
+                        line += 1
+                    }
+                    i += 1
+                }
+            }
+            if !closed {
+                fail SyntaxError { line, message: "unterminated block comment" }
+            }
+        } else if c == '-' && starts_with(src, i, "----") {
+            let start = i
+            while i < n && src.byte(i) != '\n' {
+                i += 1
+            }
+            let header = src[start..i].clone()
+            if header.contains("MODULE") {
+                match module_name_from_header(header) {
+                    .Some(name) => toks.push(Token { kind: .ModuleStart, text: name, line }),
+                    .None => fail SyntaxError { line, message: "module header has no name" },
+                }
+            }
+        } else if c == '=' && starts_with(src, i, "====") {
+            while i < n && src.byte(i) == '=' {
+                i += 1
+            }
+            toks.push(Token { kind: .ModuleEnd, text: "====", line })
+        } else if is_ident_start(c) {
+            let start = i
+            i += 1
+            while i < n && is_ident_cont(src.byte(i)) {
+                i += 1
+            }
+            toks.push(Token { kind: .Ident, text: src[start..i].clone(), line })
+        } else if is_digit(c) {
+            let start = i
+            while i < n && is_digit(src.byte(i)) {
+                i += 1
+            }
+            let text = src[start..i].clone()
+            let value: i64 = std.num.parse_i64(text) ?? 0
+            toks.push(Token { kind: .Int, text, int_value: value, line })
+        } else if c == '"' {
+            i += 1
+            let out: str = ""
+            let start = i
+            let closed = false
+            while i < n && !closed {
+                let b: u8 = src.byte(i)
+                if b == '"' {
+                    out.push(src[start..i])
+                    i += 1
+                    closed = true
+                } else if b == '\\' && i + 1 < n {
+                    out.push(src[start..i])
+                    let e: u8 = src.byte(i + 1)
+                    if e == 'n' {
+                        out.push("\n")
+                    } else if e == 't' {
+                        out.push("\t")
+                    } else if e == 'r' {
+                        out.push("\r")
+                    } else if e == '"' {
+                        out.push("\"")
+                    } else if e == '\\' {
+                        out.push("\\")
+                    } else if e < 128 {
+                        out.push_byte(e)
+                    } else {
+                        out.push(std.text.from_scalar(e.to_u32()))
+                    }
+                    i += 2
+                    start = i
+                } else {
+                    if b == '\n' {
+                        line += 1
+                    }
+                    i += 1
+                }
+            }
+            if !closed {
+                fail SyntaxError { line, message: "unterminated string literal" }
+            }
+            toks.push(Token { kind: .Str, text: out, line })
+        } else if c == '\\' {
+            // Named TLA+ operators (\in, \notin, \E, ...), or the disjunction \/.
+            if i + 1 < n && src.byte(i + 1) == '/' {
+                toks.push(Token { kind: .Symbol, text: "\\/", line })
+                i += 2
+            } else {
+                let start = i
+                i += 1
+                while i < n && is_letter(src.byte(i)) {
+                    i += 1
+                }
+                if i == start + 1 {
+                    fail SyntaxError { line, message: "unexpected backslash" }
+                }
+                toks.push(Token { kind: .Symbol, text: src[start..i].clone(), line })
+            }
+        } else if c == '/' && i + 1 < n && src.byte(i + 1) == '\\' {
+            toks.push(Token { kind: .Symbol, text: "/\\", line })
+            i += 2
+        } else if c == '/' && i + 1 < n && src.byte(i + 1) == '=' {
+            toks.push(Token { kind: .Symbol, text: "/=", line })
+            i += 2
+        } else if c == '=' && i + 1 < n && src.byte(i + 1) == '=' {
+            toks.push(Token { kind: .Symbol, text: "==", line })
+            i += 2
+        } else if c == '=' && i + 1 < n && src.byte(i + 1) == '>' {
+            toks.push(Token { kind: .Symbol, text: "=>", line })
+            i += 2
+        } else if c == '<' && i + 2 < n && src.byte(i + 1) == '=' && src.byte(i + 2) == '>' {
+            toks.push(Token { kind: .Symbol, text: "<=>", line })
+            i += 3
+        } else if c == '<' && i + 1 < n && src.byte(i + 1) == '=' {
+            toks.push(Token { kind: .Symbol, text: "<=", line })
+            i += 2
+        } else if c == '>' && i + 1 < n && src.byte(i + 1) == '=' {
+            toks.push(Token { kind: .Symbol, text: ">=", line })
+            i += 2
+        } else if c == '<' && i + 1 < n && src.byte(i + 1) == '<' {
+            toks.push(Token { kind: .Symbol, text: "<<", line })
+            i += 2
+        } else if c == '>' && i + 1 < n && src.byte(i + 1) == '>' {
+            toks.push(Token { kind: .Symbol, text: ">>", line })
+            i += 2
+        } else if c == '|' && i + 2 < n && src.byte(i + 1) == '-' && src.byte(i + 2) == '>' {
+            toks.push(Token { kind: .Symbol, text: "|->", line })
+            i += 3
+        } else if c == '.' && i + 1 < n && src.byte(i + 1) == '.' {
+            toks.push(Token { kind: .Symbol, text: "..", line })
+            i += 2
+        } else if c == '-' && i + 1 < n && src.byte(i + 1) == '>' {
+            toks.push(Token { kind: .Symbol, text: "->", line })
+            i += 2
+        } else {
+            // Single-character symbols: = < > + - * / % ( ) [ ] { } , : . ' ! @ _
+            toks.push(Token { kind: .Symbol, text: src[i..i + 1].clone(), line })
+            i += 1
+        }
+    }
+    toks.push(Token { kind: .Eof, text: "", line })
+    toks
+}

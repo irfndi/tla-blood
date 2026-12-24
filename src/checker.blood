@@ -1,0 +1,300 @@
+/// Breadth-first state exploration with distinct-state dedupe and invariant checking.
+namespace tla_blood
+
+pub struct State {
+    pub values: Vec<Value>
+    pub key: str
+}
+
+pub enum Status {
+    Ok
+    Invariant
+    Incomplete
+    Error
+}
+
+pub struct CheckResult {
+    pub status: Status
+    pub invariant: str
+    pub message: str
+    pub generated: u64
+    pub distinct: u64
+    pub queue: u64
+    pub depth: u64
+    pub trace: Vec<State>
+}
+
+pub fn status_name(s: Status) -> str {
+    match s {
+        Status.Ok => "ok",
+        Status.Invariant => "invariant",
+        Status.Incomplete => "incomplete",
+        Status.Error => "error",
+    }
+}
+
+pub fn status_exit_code(r: CheckResult) -> u8 {
+    match r.status {
+        Status.Ok => 0u8,
+        Status.Invariant => 12u8,
+        Status.Incomplete => 0u8,
+        Status.Error => 75u8,
+    }
+}
+
+priv fn state_key(m: Module, values: Vec<Value>) -> str {
+    let out: str = ""
+    for i in 0..m.vars.len() {
+        out.push(m.vars[i])
+        out.push("=")
+        out.push(value_key(values[i]))
+        out.push(";")
+    }
+    out
+}
+
+priv fn make_state(m: Module, values: Vec<Value>) -> State {
+    let key = state_key(m, values.clone())
+    State { values: values.clone(), key }
+}
+
+priv fn env_from_state(m: Module, state: State) -> Env {
+    let vars: Map<str, Value> = Map.new()
+    for i in 0..m.vars.len() {
+        vars.insert(m.vars[i].clone(), state.values[i].clone())
+    }
+    Env.with_vars(move vars)
+}
+
+priv fn state_from_vars(m: Module, env: Env) -> State fails { EvalError } {
+    let values: Vec<Value> = []
+    for v in m.vars {
+        match env.vars.lookup(v) {
+            .Some(val) => values.push(val),
+            .None => fail EvalError { message: "variable '$v' is not assigned" },
+        }
+    }
+    make_state(m, values)
+}
+
+pub fn resolve_spec(m: Module, spec_name: str) -> Option<(str, str)> {
+    match m.find(spec_name) {
+        .None => .None,
+        .Some(d) => match d.body {
+            Expr.Binary(BinOp.And, lhs, rhs) => {
+                let init_name = match lhs.clone() {
+                    Expr.Var(n) => n,
+                    _ => "",
+                }
+                let next_name = match rhs.clone() {
+                    Expr.ActionOp(inner, _) => match inner.clone() {
+                        Expr.Var(n) => n,
+                        _ => "",
+                    },
+                    Expr.Var(n) => n,
+                    _ => "",
+                }
+                if init_name != "" && next_name != "" {
+                    .Some((init_name, next_name))
+                } else {
+                    .None
+                }
+            },
+            Expr.Var(n) => .Some((n.clone(), "Next")),
+            _ => .None,
+        },
+    }
+}
+
+pub fn initial_states(m: Module, init_name: str) -> Vec<State> fails { EvalError } {
+    let d = match m.find(init_name) {
+        .Some(d) => d,
+        .None => fail EvalError { message: "unknown operator '$init_name' for Init" },
+    }
+    let outcomes = eval_expr(m, d.body, Env.new())?
+    let states: Vec<State> = []
+    for o in outcomes {
+        match o.value {
+            Value.Bool(true) => {
+                let st = state_from_vars(m, o.env)?
+                states.push(st)
+            },
+            Value.Bool(false) => (),
+            _ => fail EvalError { message: "Init must be a boolean predicate" },
+        }
+    }
+    states
+}
+
+pub fn successors(m: Module, next_name: str, cur: State) -> Vec<State> fails { EvalError } {
+    let d = match m.find(next_name) {
+        .Some(d) => d,
+        .None => fail EvalError { message: "unknown operator '$next_name' for Next" },
+    }
+    let env = env_from_state(m, cur.clone())
+    let outcomes = eval_expr(m, d.body, env)?
+    let states: Vec<State> = []
+    for o in outcomes {
+        match o.value {
+            Value.Bool(true) => {
+                let values: Vec<Value> = []
+                for i in 0..m.vars.len() {
+                    let var_name = m.vars[i].clone()
+                    match o.env.next.lookup(var_name) {
+                        .Some(v) => values.push(v),
+                        .None => values.push(cur.values[i].clone()),
+                    }
+                }
+                states.push(make_state(m, values))
+            },
+            Value.Bool(false) => (),
+            _ => fail EvalError { message: "Next must be a boolean action" },
+        }
+    }
+    states
+}
+
+pub fn invariant_holds(m: Module, inv_name: str, state: State) -> bool fails { EvalError } {
+    let d = match m.find(inv_name) {
+        .Some(d) => d,
+        .None => fail EvalError { message: "unknown invariant '$inv_name'" },
+    }
+    let env = env_from_state(m, state)
+    let outcomes = eval_expr(m, d.body, env)?
+    let holds = false
+    for o in outcomes {
+        match o.value {
+            Value.Bool(true) => {
+                holds = true
+            },
+            _ => (),
+        }
+    }
+    holds
+}
+
+priv struct Node {
+    state: State
+    parent: Option<u64>
+    depth: u64
+}
+
+priv fn build_trace(nodes: Vec<Node>, id: u64) -> Vec<State> {
+    let rev: Vec<State> = []
+    let cur: u64 = id
+    let more = true
+    while more {
+        let n = nodes[cur].clone()
+        rev.push(n.state)
+        match n.parent {
+            .Some(p) => {
+                cur = p
+            },
+            .None => {
+                more = false
+            },
+        }
+    }
+    let out: Vec<State> = []
+    let total = rev.len()
+    for i in 0..total {
+        out.push(rev[total - 1 - i].clone())
+    }
+    out
+}
+
+priv fn max_depth_of(nodes: Vec<Node>) -> u64 {
+    let best: u64 = 0
+    for n in nodes {
+        if n.depth > best {
+            best = n.depth
+        }
+    }
+    best
+}
+
+pub fn check(m: Module, invariants: Vec<str>, max_states: Option<u64>, init_name: str, next_name: str) -> CheckResult fails { EvalError } {
+    let nodes: Vec<Node> = []
+    let queue: Vec<u64> = []
+    let seen: Map<str, u64> = Map.new()
+    let generated: u64 = 0
+    let head: u64 = 0
+    let limit_hit = false
+
+    let inits = initial_states(m, init_name)?
+    for st in inits {
+        generated += 1
+        if !seen.contains(st.key) {
+            if limit_hit {
+            } else if max_states is .Some(lim) && seen.len() >= lim {
+                limit_hit = true
+            } else {
+                let id = nodes.len()
+                nodes.push(Node { state: st.clone(), parent: .None, depth: 1 })
+                seen.insert(st.key.clone(), id)
+                queue.push(id)
+                for inv in invariants {
+                    if !invariant_holds(m, inv, st.clone())? {
+                        return CheckResult {
+                            status: Status.Invariant,
+                            invariant: inv.clone(),
+                            message: "Invariant violation",
+                            generated,
+                            distinct: seen.len(),
+                            queue: queue.len() - head,
+                            depth: 1,
+                            trace: build_trace(nodes, id),
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    while head < queue.len() && !limit_hit {
+        let id = queue[head]
+        head += 1
+        let node = nodes[id].clone()
+        let succs = successors(m, next_name, node.state.clone())?
+        for s in succs {
+            generated += 1
+            if !seen.contains(s.key) {
+                if max_states is .Some(lim) && seen.len() >= lim {
+                    limit_hit = true
+                } else {
+                    let new_id = nodes.len()
+                    nodes.push(Node { state: s.clone(), parent: .Some(id), depth: node.depth + 1 })
+                    seen.insert(s.key.clone(), new_id)
+                    queue.push(new_id)
+                    for inv in invariants {
+                        if !invariant_holds(m, inv, s.clone())? {
+                            return CheckResult {
+                                status: Status.Invariant,
+                                invariant: inv.clone(),
+                                message: "Invariant violation",
+                                generated,
+                                distinct: seen.len(),
+                                queue: queue.len() - head,
+                                depth: node.depth + 1,
+                                trace: build_trace(nodes, new_id),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let status = if limit_hit { Status.Incomplete } else { Status.Ok }
+    let message = if limit_hit { "Reached max-states limit" } else { "" }
+    CheckResult {
+        status,
+        invariant: "",
+        message,
+        generated,
+        distinct: seen.len(),
+        queue: queue.len() - head,
+        depth: max_depth_of(nodes),
+        trace: [],
+    }
+}

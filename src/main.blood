@@ -1,0 +1,221 @@
+/// `tla-blood` command line: parse a TLA+ module, read its .cfg, and model check it.
+namespace tla_blood
+
+pub struct CliOptions {
+    pub spec_path: str = ""
+    pub cfg_path: str = ""
+    pub json: bool = false
+    pub invariants: Vec<str>
+    pub max_states: Option<u64> = .None
+    pub help: bool = false
+}
+
+pub struct UsageError {
+    pub message: str
+}
+
+const USAGE: str = "Usage: tla-blood <spec.tla> [--cfg file] [-json] [--invariant NAME] [--max-states N]\n"
+
+priv fn parse_cli(args: Vec<str>) -> CliOptions fails { UsageError } {
+    let opts = CliOptions { invariants: [] }
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "-json" || a == "--json" {
+            opts.json = true
+            i += 1
+        } else if a == "--help" || a == "-h" {
+            opts.help = true
+            i += 1
+        } else if a == "--cfg" || a == "-config" || a == "--config" {
+            if i + 1 >= args.len() {
+                fail UsageError { message: "missing value for $a" }
+            }
+            opts.cfg_path = args[i + 1].clone()
+            i += 2
+        } else if a == "--invariant" {
+            if i + 1 >= args.len() {
+                fail UsageError { message: "missing value for --invariant" }
+            }
+            opts.invariants.push(args[i + 1].clone())
+            i += 2
+        } else if a == "--max-states" {
+            if i + 1 >= args.len() {
+                fail UsageError { message: "missing value for --max-states" }
+            }
+            let text = args[i + 1].clone()
+            let parsed = try { std.num.parse_u64(text)? } catch {
+                std.Malformed { .. } => fail UsageError { message: "invalid --max-states value '$text'" },
+                std.Overflow { .. } => fail UsageError { message: "invalid --max-states value '$text'" },
+            }
+            opts.max_states = .Some(parsed)
+            i += 2
+        } else if a.starts_with("-") {
+            fail UsageError { message: "unknown option '$a'" }
+        } else if opts.spec_path == "" {
+            opts.spec_path = a
+            i += 1
+        } else {
+            fail UsageError { message: "unexpected argument '$a'" }
+        }
+    }
+    opts
+}
+
+priv fn read_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn error_result(message: str) -> CheckResult {
+    CheckResult {
+        status: Status.Error,
+        invariant: "",
+        message: message.clone(),
+        generated: 0,
+        distinct: 0,
+        queue: 0,
+        depth: 0,
+        trace: [],
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    let opts = try { parse_cli(args)? } catch {
+        UsageError { message } => {
+            std.sys.Stdio.eprintln("Error: $message")
+            return 2u8
+        },
+    }
+    if opts.help {
+        std.sys.Stdio.write_out(USAGE) ?? ()
+        return 0u8
+    }
+    if opts.spec_path == "" {
+        std.sys.Stdio.eprintln(USAGE)
+        return 2u8
+    }
+
+    let spec_text = match read_file(opts.spec_path.clone()) {
+        .Some(t) => t,
+        .None => {
+            std.sys.Stdio.eprintln("Error: cannot read spec '${opts.spec_path}'")
+            return 150u8
+        },
+    }
+
+    let toks = try { lex(spec_text)? } catch {
+        SyntaxError { line, message } => {
+            std.sys.Stdio.eprintln("Error: parse error at line $line: $message")
+            return 150u8
+        },
+    }
+    let module = try { parse_module(move toks)? } catch {
+        SyntaxError { line, message } => {
+            std.sys.Stdio.eprintln("Error: parse error at line $line: $message")
+            return 150u8
+        },
+    }
+
+    let cfg_text: Option<str> = .None
+    let cfg_given = opts.cfg_path.len() > 0
+    let cfg_path = opts.cfg_path.clone()
+    if cfg_given {
+        match read_file(cfg_path.clone()) {
+            .Some(t) => cfg_text = .Some(t),
+            .None => {
+                std.sys.Stdio.eprintln("Error: cannot read config '$cfg_path'")
+                return 151u8
+            },
+        }
+    } else if opts.spec_path.ends_with(".tla") {
+        let derived = "${opts.spec_path[0..opts.spec_path.len() - 4]}.cfg"
+        match read_file(derived.clone()) {
+            .Some(t) => cfg_text = .Some(t),
+            .None => (),
+        }
+    }
+    let cfg = match cfg_text {
+        .Some(t) => parse_cfg(t),
+        .None => Config { invariants: [] },
+    }
+
+    let init_name = if cfg.init.len() > 0 { cfg.init.clone() } else { "Init" }
+    let next_name = if cfg.next.len() > 0 { cfg.next.clone() } else { "Next" }
+    if cfg.spec.len() > 0 && cfg.init.len() == 0 && cfg.next.len() == 0 {
+        match resolve_spec(module.clone(), cfg.spec.clone()) {
+            .Some(pair) => {
+                init_name = pair.0.clone()
+                next_name = pair.1.clone()
+            },
+            .None => (),
+        }
+    }
+
+    let invariants: Vec<str> = []
+    for inv in cfg.invariants {
+        invariants.push(inv.clone())
+    }
+    for inv in opts.invariants {
+        let duplicate = false
+        for existing in invariants {
+            if existing == inv {
+                duplicate = true
+            }
+        }
+        if !duplicate {
+            invariants.push(inv.clone())
+        }
+    }
+    if invariants.len() == 0 {
+        let msg = "no invariant specified (add INVARIANT NAME to the .cfg or pass --invariant NAME)"
+        if opts.json {
+            let out = result_json(module, error_result(msg))
+            out.push("\n")
+            std.sys.Stdio.write_out(out) ?? ()
+            std.sys.Stdio.eprintln("Error: $msg")
+        } else {
+            std.sys.Stdio.eprintln("Error: $msg")
+        }
+        151u8
+    } else {
+        let missing = ""
+        for inv in invariants {
+            if module.find(inv) is .None {
+                missing = inv.clone()
+            }
+        }
+        if missing.len() > 0 {
+            let msg = "unknown invariant '$missing'"
+            if opts.json {
+                let out = result_json(module, error_result(msg))
+            out.push("\n")
+            std.sys.Stdio.write_out(out) ?? ()
+                std.sys.Stdio.eprintln("Error: $msg")
+            } else {
+                std.sys.Stdio.eprintln("Error: $msg")
+            }
+            151u8
+        } else {
+            let result = try {
+                check(module.clone(), invariants, opts.max_states, init_name, next_name)?
+            } catch {
+                EvalError { message } => error_result(message),
+            }
+            let output = if opts.json {
+                let j = result_json(module, result.clone())
+                j.push("\n")
+                j
+            } else {
+                result_text(module, result.clone())
+            }
+            std.sys.Stdio.write_out(output) ?? ()
+            status_exit_code(result)
+        }
+    }
+}

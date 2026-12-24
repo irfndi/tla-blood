@@ -1,0 +1,187 @@
+namespace tla_blood
+
+priv fn parse_src(src: str) -> Module fails { SyntaxError } {
+    let toks = lex(src)?
+    parse_module(move toks)?
+}
+
+priv fn counter_module() -> Module fails { SyntaxError } {
+    parse_src(r#"
+---- MODULE Counter ----
+EXTENDS Naturals
+VARIABLE n
+
+Init == n = 0
+Next == n < 5 /\ n' = n + 1
+Spec == Init /\ [][Next]_n
+
+TypeOK == n \in 0..5
+NeverFour == n /= 4
+===="#)?
+}
+
+priv fn eval_named(m: Module, name: str, env: Env) -> Outcome fails { EvalError } {
+    match m.find(name) {
+        .Some(d) => eval_single(m, d.body, env)?,
+        .None => fail EvalError { message: "missing operator '$name'" },
+    }
+}
+
+priv fn store_module() -> Module fails { SyntaxError } {
+    parse_src(r#"
+---- MODULE Store ----
+EXTENDS Naturals
+Calls == {"a", "b"}
+VARIABLES memory, read, pc
+
+Init == memory = 0 /\ read = [c \in Calls |-> 0] /\ pc = [c \in Calls |-> "load"]
+
+Load(c) == /\ pc[c] = "load"
+           /\ read' = [read EXCEPT ![c] = memory]
+           /\ pc' = [pc EXCEPT ![c] = "save"] /\ UNCHANGED memory
+
+Save(c) == /\ pc[c] = "save"
+           /\ memory' = read[c] + 1
+           /\ pc' = [pc EXCEPT ![c] = "done"] /\ UNCHANGED read
+
+Next == \E c \in Calls : Load(c) \/ Save(c)
+
+NoLostUpdates == (\A c \in Calls : pc[c] = "done") => memory = 2
+===="#)?
+}
+
+test "lexer splits module header, symbols, strings and comments" {
+    let toks = lex(r#"
+---- MODULE T ----
+\* a comment with /\ inside
+VARIABLE n
+A == n \in 0..2 /\ n' /= 1 \* trailing
+B == {"x", "a\/b"}
+===="#)?
+    let kinds: Vec<str> = []
+    for t in toks {
+        if t.kind is .ModuleStart { kinds.push("start") }
+        if t.kind is .Symbol && t.text == "/\\" { kinds.push("and") }
+        if t.kind is .Symbol && t.text == "\\in" { kinds.push("in") }
+        if t.kind is .Str { kinds.push(t.text.clone()) }
+    }
+    let joined: str = ""
+    for k in kinds {
+        joined.push("$k,")
+    }
+    assert joined == "start,in,and,x,a/b,"
+}
+
+test "parser reads counter definitions and resolves the specification" {
+    let m = counter_module()?
+    assert m.vars == ["n"]
+    assert m.defs.len() == 5
+    let resolved = resolve_spec(m.clone(), "Spec")
+    assert resolved is .Some(pair) && pair.0 == "Init" && pair.1 == "Next"
+}
+
+test "parser reads store actions, function constructors, EXCEPT and quantifiers" {
+    let m = store_module()?
+    assert m.vars == ["memory", "read", "pc"]
+    assert m.find("Load") is .Some(load) && load.params == ["c"]
+    assert m.find("Next") is .Some(next) && next.params.len() == 0
+}
+
+test "sets dedupe and order canonically; equality ignores order" {
+    let a = make_set([Value.Int(2), Value.Int(1), Value.Int(2)])
+    let b = make_set([Value.Int(1), Value.Int(2)])
+    assert value_eq(a.clone(), b.clone())
+    assert value_key(a) == value_key(b)
+    assert value_show(a) == "{1, 2}"
+}
+
+test "records, tuples, sequences, functions and their canonical keys" {
+    let r = make_rec([("b", Value.Int(2)), ("a", Value.Str("x"))])
+    assert value_show(r.clone()) == "[a |-> \"x\", b |-> 2]"
+    let tup = Value.Tuple([Value.Int(1), Value.Bool(true)])
+    assert value_show(tup.clone()) == "<<1, TRUE>>"
+    let seq = Value.Seq([Value.Str("a"), Value.Str("b")])
+    assert value_show(seq.clone()) == "<<\"a\", \"b\">>"
+    let f = make_func([(Value.Str("a"), Value.Int(1)), (Value.Str("b"), Value.Int(2))])
+    assert value_show(f.clone()) == "[\"a\" |-> 1, \"b\" |-> 2]"
+    assert value_key(r) != value_key(f)
+}
+
+test "evaluator handles arithmetic, IF, quantifiers and set operators" {
+    let m = parse_src(r#"
+---- MODULE E ----
+VARIABLES x, s
+Init == x = 1 /\ s = {1, 2, 3}
+Sum == (IF x = 1 THEN 10 ELSE 0) + 5
+All == \A e \in s : e > 0
+Some == \E e \in s : e = 2
+Both == ({1, 2} \cup {2, 3}) = {1, 2, 3} /\ {1, 2} \cap {2, 3} = {2} /\ {1} \subseteq {1, 2}
+Step == x < 3 /\ x' = x + 1
+===="#)?
+    let vars: Map<str, Value> = Map.new()
+    vars.insert("x", Value.Int(1))
+    vars.insert("s", make_set([Value.Int(1), Value.Int(2), Value.Int(3)]))
+    let env = Env.with_vars(move vars)
+    assert value_eq(eval_named(m.clone(), "Sum", env.clone())?.value, Value.Int(15))
+    assert value_eq(eval_named(m.clone(), "All", env.clone())?.value, Value.Bool(true))
+    assert value_eq(eval_named(m.clone(), "Some", env.clone())?.value, Value.Bool(true))
+    assert value_eq(eval_named(m.clone(), "Both", env.clone())?.value, Value.Bool(true))
+}
+
+test "checker explores Counter and finds no violation" {
+    let m = counter_module()?
+    let invs: Vec<str> = ["TypeOK"]
+    let res = check(m, invs, .None, "Init", "Next")?
+    assert res.status is .Ok
+    assert res.generated == 6
+    assert res.distinct == 6
+    assert res.queue == 0
+    assert res.trace.len() == 0
+}
+
+test "checker reports NeverFour with a five-state trace" {
+    let m = counter_module()?
+    let invs: Vec<str> = ["TypeOK", "NeverFour"]
+    let res = check(m, invs, .None, "Init", "Next")?
+    assert res.status is .Invariant
+    assert res.invariant == "NeverFour"
+    assert res.trace.len() == 5
+    assert value_eq(res.trace[4].values[0].clone(), Value.Int(4))
+}
+
+test "checker reports the lost-update invariant in Store" {
+    let m = store_module()?
+    let invs: Vec<str> = ["NoLostUpdates"]
+    let res = check(m, invs, .None, "Init", "Next")?
+    assert res.status is .Invariant
+    assert res.invariant == "NoLostUpdates"
+    assert res.trace.len() == 5
+    assert value_eq(res.trace[4].values[0].clone(), Value.Int(1))
+    assert res.distinct > 10
+}
+
+test "checker stops at max-states and reports incomplete" {
+    let m = counter_module()?
+    let invs: Vec<str> = ["TypeOK"]
+    let res = check(m, invs, .Some(3u64), "Init", "Next")?
+    assert res.status is .Incomplete
+    assert res.distinct == 3
+}
+
+test "cfg parser reads specification, init, next and invariants" {
+    let cfg = parse_cfg("SPECIFICATION Spec\nINIT Init\nNEXT Next\nINVARIANT TypeOK NeverFour\nCHECK_DEADLOCK FALSE\n")
+    assert cfg.spec == "Spec"
+    assert cfg.init == "Init"
+    assert cfg.next == "Next"
+    assert cfg.invariants == ["TypeOK", "NeverFour"]
+}
+
+test "json report quotes values and carries counts and trace" {
+    let m = counter_module()?
+    let invs: Vec<str> = ["NeverFour"]
+    let res = check(m, invs, .None, "Init", "Next")?
+    let json = result_json(m, res)
+    assert json.starts_with("{\"status\":\"invariant\",\"name\":\"NeverFour\"")
+    assert json.contains("\"generated\":5,\"distinct\":5,\"queue\":1,\"depth\":5")
+    assert json.contains("\"state\":{\"n\":\"4\"}")
+}

@@ -1,0 +1,462 @@
+/// Recursive-descent parser for the TLA+ subset.
+namespace tla_blood
+
+pub struct Parser {
+    pub toks: Vec<Token>
+    pub pos: u64
+}
+
+priv fn Parser.peek(p: Parser) -> Token {
+    p.toks[p.pos].clone()
+}
+
+priv fn peek_at(p: Parser, offset: u64) -> Token {
+    let i = p.pos + offset
+    if i < p.toks.len() {
+        p.toks[i].clone()
+    } else {
+        Token { kind: .Eof, text: "", line: 0 }
+    }
+}
+
+priv fn Parser.advance(mut p: Parser) -> Token {
+    let t = p.toks[p.pos].clone()
+    if p.pos + 1 < p.toks.len() {
+        p.pos += 1
+    }
+    t
+}
+
+priv fn expect_sym(mut p: Parser, sym: str) -> Token fails { SyntaxError } {
+    let t = p.peek()
+    if t.kind is .Symbol && t.text == sym {
+        p.advance()
+    } else {
+        fail SyntaxError { line: t.line, message: "expected '$sym', found '${t.text}'" }
+    }
+}
+
+priv fn expect_ident(mut p: Parser) -> Token fails { SyntaxError } {
+    let t = p.peek()
+    if t.kind is .Ident {
+        p.advance()
+    } else {
+        fail SyntaxError { line: t.line, message: "expected an identifier, found '${t.text}'" }
+    }
+}
+
+priv fn is_sym(p: Parser, sym: str) -> bool {
+    let t = p.peek()
+    t.kind is .Symbol && t.text == sym
+}
+
+priv fn infix_info(text: str) -> Option<(BinOp, u8, bool)> {
+    if text == "<=>" { .Some((BinOp.Iff, 1, false)) }
+    else if text == "=>" { .Some((BinOp.Implies, 2, true)) }
+    else if text == "\\/" { .Some((BinOp.Or, 3, false)) }
+    else if text == "/\\" { .Some((BinOp.And, 4, false)) }
+    else if text == "=" { .Some((BinOp.Eq, 5, false)) }
+    else if text == "/=" { .Some((BinOp.Neq, 5, false)) }
+    else if text == "<" { .Some((BinOp.Lt, 5, false)) }
+    else if text == "<=" { .Some((BinOp.Le, 5, false)) }
+    else if text == ">" { .Some((BinOp.Gt, 5, false)) }
+    else if text == ">=" { .Some((BinOp.Ge, 5, false)) }
+    else if text == "\\in" { .Some((BinOp.In, 5, false)) }
+    else if text == "\\notin" { .Some((BinOp.NotIn, 5, false)) }
+    else if text == "\\subseteq" { .Some((BinOp.Subseteq, 5, false)) }
+    else if text == "\\cup" || text == "\\union" { .Some((BinOp.Union, 6, false)) }
+    else if text == "\\cap" || text == "\\intersect" { .Some((BinOp.Inter, 6, false)) }
+    else if text == ".." { .Some((BinOp.Range, 7, false)) }
+    else if text == "+" { .Some((BinOp.Add, 8, false)) }
+    else if text == "-" { .Some((BinOp.Sub, 8, false)) }
+    else if text == "*" { .Some((BinOp.Mul, 9, false)) }
+    else if text == "/" || text == "\\div" { .Some((BinOp.Div, 9, false)) }
+    else if text == "%" || text == "\\bmod" { .Some((BinOp.Mod, 9, false)) }
+    else { .None }
+}
+
+pub fn parse_expr(mut p: Parser, min_prec: u8) -> Expr fails { SyntaxError } {
+    let left = parse_unary(mut p)?
+    let result = loop {
+        let t = p.peek()
+        if !(t.kind is .Symbol) {
+            break left
+        }
+        match infix_info(t.text) {
+            .Some(info) => {
+                let (op, prec, right_assoc) = info
+                if prec < min_prec {
+                    break left
+                }
+                p.advance()
+                let next_min = if right_assoc { prec } else { prec + 1u8 }
+                let right = parse_expr(mut p, next_min)?
+                left = Expr.Binary(op, left, right)
+            },
+            .None => break left,
+        }
+    }
+    result
+}
+
+priv fn parse_unary(mut p: Parser) -> Expr fails { SyntaxError } {
+    let t = p.peek()
+    if t.kind is .Symbol && (t.text == "/\\" || t.text == "\\/") {
+        // Leading bullet in a multi-line conjunction/disjunction: `== /\ a /\ b`.
+        p.advance()
+        parse_expr(mut p, 0)?
+    } else if t.kind is .Symbol && t.text == "~" {
+        p.advance()
+        let inner = parse_unary(mut p)?
+        Expr.Unary(UnOp.Not, inner)
+    } else if t.kind is .Symbol && t.text == "-" {
+        p.advance()
+        let inner = parse_unary(mut p)?
+        Expr.Unary(UnOp.Neg, inner)
+    } else {
+        parse_postfix(mut p)?
+    }
+}
+
+priv fn parse_postfix(mut p: Parser) -> Expr fails { SyntaxError } {
+    let base = parse_primary(mut p)?
+    let result = loop {
+        let t = p.peek()
+        if t.kind is .Symbol && t.text == "'" {
+            p.advance()
+            match base {
+                Expr.Var(name) => base = Expr.Prime(name),
+                _ => fail SyntaxError { line: t.line, message: "prime (') applies only to a variable" },
+            }
+        } else if t.kind is .Symbol && t.text == "[" {
+            p.advance()
+            let args: Vec<Expr> = []
+            args.push(parse_expr(mut p, 0)?)
+            while is_sym(p, ",") {
+                p.advance()
+                args.push(parse_expr(mut p, 0)?)
+            }
+            expect_sym(mut p, "]")?
+            base = Expr.Apply(base, args)
+        } else if t.kind is .Symbol && t.text == "." {
+            p.advance()
+            let field = expect_ident(mut p)?
+            base = Expr.Field(base, field.text)
+        } else {
+            break base
+        }
+    }
+    result
+}
+
+priv fn parse_binders(mut p: Parser) -> Vec<Binder> fails { SyntaxError } {
+    let binders: Vec<Binder> = []
+    let more = true
+    while more {
+        let name = expect_ident(mut p)?
+        expect_sym(mut p, "\\in")?
+        let domain = parse_expr(mut p, 0)?
+        binders.push(Binder { name: name.text, domain })
+        if is_sym(p, ",") {
+            p.advance()
+        } else {
+            more = false
+        }
+    }
+    binders
+}
+
+priv fn parse_args(mut p: Parser) -> Vec<Expr> fails { SyntaxError } {
+    expect_sym(mut p, "(")?
+    let args: Vec<Expr> = []
+    if !is_sym(p, ")") {
+        args.push(parse_expr(mut p, 0)?)
+        while is_sym(p, ",") {
+            p.advance()
+            args.push(parse_expr(mut p, 0)?)
+        }
+    }
+    expect_sym(mut p, ")")?
+    args
+}
+
+priv fn parse_if(mut p: Parser) -> Expr fails { SyntaxError } {
+    p.advance() // IF
+    let cond = parse_expr(mut p, 0)?
+    let then_tok = expect_ident(mut p)?
+    if then_tok.text != "THEN" {
+        fail SyntaxError { line: then_tok.line, message: "expected THEN, found '${then_tok.text}'" }
+    }
+    let then_expr = parse_expr(mut p, 0)?
+    let else_tok = expect_ident(mut p)?
+    if else_tok.text != "ELSE" {
+        fail SyntaxError { line: else_tok.line, message: "expected ELSE, found '${else_tok.text}'" }
+    }
+    let else_expr = parse_expr(mut p, 0)?
+    Expr.If(cond, then_expr, else_expr)
+}
+
+priv fn parse_set(mut p: Parser) -> Expr fails { SyntaxError } {
+    p.advance() // {
+    if is_sym(p, "}") {
+        p.advance()
+        return Expr.SetEnum([])
+    }
+    let t0 = p.peek()
+    let t1 = peek_at(p, 1)
+    if t0.kind is .Ident && t1.kind is .Symbol && t1.text == "\\in" {
+        let binders = parse_binders(mut p)?
+        expect_sym(mut p, ":")?
+        let body = parse_expr(mut p, 0)?
+        expect_sym(mut p, "}")?
+        return Expr.SetFilter(binders, body)
+    }
+    let first = parse_expr(mut p, 0)?
+    if is_sym(p, ":") {
+        p.advance()
+        let binders = parse_binders(mut p)?
+        expect_sym(mut p, "}")?
+        return Expr.SetMap(first, binders)
+    }
+    let items: Vec<Expr> = []
+    items.push(first)
+    while is_sym(p, ",") {
+        p.advance()
+        items.push(parse_expr(mut p, 0)?)
+    }
+    expect_sym(mut p, "}")?
+    Expr.SetEnum(items)
+}
+
+priv fn parse_except_updates(mut p: Parser) -> Vec<ExceptUpdate> fails { SyntaxError } {
+    let updates: Vec<ExceptUpdate> = []
+    let more = true
+    while more {
+        expect_sym(mut p, "!")?
+        let path: Vec<ExceptPath> = []
+        let path_more = true
+        while path_more {
+            if is_sym(p, "[") {
+                p.advance()
+                let key = parse_expr(mut p, 0)?
+                expect_sym(mut p, "]")?
+                path.push(ExceptPath.Index(key))
+            } else if is_sym(p, ".") {
+                p.advance()
+                let field = expect_ident(mut p)?
+                path.push(ExceptPath.Field(field.text))
+            } else {
+                path_more = false
+            }
+        }
+        expect_sym(mut p, "=")?
+        let value = parse_expr(mut p, 0)?
+        updates.push(ExceptUpdate { path, value })
+        if is_sym(p, ",") {
+            p.advance()
+        } else {
+            more = false
+        }
+    }
+    updates
+}
+
+priv fn parse_bracket(mut p: Parser) -> Expr fails { SyntaxError } {
+    p.advance() // [
+    let t0 = p.peek()
+    if t0.kind is .Symbol && t0.text == "]" {
+        // `[]` (always) prefix; parse the action operator that follows.
+        p.advance()
+        return parse_bracket(mut p)?
+    }
+    let t1 = peek_at(p, 1)
+    if t0.kind is .Ident && t1.kind is .Symbol && t1.text == "|->" {
+        // Record literal: [a |-> 1, b |-> 2]
+        let fields: Vec<(str, Expr)> = []
+        let more = true
+        while more {
+            let name = expect_ident(mut p)?
+            expect_sym(mut p, "|->")?
+            let value = parse_expr(mut p, 0)?
+            fields.push((name.text, value))
+            if is_sym(p, ",") {
+                p.advance()
+            } else {
+                more = false
+            }
+        }
+        expect_sym(mut p, "]")?
+        return Expr.Record(fields)
+    }
+    if t0.kind is .Ident && t1.kind is .Symbol && t1.text == "\\in" {
+        // Function constructor: [c \in S |-> e]
+        let binders = parse_binders(mut p)?
+        expect_sym(mut p, "|->")?
+        let body = parse_expr(mut p, 0)?
+        expect_sym(mut p, "]")?
+        return Expr.FuncCtor(binders, body)
+    }
+    let base = parse_expr(mut p, 0)?
+    let after = p.peek()
+    if after.kind is .Symbol && after.text == "]" {
+        p.advance()
+        let var_tok = expect_ident(mut p)?
+        return Expr.ActionOp(base, var_tok.text)
+    }
+    let kw = expect_ident(mut p)?
+    if kw.text != "EXCEPT" {
+        fail SyntaxError { line: kw.line, message: "expected EXCEPT or ]_var, found '${kw.text}'" }
+    }
+    let updates = parse_except_updates(mut p)?
+    expect_sym(mut p, "]")?
+    Expr.Except(base, updates)
+}
+
+priv fn parse_primary(mut p: Parser) -> Expr fails { SyntaxError } {
+    let t = p.peek()
+    if t.kind is .Int {
+        p.advance()
+        return Expr.Int(t.int_value)
+    }
+    if t.kind is .Str {
+        p.advance()
+        return Expr.Str(t.text)
+    }
+    if t.kind is .Symbol {
+        if t.text == "(" {
+            p.advance()
+            let first = parse_expr(mut p, 0)?
+            if is_sym(p, ",") {
+                let items: Vec<Expr> = []
+                items.push(first)
+                while is_sym(p, ",") {
+                    p.advance()
+                    items.push(parse_expr(mut p, 0)?)
+                }
+                expect_sym(mut p, ")")?
+                return Expr.Tuple(items)
+            }
+            expect_sym(mut p, ")")?
+            return first
+        }
+        if t.text == "{" {
+            return parse_set(mut p)?
+        }
+        if t.text == "[" {
+            return parse_bracket(mut p)?
+        }
+        if t.text == "<<" {
+            p.advance()
+            let items: Vec<Expr> = []
+            if !is_sym(p, ">>") {
+                items.push(parse_expr(mut p, 0)?)
+                while is_sym(p, ",") {
+                    p.advance()
+                    items.push(parse_expr(mut p, 0)?)
+                }
+            }
+            expect_sym(mut p, ">>")?
+            return Expr.Tuple(items)
+        }
+        if t.text == "\\E" || t.text == "\\A" {
+            p.advance()
+            let kind = if t.text == "\\E" { QuantKind.Exists } else { QuantKind.Forall }
+            let binders = parse_binders(mut p)?
+            expect_sym(mut p, ":")?
+            let body = parse_expr(mut p, 0)?
+            return Expr.Quant(kind, binders, body)
+        }
+        fail SyntaxError { line: t.line, message: "unexpected symbol '${t.text}'" }
+    }
+    if t.kind is .Ident {
+        if t.text == "TRUE" {
+            p.advance()
+            return Expr.Bool(true)
+        }
+        if t.text == "FALSE" {
+            p.advance()
+            return Expr.Bool(false)
+        }
+        if t.text == "IF" {
+            return parse_if(mut p)?
+        }
+        if t.text == "UNCHANGED" {
+            p.advance()
+            let operand = parse_unary(mut p)?
+            return Expr.Unchanged(operand)
+        }
+        p.advance()
+        if is_sym(p, "(") {
+            let args = parse_args(mut p)?
+            return Expr.OpCall(t.text, args)
+        }
+        return Expr.Var(t.text)
+    }
+    fail SyntaxError { line: t.line, message: "unexpected token '${t.text}'" }
+}
+
+pub fn parse_module(move toks: Vec<Token>) -> Module fails { SyntaxError } {
+    let p = Parser { toks, pos: 0 }
+    let name: str = ""
+    let vars: Vec<str> = []
+    let defs: Vec<Def> = []
+    while !(p.peek().kind is .Eof) {
+        let t = p.peek()
+        if t.kind is .ModuleStart {
+            name = t.text
+            p.advance()
+        } else if t.kind is .ModuleEnd {
+            break
+        } else if t.kind is .Ident && (t.text == "EXTENDS" || t.text == "CONSTANT" || t.text == "CONSTANTS") {
+            let ln = t.line
+            p.advance()
+            while !(p.peek().kind is .Eof) && p.peek().line == ln && !(p.peek().kind is .ModuleEnd) {
+                p.advance()
+            }
+        } else if t.kind is .Ident && (t.text == "VARIABLES" || t.text == "VARIABLE") {
+            let ln = t.line
+            p.advance()
+            let more = true
+            while more {
+                let nt = p.peek()
+                if nt.kind is .Ident && nt.line == ln {
+                    vars.push(nt.text)
+                    p.advance()
+                    let sep = p.peek()
+                    if sep.kind is .Symbol && sep.text == "," && sep.line == ln {
+                        p.advance()
+                    } else {
+                        more = false
+                    }
+                } else {
+                    more = false
+                }
+            }
+        } else if t.kind is .Ident {
+            let def_name = p.advance()
+            let params: Vec<str> = []
+            if is_sym(p, "(") {
+                p.advance()
+                if !is_sym(p, ")") {
+                    let first_param = expect_ident(mut p)?
+                    params.push(first_param.text)
+                    while is_sym(p, ",") {
+                        p.advance()
+                        let next_param = expect_ident(mut p)?
+                        params.push(next_param.text)
+                    }
+                }
+                expect_sym(mut p, ")")?
+            }
+            expect_sym(mut p, "==")?
+            let body = parse_expr(mut p, 0)?
+            defs.push(Def { name: def_name.text, params, body })
+        } else {
+            fail SyntaxError { line: t.line, message: "unexpected token '${t.text}' at top level" }
+        }
+    }
+    if name == "" {
+        fail SyntaxError { line: 1, message: "no MODULE header found" }
+    }
+    Module { name, vars, defs }
+}

@@ -1,0 +1,123 @@
+/// TLC-style text report and `-json` output for a check result.
+namespace tla_blood
+
+pub fn json_quoted(s: str) -> str {
+    let out: str = "\""
+    for c in s.chars() {
+        if c == 34u32 {
+            out.push("\\\"")
+        } else if c == 92u32 {
+            out.push("\\\\")
+        } else if c == 10u32 {
+            out.push("\\n")
+        } else if c == 13u32 {
+            out.push("\\r")
+        } else if c == 9u32 {
+            out.push("\\t")
+        } else if c < 32u32 {
+            out.push(" ")
+        } else {
+            out.push(std.text.from_scalar(c))
+        }
+    }
+    out.push("\"")
+    out
+}
+
+pub fn result_json(m: Module, r: CheckResult) -> str {
+    let o: str = "{\"status\":"
+    o.push(json_quoted(status_name(r.status)))
+    if r.invariant.len() > 0 {
+        o.push(",\"name\":")
+        o.push(json_quoted(r.invariant))
+    }
+    if r.message.len() > 0 {
+        o.push(",\"message\":")
+        o.push(json_quoted(r.message))
+    }
+    o.push(",\"generated\":${r.generated}")
+    o.push(",\"distinct\":${r.distinct}")
+    o.push(",\"queue\":${r.queue}")
+    o.push(",\"depth\":${r.depth}")
+    o.push(",\"vars\":[")
+    for i in 0..m.vars.len() {
+        if i > 0 {
+            o.push(",")
+        }
+        o.push(json_quoted(m.vars[i]))
+    }
+    o.push("]")
+    if r.trace.len() > 0 {
+        o.push(",\"trace\":[")
+        for i in 0..r.trace.len() {
+            if i > 0 {
+                o.push(",")
+            }
+            o.push("{\"action\":null,\"state\":{")
+            let st = r.trace[i].clone()
+            for j in 0..m.vars.len() {
+                if j > 0 {
+                    o.push(",")
+                }
+                o.push(json_quoted(m.vars[j]))
+                o.push(":")
+                o.push(json_quoted(value_show(st.values[j].clone())))
+            }
+            o.push("}}")
+        }
+        o.push("]")
+    }
+    o.push("}")
+    o
+}
+
+priv fn counts_line(r: CheckResult) -> str {
+    "${r.generated} states generated, ${r.distinct} distinct states found, ${r.queue} states left on queue."
+}
+
+pub fn trace_text(m: Module, r: CheckResult) -> str {
+    let out: str = ""
+    for i in 0..r.trace.len() {
+        let st = r.trace[i].clone()
+        if i > 0 {
+            out.push("\n")
+        }
+        if i == 0 {
+            out.push("State 1: <Initial predicate>\n")
+        } else {
+            out.push("State ${i + 1}:\n")
+        }
+        for j in 0..m.vars.len() {
+            out.push("/\\ ${m.vars[j]} = ${value_show(st.values[j].clone())}\n")
+        }
+    }
+    out
+}
+
+pub fn result_text(m: Module, r: CheckResult) -> str {
+    let out: str = ""
+    match r.status {
+        Status.Ok => {
+            out.push("Model checking completed. No error has been found.\n")
+            out.push(counts_line(r.clone()))
+            out.push("\n")
+        },
+        Status.Invariant => {
+            out.push("Error: Invariant ${r.invariant} is violated.\n")
+            out.push("The behavior up to this point is:\n")
+            out.push(trace_text(m, r.clone()))
+            out.push("\n")
+            out.push(counts_line(r.clone()))
+            out.push("\n")
+        },
+        Status.Incomplete => {
+            out.push("Model checking incomplete: reached max-states limit.\n")
+            out.push(counts_line(r.clone()))
+            out.push("\n")
+        },
+        Status.Error => {
+            out.push("Error: ${r.message}\n")
+        },
+    }
+    out
+}
