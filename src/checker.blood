@@ -174,12 +174,16 @@ pub fn successors(m: Module, next_name: str, cur: State) -> Vec<State> fails { E
 }
 
 pub fn invariant_holds(m: Module, inv_name: str, state: State) -> bool fails { EvalError } {
+    let env = env_from_state(m, state)
+    invariant_holds_env(m, inv_name, env)?
+}
+
+pub fn invariant_holds_env(m: Module, inv_name: str, move env: Env) -> bool fails { EvalError } {
     let d = match m.find(inv_name) {
         .Some(d) => d,
         .None => fail EvalError { message: "unknown invariant '$inv_name'" },
     }
-    let env = env_from_state(m, state)
-    let outcomes = eval_expr(m, d.body, env)?
+    let outcomes = eval_expr(m, d.body, move env)?
     let holds = false
     for o in outcomes {
         match o.value {
@@ -248,12 +252,13 @@ pub fn check(m: Module, invariants: Vec<str>, max_states: Option<u64>, init_name
             } else if max_states is .Some(lim) && seen.len() >= lim {
                 limit_hit = true
             } else {
+                let env0 = env_from_state(m, st)
                 let id = nodes.len()
                 nodes.push(Node { state: st.clone(), parent: .None, depth: 1 })
                 seen.insert(st.key.clone(), id)
                 queue.push(id)
                 for inv in invariants {
-                    if !invariant_holds(m, inv, st.clone())? {
+                    if !invariant_holds_env(m, inv, env0.clone())? {
                         return CheckResult {
                             status: Status.Invariant,
                             invariant: inv.clone(),
@@ -274,19 +279,20 @@ pub fn check(m: Module, invariants: Vec<str>, max_states: Option<u64>, init_name
         let id = queue[head]
         head += 1
         let node = nodes[id].clone()
-        let succs = successors(m, next_name, node.state.clone())?
+        let succs = successors(m, next_name, node.state)?
         for s in succs {
             generated += 1
             if !seen.contains(s.key) {
                 if max_states is .Some(lim) && seen.len() >= lim {
                     limit_hit = true
                 } else {
+                    let env0 = env_from_state(m, s)
                     let new_id = nodes.len()
                     nodes.push(Node { state: s.clone(), parent: .Some(id), depth: node.depth + 1 })
                     seen.insert(s.key.clone(), new_id)
                     queue.push(new_id)
                     for inv in invariants {
-                        if !invariant_holds(m, inv, s.clone())? {
+                        if !invariant_holds_env(m, inv, env0.clone())? {
                             return CheckResult {
                                 status: Status.Invariant,
                                 invariant: inv.clone(),

@@ -15,6 +15,140 @@ pub enum Value {
     Rec(Vec<(str, Value)>)
 }
 
+priv fn value_rank(v: Value) -> u64 {
+    match v {
+        Value.Int(_) => 0
+        Value.Bool(_) => 1
+        Value.Str(_) => 2
+        Value.Set(_) => 3
+        Value.Seq(_) => 4
+        Value.Tuple(_) => 5
+        Value.Func(_) => 6
+        Value.Rec(_) => 7
+    }
+}
+
+priv fn cmp_i64(a: i64, b: i64) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+priv fn cmp_values(xs: Vec<Value>, ys: Vec<Value>) -> std.Ordering {
+    let i = 0
+    let result: std.Ordering = .Equal
+    let done = false
+    while i < xs.len() && i < ys.len() && !done {
+        match value_cmp(xs[i].clone(), ys[i].clone()) {
+            .Equal => { i += 1 },
+            other => {
+                result = other
+                done = true
+            },
+        }
+    }
+    if done {
+        result
+    } else {
+        cmp_i64(xs.len().to_i64(), ys.len().to_i64())
+    }
+}
+
+pub fn value_cmp(a: Value, b: Value) -> std.Ordering {
+    let ra = value_rank(a.clone())
+    let rb = value_rank(b.clone())
+    if ra < rb {
+        .Less
+    } else if ra > rb {
+        .Greater
+    } else {
+        match a {
+            Value.Int(x) => match b {
+                Value.Int(y) => cmp_i64(x, y),
+                _ => std.Ordering.Equal,
+            },
+            Value.Bool(x) => match b {
+                Value.Bool(y) => {
+                    let ix = if x { 1 } else { 0 }
+                    let iy = if y { 1 } else { 0 }
+                    cmp_i64(ix, iy)
+                },
+                _ => .Equal,
+            },
+            Value.Str(x) => match b {
+                Value.Str(y) => x.cmp(y),
+                _ => .Equal,
+            },
+            Value.Set(xs) => match b {
+                Value.Set(ys) => cmp_values(xs.clone(), ys.clone()),
+                _ => .Equal,
+            },
+            Value.Seq(xs) => match b {
+                Value.Seq(ys) => cmp_values(xs.clone(), ys.clone()),
+                _ => .Equal,
+            },
+            Value.Tuple(xs) => match b {
+                Value.Tuple(ys) => cmp_values(xs.clone(), ys.clone()),
+                _ => .Equal,
+            },
+            Value.Func(xs) => match b {
+                Value.Func(ys) => {
+                    let i = 0
+                    let result: std.Ordering = .Equal
+                    let done = false
+                    while i < xs.len() && i < ys.len() && !done {
+                        let kc = value_cmp(xs[i].0.clone(), ys[i].0.clone())
+                        if kc is .Equal {
+                            let vc = value_cmp(xs[i].1.clone(), ys[i].1.clone())
+                            if vc is .Equal {
+                                i += 1
+                            } else {
+                                result = vc
+                                done = true
+                            }
+                        } else {
+                            result = kc
+                            done = true
+                        }
+                    }
+                    if done {
+                        result
+                    } else {
+                        cmp_i64(xs.len().to_i64(), ys.len().to_i64())
+                    }
+                },
+                _ => .Equal,
+            },
+            Value.Rec(xs) => match b {
+                Value.Rec(ys) => {
+                    let i = 0
+                    let result: std.Ordering = .Equal
+                    let done = false
+                    while i < xs.len() && i < ys.len() && !done {
+                        let nc = xs[i].0.cmp(ys[i].0)
+                        if nc is .Equal {
+                            let vc = value_cmp(xs[i].1.clone(), ys[i].1.clone())
+                            if vc is .Equal {
+                                i += 1
+                            } else {
+                                result = vc
+                                done = true
+                            }
+                        } else {
+                            result = nc
+                            done = true
+                        }
+                    }
+                    if done {
+                        result
+                    } else {
+                        cmp_i64(xs.len().to_i64(), ys.len().to_i64())
+                    }
+                },
+                _ => .Equal,
+            },
+        }
+    }
+}
+
 pub fn value_key(v: Value) -> str {
     match v {
         Value.Int(n) => "i$n;",
@@ -122,7 +256,7 @@ priv fn keys_eq_seq(xs: Vec<Value>, ys: Vec<Value>) -> bool {
     }
     let same = true
     for i in 0..xs.len() {
-        if value_key(xs[i]) != value_key(ys[i]) {
+        if !value_eq(xs[i].clone(), ys[i].clone()) {
             same = false
         }
     }
@@ -135,7 +269,7 @@ priv fn pairs_eq(xs: Vec<(Value, Value)>, ys: Vec<(Value, Value)>) -> bool {
     }
     let same = true
     for i in 0..xs.len() {
-        if value_key(xs[i].0) != value_key(ys[i].0) || !value_eq(xs[i].1, ys[i].1) {
+        if !value_eq(xs[i].0.clone(), ys[i].0.clone()) || !value_eq(xs[i].1.clone(), ys[i].1.clone()) {
             same = false
         }
     }
@@ -143,37 +277,67 @@ priv fn pairs_eq(xs: Vec<(Value, Value)>, ys: Vec<(Value, Value)>) -> bool {
 }
 
 pub fn make_set(move items: Vec<Value>) -> Value {
-    let pairs: Vec<(str, Value)> = []
-    for x in items {
-        pairs.push((value_key(x), x.clone()))
+    let n = items.len()
+    let ordered = true
+    if n > 1 {
+        for i in 1..n {
+            let was = ordered
+            match value_cmp(items[i - 1].clone(), items[i].clone()) {
+                .Less => (),
+                _ => {
+                    ordered = false
+                },
+            }
+        }
     }
-    pairs.sort_by { a, b => a.0.cmp(b.0) }
+    if ordered {
+        return Value.Set(items)
+    }
+    let sorted = items
+    sorted.sort_by { a, b => value_cmp(a.clone(), b.clone()) }
     let out: Vec<Value> = []
-    let last: str = ""
-    for p in move pairs {
-        if p.0 != last {
-            last = p.0
-            out.push(move p.1)
+    let has_last = false
+    let last: Value = Value.Int(0)
+    for x in move sorted {
+        if !has_last || !value_eq(last.clone(), x.clone()) {
+            has_last = true
+            last = x.clone()
+            out.push(move x)
         }
     }
     Value.Set(out)
 }
 
 pub fn make_func(move pairs: Vec<(Value, Value)>) -> Value {
-    let items: Vec<(str, Value, Value)> = []
-    for p in move pairs {
-        let k = value_key(p.0)
-        items.push((k, move p.0, move p.1))
+    let n = pairs.len()
+    let ordered = true
+    if n > 1 {
+        for i in 1..n {
+            match value_cmp(pairs[i - 1].0.clone(), pairs[i].0.clone()) {
+                .Less => (),
+                _ => {
+                    ordered = false
+                },
+            }
+        }
     }
-    items.sort_by { a, b => a.0.cmp(b.0) }
+    if ordered {
+        return Value.Func(pairs)
+    }
+    let items = pairs
+    items.sort_by { a, b => value_cmp(a.0.clone(), b.0.clone()) }
     let out: Vec<(Value, Value)> = []
-    let last: str = ""
     for it in move items {
-        if it.0 == last && out.len() > 0 {
-            out[out.len() - 1].1 = move it.2
-        } else {
-            last = it.0
-            out.push((move it.1, move it.2))
+        let replaced = false
+        if out.len() > 0 {
+            let n = out.len()
+            if value_eq(out[n - 1].0.clone(), it.0.clone()) {
+                out[n - 1].1 = it.1.clone()
+                replaced = true
+            }
+        }
+        if !replaced {
+            out.push((move it.0, move it.1))
         }
     }
     Value.Func(out)
@@ -189,10 +353,9 @@ pub fn make_rec(move fields: Vec<(str, Value)>) -> Value {
 }
 
 pub fn func_lookup(pairs: Vec<(Value, Value)>, key: Value) -> Option<Value> {
-    let want = value_key(key)
     let found: Option<Value> = .None
     for p in pairs {
-        if value_key(p.0) == want {
+        if value_eq(p.0.clone(), key.clone()) {
             found = .Some(p.1.clone())
             break
         }
@@ -212,10 +375,9 @@ pub fn rec_lookup(fields: Vec<(str, Value)>, name: str) -> Option<Value> {
 }
 
 pub fn set_contains(items: Vec<Value>, value: Value) -> bool {
-    let want = value_key(value)
     let found = false
     for x in items {
-        if value_key(x) == want {
+        if value_eq(x.clone(), value.clone()) {
             found = true
             break
         }

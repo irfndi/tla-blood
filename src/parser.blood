@@ -5,6 +5,9 @@ pub struct Parser {
     pub toks: Vec<Token>
     pub pos: u64
     pub stop_bullets: bool = false
+    pub stop_col: u64 = 0
+    pub stop_inclusive: bool = false
+    pub stop_op_prec: u8 = 0
 }
 
 priv fn Parser.peek(p: Parser) -> Token {
@@ -16,7 +19,7 @@ priv fn peek_at(p: Parser, offset: u64) -> Token {
     if i < p.toks.len() {
         p.toks[i].clone()
     } else {
-        Token { kind: .Eof, text: "", line: 0 }
+        Token { kind: .Eof, text: "", line: 0, col: 0 }
     }
 }
 
@@ -57,7 +60,7 @@ priv fn infix_info(text: str) -> Option<(BinOp, u8, bool)> {
     else if text == "\\/" { .Some((BinOp.Or, 3, false)) }
     else if text == "/\\" { .Some((BinOp.And, 4, false)) }
     else if text == "=" { .Some((BinOp.Eq, 5, false)) }
-    else if text == "/=" { .Some((BinOp.Neq, 5, false)) }
+    else if text == "/=" || text == "#" { .Some((BinOp.Neq, 5, false)) }
     else if text == "<" { .Some((BinOp.Lt, 5, false)) }
     else if text == "<=" { .Some((BinOp.Le, 5, false)) }
     else if text == ">" { .Some((BinOp.Gt, 5, false)) }
@@ -80,6 +83,67 @@ priv fn infix_info(text: str) -> Option<(BinOp, u8, bool)> {
     else { .None }
 }
 
+priv fn infix_prec_below(text: str, limit: u8) -> bool {
+    match infix_info(text) {
+        .Some(info) => info.1 < limit,
+        .None => false,
+    }
+}
+
+priv fn is_line_bullet(p: Parser, t: Token) -> bool {
+    if !(t.kind is .Symbol) || !(t.text == "/\\" || t.text == "\\/") {
+        false
+    } else if p.pos == 0 {
+        true
+    } else {
+        p.toks[p.pos - 1].line < t.line
+    }
+}
+
+priv fn bullet_stops(p: Parser, t: Token) -> bool {
+    if !p.stop_bullets {
+        false
+    } else if p.stop_inclusive {
+        t.col <= p.stop_col
+    } else {
+        t.col < p.stop_col
+    }
+}
+
+priv fn parse_bullet_item(mut p: Parser, col: u64, bullet_prec: u8) -> Expr fails { SyntaxError } {
+    let prev_stop = p.stop_bullets
+    let prev_col = p.stop_col
+    let prev_inc = p.stop_inclusive
+    let prev_op = p.stop_op_prec
+    p.stop_bullets = true
+    p.stop_col = col
+    p.stop_inclusive = true
+    p.stop_op_prec = bullet_prec
+    let e = parse_expr(mut p, 0)?
+    p.stop_bullets = prev_stop
+    p.stop_col = prev_col
+    p.stop_inclusive = prev_inc
+    p.stop_op_prec = prev_op
+    e
+}
+
+priv fn parse_plain_expr(mut p: Parser) -> Expr fails { SyntaxError } {
+    let prev_stop = p.stop_bullets
+    let prev_col = p.stop_col
+    let prev_inc = p.stop_inclusive
+    let prev_op = p.stop_op_prec
+    p.stop_bullets = false
+    p.stop_col = 0
+    p.stop_inclusive = false
+    p.stop_op_prec = 0
+    let e = parse_expr(mut p, 0)?
+    p.stop_bullets = prev_stop
+    p.stop_col = prev_col
+    p.stop_inclusive = prev_inc
+    p.stop_op_prec = prev_op
+    e
+}
+
 pub fn parse_expr(mut p: Parser, min_prec: u8) -> Expr fails { SyntaxError } {
     let left = parse_unary(mut p)?
     let result = loop {
@@ -87,24 +151,34 @@ pub fn parse_expr(mut p: Parser, min_prec: u8) -> Expr fails { SyntaxError } {
         if !(t.kind is .Symbol) {
             break left
         }
-        if p.stop_bullets && (t.text == "/\\" || t.text == "\\/") && p.pos > 0 {
-            let prev = p.toks[p.pos - 1].clone()
-            if prev.line < t.line {
+        if is_line_bullet(p, t.clone()) {
+            if bullet_stops(p, t.clone()) || min_prec > 0 {
                 break left
             }
-        }
-        match infix_info(t.text) {
-            .Some(info) => {
-                let (op, prec, right_assoc) = info
-                if prec < min_prec {
-                    break left
-                }
-                p.advance()
-                let next_min = if right_assoc { prec } else { prec + 1u8 }
-                let right = parse_expr(mut p, next_min)?
-                left = Expr.Binary(op, left, right)
-            },
-            .None => break left,
+            p.advance()
+            let is_and = t.text == "/\\"
+            let item = parse_bullet_item(mut p, t.col, if is_and { 4 } else { 3 })?
+            if is_and {
+                left = Expr.Binary(BinOp.And, left, item)
+            } else {
+                left = Expr.Binary(BinOp.Or, left, item)
+            }
+        } else if p.stop_bullets && p.stop_inclusive && p.pos > 0 && p.toks[p.pos - 1].line < t.line && t.col <= p.stop_col && infix_prec_below(t.text, p.stop_op_prec) {
+            break left
+        } else {
+            match infix_info(t.text) {
+                .Some(info) => {
+                    let (op, prec, right_assoc) = info
+                    if prec < min_prec {
+                        break left
+                    }
+                    p.advance()
+                    let next_min = if right_assoc { prec } else { prec + 1u8 }
+                    let right = parse_expr(mut p, next_min)?
+                    left = Expr.Binary(op, left, right)
+                },
+                .None => break left,
+            }
         }
     }
     result
@@ -112,9 +186,18 @@ pub fn parse_expr(mut p: Parser, min_prec: u8) -> Expr fails { SyntaxError } {
 
 priv fn parse_branch_expr(mut p: Parser) -> Expr fails { SyntaxError } {
     let prev = p.stop_bullets
+    let prev_col = p.stop_col
+    let prev_inc = p.stop_inclusive
+    let prev_op = p.stop_op_prec
     p.stop_bullets = true
+    p.stop_col = p.peek().col
+    p.stop_inclusive = false
+    p.stop_op_prec = 0
     let e = parse_expr(mut p, 0)?
     p.stop_bullets = prev
+    p.stop_col = prev_col
+    p.stop_inclusive = prev_inc
+    p.stop_op_prec = prev_op
     e
 }
 
@@ -123,7 +206,8 @@ priv fn parse_unary(mut p: Parser) -> Expr fails { SyntaxError } {
     if t.kind is .Symbol && (t.text == "/\\" || t.text == "\\/") {
         // Leading bullet in a multi-line conjunction/disjunction: `== /\ a /\ b`.
         p.advance()
-        parse_expr(mut p, 0)?
+        let is_and = t.text == "/\\"
+        parse_bullet_item(mut p, t.col, if is_and { 4 } else { 3 })?
     } else if t.kind is .Symbol && t.text == "<>" {
         p.advance()
         let inner = parse_unary(mut p)?
@@ -180,10 +264,19 @@ priv fn parse_binders(mut p: Parser) -> Vec<Binder> fails { SyntaxError } {
     let binders: Vec<Binder> = []
     let more = true
     while more {
-        let name = expect_ident(mut p)?
+        let names: Vec<str> = []
+        let first_name = expect_ident(mut p)?
+        names.push(first_name.text.clone())
+        while is_sym(p, ",") {
+            p.advance()
+            let next_name = expect_ident(mut p)?
+            names.push(next_name.text.clone())
+        }
         expect_sym(mut p, "\\in")?
         let domain = parse_expr(mut p, 0)?
-        binders.push(Binder { name: name.text, domain })
+        for name in names {
+            binders.push(Binder { name: name.clone(), domain: domain.clone() })
+        }
         if is_sym(p, ",") {
             p.advance()
         } else {
@@ -214,7 +307,7 @@ priv fn parse_if(mut p: Parser) -> Expr fails { SyntaxError } {
     if then_tok.text != "THEN" {
         fail SyntaxError { line: then_tok.line, message: "expected THEN, found '${then_tok.text}'" }
     }
-    let then_expr = parse_expr(mut p, 0)?
+    let then_expr = parse_branch_expr(mut p)?
     let else_tok = expect_ident(mut p)?
     if else_tok.text != "ELSE" {
         fail SyntaxError { line: else_tok.line, message: "expected ELSE, found '${else_tok.text}'" }
@@ -287,6 +380,8 @@ priv fn parse_case(mut p: Parser) -> Expr fails { SyntaxError } {
 
 priv fn parse_set(mut p: Parser) -> Expr fails { SyntaxError } {
     p.advance() // {
+    let saved = p.stop_bullets
+    p.stop_bullets = false
     if is_sym(p, "}") {
         p.advance()
         return Expr.SetEnum([])
@@ -298,6 +393,7 @@ priv fn parse_set(mut p: Parser) -> Expr fails { SyntaxError } {
         expect_sym(mut p, ":")?
         let body = parse_expr(mut p, 0)?
         expect_sym(mut p, "}")?
+        p.stop_bullets = saved
         return Expr.SetFilter(binders, body)
     }
     let first = parse_expr(mut p, 0)?
@@ -305,6 +401,7 @@ priv fn parse_set(mut p: Parser) -> Expr fails { SyntaxError } {
         p.advance()
         let binders = parse_binders(mut p)?
         expect_sym(mut p, "}")?
+        p.stop_bullets = saved
         return Expr.SetMap(first, binders)
     }
     let items: Vec<Expr> = []
@@ -314,6 +411,7 @@ priv fn parse_set(mut p: Parser) -> Expr fails { SyntaxError } {
         items.push(parse_expr(mut p, 0)?)
     }
     expect_sym(mut p, "}")?
+    p.stop_bullets = saved
     Expr.SetEnum(items)
 }
 
@@ -352,11 +450,14 @@ priv fn parse_except_updates(mut p: Parser) -> Vec<ExceptUpdate> fails { SyntaxE
 
 priv fn parse_bracket(mut p: Parser) -> Expr fails { SyntaxError } {
     p.advance() // [
+    let saved = p.stop_bullets
+    p.stop_bullets = false
     let t0 = p.peek()
     if t0.kind is .Symbol && t0.text == "]" {
         // `[]` (always) prefix; parse the operand that follows.
         p.advance()
         let inner = parse_unary(mut p)?
+        p.stop_bullets = saved
         return Expr.Always(inner)
     }
     let t1 = peek_at(p, 1)
@@ -376,6 +477,7 @@ priv fn parse_bracket(mut p: Parser) -> Expr fails { SyntaxError } {
             }
         }
         expect_sym(mut p, "]")?
+        p.stop_bullets = saved
         return Expr.Record(fields)
     }
     if t0.kind is .Ident && t1.kind is .Symbol && t1.text == "\\in" {
@@ -384,6 +486,7 @@ priv fn parse_bracket(mut p: Parser) -> Expr fails { SyntaxError } {
         expect_sym(mut p, "|->")?
         let body = parse_expr(mut p, 0)?
         expect_sym(mut p, "]")?
+        p.stop_bullets = saved
         return Expr.FuncCtor(binders, body)
     }
     let base = parse_expr(mut p, 0)?
@@ -392,6 +495,7 @@ priv fn parse_bracket(mut p: Parser) -> Expr fails { SyntaxError } {
         p.advance()
         let codomain = parse_expr(mut p, 0)?
         expect_sym(mut p, "]")?
+        p.stop_bullets = saved
         return Expr.FuncSet(base, codomain)
     }
     if after.kind is .Symbol && after.text == "]" {
@@ -421,6 +525,7 @@ priv fn parse_bracket(mut p: Parser) -> Expr fails { SyntaxError } {
             let var_tok = expect_ident(mut p)?
             subscript.push(var_tok.text)
         }
+        p.stop_bullets = saved
         return Expr.ActionOp(base, subscript)
     }
     let kw = expect_ident(mut p)?
@@ -429,6 +534,7 @@ priv fn parse_bracket(mut p: Parser) -> Expr fails { SyntaxError } {
     }
     let updates = parse_except_updates(mut p)?
     expect_sym(mut p, "]")?
+    p.stop_bullets = saved
     Expr.Except(base, updates)
 }
 
@@ -445,7 +551,7 @@ priv fn parse_primary(mut p: Parser) -> Expr fails { SyntaxError } {
     if t.kind is .Symbol {
         if t.text == "(" {
             p.advance()
-            let first = parse_expr(mut p, 0)?
+            let first = parse_plain_expr(mut p)?
             if is_sym(p, ",") {
                 let items: Vec<Expr> = []
                 items.push(first)
@@ -471,6 +577,8 @@ priv fn parse_primary(mut p: Parser) -> Expr fails { SyntaxError } {
         }
         if t.text == "<<" {
             p.advance()
+            let saved = p.stop_bullets
+            p.stop_bullets = false
             let items: Vec<Expr> = []
             if !is_sym(p, ">>") {
                 items.push(parse_expr(mut p, 0)?)
@@ -480,6 +588,7 @@ priv fn parse_primary(mut p: Parser) -> Expr fails { SyntaxError } {
                 }
             }
             expect_sym(mut p, ">>")?
+            p.stop_bullets = saved
             return Expr.Tuple(items)
         }
         if t.text == "\\E" || t.text == "\\A" {
@@ -487,7 +596,7 @@ priv fn parse_primary(mut p: Parser) -> Expr fails { SyntaxError } {
             let kind = if t.text == "\\E" { QuantKind.Exists } else { QuantKind.Forall }
             let binders = parse_binders(mut p)?
             expect_sym(mut p, ":")?
-            let body = parse_expr(mut p, 0)?
+            let body = parse_branch_expr(mut p)?
             return Expr.Quant(kind, binders, body)
         }
         fail SyntaxError { line: t.line, message: "unexpected symbol '${t.text}'" }
