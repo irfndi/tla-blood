@@ -36,7 +36,7 @@ pub struct Env {
 }
 
 priv fn bump_depth(move env: Env) -> Env fails { EvalError } {
-    if env.depth >= 16 {
+    if env.depth >= 1000 {
         fail EvalError { message: "evaluation recursion limit exceeded" }
     }
     let e2 = env
@@ -47,6 +47,15 @@ priv fn bump_depth(move env: Env) -> Env fails { EvalError } {
 pub struct Outcome {
     pub value: Value
     pub env: Env
+}
+
+priv fn restore_scope(caller: Env, o: Outcome) -> Outcome {
+    let eo = o.env.clone()
+    eo.locals = caller.locals.clone()
+    eo.oplocals = caller.oplocals.clone()
+    eo.aliases = caller.aliases.clone()
+    eo.depth = caller.depth
+    Outcome { value: o.value.clone(), env: eo }
 }
 
 pub fn Env.new() -> Env {
@@ -1202,10 +1211,15 @@ pub fn apply_operator(m: Module, op: Expr, values: Vec<Value>, env: Env) -> Valu
                     mask += 1
                 }
                 make_set(out)
-            } else if m.find(name) is .None && values.len() == 2 {
-                apply_binop_value(name, values[0].clone(), values[1].clone())?
             } else {
-                match m.find(name) {
+                let found: Option<Def> = match m.find(name.clone()) {
+                    .Some(d) => .Some(d),
+                    .None => match m.find("infix:${name}") {
+                        .Some(d) => .Some(d),
+                        .None => m.find("infix:(${name})"),
+                    },
+                }
+                match found {
                     .Some(d) => {
                         if d.params.len() != values.len() {
                             fail EvalError { message: "'$name' takes ${d.params.len()} arguments, got ${values.len()}" }
@@ -1214,7 +1228,13 @@ pub fn apply_operator(m: Module, op: Expr, values: Vec<Value>, env: Env) -> Valu
                         let o = eval_single(m, d.body, e2)?
                         o.value
                     },
-                    .None => fail EvalError { message: "unknown operator '$name'" },
+                    .None => {
+                        if values.len() == 2 {
+                            apply_binop_value(name, values[0].clone(), values[1].clone())?
+                        } else {
+                            fail EvalError { message: "unknown operator '$name'" }
+                        }
+                    },
                 }
             }
         },
@@ -1427,14 +1447,12 @@ priv fn eval_var(m: Module, name: str, move env: Env) -> Vec<Outcome> fails { Ev
     match find_with_arity_idx(m, name.clone(), 0) {
         .Some(idx) => {
             if m.defs[idx].params.len() == 0 {
-                let saved = env.depth
+                let caller = env.clone()
                 let e2 = bump_depth(env)?
                 let outs = eval_expr(m, m.defs[idx].body, e2)?
                 let restored: Vec<Outcome> = []
                 for o in outs {
-                    let eo = o.env.clone()
-                    eo.depth = saved
-                    restored.push(Outcome { value: o.value.clone(), env: eo })
+                    restored.push(restore_scope(caller.clone(), o))
                 }
                 restored
             } else {
@@ -2285,7 +2303,7 @@ priv fn op_arg_expr(m: Module, env: Env, a: Expr) -> Option<Expr> {
         Expr.Var(v) => {
             if op_local_lookup(env, v.clone()) is .Some(op) {
                 .Some(op)
-            } else if is_builtin_op_arg(v.clone()) {
+            } else if is_builtin_op_arg(v.clone()) || v == "--" || v == "++" || v == "**" || v == "//" || v == "%%" || v == "&&" || v == "||" || v == "^" || v == "^^" {
                 .Some(a.clone())
             } else if local_lookup(env, v.clone()) is .None && env.vars.lookup(v.clone()) is .None {
                 match m.find(v.clone()) {
@@ -2300,7 +2318,84 @@ priv fn op_arg_expr(m: Module, env: Env, a: Expr) -> Option<Expr> {
     }
 }
 
+priv fn expr_arg_is_unbound(m: Module, env: Env, e: Expr) -> bool {
+    match e {
+        Expr.Var(n) => is_unbound_var(m, env.clone(), n.clone()) && find_with_arity_idx(m, n.clone(), 0) is .None,
+        Expr.Prime(_) => true,
+        Expr.Field(b, _) => expr_arg_is_unbound(m, env.clone(), b),
+        Expr.Binary(_, l, r) => expr_arg_is_unbound(m, env.clone(), l.clone()) || expr_arg_is_unbound(m, env.clone(), r.clone()),
+        Expr.Unary(_, x) => expr_arg_is_unbound(m, env.clone(), x),
+        Expr.Tuple(items) => {
+            for it in items { if expr_arg_is_unbound(m, env.clone(), it.clone()) { return true } }
+            false
+        },
+        Expr.OpCall(_, a) => {
+            for it in a { if expr_arg_is_unbound(m, env.clone(), it.clone()) { return true } }
+            false
+        },
+        Expr.Apply(f, a) => {
+            if expr_arg_is_unbound(m, env.clone(), f.clone()) { return true }
+            for it in a { if expr_arg_is_unbound(m, env.clone(), it.clone()) { return true } }
+            false
+        },
+        _ => false,
+    }
+}
+
 priv fn eval_op_call(m: Module, name: str, args: Vec<Expr>, move env: Env) -> Vec<Outcome> fails { EvalError } {
+    if (name == "^^" || name == "&" || name == "|" || name == "BitwiseAnd" || name == "BitwiseOr" || name == "BitwiseXor" || name == "ShiftLeft" || name == "ShiftRight") && args.len() == 2 {
+        let lo = eval_single(m, args[0].clone(), env)?
+        let ro = eval_single(m, args[1].clone(), lo.env.clone())?
+        let a = match lo.value { Value.Int(n) => if n < 0 { 0u64 } else { n.to_u64() }, _ => fail EvalError { message: "$name requires integers" } }
+        let b = match ro.value { Value.Int(n) => if n < 0 { 0u64 } else { n.to_u64() }, _ => fail EvalError { message: "$name requires integers" } }
+        let res: u64 = 0u64
+        if name == "^^" || name == "BitwiseXor" { res = a ^ b }
+        else if name == "&" || name == "BitwiseAnd" { res = a & b }
+        else if name == "|" || name == "BitwiseOr" { res = a | b }
+        else if name == "ShiftLeft" { if b < 63u64 { res = a << b } }
+        else { res = a >> b }
+        return outcome(Value.Int(res.to_i64()), ro.env)
+    }
+    if name == "\\equiv" && args.len() == 2 {
+        let lo = eval_single(m, args[0].clone(), env)?
+        let ro = eval_single(m, args[1].clone(), lo.env.clone())?
+        let res = match (lo.value.clone(), ro.value.clone()) {
+            (Value.Bool(a), Value.Bool(b)) => a == b,
+            _ => value_eq(lo.value.clone(), ro.value.clone()),
+        }
+        return outcome(Value.Bool(res), ro.env)
+    }
+    if name == "\\sqsubseteq" && args.len() == 2 {
+        let lo = eval_single(m, args[0].clone(), env)?
+        let ro = eval_single(m, args[1].clone(), lo.env.clone())?
+        let inside = match (lo.value.clone(), ro.value.clone()) {
+            (Value.Func(p1), Value.Func(p2)) => {
+                let ok = true
+                for p in p1.clone() {
+                    match p.1.clone() {
+                        Value.Int(n1) => {
+                            let n2: i64 = 0
+                            for q in p2.clone() {
+                                if value_eq(q.0.clone(), p.0.clone()) {
+                                    match q.1.clone() { Value.Int(m) => { n2 = m }, _ => () }
+                                }
+                            }
+                            if n1 > n2 { ok = false }
+                        },
+                        _ => (),
+                    }
+                }
+                ok
+            },
+            (Value.Set(xs), Value.Set(ys)) => {
+                let ok = true
+                for x in xs { if !set_contains(ys.clone(), x.clone()) { ok = false } }
+                ok
+            },
+            _ => false,
+        }
+        return outcome(Value.Bool(inside), ro.env)
+    }
     if op_local_lookup(env, name.clone()) is .Some(opexpr) {
         let vals: Vec<Value> = []
         let cur = env.clone()
@@ -3036,10 +3131,9 @@ priv fn eval_op_call(m: Module, name: str, args: Vec<Expr>, move env: Env) -> Ve
     if name == "FoldLeft" && args.len() == 3 {
         let bo = eval_single(m, args[1].clone(), env)?
         let so = eval_single(m, args[2].clone(), bo.env.clone())?
-        let items = match so.value.clone() {
-            Value.Seq(xs) => xs,
-            Value.Tuple(xs) => xs,
-            _ => fail EvalError { message: "FoldLeft requires a sequence" },
+        let items = match seq_items(so.value.clone()) {
+            .Some(xs) => xs,
+            .None => fail EvalError { message: "FoldLeft requires a sequence" },
         }
         let acc = bo.value.clone()
         for x in items {
@@ -3050,10 +3144,9 @@ priv fn eval_op_call(m: Module, name: str, args: Vec<Expr>, move env: Env) -> Ve
     if name == "FoldRight" && args.len() == 3 {
         let so = eval_single(m, args[1].clone(), env)?
         let bo = eval_single(m, args[2].clone(), so.env.clone())?
-        let items = match so.value.clone() {
-            Value.Seq(xs) => xs,
-            Value.Tuple(xs) => xs,
-            _ => fail EvalError { message: "FoldRight requires a sequence" },
+        let items = match seq_items(so.value.clone()) {
+            .Some(xs) => xs,
+            .None => fail EvalError { message: "FoldRight requires a sequence" },
         }
         let acc = bo.value.clone()
         let i = items.len()
@@ -3365,6 +3458,23 @@ priv fn eval_op_call(m: Module, name: str, args: Vec<Expr>, move env: Env) -> Ve
             if m.defs[idx].params.len() != args.len() {
                 fail EvalError { message: "'$name' takes ${m.defs[idx].params.len()} arguments, got ${args.len()}" }
             }
+            let sym_unbound = false
+            for a in args.clone() {
+                if expr_arg_is_unbound(m, env.clone(), a.clone()) { sym_unbound = true }
+            }
+            if sym_unbound && m.defs[idx].params.len() == args.len() && m.defs[idx].params.len() > 0 {
+                let subs: Vec<(str, Expr)> = []
+                for i in 0..args.len() {
+                    subs.push((m.defs[idx].params[i].clone(), args[i].clone()))
+                }
+                let body = subst_expr(m.defs[idx].body.clone(), subs, [])
+                let caller = env.clone()
+                let e3 = bump_depth(env)?
+                let outs = eval_expr(m, body, e3)?
+                let restored: Vec<Outcome> = []
+                for o in outs { restored.push(restore_scope(caller.clone(), o)) }
+                return restored
+            }
             let values: Vec<Value> = []
             let opexprs: Vec<Option<Expr>> = []
             let argnames: Vec<Option<str>> = []
@@ -3385,6 +3495,7 @@ priv fn eval_op_call(m: Module, name: str, args: Vec<Expr>, move env: Env) -> Ve
                 }
             }
             let e2 = cur
+            let saved = e2.depth
             let saved_locals = e2.locals.len()
             let saved_aliases = e2.aliases.len()
             let saved_oplocals = e2.oplocals.len()
@@ -3406,7 +3517,6 @@ priv fn eval_op_call(m: Module, name: str, args: Vec<Expr>, move env: Env) -> Ve
                     }
                 }
             }
-            let saved = e2.depth
             let e3 = bump_depth(e2)?
             let outs = eval_expr(m, m.defs[idx].body, e3)?
             let restored: Vec<Outcome> = []
@@ -5748,8 +5858,12 @@ priv fn eval_func_ctor(m: Module, binders: Vec<Binder>, body: Expr, move env: En
     let envs = collect_bindings(m, binders.clone(), 0, env.clone())?
     let key_name = binders[0].name
     let pairs: Vec<(Value, Value)> = []
+    let updated = env.clone()
     for e2 in envs {
         let o = eval_single(m, body.clone(), e2.clone())?
+        if o.env.next.len() > 0 {
+            updated.next = o.env.next.clone()
+        }
         if key_name.contains(",") {
             let names = key_name.split(",")
             let parts: Vec<Value> = []
@@ -5764,7 +5878,7 @@ priv fn eval_func_ctor(m: Module, binders: Vec<Binder>, body: Expr, move env: En
             pairs.push((k, o.value))
         }
     }
-    outcome(make_func(pairs), env)
+    outcome(make_func(pairs), updated)
 }
 
 priv fn eval_update_value(m: Module, e: Expr, old: Value, env: Env) -> Value fails { EvalError } {
