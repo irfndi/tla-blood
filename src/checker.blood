@@ -323,11 +323,22 @@ pub fn invariant_holds(m: Module, inv_name: str, state: State) -> bool fails { E
 }
 
 pub fn invariant_holds_env(m: Module, inv_name: str, move env: Env) -> bool fails { EvalError } {
-    let d = match m.find(inv_name) {
-        .Some(d) => d,
+    let idx = match find_with_arity_idx(m, inv_name.clone(), 0) {
+        .Some(i) => i,
         .None => fail EvalError { message: "unknown invariant '$inv_name'" },
     }
-    let outcomes = eval_expr(m, d.body, move env)?
+    let pure: Option<Value> = try {
+        .Some(eval_value(m, m.defs[idx].body, env)?)
+    } catch {
+        NotPure { .. } => .None,
+        EvalError { message } => fail EvalError { message },
+    }
+    match pure {
+        .Some(Value.Bool(b)) => return b,
+        .Some(_) => fail EvalError { message: "invariant must be a boolean" },
+        .None => (),
+    }
+    let outcomes = eval_expr(m, m.defs[idx].body, move env)?
     let holds = false
     for o in outcomes {
         match o.value {
