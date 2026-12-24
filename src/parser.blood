@@ -94,7 +94,7 @@ priv fn infix_prec_below(text: str, limit: u8) -> bool {
 priv fn is_infix_sym(text: str) -> bool {
     if text == "&" || text == "|" || text == "." || text == ":=" || text.starts_with("$") || text == "\\oslash" || text == "\\mod" || text == "\\uplus" || text == "\\prec" || text == "\\sqsubseteq" || text == "\\sqsupseteq" || text == "\\sqsubset" || text == "\\sqsupset" || text == "\\odot" || text == "\\otimes" || text == "\\oplus" || text == "\\ominus" || text == "\\star" || text == "\\bullet" || text == "\\prec" || text == "\\succ" || text == "\\preceq" || text == "\\succeq" || text == "\\sim" || text == "\\simeq" || text == "\\approx" || text == "\\equiv" || text == "\\ll" || text == "\\gg" || text == "\\wr" || text == "\\cong" || text == "\\propto" || text == "\\asymp" || text == "\\bowtie" || text == "\\models" || text == "\\vdash" || text == "\\dashv" || text == "\\sqcap" || text == "\\sqcup" || text == "\\subset" || text == "\\supset" || text == "\\subsetneq" || text == "\\supsetneq" {
         true
-    } else if text == "+" || text == "-" || text == "*" || text == "/" || text == "%" || text == "\\o" || text == "\\circ" || text == "\\cup" || text == "\\cap" || text == "\\union" || text == "\\intersect" || text == "\\X" || text == "\\times" || text == "\\subseteq" || text == "\\subset" || text == "\\supset" || text == "\\div" || text == "\\bmod" || text == "\\cdot" || text == "\\star" || text == "\\bullet" || text == "\\prec" || text == "\\leq" || text == "\\geq" || text == "<=" || text == ">=" || text == "<" || text == ">" || text == "/=" || text == "=" || text == "#" || text == "~>" || text == "=>" || text == "<=>" {
+    } else if text == "+" || text == "-" || text == "*" || text == "/" || text == "%" || text == ".." || text == "..." || text == "\\o" || text == "\\circ" || text == "\\cup" || text == "\\cap" || text == "\\union" || text == "\\intersect" || text == "\\X" || text == "\\times" || text == "\\subseteq" || text == "\\subset" || text == "\\supset" || text == "\\div" || text == "\\bmod" || text == "\\cdot" || text == "\\star" || text == "\\bullet" || text == "\\prec" || text == "\\leq" || text == "\\geq" || text == "<=" || text == ">=" || text == "<" || text == ">" || text == "/=" || text == "=" || text == "#" || text == "~>" || text == "=>" || text == "<=>" {
         true
     } else if text == "\\oplus" || text == "\\ominus" || text == "\\circ" || text == "\\star" || text == "\\bullet" || text == "\\sqcap" || text == "\\sqcup" || text == "\\prec" || text == "\\succ" || text == "\\preceq" || text == "\\succeq" || text == "\\sim" || text == "\\simeq" || text == "\\approx" || text == "\\equiv" || text == "\\subset" || text == "\\supset" || text == "\\subsetneq" || text == "\\supsetneq" || text == "\\ll" || text == "\\gg" || text == "\\otimes" || text == "\\odot" || text == "\\wr" || text == "\\cong" || text == "\\propto" || text == "\\asymp" || text == "\\bowtie" || text == "\\models" || text == "\\vdash" || text == "\\dashv" {
         true
@@ -443,8 +443,12 @@ priv fn parse_binders(mut p: Parser) -> Vec<Binder> fails { SyntaxError } {
                 names.push(next_name.text.clone())
             }
         }
-        expect_sym(mut p, "\\in")?
-        let domain = parse_expr(mut p, 0)?
+        let domain = if is_sym(p, "\\in") {
+            p.advance()
+            parse_expr(mut p, 0)?
+        } else {
+            Expr.SetEnum([])
+        }
         if tuple_binder {
             let joined = ""
             for name in names.clone() {
@@ -887,7 +891,14 @@ priv fn parse_primary(mut p: Parser) -> Expr fails { SyntaxError } {
             p.stop_bullets = saved
             return Expr.Tuple(items)
         }
-        if t.text == "+" || t.text == "*" || t.text == "/" || t.text == ".." || t.text == "\\cup" || t.text == "\\cap" || t.text == "\\union" || t.text == "\\intersect" || t.text == "\\o" || t.text == "\\subseteq" || t.text == "=" || t.text == "#" || t.text == "/=" || t.text == "<" || t.text == "<=" || t.text == ">" || t.text == ">=" || t.text == "\\in" || t.text == "/\\" || t.text == "\\/" || t.text == "=>" || t.text == "<=>" {
+        if is_infix_sym(t.text.clone()) || (t.text.starts_with("\\") && t.text != "\\E" && t.text != "\\A" && t.text != "\\exists" && t.text != "\\forall") || t.text == "@@" || t.text == ":>" || t.text == "^^" {
+            p.advance()
+            let after = p.peek()
+            if after.kind is .Symbol && after.text == "(" {
+                let args = parse_args(mut p)?
+                return Expr.OpCall(t.text, args)
+            }
+            return Expr.Var(t.text)
             p.advance()
             return Expr.Var(t.text)
         }
@@ -1152,10 +1163,16 @@ priv fn parse_one_module(mut p: Parser) -> Module fails { SyntaxError } {
                 vars.push(v.clone())
             }
         } else if t.kind is .Ident && t.text == "RECURSIVE" {
-            let ln = t.line
             p.advance()
-            while !(p.peek().kind is .Eof) && p.peek().line == ln && !(p.peek().kind is .ModuleEnd) {
-                p.advance()
+            let continuation = true
+            while continuation && !(p.peek().kind is .Eof) && !(p.peek().kind is .ModuleEnd) {
+                let ln = p.peek().line
+                let last_comma = false
+                while !(p.peek().kind is .Eof) && p.peek().line == ln && !(p.peek().kind is .ModuleEnd) {
+                    let tk = p.advance()
+                    last_comma = tk.text == ","
+                }
+                continuation = last_comma
             }
         } else if t.kind is .Ident && t.text == "INSTANCE" {
             p.advance()

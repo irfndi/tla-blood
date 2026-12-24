@@ -691,6 +691,25 @@ def parser_operator_gaps_deep():
         assert (bundle / 'report.md').exists()
 
 
+@case
+def crash_and_std_gap_regressions():
+    r, d = check_counts(SPEC_DIR / 'Utf8Lexer.tla', {'status': 'ok', 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'Utf8Lexer.cfg')])
+    assert r.returncode == 0
+    r, d = json_case(SPEC_DIR / 'RecursionGuard.tla', ['--cfg', str(SPEC_DIR / 'RecursionGuard.cfg')])
+    assert r.returncode == 75
+    assert d['status'] == 'error' and 'recursion limit' in d['message'], d
+    r, d = check_counts(SPEC_DIR / 'SequenceOps.tla', {'status': 'ok', 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'SequenceOps.cfg')])
+    assert r.returncode == 0
+    r, d = check_counts(SPEC_DIR / 'BagsOps.tla', {'status': 'ok', 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'BagsOps.cfg')])
+    assert r.returncode == 0
+    r, d = check_counts(SPEC_DIR / 'BuiltinSets.tla', {'status': 'ok', 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'BuiltinSets.cfg')])
+    assert r.returncode == 0
+
+
 if __name__ == '__main__':
     sys.exit(main())
 
