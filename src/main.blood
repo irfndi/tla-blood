@@ -30,6 +30,9 @@ pub struct CliOptions {
     pub seed: u64 = 0
     pub tool: bool = false
     pub dump: str = ""
+    pub dump_mode: str = "dot"
+    pub simulate_count: Option<u64> = .None
+    pub generate_count: Option<u64> = .None
     pub disable_deadlock: bool = false
     pub continue_flag: bool = false
 }
@@ -47,7 +50,7 @@ pub struct ReportContext {
     pub repro: str
 }
 
-const USAGE: str = "Usage: tla-blood <spec.tla> [--cfg file] [-json] [--invariant NAME] [--max-states N]\n       [--report DIR] [--github-issue] [--repo owner/repo]\n"
+const USAGE: str = "Usage: tla-blood <spec.tla> [--cfg file] [-json] [--invariant NAME] [--max-states N]\n       [--report DIR] [--github-issue] [--repo owner/repo]\n       TLC/everystate compatibility:\n       [-workers N|auto] [-deadlock] [-continue] [-tool] [-depth N] [-seed N]\n       [-simulate [num=N]] [-generate [num=N]] [-dump [dot|projected:VAR] FILE]\n       [-XmxSIZE] [-DTLA-Library=DIR]\n"
 
 priv fn parse_cli(args: Vec<str>) -> CliOptions fails { UsageError } {
     let opts = CliOptions { invariants: [], bounds: [] }
@@ -123,34 +126,64 @@ priv fn parse_cli(args: Vec<str>) -> CliOptions fails { UsageError } {
             i += 1
         } else if a == "-simulate" {
             opts.simulate = true
+            opts.simulate_count = .Some(1000)
             i += 1
             if i < args.len() && !args[i].starts_with("-") && !args[i].ends_with(".tla") && !args[i].ends_with(".cfg") {
+                let spec_arg = args[i].clone()
+                let num_text = if spec_arg.starts_with("num=") { spec_arg[4..spec_arg.len()].clone() } else { spec_arg.clone() }
+                if num_text.len() > 0 && num_text != "auto" {
+                    opts.simulate_count = .Some(std.num.parse_u64(num_text) ?? 1000u64)
+                }
                 i += 1
             }
         } else if a == "-generate" {
             opts.generate = true
+            opts.generate_count = .Some(1000)
             i += 1
             if i < args.len() && !args[i].starts_with("-") && !args[i].ends_with(".tla") && !args[i].ends_with(".cfg") {
+                let spec_arg = args[i].clone()
+                let num_text = if spec_arg.starts_with("num=") { spec_arg[4..spec_arg.len()].clone() } else { spec_arg.clone() }
+                if num_text.len() > 0 && num_text != "auto" {
+                    opts.generate_count = .Some(std.num.parse_u64(num_text) ?? 1000u64)
+                }
                 i += 1
             }
         } else if a == "-depth" || a == "--depth" {
             if i + 1 >= args.len() {
                 fail UsageError { message: "missing value for $a" }
             }
-            opts.depth = std.num.parse_u64(args[i + 1].clone()) ?? 100u64
+            let dtext = args[i + 1].clone()
+            let dval = try { std.num.parse_u64(dtext.clone())? } catch {
+                std.Malformed { .. } => fail UsageError { message: "invalid -depth value '$dtext'" },
+                std.Overflow { .. } => fail UsageError { message: "invalid -depth value '$dtext'" },
+            }
+            opts.depth = dval
             i += 2
         } else if a == "-seed" || a == "-aril" {
             if i + 1 >= args.len() {
                 fail UsageError { message: "missing value for $a" }
             }
-            opts.seed = std.num.parse_u64(args[i + 1].clone()) ?? 0u64
+            let stext = args[i + 1].clone()
+            let sval = try { std.num.parse_u64(stext.clone())? } catch {
+                std.Malformed { .. } => fail UsageError { message: "invalid $a value '$stext'" },
+                std.Overflow { .. } => fail UsageError { message: "invalid $a value '$stext'" },
+            }
+            opts.seed = sval
             i += 2
         } else if a == "-dump" {
             if i + 1 >= args.len() {
                 fail UsageError { message: "missing value for -dump" }
             }
-            opts.dump = args[i + 1].clone()
-            i += 2
+            let first = args[i + 1].clone()
+            if i + 2 < args.len() && !args[i + 2].starts_with("-") && !args[i + 2].ends_with(".tla") && !args[i + 2].ends_with(".cfg") && (first == "dot" || first.starts_with("dot,") || first.starts_with("projected:")) {
+                opts.dump_mode = first.clone()
+                opts.dump = args[i + 2].clone()
+                i += 3
+            } else {
+                opts.dump_mode = "dot".clone()
+                opts.dump = first.clone()
+                i += 2
+            }
         } else if a == "-store" || a == "-lncheck" || a == "-fp" || a == "-metadir" || a == "-DTLA-Library" {
             i += 1
             if i < args.len() && !args[i].starts_with("-") {
@@ -1016,6 +1049,138 @@ priv fn default_repro(spec_path: str, cfg_path: str) -> str {
     out
 }
 
+priv fn tool_wrap(code: u64, body: str) -> str {
+    let out = "@!@!@STARTMSG ${code}:0 @!@!@\n"
+    out.push(body.clone())
+    if !body.ends_with("\n") {
+        out.push("\n")
+    }
+    out.push("@!@!@ENDMSG ${code} @!@!@\n")
+    out
+}
+
+priv fn tool_frame(r: CheckResult, text: str) -> str {
+    match r.status {
+        Status.Invariant => tool_wrap(2211, text),
+        Status.Deadlock => tool_wrap(2100, text),
+        Status.Error => tool_wrap(2173, text),
+        _ => tool_wrap(2193, text),
+    }
+}
+
+priv fn dot_escape(s: str) -> str {
+    let out: str = ""
+    for c in s.chars() {
+        if c == 34u32 {
+            out.push("\\\"")
+        } else if c == 92u32 {
+            out.push("\\\\")
+        } else if c == 10u32 {
+            out.push("\\n")
+        } else {
+            out.push(std.text.from_scalar(c))
+        }
+    }
+    out
+}
+
+priv fn state_dot_label(m: Module, st: State) -> str {
+    let out: str = ""
+    for i in 0..m.vars.len() {
+        if i > 0 {
+            out.push("\\n")
+        }
+        out.push("/\\ ${m.vars[i]} = ${value_show(st.values[i].clone())}")
+    }
+    dot_escape(out)
+}
+
+pub fn write_dump(m: Module, graph: StateGraph, mode: str, path: str) -> str needs { std.sys.Fs } {
+    if mode.starts_with("projected:") {
+        let var_name = mode[10..mode.len()].clone()
+        let mut_idx: Option<u64> = .None
+        for i in 0..m.vars.len() {
+            if m.vars[i] == var_name {
+                mut_idx = .Some(i)
+            }
+        }
+        match mut_idx {
+            .None => return "unknown variable '$var_name' for -dump projected",
+            .Some(idx) => {
+                let out: str = "{\n  \"variable\": "
+                out.push(json_quoted(var_name.clone()))
+                out.push(",\n  \"initial\": [")
+                let seen_init: Map<str, bool> = Map.new()
+                let init_count: u64 = 0
+                for sid in graph.inits {
+                    let st = graph.states[sid].clone()
+                    let vt = value_show(st.values[idx].clone())
+                    if !seen_init.contains(vt.clone()) {
+                        seen_init.insert(vt.clone(), true)
+                        if init_count > 0 {
+                            out.push(", ")
+                        }
+                        init_count += 1
+                        out.push(json_quoted(vt))
+                    }
+                }
+                out.push("],\n  \"edges\": [")
+                let seen_edges: Map<str, bool> = Map.new()
+                let edge_count: u64 = 0
+                for from_id in 0..graph.edges.len() {
+                    for to_id in graph.edges[from_id].clone() {
+                        let a = value_show(graph.states[from_id].values[idx].clone())
+                        let b = value_show(graph.states[to_id].values[idx].clone())
+                        if a != b {
+                            let key = "${a}->${b}"
+                            if !seen_edges.contains(key.clone()) {
+                                seen_edges.insert(key, true)
+                                if edge_count > 0 {
+                                    out.push(",")
+                                }
+                                edge_count += 1
+                                out.push("\n    {\"from\": ")
+                                out.push(json_quoted(a.clone()))
+                                out.push(", \"to\": ")
+                                out.push(json_quoted(b.clone()))
+                                out.push(", \"actions\": [\"Next\"]}")
+                            }
+                        }
+                    }
+                }
+                out.push("\n  ]\n}\n")
+                let target = if path.ends_with(".json") { path.clone() } else { "${path}.json" }
+                std.sys.write_text(target.clone(), out) ?? ()
+                ""
+            },
+        }
+    } else {
+        let out: str = "strict digraph DiskGraph {\n nodesep=0.35;\n"
+        for i in 0..graph.states.len() {
+            let st = graph.states[i].clone()
+            out.push(" ${i} [label=\"${state_dot_label(m.clone(), st.clone())}\"")
+            let is_init = false
+            for ini in graph.inits.clone() {
+                if ini == i {
+                    is_init = true
+                }
+            }
+            if is_init {
+                out.push(",style = filled")
+            }
+            out.push("]\n")
+        }
+        for from_id in 0..graph.edges.len() {
+            for to_id in graph.edges[from_id].clone() {
+                out.push(" ${from_id} -> ${to_id}\n")
+            }
+        }
+        out.push("}\n")
+        std.sys.write_text(path.clone(), out) ?? ()
+        ""
+    }
+}
+
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     provide { SysCall } {
         provide { std.mem.Arena } {
@@ -1029,6 +1194,7 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall,
     let opts = try { parse_cli(args.clone())? } catch {
         UsageError { message } => {
             std.sys.Stdio.eprintln("Error: $message")
+            std.sys.Stdio.eprintln(USAGE)
             return 2u8
         },
     }
@@ -1247,9 +1413,24 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall,
             std.sys.Stdio.eprintln("Error: $msg")
             151u8
         } else {
-            let result = if cfg.properties.len() > 0 {
+            let deadlock_check = cfg.check_deadlock && !opts.disable_deadlock
+            let result = if opts.simulate || opts.generate {
+                let sim_traces = match opts.simulate_count.clone() {
+                    .Some(n) => n,
+                    .None => match opts.generate_count.clone() {
+                        .Some(n) => n,
+                        .None => 1000u64,
+                    },
+                }
+                let sim_depth = if opts.depth > 0 { opts.depth } else { 100u64 }
                 try {
-                    let base = check_with_options(module.clone(), invariants.clone(), opts.max_states, init_name.clone(), next_name.clone(), cfg.check_deadlock && !opts.disable_deadlock)?
+                    simulate(module.clone(), invariants.clone(), init_name.clone(), next_name.clone(), sim_depth, opts.seed, sim_traces, deadlock_check, opts.generate)?
+                } catch {
+                    EvalError { message } => error_result(message),
+                }
+            } else if cfg.properties.len() > 0 {
+                try {
+                    let base = check_with_options(module.clone(), invariants.clone(), opts.max_states, init_name.clone(), next_name.clone(), deadlock_check)?
                     if base.status is .Ok {
                         let props: Vec<(str, Expr)> = []
                         for pname in cfg.properties.clone() {
@@ -1275,17 +1456,37 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall,
             } else {
                 try {
                     let ccfg = CheckCfg {
-                        check_deadlock: cfg.check_deadlock && !opts.disable_deadlock,
+                        check_deadlock: deadlock_check,
                         view: cfg.view.clone(),
                         alias: cfg.alias.clone(),
                         constraints: cfg.constraints.clone(),
                         postconditions: cfg.postcondition.clone(),
                         symmetry: if cfg.symmetry.len() > 0 { cfg.symmetry[0].clone() } else { "" },
+                        max_depth: opts.depth,
+                        continue_on_violation: opts.continue_flag,
                     }
                     check_with_config(module.clone(), invariants, opts.max_states, init_name, next_name, ccfg)?
                 } catch {
                     EvalError { message } => error_result(message),
                 }
+            }
+            let dump_error = if opts.dump.len() > 0 {
+                try {
+                    let graph = build_graph(module.clone(), opts.max_states, init_name.clone(), next_name.clone())?
+                    write_dump(module.clone(), graph, opts.dump_mode.clone(), opts.dump.clone())
+                } catch {
+                    EvalError { message } => message,
+                }
+            } else {
+                ""
+            }
+            if dump_error.len() > 0 {
+                let r = error_result(dump_error.clone())
+                if opts.json {
+                    std.sys.Stdio.write_out("${result_json(module.clone(), r.clone())}\n") ?? ()
+                }
+                std.sys.Stdio.eprintln("Error: $dump_error")
+                return 151u8
             }
             let failed = !(result.status is .Ok)
             let rp = if failed {
@@ -1293,7 +1494,7 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall,
             } else {
                 ""
             }
-            if result.status is .Ok && opts.github_issue {
+            if result.status is .Ok && result.violations.len() == 0 && opts.github_issue {
                 std.sys.Stdio.eprintln("No failure to report.")
             }
             let output = if opts.json {
@@ -1301,7 +1502,12 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall,
                 j.push("\n")
                 j
             } else {
-                result_text(module, result.clone())
+                let text = result_text(module, result.clone())
+                if opts.tool {
+                    tool_frame(result.clone(), text)
+                } else {
+                    text
+                }
             }
             std.sys.Stdio.write_out(output) ?? ()
             status_exit_code(result)

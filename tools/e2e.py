@@ -460,6 +460,58 @@ def tlc_cli_flags_are_accepted():
 
 
 @case
+def tlc_depth_simulate_generate_and_seed_semantics():
+    spec = SPEC_DIR / 'Counter.tla'
+    cfg = ['-config', str(SPEC_DIR / 'Counter.cfg')]
+    r, d = json_case(spec, ['-depth', '2'] + cfg)
+    assert d['distinct'] == 2 and d['depth'] == 2, d
+    r1, s1 = json_case(spec, ['-simulate', 'num=5', '-seed', '7', '-depth', '3'] + cfg)
+    r2, s2 = json_case(spec, ['-simulate', 'num=5', '-seed', '7', '-depth', '3'] + cfg)
+    assert s1 == s2, 'seeded simulation must be reproducible'
+    assert s1['mode'] == 'simulate' and s1['traces'] == 5 and s1['seed'] == 7
+    assert s1['distinct'] == -1 and s1['generated'] > 0
+    g, gd = json_case(spec, ['-generate', 'num=3', '-seed', '7', '-depth', '3'] + cfg)
+    assert gd['mode'] == 'generate' and gd['traces'] == 3
+    # an invariant violation is detected by simulation
+    nf = SPEC_DIR.parent.parent / 'tests' / 'e2e' / 'tmp_nf.cfg'
+    nf.write_text('INIT Init\nNEXT Next\nINVARIANT NeverFour\nCHECK_DEADLOCK FALSE\n')
+    try:
+        rv, dv = json_case(spec, ['-simulate', 'num=20', '-seed', '3', '-depth', '20', '-config', str(nf)])
+        assert dv['status'] == 'invariant' and dv['name'] == 'NeverFour' and rv.returncode == 12, dv
+    finally:
+        nf.unlink()
+
+
+@case
+def tlc_continue_tool_dump_and_unknown_flag():
+    spec = SPEC_DIR / 'Counter.tla'
+    nf = SPEC_DIR.parent.parent / 'tests' / 'e2e' / 'tmp_continue.cfg'
+    nf.write_text('INIT Init\nNEXT Next\nINVARIANT NeverFour\nCHECK_DEADLOCK FALSE\n')
+    dot = SPEC_DIR.parent.parent / 'tests' / 'e2e' / 'tmp_graph.dot'
+    proj = SPEC_DIR.parent.parent / 'tests' / 'e2e' / 'tmp_proj'
+    try:
+        rc, dc = json_case(spec, ['-continue', '-config', str(nf)])
+        assert rc.returncode == 0, 'TLC -continue exits 0 even after violations'
+        assert dc['status'] == 'ok' and len(dc['violations']) >= 2, dc
+        txt = run(spec, ['-continue', '-config', str(nf)])
+        assert txt.returncode == 0 and 'No error has been found' in txt.stdout
+        assert txt.stdout.count('is violated') == len(dc['violations'])
+        t = run(spec, ['-tool', '-config', str(SPEC_DIR / 'Counter.cfg')])
+        assert '@!@!@STARTMSG' in t.stdout and '@!@!@ENDMSG' in t.stdout and t.returncode == 0
+        r3, d3 = json_case(spec, ['-dump', 'dot,actionlabels', str(dot), '-config', str(SPEC_DIR / 'Counter.cfg')])
+        assert d3['status'] == 'ok' and dot.exists() and 'strict digraph' in dot.read_text()
+        r4, d4 = json_case(spec, ['-dump', 'projected:steps', str(proj), '-config', str(SPEC_DIR / 'Counter.cfg')])
+        pj = json.loads(Path(str(proj) + '.json').read_text())
+        assert pj['variable'] == 'steps' and pj['initial'] and pj['edges'], pj
+        bad = run(spec, ['--definitely-unknown'])
+        assert bad.returncode != 0 and 'unknown option' in bad.stderr and 'Usage: tla-blood' in bad.stderr
+    finally:
+        nf.unlink(missing_ok=True)
+        dot.unlink(missing_ok=True)
+        Path(str(proj) + '.json').unlink(missing_ok=True)
+
+
+@case
 def implication_continuation_bullet_stays_inside_implication():
     spec = SPEC_DIR / 'ImplicationPrecedence.tla'
     r, d = check_counts(spec, {'status': 'ok', 'distinct': 3, 'generated': 4},
