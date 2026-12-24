@@ -1468,7 +1468,9 @@ priv fn local_value(m: Module, li: u64, move env: Env) -> Outcome fails { EvalEr
             ev.depth = env.depth
             let o = eval_single(m, te, ev)?
             env.locals[li].1 = o.value.clone()
-            env.next = o.env.next.clone()
+            for v in m.vars.clone() {
+                if o.env.next.lookup(v.clone()) is .Some(nv) { env.next.insert(v.clone(), nv.clone()) }
+            }
             Outcome { value: o.value, env }
         },
         _ => Outcome { value: lv, env },
@@ -1486,7 +1488,9 @@ priv fn eval_var(m: Module, name: str, move env: Env) -> Vec<Outcome> fails { Ev
                 let outs = eval_expr(m, te, ev)?
                 for o in move outs {
                     env.locals[li].1 = o.value.clone()
-                    env.next = o.env.next.clone()
+                    for v in m.vars.clone() {
+                        if o.env.next.lookup(v.clone()) is .Some(nv) { env.next.insert(v.clone(), nv.clone()) }
+                    }
                     return outcome(o.value.clone(), env)
                 }
                 fail EvalError { message: "expression produced no value" }
@@ -1834,9 +1838,33 @@ priv fn split_names(name: str) -> Vec<str> {
     out
 }
 
+
+priv fn contains_value(m: Module, items: Vec<Value>, v: Value) -> bool fails { EvalError } {
+    let ev = force_value(m, v.clone())?
+    for x in items {
+        let xv = match x.clone() {
+            Value.LazyFunc(_, _, _, _, _, _) | Value.Thunk(_) => force_value(m, x.clone())?,
+            _ => x.clone(),
+        }
+        if value_eq(xv, ev.clone()) { return true }
+    }
+    false
+}
+
 priv fn set_member(m: Module, elem: Value, setv: Value) -> bool fails { EvalError } {
     match setv {
-        Value.Set(items) => set_contains(items, elem),
+        Value.Set(items) => {
+            let ev = force_value(m, elem.clone())?
+            let found = false
+            for x in items.clone() {
+                let xv = match x.clone() {
+                    Value.LazyFunc(_, _, _, _, _, _) | Value.Thunk(_) => force_value(m, x.clone())?,
+                    _ => x.clone(),
+                }
+                if value_eq(xv, ev.clone()) { found = true; break }
+            }
+            found
+        },
         Value.NatSet => int_set_allows(Value.NatSet, elem),
         Value.IntSet => int_set_allows(Value.IntSet, elem),
         Value.StrSet => match elem { Value.Str(_) => true, _ => false },
@@ -1896,9 +1924,11 @@ priv fn set_member(m: Module, elem: Value, setv: Value) -> bool fails { EvalErro
                 same_dom && vals_ok
             },
             Value.LazyFunc(_, _, _, _, _, _) => {
-                // A symbolic function can only be checked when its domain matches and
-                // every domain value is known; conservative membership check.
-                false
+                let fv = force_value(m, elem.clone())?
+                match fv {
+                    Value.LazyFunc(_, _, _, _, _, _) => false,
+                    _ => set_member(m, fv, Value.FuncSet(dom.clone(), cod.clone()))?,
+                }
             },
             Value.ConstFunc(d, v) => value_eq(d, dom) && set_member(m, v, cod)?,
             Value.Seq(items) => {
@@ -5500,7 +5530,8 @@ priv fn eval_in(m: Module, left: Expr, right: Expr, env: Env, negated: bool) -> 
             }
             if !bind_left {
                 let lo = eval_single(m, left.clone(), env.clone())?
-                match member_in_expr_fast(m, lo.value.clone(), right.clone(), lo.env.clone())? {
+                let lvf = force_value(m, lo.value.clone())?
+                match member_in_expr_fast(m, lvf, right.clone(), lo.env.clone())? {
                     .Some(Value.Bool(inside)) => {
                         let res = if negated { !inside } else { inside }
                         return outcome(Value.Bool(res), lo.env);
@@ -5531,7 +5562,7 @@ priv fn eval_in(m: Module, left: Expr, right: Expr, env: Env, negated: bool) -> 
                 let real = canonical_name(ro.env, resolve_prime_env(m.clone(), ro.env.clone(), name.clone()))
                 if ro.env.next.lookup(real.clone()) is .Some(_) {
                     let lo = eval_single(m, left, ro.env.clone())?
-                    return outcome(Value.Bool(set_contains(items, lo.value)), ro.env)
+                    return outcome(Value.Bool(contains_value(m, items.clone(), lo.value.clone())?), ro.env)
                 }
                 let outs: Vec<Outcome> = []
                 for item in items {
@@ -5560,17 +5591,17 @@ priv fn eval_in(m: Module, left: Expr, right: Expr, env: Env, negated: bool) -> 
                     }
                 } else {
                     let lo = eval_single(m, left, ro.env.clone())?
-                    outcome(Value.Bool(set_contains(items, lo.value)), ro.env)
+                    outcome(Value.Bool(contains_value(m, items.clone(), lo.value.clone())?), ro.env)
                 }
             },
             _ => {
                 let lo = eval_single(m, left, ro.env.clone())?
-                outcome(Value.Bool(set_contains(items, lo.value)), ro.env)
+                outcome(Value.Bool(contains_value(m, items.clone(), lo.value.clone())?), ro.env)
             },
         }
     } else {
         let lo = eval_single(m, left, ro.env.clone())?
-        outcome(Value.Bool(!set_contains(items, lo.value)), ro.env)
+        outcome(Value.Bool(!contains_value(m, items.clone(), lo.value.clone())?), ro.env)
     }
 }
 
