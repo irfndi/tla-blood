@@ -10,6 +10,45 @@ release workflow.
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-24
+
+### Added
+
+- Source frontends for TypeScript/JavaScript and Python: `tla-blood check <file>`
+  extracts a finite-state model, emits TLA+ in memory and checks it with the same
+  native engine. One exported function is one atomic step (the tla-ts convention).
+- Shared model IR (`src/ir.blood`), language-agnostic TLA+ emitter
+  (`src/tla_emit.blood`), export classification, symbolic state transformer and
+  interval bounds inference with `@tla:bound` pragmas and `--bound` overrides.
+- Source-mode CLI options: `--emit-tla`, `--emit-cfg`, `--lang`, `--bound`; plain
+  `tla-blood <spec.tla>` invocation is unchanged.
+- Source examples: `examples/counter.ts`, `examples/counter.py`,
+  `examples/lost_update.ts`, `examples/lost_update.py`.
+- Reproducible failure channel: `--report DIR` writes a self-contained bundle
+  (`report.json`, `report.md`, `issue.md`, `spec.tla`, `report.cfg`) with version,
+  timestamp, config, trace and stats on invariant violations, parse/config errors
+  and incomplete checks; `--github-issue [--repo owner/repo]` files it through `gh`
+  or prints the exact command and a prefilled new-issue URL as a fallback.
+- Verification suite: deterministic differential fuzzer against everystate
+  (`tools/fuzz_everystate.py`), deep end-to-end specs and runner (`tests/e2e/`,
+  `tools/e2e.py`) covering Counter, Queue, Peterson, Ledger and QuantifierChoice,
+  plus `tools/verify.sh`.
+- Docs: `docs/frontends-notes.md` (implemented subset and divergences) and
+  `docs/verification-notes.md`.
+
+### Changed
+
+- `TOOL_VERSION` now matches `package.blood` (`0.1.0`), so report bundles carry the
+  release version.
+
+### Fixed
+
+- Quantifier evaluation in `src/eval.blood`: `\E` now accumulates every satisfying
+  outcome and `\A` checks every outcome, instead of keeping only the first per
+  binder. This restores missing successor states in quantified actions (found by
+  differential fuzzing against everystate; regression spec
+  `tests/e2e/QuantifierChoice.tla`).
+
 ## [0.0.1] - 2026-12-24
 
 ### Added
@@ -35,5 +74,6 @@ release workflow.
 - README with a terminal demo and architecture diagram generated from real runs,
   `CHANGELOG.md`, release script and CI/release workflows.
 
-[Unreleased]: https://github.com/irfndi/tla-blood/compare/v0.0.1...HEAD
+[Unreleased]: https://github.com/irfndi/tla-blood/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/irfndi/tla-blood/compare/v0.0.1...v0.1.0
 [0.0.1]: https://github.com/irfndi/tla-blood/releases/tag/v0.0.1

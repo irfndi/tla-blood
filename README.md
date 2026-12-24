@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/assets/badges.svg" alt="tla-blood badges: version v0.0.1, language Blood 0.0.21, license MIT, status pre-alpha" width="430">
+<img src="docs/assets/badges.svg" alt="tla-blood badges: version v0.1.0, language Blood 0.0.21, license MIT, status pre-alpha" width="430">
 
 # tla-blood
 
@@ -8,16 +8,16 @@
 
 </div>
 
-`tla-blood` reads plain `.tla` modules and TLC `.cfg` files, explores every reachable state
-breadth-first with a distinct-state table, and reports invariant violations with a TLC-style
-counterexample trace and exit code `12`.
+`tla-blood` checks plain `.tla` modules with TLC `.cfg` files, and extracts finite-state
+models directly from TypeScript/JavaScript and Python source code. It explores every reachable
+state breadth-first with a distinct-state table, reports invariant violations with a TLC-style
+counterexample trace and exit code `12`, and can bundle a reproducible failure report.
 
-The long-term goal is **"for Blood, any language"**: extract a finite-state model from source
-code in the language you already write, emit TLA+, and check it with the same native engine.
-This release ships the first half — the TLA+ checker — and the multi-language frontends are
-being built in parallel (see [Roadmap](#roadmap)).
+The goal is **"for Blood, any language"**: write code in the language you already use, extract a
+finite-state model, emit TLA+, and check it with the same native engine. v0.1.0 ships the
+TypeScript/JavaScript and Python frontends; more languages are on the [Roadmap](#roadmap).
 
-<img src="docs/assets/demo.svg" alt="Terminal demo: tla-blood checks examples/Counter.tla (no error, exit 0) and examples/Store.tla (NoLostUpdates violated with a 5-state trace, exit 12)" width="820">
+<img src="docs/assets/demo.svg" alt="Terminal demo: tla-blood checks examples/Counter.tla (no error, exit 0), examples/Store.tla (NoLostUpdates violated with a 5-state trace, exit 12), and the source examples examples/counter.ts and examples/counter.py (no error, exit 0)" width="820">
 
 <div align="center"><sub>Recorded from a real run of the built binary — regenerate with <code>python3 scripts/render-assets.py --bin ./tla-blood</code>.</sub></div>
 
@@ -26,12 +26,20 @@ being built in parallel (see [Roadmap](#roadmap)).
 - **Plain TLA+ checking** — `MODULE` headers, `VARIABLES`, operator definitions, actions with
   primed variables, functions, records, tuples, sequences, sets, `EXCEPT`, quantifiers,
   `IF/THEN/ELSE`, and `UNCHANGED`.
+- **Source-code checking** — `tla-blood check <file>` for TypeScript/JavaScript
+  (`.ts/.tsx/.mts/.cts/.js/.jsx/.mjs/.cjs`) and Python (`.py`). One exported function is one
+  atomic step (the tla-ts convention); bounds are inferred from initializers, guards and
+  updates, with `@tla:bound` pragmas and `--bound` overrides. The generated TLA+ can be printed
+  with `--emit-tla` / `--emit-cfg`.
 - **TLC `.cfg` files** — `SPECIFICATION`, `INIT`, `NEXT`, and one or more `INVARIANT` entries.
 - **Breadth-first exploration** — distinct-state table, parent links, traces from the initial
   state to the violating state.
 - **TLC-style reports** — human-readable trace output, or everystate-shaped JSON with `-json`.
+- **Reproducible failures** — `--report DIR` writes a self-contained bundle (`report.json`,
+  `report.md`, `issue.md`, `spec.tla`, `report.cfg`); `--github-issue` files it through `gh`
+  or prints the exact command and a prefilled new-issue URL when `gh` is unavailable.
 - **CI-friendly exit codes** — `0` success, `12` safety/invariant violation, `2` usage error,
-  `75` evaluation error, `150` parse error, `151` configuration error.
+  `75` evaluation error, `150` parse/read error, `151` configuration error.
 
 ## Install
 
@@ -67,7 +75,7 @@ $ echo $?
 0
 ```
 
-### Find a bug
+### Find a bug in a spec
 
 `examples/Store.tla` models two concurrent requests that load, update and save a shared value;
 `NoLostUpdates` is violated when both requests read the same initial value. `tla-blood` prints
@@ -125,6 +133,132 @@ $ echo $?
 12
 ```
 
+### Check source code
+
+Point `check` at a TypeScript, JavaScript or Python file. The extractor turns each exported
+function into a guarded atomic step, infers bounds for the state variables, emits TLA+ in
+memory, and runs the same engine:
+
+```console
+$ ./tla-blood check examples/counter.ts
+Model checking completed. No error has been found.
+3 states generated, 3 distinct states found, 0 states left on queue.
+$ echo $?
+0
+
+$ ./tla-blood check examples/counter.py
+Model checking completed. No error has been found.
+3 states generated, 3 distinct states found, 0 states left on queue.
+$ echo $?
+0
+```
+
+A real race in source code is found the same way. `examples/lost_update.ts` (and its Python twin
+`examples/lost_update.py`) exports `read1`/`write1`/`read2`/`write2`, each one atomic step, plus
+the invariant `noLostUpdate`:
+
+```console
+$ ./tla-blood check examples/lost_update.ts
+Error: Invariant noLostUpdate is violated.
+The behavior up to this point is:
+State 1: <Initial predicate>
+/\ shared = 0
+/\ r1 = 0
+/\ r2 = 0
+/\ p1 = 0
+/\ p2 = 0
+
+State 2:
+/\ shared = 0
+/\ r1 = 0
+/\ r2 = 0
+/\ p1 = 1
+/\ p2 = 0
+
+State 3:
+/\ shared = 0
+/\ r1 = 0
+/\ r2 = 0
+/\ p1 = 1
+/\ p2 = 1
+
+State 4:
+/\ shared = 1
+/\ r1 = 0
+/\ r2 = 0
+/\ p1 = 2
+/\ p2 = 1
+
+State 5:
+/\ shared = 1
+/\ r1 = 0
+/\ r2 = 0
+/\ p1 = 2
+/\ p2 = 2
+
+13 states generated, 12 distinct states found, 4 states left on queue.
+$ echo $?
+12
+```
+
+`--emit-tla` shows the model that was checked, and `--emit-cfg` prints the matching config:
+
+```console
+$ ./tla-blood check examples/counter.ts --emit-tla
+---- MODULE Counter ----
+EXTENDS Integers
+
+VARIABLES count
+vars == <<count>>
+
+Init == count = 0
+
+increment ==
+  /\ ~(count >= 2)
+  /\ count' = count + 1
+
+Next == increment
+
+Spec == Init /\ [][Next]_vars
+
+small == count < 3
+
+====
+
+SPECIFICATION Spec
+INVARIANT small
+CHECK_DEADLOCK FALSE
+
+$ ./tla-blood check examples/counter.py --emit-cfg
+SPECIFICATION Spec
+INVARIANT small
+CHECK_DEADLOCK FALSE
+```
+
+The implemented source subset and the known divergences are documented in
+[`docs/frontends-notes.md`](docs/frontends-notes.md). Unsupported constructs fail with a
+diagnostic instead of silently producing a partial model.
+
+### Reproducible failure reports
+
+`--report DIR` writes a self-contained bundle next to the normal output. `--github-issue` files
+it with `gh issue create` when `gh` is available and authenticated; otherwise it prints the
+exact command and a prefilled new-issue URL. Works for parse errors, config errors, incomplete
+checks and source-mode invariant violations.
+
+```console
+$ ./tla-blood examples/Store.tla --report /tmp/tla-blood-report --github-issue
+Error: Invariant NoLostUpdates is violated.
+...
+13 states generated, 12 distinct states found, 4 states left on queue.
+Report bundle: /tmp/tla-blood-report/report.json
+$ ls /tmp/tla-blood-report
+issue.md  report.cfg  report.json  report.md  spec.tla
+```
+
+`report.json` carries the tool version, timestamp, spec/cfg, trace and stats; `issue.md` is the
+ready-to-file issue body. The bundle contains no environment variables or credentials.
+
 ### Machine-readable output
 
 `-json` prints one everystate-shaped object on a single line:
@@ -133,16 +267,23 @@ $ echo $?
 $ ./tla-blood examples/Counter.tla -json
 {"status":"ok","generated":6,"distinct":6,"queue":0,"depth":6,"vars":["n"]}
 
-$ ./tla-blood examples/Store.tla -json
-{"status":"invariant","name":"NoLostUpdates","message":"Invariant violation","generated":13,"distinct":12,"queue":4,"depth":5,"vars":["memory","read","pc"],"trace":[{"action":null,"state":{"memory":"0","read":"[\"a\" |-> 0, \"b\" |-> 0]","pc":"[\"a\" |-> \"load\", \"b\" |-> \"load\"]"}}, ...]}
+$ ./tla-blood check examples/counter.ts -json
+{"status":"ok","generated":3,"distinct":3,"queue":0,"depth":3,"vars":["count"]}
 ```
 
-Each `trace` entry carries an `action` and a `state` map of variable name to rendered value.
+Each `trace` entry in a violating result carries an `action` and a `state` map of variable name
+to rendered value.
 
 ### CLI reference
 
 ```text
 tla-blood <spec.tla> [--cfg file] [-json] [--invariant NAME] [--max-states N]
+                     [--report DIR] [--github-issue] [--repo owner/repo]
+
+tla-blood check <source> [--lang ts|js|py] [--bound NAME=...] [-json]
+                         [--invariant NAME] [--max-states N]
+                         [--emit-tla] [--emit-cfg]
+                         [--report DIR] [--github-issue] [--repo owner/repo]
 ```
 
 | Flag | Meaning |
@@ -151,43 +292,37 @@ tla-blood <spec.tla> [--cfg file] [-json] [--invariant NAME] [--max-states N]
 | `-json` | Emit one JSON object with `status`, `name` (violated invariant), `message`, `generated`, `distinct`, `queue`, `depth`, `vars` and `trace`. |
 | `--invariant NAME` | Add an invariant on top of the `.cfg` entries. Repeatable. |
 | `--max-states N` | Stop after `N` distinct states and report status `incomplete`. |
-| `-h`, `--help` | Print usage and exit `0`. |
+| `--report DIR` | Write the reproducible report bundle to `DIR` on failure/incomplete results. |
+| `--github-issue` | File the report bundle as a GitHub issue via `gh`, with a printed fallback command and URL. |
+| `--repo owner/repo` | Repository to use with `--github-issue` (otherwise inferred from the git remote). |
+| `--lang ts\|js\|py` | Force the source language instead of inferring it from the extension. |
+| `--bound NAME=...` | Override an inferred bound (repeatable); `@tla:bound` works inline in the source. |
+| `--emit-tla` | With `check`, print the generated TLA+ module (and config) instead of checking. |
+| `--emit-cfg` | With `check`, print only the generated `.cfg`. |
+| `-h`, `--help` | Print the usage summary and exit `0`. |
 
-> The binary does not expose a `--version` flag yet; the version lives in `package.blood` and is
-> carried by git tags and releases. Wiring `--version` into the CLI is tracked in the roadmap.
-
-## Planned: check source code, not just specs
-
-The tla-ts-style half of tla-blood is **not in this release**. The design is complete and the
-frontends are in progress on `feat/vertical-slice`; nothing below works in `v0.0.1` yet.
-
-```sh
-# PLANNED — not available in v0.0.1
-tla-blood check counter.ts     # extract a model from source, check it, print a trace
-tla-blood check counter.ts --emit-tla   # show the generated TLA+ and bounds
-```
-
-The plan is to extract a finite-state model from an exported function (one function call = one
-atomic step, the tla-ts convention), infer bounds, emit TLA+ that the same `src/` engine checks,
-and keep every extraction deterministic. Target languages, in rollout order:
-
-| Tier | Languages |
-| --- | --- |
-| In progress | TypeScript, JavaScript, Python |
-| Next | Go, Java, C#, PHP, Rust, Ruby, C++ |
-| Later | Kotlin, Swift |
-
-The design handoff (IR, extraction rules, bounds, samples for Python and Go) lives in the crew
-artifacts; the implementation will land as its own PR and this section will be updated when
-the commands exist.
+> The built-in `--help` text lists the core-mode flags; the `check` subcommand and the
+> source-mode flags above are accepted by the binary. There is no `--version` flag yet; the
+> version lives in `package.blood`, is stamped into report bundles, and is carried by git tags
+> and releases.
 
 ## Examples
 
-| Spec | What it models | Invariant | Result | Exit |
+| Example | What it models | Invariant | Result | Exit |
 | --- | --- | --- | --- | --- |
 | [`Counter.tla`](examples/Counter.tla) | `n` counts from 0 to 5 | `TypeOK` (`n \in 0..5`) | 6 states, no error | `0` |
 | [`Counter.tla`](examples/Counter.tla) `--invariant NeverFour` | Same counter, extra invariant | `NeverFour` (`n /= 4`) | Violated at state 5 | `12` |
 | [`Store.tla`](examples/Store.tla) | Two overlapping load/save requests | `NoLostUpdates` | Violated, 5-state trace, 13 generated / 12 distinct | `12` |
+| [`counter.ts`](examples/counter.ts) | Exported `increment` guards a `number` counter | `small` (`count < 3`) | 3 states, no error | `0` |
+| [`counter.py`](examples/counter.py) | Same counter in Python with `global` | `small` (`count < 3`) | 3 states, no error | `0` |
+| [`lost_update.ts`](examples/lost_update.ts) | Two read/write phases as separate exported steps | `noLostUpdate` | Violated, 5-state trace, 13 generated / 12 distinct | `12` |
+| [`lost_update.py`](examples/lost_update.py) | Same race in Python | `no_lost_update` | Violated, 5-state trace, 13 generated / 12 distinct | `12` |
+
+The deeper end-to-end specs live in [`tests/e2e/`](tests/e2e/): Counter, Queue (ring buffer with
+function `EXCEPT`), Peterson mutual exclusion, Ledger (nested quantifiers and multi-point
+`EXCEPT`) and QuantifierChoice. `tools/e2e.py` checks every verdict and distinct-state count
+against [everystate](https://github.com/mattzcarey/everystate), and
+`tools/fuzz_everystate.py` runs deterministic differential fuzzing on generated specs.
 
 ## Architecture
 
@@ -196,12 +331,12 @@ flowchart LR
     subgraph Input
         T["examples/*.tla<br/>TLA+ modules"]
         C["examples/*.cfg<br/>SPECIFICATION · INIT · NEXT · INVARIANT"]
-        S["source files<br/>(planned: top-10 languages)"]
+        S["source files<br/>TS/JS · Python"]
     end
     subgraph Frontend
         L["lexer.blood<br/>tokenizer"]
         P["parser.blood<br/>recursive descent → ast.blood"]
-        F["source frontends<br/>(planned: extract → IR → TLA+)"]
+        F["source frontends<br/>ts_frontend · py_frontend → ir.blood → tla_emit.blood"]
     end
     subgraph Engine
         E["eval.blood<br/>relational actions · value.blood"]
@@ -209,15 +344,15 @@ flowchart LR
         G["cfg.blood<br/>.cfg reader"]
     end
     subgraph Output
-        R["report.blood<br/>TLC-style trace · everystate JSON"]
-        M["main.blood<br/>CLI flags · exit codes"]
+        R["report.blood<br/>TLC-style trace · everystate JSON · report bundle"]
+        M["main.blood<br/>CLI flags · exit codes · gh issue filing"]
     end
     T --> L --> P --> K
     E --> K
     C --> G --> K
     P --> E
     K --> R --> M
-    S -.->|planned| F -.->|emits TLA+| P
+    S --> F -->|emits TLA+| P
 ```
 
 A polished SVG version lives at [`docs/assets/architecture.svg`](docs/assets/architecture.svg).
@@ -236,10 +371,17 @@ into one native binary.
 | `src/checker.blood` | BFS exploration, invariant checking, traces |
 | `src/cfg.blood` | `.cfg` reader |
 | `src/report.blood` | TLC-style text report and JSON output |
-| `src/main.blood` | CLI |
-| `src/tla_blood_tests.blood` | Unit and end-to-end tests (`blood test`) |
-| `examples/` | `Counter.tla/.cfg` and `Store.tla/.cfg` |
-| `docs/blood-notes.md` | What Blood 0.0.21 could and could not do while building this |
+| `src/main.blood` | CLI and report/GitHub-issue channel |
+| `src/ir.blood`, `src/tla_emit.blood` | Shared source IR and TLA+ emitter |
+| `src/frontend.blood`, `src/build_model.blood` | Model construction and bounds inference |
+| `src/ts_frontend.blood`, `src/py_frontend.blood` | TypeScript/JavaScript and Python extractors |
+| `src/frontends.blood` | Source-mode dispatch (`tla-blood check`) |
+| `src/tla_blood_tests.blood`, `src/frontend_tests.blood` | Unit and end-to-end tests (`blood test`) |
+| `examples/` | `.tla/.cfg` specs and `.ts/.py` source examples |
+| `tests/e2e/`, `tools/e2e.py` | Deeper specs and the e2e runner compared with everystate |
+| `tools/fuzz_everystate.py` | Deterministic differential fuzzer vs everystate |
+| `tools/verify.sh` | Full verification pass (check, test, e2e, optional fuzz) |
+| `docs/blood-notes.md`, `docs/frontends-notes.md`, `docs/verification-notes.md` | Implementation notes and limitations |
 | `docs/assets/` | Demo, badge and architecture SVGs generated from real runs |
 | `scripts/render-assets.py` | Regenerates `docs/assets/*.svg` from a built binary |
 | `scripts/release.sh` | Bumps the version, rotates the changelog, tags and pushes |
@@ -272,14 +414,17 @@ into one native binary.
 - Breadth-first search keeps a `Map<str, u64>` from canonical state key to node, tracks parent
   links for traces, and checks invariants as each new state is discovered.
 - Traces start at the initial state and end at the violating state.
+- Quantifiers collect every satisfying outcome (`\E`) and check every outcome (`\A`), so a
+  quantified action can produce multiple successors.
 
 ## Development
 
 ```sh
 blood check                         # type/ownership check
-blood test                          # unit + end-to-end tests (12 passing)
+blood test                          # unit + end-to-end tests (20 passing)
 blood build tla_blood.main -o ./tla-blood
 python3 scripts/render-assets.py --bin ./tla-blood   # refresh docs/assets
+tools/verify.sh                     # check + test + e2e suite + optional everystate fuzz
 ```
 
 CI runs the same commands, smoke-checks both examples (asserting `Counter` exits `0` and `Store`
@@ -303,22 +448,24 @@ deliberately small and needs no Node tooling:
 so changesets would need a synthetic `package.json` duplicating the version and would not publish
 or attach the native binary.)
 
-### Cutting the first release after merge
+### Cutting the v0.1.0 release after merge
 
 ```sh
 git checkout main
 git pull --ff-only
-git tag -a v0.0.1 -m "tla-blood v0.0.1"
-git push origin v0.0.1
+git tag -a v0.1.0 -m "tla-blood v0.1.0"
+git push origin v0.1.0
 # .github/workflows/release.yml creates the GitHub release with generated notes.
-# Without Actions: gh release create v0.0.1 --title "tla-blood v0.0.1" --generate-notes --verify-tag
+# Without Actions: gh release create v0.1.0 --title "tla-blood v0.1.0" --generate-notes --verify-tag
 ```
 
 ## Roadmap
 
-- **v0.0.x — plain TLA+**: source frontends for the top-10 languages (TS/JS, Python first) behind
-  `tla-blood check <file>`, `--emit-tla`, bounds inference, differential testing against
-  everystate, and a reproducible `--report` bundle with `--github-issue` filing.
+- **v0.1.0 — source frontends (shipped)**: TypeScript/JavaScript and Python extraction behind
+  `tla-blood check <file>`, bounds inference, `--emit-tla`, the `--report` bundle and
+  `--github-issue` channel, and the differential everystate fuzz/e2e suite.
+- **Next — more languages**: Go, Java, C#, PHP, Rust, Ruby, C++, then Kotlin and Swift, in
+  the same `extract → IR → TLA+ → engine` pipeline.
 - **Next — broader TLA+**: `LET ... IN`, `CASE`, `CHOOSE`, `\o`, `SUBSET`, `UNION`, operator
   parameters, `--depth`, `--continue`, deadlock checking, graph dumps.
 - **Later — liveness and scale**: fairness (`[]<>`, `~>`, `WF_`, `SF_`), `SYMMETRY` / `VIEW` /
