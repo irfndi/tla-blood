@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [main, feat/vertical-slice]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check and test
+        run: |
+          blood check
+          blood test
+
+      - name: Build and smoke-test the CLI
+        run: |
+          blood build tla_blood.main -o ./tla-blood
+          ./tla-blood examples/Counter.tla
+          set +e
+          ./tla-blood examples/Store.tla
+          code=$?
+          set -e
+          if [ "$code" -ne 12 ]; then
+            echo "expected Store.tla to exit 12, got $code"
+            exit 1
+          fi
+
+      - name: Verify README assets match real binary output
+        run: |
+          python3 scripts/render-assets.py --bin ./tla-blood
+          if ! git diff --quiet -- docs/assets; then
+            git diff --stat -- docs/assets
+            echo "docs/assets is out of date; run: python3 scripts/render-assets.py --bin ./tla-blood"
+            exit 1
+          fi
