@@ -58,7 +58,8 @@ VERDICT_MAP = {
     "ok": "ok", "no_error": "ok", "success": "ok", "passed": "ok",
     "invariant": "violated", "invariant_violated": "violated",
     "action_property": "violated", "deadlock": "violated",
-    "property": "violated", "temporal": "violated", "error": "error",
+    "property": "violated", "temporal": "violated", "liveness": "violated",
+    "action-property": "violated", "error": "error",
 }
 
 
