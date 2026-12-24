@@ -77,6 +77,60 @@ priv fn local_lookup(env: Env, name: str) -> Option<Value> {
     found
 }
 
+priv fn light_env(e: Env) -> Env {
+    Env { vars: e.vars.clone(), next: e.next.clone(), locals: [], aliases: [], oplocals: [], depth: e.depth }
+}
+
+priv fn expr_uses_name_local(e: Expr, names: Vec<str>) -> bool {
+    match e {
+        Expr.Int(_) => false,
+        Expr.Bool(_) => false,
+        Expr.Str(_) => false,
+        Expr.At => false,
+        Expr.Prime(_) => false,
+        Expr.Var(n) => {
+            for nm in names { if n == nm { return true } }
+            false
+        },
+        Expr.OpCall(_, args) => {
+            for a in args { if expr_uses_name_local(a, names.clone()) { return true } }
+            false
+        },
+        Expr.Apply(f, args) => {
+            if expr_uses_name_local(f, names.clone()) { return true }
+            for a in args { if expr_uses_name_local(a, names.clone()) { return true } }
+            false
+        },
+        Expr.Field(b, _) => expr_uses_name_local(b, names),
+        Expr.Unary(_, inner) => expr_uses_name_local(inner, names),
+        Expr.Binary(_, l, r) => expr_uses_name_local(l, names.clone()) || expr_uses_name_local(r, names),
+        Expr.If(c, a, b) => expr_uses_name_local(c, names.clone()) || expr_uses_name_local(a, names.clone()) || expr_uses_name_local(b, names),
+        Expr.Tuple(items) => {
+            for x in items { if expr_uses_name_local(x, names.clone()) { return true } }
+            false
+        },
+        Expr.SetEnum(items) => {
+            for x in items { if expr_uses_name_local(x, names.clone()) { return true } }
+            false
+        },
+        Expr.Record(fs) => {
+            for f in fs { if expr_uses_name_local(f.1, names.clone()) { return true } }
+            false
+        },
+        Expr.Choose(_, body) => expr_uses_name_local(body, names),
+        Expr.ChooseAny(_, body) => expr_uses_name_local(body, names),
+        _ => true,
+    }
+}
+
+priv fn arg_uses_locals(e: Env, expr: Expr) -> bool {
+    let names: Vec<str> = []
+    for l in e.locals.clone() { names.push(l.0.clone()) }
+    for l in e.oplocals.clone() { names.push(l.0.clone()) }
+    if names.len() == 0 { return false }
+    expr_uses_name_local(expr, names)
+}
+
 priv fn snapshot_env(e: Env) -> Env {
     let locs: Vec<(str, Value)> = []
     for p in e.locals.clone() { locs.push((p.0.clone(), p.1.clone())) }
@@ -1170,7 +1224,7 @@ pub fn apply_operator(m: Module, op: Expr, values: Vec<Value>, env: Env) -> Valu
                 if values[0] is Value.Powerset(_) {
                     return values[0].clone()
                 }
-                if values[0] is Value.NatSet || values[0] is Value.IntSet {
+                if values[0] is Value.NatSet || values[0] is Value.IntSet || values[0] is Value.StrSet || is_symbolic_set(values[0].clone()) {
                     return Value.Powerset(values[0].clone())
                 }
                 let items = match values[0].clone() { Value.Set(xs) => xs, _ => fail EvalError { message: "SUBSET requires a set" } }
@@ -1398,13 +1452,35 @@ priv fn eval_case(m: Module, arms: Vec<(Expr, Expr)>, default: Option<Expr>, mov
     }
 }
 
+priv fn make_thunk(expr: Expr, env: Env) -> Value {
+    let items: Vec<(Expr, Env)> = []
+    items.push((expr.clone(), env.clone()))
+    Value.Thunk(items)
+}
+
+priv fn local_value(m: Module, li: u64, move env: Env) -> Outcome fails { EvalError } {
+    let lv = env.locals[li].1.clone()
+    match lv {
+        Value.Thunk(items) => {
+            let te = items[0].0.clone()
+            let ev = items[0].1.clone()
+            ev.depth = env.depth
+            let o = eval_single(m, te, ev)?
+            env.locals[li].1 = o.value.clone()
+            Outcome { value: o.value, env }
+        },
+        _ => Outcome { value: lv, env },
+    }
+}
+
 priv fn eval_var(m: Module, name: str, move env: Env) -> Vec<Outcome> fails { EvalError } {
     if local_index(env.clone(), name.clone()) is .Some(li) {
         let lv = env.locals[li].1.clone()
         match lv {
-            Value.Thunk(texpr, tenv) => {
-                let te = texpr.clone()
-                let ev = tenv.clone()
+            Value.Thunk(items) => {
+                let te = items[0].0.clone()
+                let ev = items[0].1.clone()
+                ev.depth = env.depth
                 let outs = eval_expr(m, te, ev)?
                 for o in move outs {
                     env.locals[li].1 = o.value.clone()
@@ -2378,8 +2454,9 @@ priv fn eval_op_call(m: Module, name: str, args: Vec<Expr>, move env: Env) -> Ve
     }
     if name == "Range" && args.len() == 1 {
         let o = eval_single(m, args[0].clone(), env)?
+        let ov = un_lazy(m, o.value.clone())?
         let items: Vec<Value> = []
-        match o.value {
+        match ov {
             Value.Func(pairs) => { for p in pairs { items.push(p.1.clone()) } },
             Value.Seq(items0) => { for x in items0 { items.push(x.clone()) } },
             Value.Tuple(items0) => { for x in items0 { items.push(x.clone()) } },
@@ -2420,6 +2497,9 @@ priv fn eval_op_call(m: Module, name: str, args: Vec<Expr>, move env: Env) -> Ve
         return outcome(Value.Int(0), a.env)
     }
     if name == "TLCSet" && args.len() == 2 {
+        return outcome(Value.Bool(true), env)
+    }
+    if name == "TLCDefer" && args.len() >= 1 {
         return outcome(Value.Bool(true), env)
     }
     if name == ":>" && args.len() == 2 {
@@ -2679,7 +2759,8 @@ priv fn eval_op_call(m: Module, name: str, args: Vec<Expr>, move env: Env) -> Ve
     }
     if name == "IsInjective" && args.len() >= 1 {
         let o = eval_single(m, args[0].clone(), env)?
-        let pairs = match o.value.clone() {
+        let ov = un_lazy(m, o.value.clone())?
+        let pairs = match ov.clone() {
             Value.Func(p) => p,
             _ => fail EvalError { message: "IsInjective requires a function" },
         }
@@ -2773,7 +2854,7 @@ priv fn eval_op_call(m: Module, name: str, args: Vec<Expr>, move env: Env) -> Ve
         if o.value is Value.Powerset(_) {
             return outcome(o.value.clone(), o.env)
         }
-        if o.value is Value.NatSet || o.value is Value.IntSet {
+        if o.value is Value.NatSet || o.value is Value.IntSet || o.value is Value.StrSet || is_symbolic_set(o.value.clone()) {
             return outcome(Value.Powerset(o.value.clone()), o.env)
         }
         let items = match o.value.clone() {
@@ -3347,64 +3428,73 @@ priv fn eval_op_call(m: Module, name: str, args: Vec<Expr>, move env: Env) -> Ve
             if m.defs[idx].params.len() != args.len() {
                 fail EvalError { message: "'$name' takes ${m.defs[idx].params.len()} arguments, got ${args.len()}" }
             }
-            let opexprs: Vec<Option<Expr>> = []
-            let argnames: Vec<Option<str>> = []
-            let cur = snapshot_env(env.clone())
-            for a in args.clone() {
-                argnames.push(var_of(a.clone()))
-                match op_arg_expr(m, cur.clone(), a) {
-                    .Some(op) => opexprs.push(.Some(op)),
-                    .None => opexprs.push(.None),
-                }
-            }
             let base_locals = env.locals.len()
             let base_oplocals = env.oplocals.len()
             let base_aliases = env.aliases.len()
-            let e2 = env
-            for i in 0..m.defs[idx].params.len() {
-                let pname = m.defs[idx].params[i].clone()
-                match opexprs[i].clone() {
-                    .Some(op) => e2.oplocals.push((pname.clone(), op)),
-                    .None => {
-                        let a = args[i].clone()
-                        match a {
-                            Expr.Int(n) => e2.locals.push((pname.clone(), Value.Int(n))),
-                            Expr.Bool(b) => e2.locals.push((pname.clone(), Value.Bool(b))),
-                            Expr.Str(st) => e2.locals.push((pname.clone(), Value.Str(st.clone()))),
-                            _ => e2.locals.push((pname.clone(), Value.Thunk(a.clone(), snapshot_env(cur.clone())))),
-                        }
-                    },
-                }
-                if i < argnames.len() {
-                    match argnames[i].clone() {
-                        .Some(av) => {
-                            let target = canonical_name(e2, av.clone())
-                            if is_module_var(m, target.clone()) {
-                                e2.aliases.push((m.defs[idx].params[i].clone(), target.clone()))
-                            }
-                        },
-                        .None => (),
-                    }
-                }
-            }
+            let e2 = bind_call_args(m, idx, args, env)?
             let saved = e2.depth
-            let saved_locals = base_locals
-            let saved_oplocals = base_oplocals
-            let saved_aliases = base_aliases
             let e3 = bump_depth(e2)?
             let outs = eval_expr(m, m.defs[idx].body, e3)?
             let restored: Vec<Outcome> = []
             for o in outs {
                 let eo = o.env.clone()
                 eo.depth = saved
-                eo.locals.truncate(saved_locals)
-                eo.oplocals.truncate(saved_oplocals)
-                eo.aliases.truncate(saved_aliases)
+                eo.locals.truncate(base_locals)
+                eo.oplocals.truncate(base_oplocals)
+                eo.aliases.truncate(base_aliases)
                 restored.push(Outcome { value: o.value.clone(), env: eo })
             }
             restored
         },
     }
+}
+
+priv fn bind_call_args(m: Module, idx: u64, args: Vec<Expr>, move env: Env) -> Env fails { EvalError } {
+    let opexprs: Vec<Option<Expr>> = []
+    let argnames: Vec<Option<str>> = []
+    let base = env.clone()
+    let cur = env
+    for a in args.clone() {
+        argnames.push(var_of(a.clone()))
+        match op_arg_expr(m, base.clone(), a) {
+            .Some(op) => opexprs.push(.Some(op)),
+            .None => opexprs.push(.None),
+        }
+    }
+    for i in 0..m.defs[idx].params.len() {
+        let pname = m.defs[idx].params[i].clone()
+        match opexprs[i].clone() {
+            .Some(op) => cur.oplocals.push((pname.clone(), op)),
+            .None => {
+                let a = args[i].clone()
+                match a {
+                    Expr.Int(n) => cur.locals.push((pname.clone(), Value.Int(n))),
+                    Expr.Bool(b) => cur.locals.push((pname.clone(), Value.Bool(b))),
+                    Expr.Str(st) => cur.locals.push((pname.clone(), Value.Str(st.clone()))),
+                    _ => {
+                        if arg_uses_locals(base.clone(), a.clone()) {
+                            let o = eval_single(m, a.clone(), base.clone())?
+                            cur.locals.push((pname.clone(), o.value.clone()))
+                        } else {
+                            cur.locals.push((pname.clone(), make_thunk(a.clone(), light_env(base.clone()))))
+                        }
+                    },
+                }
+            },
+        }
+        if i < argnames.len() {
+            match argnames[i].clone() {
+                .Some(av) => {
+                    let target = canonical_name(cur.clone(), av.clone())
+                    if is_module_var(m, target.clone()) {
+                        cur.aliases.push((m.defs[idx].params[i].clone(), target.clone()))
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    cur
 }
 
 fn eval_single(m: Module, e: Expr, move env: Env) -> Outcome fails { EvalError } {
@@ -3419,17 +3509,7 @@ fn eval_single(m: Module, e: Expr, move env: Env) -> Outcome fails { EvalError }
         Expr.Var(name) => {
             let nm = name.clone()
             if local_index(env.clone(), nm.clone()) is .Some(li) {
-                let lv = env.locals[li].1.clone()
-                match lv {
-                    Value.Thunk(texpr, tenv) => {
-                        let te = texpr.clone()
-                        let ev = tenv.clone()
-                        let o = eval_single(m, te, ev)?
-                        env.locals[li].1 = o.value.clone()
-                        return Outcome { value: o.value, env }
-                    },
-                    _ => return Outcome { value: lv, env },
-                }
+                return local_value(m, li, move env)?
             }
             if op_local_lookup(env, nm.clone()) is .Some(op) {
                 let o = eval_single(m, op, env.clone())?
@@ -4122,6 +4202,20 @@ priv fn eval_unary(m: Module, op: UnOp, inner: Expr, move env: Env) -> Vec<Outco
 
 pub struct NotPure {}
 
+priv fn is_symbolic_set(v: Value) -> bool {
+    match v {
+        Value.Powerset(_) => true,
+        Value.SeqSet(_) => true,
+        Value.FuncSet(_, _) => true,
+        Value.RecordSet(_) => true,
+        Value.UnionSet(_, _) => true,
+        Value.DiffSet(_, _) => true,
+        Value.LazySet(_, _, _, _, _) => true,
+        Value.Product(_, _) => true,
+        _ => false,
+    }
+}
+
 pub fn un_lazy(m: Module, v: Value) -> Value fails { EvalError } {
     match v {
         Value.LazyFunc(_, _, _, _, _, _) => force_value(m, v)?,
@@ -4146,33 +4240,59 @@ pub fn force_value(m: Module, v: Value) -> Value fails { EvalError } {
             }
         },
         Value.Tuple(items) => {
+            let changed = false
             let out: Vec<Value> = []
-            for x in items { out.push(force_value(m, x.clone())?) }
-            Value.Tuple(out)
+            for x in items {
+                let fx = force_value(m, x.clone())?
+                if !value_eq(fx.clone(), x.clone()) { changed = true }
+                out.push(fx)
+            }
+            if changed { Value.Tuple(out) } else { v.clone() }
         },
         Value.Seq(items) => {
+            let changed = false
             let out: Vec<Value> = []
-            for x in items { out.push(force_value(m, x.clone())?) }
-            Value.Seq(out)
+            for x in items {
+                let fx = force_value(m, x.clone())?
+                if !value_eq(fx.clone(), x.clone()) { changed = true }
+                out.push(fx)
+            }
+            if changed { Value.Seq(out) } else { v.clone() }
         },
         Value.Set(items) => {
+            let changed = false
             let out: Vec<Value> = []
-            for x in items { out.push(force_value(m, x.clone())?) }
-            make_set(out)
+            for x in items {
+                let fx = force_value(m, x.clone())?
+                if !value_eq(fx.clone(), x.clone()) { changed = true }
+                out.push(fx)
+            }
+            if changed { make_set(out) } else { v.clone() }
         },
         Value.Rec(fields) => {
+            let changed = false
             let out: Vec<(str, Value)> = []
-            for f in fields { out.push((f.0.clone(), force_value(m, f.1.clone())?)) }
-            make_rec(out)
+            for f in fields {
+                let fx = force_value(m, f.1.clone())?
+                if !value_eq(fx.clone(), f.1.clone()) { changed = true }
+                out.push((f.0.clone(), fx))
+            }
+            if changed { make_rec(out) } else { v.clone() }
         },
         Value.Func(pairs) => {
+            let changed = false
             let out: Vec<(Value, Value)> = []
-            for p in pairs { out.push((p.0.clone(), force_value(m, p.1.clone())?)) }
-            make_func(out)
+            for p in pairs {
+                let fx = force_value(m, p.1.clone())?
+                if !value_eq(fx.clone(), p.1.clone()) { changed = true }
+                out.push((p.0.clone(), fx))
+            }
+            if changed { make_func(out) } else { v.clone() }
         },
-        Value.Thunk(texpr, tenv) => {
-            let te = texpr.clone()
-            let ev = tenv.clone()
+        Value.Thunk(items) => {
+            let te = items[0].0.clone()
+            let ev = items[0].1.clone()
+            ev.depth = 32
             let o = eval_single(m, te, ev)?
             force_value(m, o.value)?
         },
@@ -4193,9 +4313,10 @@ pub fn eval_value(m: Module, e: Expr, env: Env) -> Value fails { EvalError, NotP
             if local_index(env.clone(), name.clone()) is .Some(li) {
                 let lv = env.locals[li].1.clone()
                 match lv {
-                    Value.Thunk(texpr, tenv) => {
-                        let te = texpr.clone()
-                        let ev = tenv.clone()
+                    Value.Thunk(items) => {
+                        let te = items[0].0.clone()
+                        let ev = items[0].1.clone()
+                        ev.depth = env.depth
                         return eval_value(m, te, ev)?
                     },
                     _ => return lv,
@@ -4354,6 +4475,9 @@ pub fn eval_value(m: Module, e: Expr, env: Env) -> Value fails { EvalError, NotP
                 let _v = eval_value(m, args[0].clone(), env)?
                 return Value.Bool(true)
             }
+            if name == "TLCDefer" && args.len() >= 1 {
+                return Value.Bool(true)
+            }
             if name == "ToString" && args.len() == 1 {
                 let v = eval_value(m, args[0].clone(), env)?
                 return Value.Str(value_to_string(v))
@@ -4367,7 +4491,7 @@ pub fn eval_value(m: Module, e: Expr, env: Env) -> Value fails { EvalError, NotP
                 if v is Value.Powerset(_) {
                     return v
                 }
-                if v is Value.NatSet || v is Value.IntSet || v is Value.StrSet {
+                if v is Value.NatSet || v is Value.IntSet || v is Value.StrSet || is_symbolic_set(v.clone()) {
                     return Value.Powerset(v)
                 }
                 let items = match v.clone() {
@@ -4408,7 +4532,14 @@ pub fn eval_value(m: Module, e: Expr, env: Env) -> Value fails { EvalError, NotP
                                     Expr.Int(n) => e2.locals.push((dparams[i].clone(), Value.Int(n))),
                                     Expr.Bool(b) => e2.locals.push((dparams[i].clone(), Value.Bool(b))),
                                     Expr.Str(st) => e2.locals.push((dparams[i].clone(), Value.Str(st.clone()))),
-                                    _ => e2.locals.push((dparams[i].clone(), Value.Thunk(a.clone(), snapshot_env(env.clone())))),
+                                    _ => {
+                                        if arg_uses_locals(env.clone(), a.clone()) {
+                                            let v = eval_value(m, a.clone(), env.clone())?
+                                            e2.locals.push((dparams[i].clone(), v))
+                                        } else {
+                                            e2.locals.push((dparams[i].clone(), make_thunk(a.clone(), light_env(env.clone()))))
+                                        }
+                                    },
                                 }
                             }
                             let eb = bump_depth(e2)?

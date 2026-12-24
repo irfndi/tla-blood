@@ -92,6 +92,8 @@ priv fn infix_prec_below(text: str, limit: u8) -> bool {
 }
 
 priv fn is_infix_sym(text: str) -> bool {
+    if text.starts_with("\\") && text != "\\E" && text != "\\A" && text != "\\EE" && text != "\\AA" && text != "\\exists" && text != "\\forall" && text != "\\neg" && text != "\\lnot" && text != "\\not" { return true }
+    if text == "|-" || text == "|=" || text == "-|" || text == "=|" || text == "<:" || text == "::=" { return true }
     if text == "&" || text == "|" || text == "." || text == ":=" || text.starts_with("$") || text == "\\oslash" || text == "\\mod" || text == "\\uplus" || text == "\\prec" || text == "\\sqsubseteq" || text == "\\sqsupseteq" || text == "\\sqsubset" || text == "\\sqsupset" || text == "\\odot" || text == "\\otimes" || text == "\\oplus" || text == "\\ominus" || text == "\\star" || text == "\\bullet" || text == "\\bigcirc" || text == "\\prec" || text == "\\succ" || text == "\\preceq" || text == "\\succeq" || text == "\\sim" || text == "\\simeq" || text == "\\approx" || text == "\\equiv" || text == "\\ll" || text == "\\gg" || text == "\\wr" || text == "\\cong" || text == "\\propto" || text == "\\asymp" || text == "\\bowtie" || text == "\\models" || text == "\\vdash" || text == "\\dashv" || text == "\\sqcap" || text == "\\sqcup" || text == "\\subset" || text == "\\supset" || text == "\\subsetneq" || text == "\\supsetneq" {
         true
     } else if text == "+" || text == "-" || text == "*" || text == "/" || text == "%" || text == ".." || text == "..." || text == "\\o" || text == "\\circ" || text == "\\cup" || text == "\\cap" || text == "\\union" || text == "\\intersect" || text == "\\X" || text == "\\times" || text == "\\subseteq" || text == "\\subset" || text == "\\supset" || text == "\\div" || text == "\\bmod" || text == "\\cdot" || text == "\\star" || text == "\\bullet" || text == "\\prec" || text == "\\leq" || text == "\\geq" || text == "<=" || text == ">=" || text == "<" || text == ">" || text == "/=" || text == "=" || text == "#" || text == "~>" || text == "=>" || text == "<=>" {
@@ -366,7 +368,7 @@ priv fn parse_postfix(mut p: Parser) -> Expr fails { SyntaxError } {
             let a1 = peek_at(p, 1)
             let a2 = peek_at(p, 2)
             let a3 = peek_at(p, 3)
-            let after_is_op_arg = a3.kind is .Eof || (a3.kind is .Symbol && (a3.text == "!" || a3.text == ")" || a3.text == "," || a3.text == "]" || a3.text == "}"))
+            let after_is_op_arg = a3.kind is .Eof || a3.kind is .ModuleEnd || a3.line > a2.line || (a3.kind is .Symbol && (a3.text == "!" || a3.text == ")" || a3.text == "," || a3.text == "]" || a3.text == "}" || a3.text == "=" || a3.text == "=="))
             if a1.kind is .Symbol && a2.kind is .Symbol && a2.text == ")" && is_infix_sym(a1.text.clone()) && !after_is_op_arg {
                 let opname = "(${a1.text})"
                 p.advance()
@@ -937,7 +939,7 @@ priv fn parse_primary(mut p: Parser) -> Expr fails { SyntaxError } {
             p.stop_bullets = saved
             return Expr.Tuple(items)
         }
-        if is_infix_sym(t.text.clone()) || (t.text.starts_with("\\") && t.text != "\\E" && t.text != "\\A" && t.text != "\\exists" && t.text != "\\forall") || t.text == "@@" || t.text == ":>" || t.text == "^^" {
+        if is_infix_sym(t.text.clone()) || (t.text.starts_with("\\") && t.text != "\\E" && t.text != "\\A" && t.text != "\\EE" && t.text != "\\AA" && t.text != "\\exists" && t.text != "\\forall") || t.text == "@@" || t.text == ":>" || t.text == "^^" {
             p.advance()
             let after = p.peek()
             if after.kind is .Symbol && after.text == "(" {
@@ -945,12 +947,16 @@ priv fn parse_primary(mut p: Parser) -> Expr fails { SyntaxError } {
                 return Expr.OpCall(t.text, args)
             }
             return Expr.Var(t.text)
-            p.advance()
-            return Expr.Var(t.text)
         }
-        if t.text == "\\E" || t.text == "\\A" || t.text == "\\exists" || t.text == "\\forall" {
+        let after2 = peek_at(p, 1)
+        if after2.kind is .Symbol && after2.text == "(" && t.text != ")" && t.text != "]" && t.text != "}" && t.text != "=" && t.text != "==" && t.text != "," && t.text != ":" && t.text != "::" {
             p.advance()
-            let kind = if t.text == "\\E" || t.text == "\\exists" { QuantKind.Exists } else { QuantKind.Forall }
+            let args = parse_args(mut p)?
+            return Expr.OpCall(t.text, args)
+        }
+        if t.text == "\\E" || t.text == "\\A" || t.text == "\\EE" || t.text == "\\AA" || t.text == "\\exists" || t.text == "\\forall" {
+            p.advance()
+            let kind = if t.text == "\\E" || t.text == "\\exists" || t.text == "\\EE" { QuantKind.Exists } else { QuantKind.Forall }
             let binders = parse_binders(mut p)?
             expect_sym(mut p, ":")?
             let body = parse_branch_expr(mut p)?
@@ -964,6 +970,33 @@ priv fn parse_primary(mut p: Parser) -> Expr fails { SyntaxError } {
             p.advance()
             p.advance()
             return parse_unary(mut p)?
+        }
+        if after_label.kind is .Symbol && after_label.text == "(" {
+            let depth: u64 = 1
+            let off: u64 = 2
+            let matching: Option<u64> = .None
+            let scanning = true
+            while scanning && off < 64 {
+                let tk = peek_at(p, off)
+                if tk.kind is .Eof { scanning = false }
+                else if tk.kind is .Symbol && tk.text == "(" { depth += 1; off += 1 }
+                else if tk.kind is .Symbol && tk.text == ")" {
+                    depth -= 1
+                    if depth == 0 { matching = .Some(off); scanning = false } else { off += 1 }
+                } else { off += 1 }
+            }
+            match matching {
+                .Some(end_off) => {
+                    let nxt = peek_at(p, end_off + 1)
+                    if nxt.kind is .Symbol && nxt.text == "::" {
+                        p.advance()
+                        let _ = parse_args(mut p)?
+                        expect_sym(mut p, "::")?
+                        return parse_unary(mut p)?
+                    }
+                },
+                .None => (),
+            }
         }
         if t.text == "TRUE" {
             p.advance()
@@ -1077,7 +1110,7 @@ priv fn parse_primary(mut p: Parser) -> Expr fails { SyntaxError } {
             let a1 = peek_at(p, 1)
             let a2 = peek_at(p, 2)
             let a3 = peek_at(p, 3)
-            let after_is_op_arg = a3.kind is .Eof || (a3.kind is .Symbol && (a3.text == "!" || a3.text == ")" || a3.text == "," || a3.text == "]" || a3.text == "}"))
+            let after_is_op_arg = a3.kind is .Eof || a3.kind is .ModuleEnd || a3.line > a2.line || (a3.kind is .Symbol && (a3.text == "!" || a3.text == ")" || a3.text == "," || a3.text == "]" || a3.text == "}" || a3.text == "=" || a3.text == "=="))
             if a1.kind is .Symbol && a2.kind is .Symbol && a2.text == ")" && is_infix_sym(a1.text.clone()) && !after_is_op_arg {
                 return Expr.Var(t.text)
             }
@@ -1339,7 +1372,7 @@ priv fn parse_one_module(mut p: Parser) -> Module fails { SyntaxError } {
             let _assumption = parse_expr(mut p, 0)?
         } else if t.kind is .Ident {
             let n1 = peek_at(p, 1)
-            if n1.kind is .Symbol && is_infix_sym(n1.text.clone()) {
+            if n1.kind is .Symbol && (is_infix_sym(n1.text.clone()) || n1.text.starts_with("\\")) {
                 let a = p.advance()
                 let op = p.advance()
                 let b = expect_ident(mut p)?
@@ -1371,6 +1404,13 @@ priv fn parse_one_module(mut p: Parser) -> Module fails { SyntaxError } {
                     defs.push(Def { name: def_name.text, params, body })
                 }
             }
+        } else if t.kind is .Symbol && t.text == "[" && peek_at(p, 1).kind is .Symbol && peek_at(p, 1).text == "]" && peek_at(p, 2).kind is .Ident {
+            p.advance()
+            p.advance()
+            let op_only = expect_ident(mut p)?
+            expect_sym(mut p, "==")?
+            let body = parse_expr(mut p, 0)?
+            defs.push(Def { name: "[]", params: [op_only.text], body })
         } else if t.kind is .Symbol && (is_infix_sym(t.text.clone()) || t.text == "(") {
             let opname: str = ""
             if t.text == "(" {
