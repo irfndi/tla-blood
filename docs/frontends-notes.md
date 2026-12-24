@@ -1,4 +1,4 @@
-# Source frontends notes (TS/JS, Python, Go and Java)
+# Source frontends notes (TS/JS, Python, Go, Java, C#, C++, Rust and PHP)
 
 Implementation of the design handoff in
 `handoffs/frontend-design/` (shared IR, TLA+ emitter, bounds inference,
@@ -18,6 +18,17 @@ TypeScript/JavaScript and Python extractors, CLI dispatch).
   values, iota constants, struct types, switch -> If).
 - `src/java_frontend.blood` — Java tokenizer/parser (class members, static
   fields/methods, switch -> If, `new` collection literals).
+- `src/cs_frontend.blood` — C# tokenizer/parser (static fields and
+  auto-properties as state, `const`/`static readonly` constants, `public static`
+  methods, switch -> If, async/await/lock/Thread -> `E_CONCURRENCY`).
+- `src/cpp_frontend.blood` — C++ preprocessor + tokenizer/parser (namespace
+  variables, `const`/`constexpr` constants, free functions, `#define` literal
+  macros, whitelisted includes, braces/vector initializers).
+- `src/rust_frontend.blood` — Rust tokenizer/parser (`static mut` and
+  `static COUNT: AtomicI32 = AtomicI32::new(0)` state, `const`, `pub fn`
+  exports, `load`/`store`/`fetch_add`/`fetch_sub`/`swap`, tail expressions).
+- `src/php_frontend.blood` — PHP tokenizer/parser (top-level `$vars`,
+  `global`, functions, `const`/`define`, `===`/`!==`, `assert`).
 - `src/frontends.blood` — extension dispatch and `tla-blood check <source>`
   pipeline (extract -> emit in memory -> existing core checker).
 - `src/frontend_tests.blood` — end-to-end tests (samples through emit + core).
@@ -151,13 +162,79 @@ Error: Invariant noLostUpdate is violated.
 ... (5-state trace) ...
 13 states generated, 12 distinct states found, 4 states left on queue.
 exit 12
+
+$ ./tla-blood check examples/counter.cs
+Model checking completed. No error has been found.
+3 states generated, 3 distinct states found, 0 states left on queue.
+
+$ ./tla-blood check examples/lost_update.cs
+Error: Invariant NoLostUpdate is violated.
+... (5-state trace) ...
+13 states generated, 12 distinct states found, 4 states left on queue.
+exit 12
+
+$ ./tla-blood check examples/counter.cpp
+Model checking completed. No error has been found.
+3 states generated, 3 distinct states found, 0 states left on queue.
+
+$ ./tla-blood check examples/lost_update.cpp
+Error: Invariant noLostUpdate is violated.
+... (5-state trace) ...
+13 states generated, 12 distinct states found, 4 states left on queue.
+exit 12
+
+$ ./tla-blood check examples/counter.rs
+Model checking completed. No error has been found.
+3 states generated, 3 distinct states found, 0 states left on queue.
+
+$ ./tla-blood check examples/lost_update.rs
+Error: Invariant noLostUpdate is violated.
+... (5-state trace) ...
+13 states generated, 12 distinct states found, 4 states left on queue.
+exit 12
+
+$ ./tla-blood check examples/counter.php
+Model checking completed. No error has been found.
+3 states generated, 3 distinct states found, 0 states left on queue.
+
+$ ./tla-blood check examples/lost_update.php
+Error: Invariant noLostUpdate is violated.
+... (5-state trace) ...
+13 states generated, 12 distinct states found, 4 states left on queue.
+exit 12
 ```
 
-`tla-blood check <file.go>` and `tla-blood check <file.java>` route through
+`tla-blood check <file>` routes through
 extract -> emit -> core check; `--emit-tla` and `--emit-cfg` print the generated
 module/config. Emitter change: `IF ... THEN ... ELSE ...` expressions are now
 always parenthesized so a following `/\` conjunct is not swallowed by the core
 parser.
 
-`blood test` runs 26 tests including the ten end-to-end frontend tests (TS/JS,
-Python, Go, Java; happy paths and out-of-scope diagnostics).
+`blood test` runs 34 tests including the eighteen end-to-end frontend tests (TS/JS,
+Python, Go, Java, C#, C++, Rust, PHP; happy paths and out-of-scope diagnostics).
+- C#: one class; `static` fields and `static` auto-properties as state,
+  `const`/`static readonly` primitives as constants, `public static` methods as
+  exports, non-public static methods as helpers. `async`/`await`, `lock`,
+  `Thread`/`Task`/`Monitor`/`Mutex` report `E_CONCURRENCY`; `foreach`/`for`/
+  `while` report `E_LOOP`; `using` reports `E_IMPORT`.
+- C++: namespace-level variables as state, `const`/`constexpr` globals as
+  constants, free functions as exports/`static` functions as helpers,
+  `bool` functions as invariants, `std::vector`/`std::array`/`std::set`/
+  `std::map`/`std::optional`/`std::tuple` types; `#define NAME literal`
+  macros inlined; `#include` whitelist (`cstdint`, `string`, `vector`,
+  `array`, `set`, `map`, `optional`, `tuple`, `cassert`, `iostream`, `cstdio`,
+  `unordered_set`, `unordered_map`); `<thread>`/`<mutex>`/`<atomic>` report
+  `E_CONCURRENCY`, conditional compilation and other includes report
+  `E_UNSUPPORTED_CONSTRUCT`/`E_IMPORT`.
+- Rust: `static mut NAME: T = init;` and `static NAME: AtomicI32 =
+  AtomicI32::new(init);` state, `const NAME: T = init;` constants, `pub fn`
+  exports (non-`pub` helpers), `bool` functions and tail expressions as
+  invariants; atomic `load` reads, `store`/`swap`/`fetch_add`/`fetch_sub`
+  write; `assert!`/`assert_eq!`/`assert_ne!`; `use` reports `E_IMPORT`,
+  `thread`/`Mutex`/`async` report `E_CONCURRENCY`, loops report `E_LOOP`.
+- PHP: top-level `$var = expr;` state, functions as exports, `bool`-returning
+  parameterless functions as invariants, `global` accepted, `const`/`define`
+  constants, `===`/`!==` normalized, `assert(cond)` guards; `include`/`require`
+  report `E_IMPORT`, classes report `E_UNSUPPORTED_CONSTRUCT`, loops report
+  `E_LOOP`.
+

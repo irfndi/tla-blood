@@ -368,6 +368,99 @@ pub fn parse_type_domain(type_text: str, lang: IrLang, opts: IrModelOptions) -> 
     if starts_with_str(t.clone(), "java.lang.") {
         t = t[10..t.len()].clone()
     }
+    if lang is .Cpp {
+        if starts_with_str(t.clone(), "std::") {
+            t = t[5..t.len()].clone()
+        }
+        if t == "long long" || t == "unsigned int" || t == "unsigned" || t == "unsigned long" || t == "signed int" {
+            t = "int".clone()
+        }
+        if t == "uint8_t" || t == "uint16_t" || t == "uint32_t" || t == "uint64_t" || t == "int8_t" || t == "int16_t" || t == "int32_t" || t == "int64_t" || t == "size_t" || t == "ptrdiff_t" {
+            t = "int".clone()
+        }
+        if starts_with_str(t.clone(), "array<") && ends_with_str(t.clone(), ">") {
+            let inner_text = t[6..t.len() - 1].clone()
+            let args = split_top_level(inner_text.clone(), ",")
+            if args.len() == 2 {
+                let inner = parse_type_domain(args[0].clone(), lang.clone(), opts.clone())
+                match parse_int_literal(trim_str(args[1].clone())) {
+                    .Some(n) => match inner {
+                        TypeOutcome.Exact(d) => {
+                            let nu = if n < 0 { 0u64 } else { n.to_u64() }
+                            return TypeOutcome.Exact(IrDomain.Seq(d.clone(), nu, nu))
+                        },
+                        _ => return inner.clone(),
+                    },
+                    .None => return TypeOutcome.Unsupported,
+                }
+            }
+            return TypeOutcome.Unsupported
+        }
+        if starts_with_str(t.clone(), "tuple<") && ends_with_str(t.clone(), ">") {
+            let inner_text = t[6..t.len() - 1].clone()
+            let args = split_top_level(inner_text.clone(), ",")
+            let items: Vec<IrDomain> = []
+            for a in args {
+                match parse_type_domain(a.clone(), lang.clone(), opts.clone()) {
+                    TypeOutcome.Exact(d) => items.push(d.clone()),
+                    _ => return TypeOutcome.Unsupported,
+                }
+            }
+            return TypeOutcome.Exact(IrDomain.Tuple(items))
+        }
+    }
+    if lang is .CSharp {
+        if starts_with_str(t.clone(), "System.") {
+            t = t[7..t.len()].clone()
+        }
+        if ends_with_str(t.clone(), "?") {
+            let inner = parse_type_domain(t[0..t.len() - 1].clone(), lang.clone(), opts.clone())
+            match inner {
+                TypeOutcome.Exact(d) => return TypeOutcome.Exact(IrDomain.Nullable(d.clone())),
+                _ => return inner.clone(),
+            }
+        }
+    }
+    if lang is .Rust {
+        if t == "i8" || t == "i16" || t == "i32" || t == "i64" || t == "i128" || t == "isize" || t == "u8" || t == "u16" || t == "u32" || t == "u64" || t == "u128" || t == "usize" {
+            t = "int".clone()
+        }
+        if t == "&str" || t == "str" {
+            t = "String".clone()
+        }
+        if starts_with_str(t.clone(), "&") {
+            t = trim_str(t[1..t.len()].clone())
+            if starts_with_str(t.clone(), "mut ") { t = trim_str(t[4..t.len()].clone()) }
+        }
+        if starts_with_str(t.clone(), "[") && ends_with_str(t.clone(), "]") {
+            let inner_text = t[1..t.len() - 1].clone()
+            let semi = find_sub(inner_text.clone(), ";")
+            if semi > 0 {
+                let su = semi.to_u64()
+                let elem = parse_type_domain(inner_text[0..su].clone(), lang.clone(), opts.clone())
+                match parse_int_literal(trim_str(inner_text[su + 1..inner_text.len()].clone())) {
+                    .Some(n) => match elem {
+                        TypeOutcome.Exact(d) => {
+                            let nu = if n < 0 { 0u64 } else { n.to_u64() }
+                            return TypeOutcome.Exact(IrDomain.Seq(d.clone(), nu, nu))
+                        },
+                        _ => return elem.clone(),
+                    },
+                    .None => return TypeOutcome.Unsupported,
+                }
+            }
+        }
+    }
+    if lang is .Php {
+        if ends_with_str(t.clone(), "?") || starts_with_str(t.clone(), "?") {
+            let inner_text = if starts_with_str(t.clone(), "?") { t[1..t.len()].clone() } else { t[0..t.len() - 1].clone() }
+            let inner = parse_type_domain(inner_text, lang.clone(), opts.clone())
+            match inner {
+                TypeOutcome.Exact(d) => return TypeOutcome.Exact(IrDomain.Nullable(d.clone())),
+                _ => return inner.clone(),
+            }
+        }
+    }
     // Go composite types: slices, arrays, maps.
     if lang is .Go && starts_with_str(t.clone(), "[]") {
         let inner = parse_type_domain(t[2..t.len()].clone(), lang, opts.clone())
@@ -506,19 +599,30 @@ pub fn parse_type_domain(type_text: str, lang: IrLang, opts: IrModelOptions) -> 
         ("Record<", ">"),
         ("Optional[", "]"),
         ("Optional<", ">"),
+        ("vector<", ">"),
+        ("unordered_set<", ">"),
+        ("unordered_map<", ">"),
+        ("Dictionary<", ">"),
+        ("Vec<", ">"),
+        ("BTreeSet<", ">"),
+        ("HashSet<", ">"),
+        ("BTreeMap<", ">"),
+        ("HashMap<", ">"),
+        ("Option<", ">"),
+        ("Queue<", ">"),
     ]
     for g in generics {
         if starts_with_str(t.clone(), g.0) && ends_with_str(t.clone(), g.1) {
             let inner_text = t[g.0.len()..tlen - g.1.len()].clone()
             let args = split_top_level(inner_text.clone(), ",")
-            if g.0 == "set[" || g.0 == "Set[" || g.0 == "frozenset[" || g.0 == "Set<" || g.0 == "ReadonlySet<" || g.0 == "HashSet<" || g.0 == "LinkedHashSet<" {
+            if g.0 == "set[" || g.0 == "Set[" || g.0 == "frozenset[" || g.0 == "Set<" || g.0 == "ReadonlySet<" || g.0 == "HashSet<" || g.0 == "LinkedHashSet<" || g.0 == "unordered_set<" || g.0 == "BTreeSet<" {
                 let inner = parse_type_domain(args[0].clone(), lang, opts.clone())
                 match inner {
                     TypeOutcome.Exact(d) => return TypeOutcome.Exact(IrDomain.Set(d.clone(), opts.max_set_size)),
                     _ => return inner.clone(),
                 }
             }
-            if g.0 == "dict[" || g.0 == "Dict[" || g.0 == "Mapping[" || g.0 == "Map<" || g.0 == "HashMap<" {
+            if g.0 == "dict[" || g.0 == "Dict[" || g.0 == "Mapping[" || g.0 == "Map<" || g.0 == "HashMap<" || g.0 == "unordered_map<" || g.0 == "Dictionary<" || g.0 == "BTreeMap<" {
                 if args.len() == 2 {
                     let kd = parse_type_domain(args[0].clone(), lang, opts.clone())
                     let vd = parse_type_domain(args[1].clone(), lang, opts.clone())
@@ -547,7 +651,7 @@ pub fn parse_type_domain(type_text: str, lang: IrLang, opts: IrModelOptions) -> 
                 }
                 return TypeOutcome.Unsupported
             }
-            if g.0 == "Optional[" || g.0 == "Optional<" {
+            if g.0 == "Optional[" || g.0 == "Optional<" || g.0 == "Option<" {
                 let inner = parse_type_domain(args[0].clone(), lang, opts.clone())
                 match inner {
                     TypeOutcome.Exact(d) => return TypeOutcome.Exact(IrDomain.Nullable(d.clone())),
@@ -625,13 +729,13 @@ pub fn parse_type_domain(type_text: str, lang: IrLang, opts: IrModelOptions) -> 
         return TypeOutcome.Exact(IrDomain.IntRange(opts.default_int_lo, opts.default_int_hi))
     }
     if t == "int" || t == "integer" || t == "i64" || t == "u64" || t == "int8" || t == "int16" || t == "int32" || t == "int64" || t == "uint" || t == "uint8" || t == "uint16" || t == "uint32" || t == "uint64" || t == "byte" || t == "rune" || t == "long" || t == "short" || t == "Integer" || t == "Long" || t == "Short" || t == "Byte" || t == "Character" {
-        if lang is .Py || lang is .Go || lang is .Java {
+        if lang is .Py || lang is .Go || lang is .Java || lang is .CSharp || lang is .Cpp || lang is .Rust || lang is .Php {
             return TypeOutcome.InferInt
         }
         return TypeOutcome.Exact(IrDomain.IntRange(opts.default_int_lo, opts.default_int_hi))
     }
     if t == "string" || t == "str" || t == "String" {
-        if lang is .Py || lang is .Go || lang is .Java {
+        if lang is .Py || lang is .Go || lang is .Java || lang is .CSharp || lang is .Cpp || lang is .Rust || lang is .Php {
             return TypeOutcome.InferStr
         }
         return TypeOutcome.Exact(IrDomain.StrSet(opts.default_strings.clone()))

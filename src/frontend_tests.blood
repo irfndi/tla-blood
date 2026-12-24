@@ -807,3 +807,481 @@ public class Bad {
     assert has_sync
     assert has_instance_method
 }
+
+// ---------------------------------------------------------------------------
+// C#, C++, Rust, PHP frontends
+// ---------------------------------------------------------------------------
+
+priv fn sample_counter_cs() -> str {
+    r#"public static class Counter {
+    static int count = 0;
+    public static void Increment() {
+        if (count >= 2) {
+            return;
+        }
+        count += 1;
+    }
+    public static bool Small() {
+        return count < 3;
+    }
+}
+"#
+}
+
+priv fn sample_lost_update_cs() -> str {
+    r#"public static class LostUpdate {
+    static int shared = 0;
+    static int r1 = 0;
+    static int r2 = 0;
+    static int p1 = 0;
+    static int p2 = 0;
+    public static void Read1() {
+        if (p1 != 0) { return; }
+        r1 = shared;
+        p1 = 1;
+    }
+    public static void Write1() {
+        if (p1 != 1) { return; }
+        shared = r1 + 1;
+        p1 = 2;
+    }
+    public static void Read2() {
+        if (p2 != 0) { return; }
+        r2 = shared;
+        p2 = 1;
+    }
+    public static void Write2() {
+        if (p2 != 1) { return; }
+        shared = r2 + 1;
+        p2 = 2;
+    }
+    public static bool NoLostUpdate() {
+        return p1 != 2 || p2 != 2 || shared == 2;
+    }
+}
+"#
+}
+
+test "e2e csharp counter and lost_update extract, emit and check" {
+    let cres = extract_cs(sample_counter_cs(), "examples/counter.cs", ir_default_options(), [])
+    let cm = unwrap_model(cres)?
+    assert cm.name == "Counter"
+    assert cm.actions.len() == 1
+    assert cm.props.len() == 1
+    let cemit = emit_model(cm.clone())
+    assert has_error(cemit.diagnostics.clone()) == false
+    assert cemit.tla.contains("---- MODULE Counter ----")
+    assert cemit.tla.contains("count' = count + 1")
+    assert cemit.cfg.contains("INVARIANT Small")
+    let cresult = check_emitted(cemit.clone())?
+    assert cresult.status is .Ok
+    assert cresult.distinct == 3
+
+    let lres = extract_cs(sample_lost_update_cs(), "examples/lost_update.cs", ir_default_options(), [])
+    let lm = unwrap_model(lres)?
+    assert lm.name == "LostUpdate"
+    assert lm.actions.len() == 4
+    let lemit = emit_model(lm.clone())
+    assert has_error(lemit.diagnostics.clone()) == false
+    assert lemit.tla.contains("NoLostUpdate ==")
+    assert lemit.cfg.contains("INVARIANT NoLostUpdate")
+    let lresult = check_emitted(lemit.clone())?
+    assert lresult.status is .Invariant
+    assert lresult.invariant == "NoLostUpdate"
+    assert lresult.distinct == 12
+    assert lresult.trace.len() == 5
+    assert value_eq(lresult.trace[4].values[0].clone(), Value.Int(1))
+}
+
+test "csharp auto-properties, constants, switches and out-of-scope diagnostics" {
+    let src = r#"public static class Machine {
+    public static int State { get; set; }
+    static readonly int LIMIT = 2;
+    public static void Step() {
+        switch (State) {
+            case 0: State = 1; break;
+            case 1: State = 2; break;
+            default: State = 0;
+        }
+        assert State <= LIMIT;
+    }
+    public static bool Safe() { return State <= LIMIT; }
+}
+"#
+    let res = extract_cs(src, "Machine.cs", ir_default_options(), [])
+    let m = unwrap_model(res)?
+    assert m.vars.len() == 1
+    assert m.actions.len() == 1
+    let emitted = emit_model(m.clone())
+    assert has_error(emitted.diagnostics.clone()) == false
+    assert emitted.tla.contains("LIMIT") == false
+    assert emitted.tla.contains("Safe == State <= 2")
+    let result = check_emitted(emitted.clone())?
+    assert result.status is .Ok
+    assert result.distinct == 3
+
+    let bad = r#"using System.Threading;
+public static class Bad {
+    static int x = 0;
+    public static async void step() { await Task.Yield(); x += 1; }
+    public static void guard() { lock (x) { x += 1; } }
+    public static void loop() { foreach (var y in xs) { x += 1; } }
+    public static void t() { Thread.Sleep(1); }
+}
+"#
+    let bres = extract_cs(bad, "Bad.cs", ir_default_options(), [])
+    assert bres.model is .None
+    let has_import = false
+    let has_async = false
+    let has_lock = false
+    let has_loop = false
+    let has_thread = false
+    for d in bres.diagnostics.clone() {
+        if d.code is .Import { has_import = true }
+        if d.code is .Concurrency && d.message.contains("async") { has_async = true }
+        if d.code is .Concurrency && d.message.contains("lock") { has_lock = true }
+        if d.code is .Loop { has_loop = true }
+        if d.code is .Concurrency && d.message.contains("Thread") { has_thread = true }
+    }
+    assert has_import
+    assert has_async
+    assert has_lock
+    assert has_loop
+    assert has_thread
+}
+
+priv fn sample_counter_cpp() -> str {
+    r#"constexpr int LIMIT = 2;
+int count = 0;
+void increment() {
+    if (count >= LIMIT) {
+        return;
+    }
+    count += 1;
+}
+bool small() {
+    return count < 3;
+}
+"#
+}
+
+priv fn sample_lost_update_cpp() -> str {
+    r#"int shared = 0;
+int r1 = 0;
+int r2 = 0;
+int p1 = 0;
+int p2 = 0;
+void read1() {
+    if (p1 != 0) { return; }
+    r1 = shared;
+    p1 = 1;
+}
+void write1() {
+    if (p1 != 1) { return; }
+    shared = r1 + 1;
+    p1 = 2;
+}
+void read2() {
+    if (p2 != 0) { return; }
+    r2 = shared;
+    p2 = 1;
+}
+void write2() {
+    if (p2 != 1) { return; }
+    shared = r2 + 1;
+    p2 = 2;
+}
+bool noLostUpdate() {
+    return p1 != 2 || p2 != 2 || shared == 2;
+}
+"#
+}
+
+test "e2e cpp counter and lost_update extract, emit and check" {
+    let cres = extract_cpp(sample_counter_cpp(), "examples/counter.cpp", ir_default_options(), [])
+    let cm = unwrap_model(cres)?
+    assert cm.name == "Counter"
+    assert cm.actions.len() == 1
+    assert cm.props.len() == 1
+    let cemit = emit_model(cm.clone())
+    assert has_error(cemit.diagnostics.clone()) == false
+    assert cemit.tla.contains("---- MODULE Counter ----")
+    assert cemit.tla.contains("count' = count + 1")
+    assert cemit.tla.contains("LIMIT") == false
+    assert cemit.cfg.contains("INVARIANT small")
+    let cresult = check_emitted(cemit.clone())?
+    assert cresult.status is .Ok
+    assert cresult.distinct == 3
+
+    let lres = extract_cpp(sample_lost_update_cpp(), "examples/lost_update.cpp", ir_default_options(), [])
+    let lm = unwrap_model(lres)?
+    assert lm.name == "LostUpdate"
+    assert lm.actions.len() == 4
+    let lemit = emit_model(lm.clone())
+    assert has_error(lemit.diagnostics.clone()) == false
+    assert lemit.tla.contains("noLostUpdate ==")
+    assert lemit.cfg.contains("INVARIANT noLostUpdate")
+    let lresult = check_emitted(lemit.clone())?
+    assert lresult.status is .Invariant
+    assert lresult.invariant == "noLostUpdate"
+    assert lresult.distinct == 12
+    assert lresult.trace.len() == 5
+    assert value_eq(lresult.trace[4].values[0].clone(), Value.Int(1))
+}
+
+test "cpp macros, whitelisted includes and out-of-scope diagnostics" {
+    let good = r#"#include <vector>
+#include <string>
+#define LIMIT 2
+int count = 0;
+std::vector<int> xs = {1, 2};
+void increment() {
+    assert(count <= LIMIT);
+    if (count >= LIMIT) { return; }
+    count += 1;
+}
+bool small() { return count < 3; }
+"#
+    let res = extract_cpp(good, "counter.cpp", ir_default_options(), [])
+    let m = unwrap_model(res)?
+    assert m.vars.len() == 2
+    assert m.actions.len() == 1
+    let emitted = emit_model(m.clone())
+    assert has_error(emitted.diagnostics.clone()) == false
+    assert emitted.tla.contains("LIMIT") == false
+    let result = check_emitted(emitted.clone())?
+    assert result.status is .Ok
+
+    let bad = r#"#include <thread>
+#include <mutex>
+#include <regex>
+#if DEBUG
+int x = 0;
+#endif
+void step() {
+    for (int i = 0; i < 2; i++) { x += 1; }
+}
+"#
+    let bres = extract_cpp(bad, "Bad.cpp", ir_default_options(), [])
+    assert bres.model is .None
+    let has_thread = false
+    let has_mutex = false
+    let has_import = false
+    let has_if = false
+    let has_loop = false
+    for d in bres.diagnostics.clone() {
+        if d.code is .Concurrency && d.message.contains("thread") { has_thread = true }
+        if d.code is .Concurrency && d.message.contains("mutex") { has_mutex = true }
+        if d.code is .Import { has_import = true }
+        if d.code is .UnsupportedConstruct && d.message.contains("#if") { has_if = true }
+        if d.code is .Loop { has_loop = true }
+    }
+    assert has_thread
+    assert has_mutex
+    assert has_import
+    assert has_if
+    assert has_loop
+}
+
+test "e2e rust atomic counter and static lost_update extract, emit and check" {
+    let counter = r#"const LIMIT: i32 = 2;
+static COUNT: AtomicI32 = AtomicI32::new(0);
+pub fn increment() {
+    if COUNT.load(Ordering::SeqCst) >= LIMIT {
+        return;
+    }
+    COUNT.fetch_add(1, Ordering::SeqCst);
+}
+pub fn small() -> bool {
+    COUNT.load(Ordering::SeqCst) < 3
+}
+"#
+    let cres = extract_rust(counter, "examples/counter.rs", ir_default_options(), [])
+    let cm = unwrap_model(cres)?
+    assert cm.name == "Counter"
+    assert cm.actions.len() == 1
+    assert cm.props.len() == 1
+    let cemit = emit_model(cm.clone())
+    assert has_error(cemit.diagnostics.clone()) == false
+    assert cemit.tla.contains("COUNT' = COUNT + 1")
+    assert cemit.tla.contains("LIMIT") == false
+    assert cemit.cfg.contains("INVARIANT small")
+    let cresult = check_emitted(cemit.clone())?
+    assert cresult.status is .Ok
+    assert cresult.distinct == 3
+
+    let lost = r#"static mut SHARED: i32 = 0;
+static mut R1: i32 = 0;
+static mut R2: i32 = 0;
+static mut P1: i32 = 0;
+static mut P2: i32 = 0;
+pub fn read1() {
+    if P1 != 0 { return; }
+    R1 = SHARED;
+    P1 = 1;
+}
+pub fn write1() {
+    if P1 != 1 { return; }
+    SHARED = R1 + 1;
+    P1 = 2;
+}
+pub fn read2() {
+    if P2 != 0 { return; }
+    R2 = SHARED;
+    P2 = 1;
+}
+pub fn write2() {
+    if P2 != 1 { return; }
+    SHARED = R2 + 1;
+    P2 = 2;
+}
+pub fn noLostUpdate() -> bool {
+    P1 != 2 || P2 != 2 || SHARED == 2
+}
+"#
+    let lres = extract_rust(lost, "examples/lost_update.rs", ir_default_options(), [])
+    let lm = unwrap_model(lres)?
+    assert lm.name == "LostUpdate"
+    assert lm.actions.len() == 4
+    let lemit = emit_model(lm.clone())
+    assert has_error(lemit.diagnostics.clone()) == false
+    assert lemit.cfg.contains("INVARIANT noLostUpdate")
+    let lresult = check_emitted(lemit.clone())?
+    assert lresult.status is .Invariant
+    assert lresult.invariant == "noLostUpdate"
+    assert lresult.distinct == 12
+    assert lresult.trace.len() == 5
+    assert value_eq(lresult.trace[4].values[0].clone(), Value.Int(1))
+}
+
+test "rust out-of-scope constructs report import, concurrency and loop diagnostics" {
+    let bad = r#"use std::thread;
+static mut X: i32 = 0;
+pub fn bad() {
+    for i in 0..3 {
+        X += 1;
+    }
+}
+pub async fn later() {
+    X += 1;
+}
+"#
+    let bres = extract_rust(bad, "Bad.rs", ir_default_options(), [])
+    assert bres.model is .None
+    let has_import = false
+    let has_loop = false
+    let has_async = false
+    for d in bres.diagnostics.clone() {
+        if d.code is .Import { has_import = true }
+        if d.code is .Loop { has_loop = true }
+        if d.code is .Concurrency && d.message.contains("async") { has_async = true }
+    }
+    assert has_import
+    assert has_loop
+    assert has_async
+}
+
+test "e2e php counter and lost_update extract, emit and check" {
+    let counter = r#"<?php
+const LIMIT = 2;
+$count = 0;
+function increment() {
+    global $count;
+    if ($count >= LIMIT) {
+        return;
+    }
+    $count += 1;
+}
+function small() {
+    global $count;
+    return $count < 3;
+}
+"#
+    let cres = extract_php(counter, "examples/counter.php", ir_default_options(), [])
+    let cm = unwrap_model(cres)?
+    assert cm.name == "Counter"
+    assert cm.actions.len() == 1
+    assert cm.props.len() == 1
+    let cemit = emit_model(cm.clone())
+    assert has_error(cemit.diagnostics.clone()) == false
+    assert cemit.tla.contains("count' = count + 1")
+    assert cemit.tla.contains("LIMIT") == false
+    assert cemit.cfg.contains("INVARIANT small")
+    let cresult = check_emitted(cemit.clone())?
+    assert cresult.status is .Ok
+    assert cresult.distinct == 3
+
+    let lost = r#"<?php
+$shared = 0;
+$r1 = 0;
+$r2 = 0;
+$p1 = 0;
+$p2 = 0;
+function read1() {
+    global $shared, $r1, $p1;
+    if ($p1 != 0) { return; }
+    $r1 = $shared;
+    $p1 = 1;
+}
+function write1() {
+    global $shared, $r1, $p1;
+    if ($p1 != 1) { return; }
+    $shared = $r1 + 1;
+    $p1 = 2;
+}
+function read2() {
+    global $shared, $r2, $p2;
+    if ($p2 != 0) { return; }
+    $r2 = $shared;
+    $p2 = 1;
+}
+function write2() {
+    global $shared, $r2, $p2;
+    if ($p2 != 1) { return; }
+    $shared = $r2 + 1;
+    $p2 = 2;
+}
+function noLostUpdate() {
+    global $shared, $p1, $p2;
+    return $p1 != 2 || $p2 != 2 || $shared == 2;
+}
+"#
+    let lres = extract_php(lost, "examples/lost_update.php", ir_default_options(), [])
+    let lm = unwrap_model(lres)?
+    assert lm.name == "LostUpdate"
+    assert lm.actions.len() == 4
+    let lemit = emit_model(lm.clone())
+    assert has_error(lemit.diagnostics.clone()) == false
+    assert lemit.tla.contains("noLostUpdate ==")
+    let lresult = check_emitted(lemit.clone())?
+    assert lresult.status is .Invariant
+    assert lresult.invariant == "noLostUpdate"
+    assert lresult.distinct == 12
+    assert lresult.trace.len() == 5
+    assert value_eq(lresult.trace[4].values[0].clone(), Value.Int(1))
+}
+
+test "php out-of-scope constructs report import, class and loop diagnostics" {
+    let bad = r#"<?php
+include "other.php";
+class Widget { public $x = 0; }
+function bad() {
+    for ($i = 0; $i < 3; $i++) {
+        $i += 1;
+    }
+}
+"#
+    let bres = extract_php(bad, "Bad.php", ir_default_options(), [])
+    assert bres.model is .None
+    let has_import = false
+    let has_class = false
+    let has_loop = false
+    for d in bres.diagnostics.clone() {
+        if d.code is .Import { has_import = true }
+        if d.code is .UnsupportedConstruct && d.message.contains("class") { has_class = true }
+        if d.code is .Loop { has_loop = true }
+    }
+    assert has_import
+    assert has_class
+    assert has_loop
+}
