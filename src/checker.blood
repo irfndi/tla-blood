@@ -95,9 +95,9 @@ priv fn state_key(m: Module, values: Vec<Value>) -> str {
     out
 }
 
-priv fn make_state(m: Module, values: Vec<Value>) -> State {
-    let key = state_key(m, values.clone())
-    State { values: values.clone(), key }
+priv fn make_state(m: Module, move values: Vec<Value>) -> State {
+    let key = state_key(m, values)
+    State { values, key }
 }
 
 priv fn env_from_state(m: Module, state: State) -> Env {
@@ -290,6 +290,9 @@ priv fn identity_key(m: Module, st: State, view: str, sym: SymmetryCfg) -> str f
 }
 
 priv fn constraint_holds(m: Module, constraints: Vec<str>, st: State) -> bool fails { EvalError } {
+    if constraints.len() == 0 {
+        return true
+    }
     let ok = true
     for c in constraints {
         if ok && !named_predicate(m, c.clone(), env_from_state(m, st.clone()))? {
@@ -829,6 +832,17 @@ priv fn trace_value(m: Module, nodes: Vec<Node>, id: u64) -> Value {
     Value.Seq(recs)
 }
 
+priv fn any_invariant_uses_trace(m: Module, invariants: Vec<str>) -> bool {
+    let names: Vec<str> = ["Trace"]
+    for inv in invariants {
+        match m.find(inv.clone()) {
+            .Some(d) => if expr_mentions_any(d.body, names.clone()) { return true },
+            .None => (),
+        }
+    }
+    false
+}
+
 pub fn check(m: Module, invariants: Vec<str>, max_states: Option<u64>, init_name: str, next_name: str) -> CheckResult fails { EvalError } {
     check_with_config(m, invariants, max_states, init_name, next_name, default_check_cfg(false))?
 }
@@ -841,6 +855,12 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
     let view = cfg.view.clone()
     let constraints = cfg.constraints.clone()
     let posts = cfg.postconditions.clone()
+    let roots: Vec<str> = [init_name.clone(), next_name.clone()]
+    for inv in invariants.clone() { roots.push(inv.clone()) }
+    for c in constraints.clone() { roots.push(c.clone()) }
+    for p in posts.clone() { roots.push(p.clone()) }
+    if view.len() > 0 { roots.push(view.clone()) }
+    let m = with_const_cache_roots(m.clone(), roots)
     if view.len() > 0 && m.find(view.clone()) is .None {
         fail EvalError { message: "unknown VIEW operator '$view'" }
     }
@@ -855,6 +875,7 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
         }
     }
     let sym = symmetry_cfg(m, cfg.symmetry.clone())?
+    let need_trace = invariants.len() > 0 && any_invariant_uses_trace(m, invariants.clone())
     let max_depth = cfg.max_depth
     let cont = cfg.continue_on_violation
     let violations: Vec<Violation> = []
@@ -868,9 +889,9 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
 
     let inits = initial_states(m, init_name.clone())?
     for st0 in inits {
-        let cok = constraint_holds(m, constraints.clone(), st0.clone())?
+        let cok = constraint_holds(m, constraints.clone(), st0)?
         let st = if cok {
-            let k = identity_key(m, st0.clone(), view.clone(), sym)?
+            let k = if view.len() == 0 && sym.perms.len() == 0 { st0.key.clone() } else { identity_key(m, st0.clone(), view.clone(), sym.clone())? }
             State { values: st0.values.clone(), key: k, tlc: st0.tlc.clone() }
         } else {
             State { values: st0.values.clone(), key: "", tlc: st0.tlc.clone() }
@@ -889,9 +910,9 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
                     queue.push(id)
                 }
             }
-            if added || view.len() > 0 {
+            if (added || view.len() > 0) && invariants.len() > 0 {
                 let inv_env = env0.clone()
-                if added && nodes.len() > id {
+                if need_trace && added && nodes.len() > id {
                     inv_env.locals.push(("Trace", trace_value(m, nodes.clone(), id)))
                 }
                 for inv in invariants.clone() {
@@ -959,10 +980,14 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
             if state_requests_exit(s0.clone()) {
                 stop_loop = true
             }
-            let cok = constraint_holds(m, constraints.clone(), s0.clone())?
+            let cok = constraint_holds(m, constraints.clone(), s0)?
             if cok {
-                let k = identity_key(m, s0.clone(), view.clone(), sym)?
-                let s = State { values: s0.values.clone(), key: k, tlc: s0.tlc.clone() }
+                let k = if view.len() == 0 && sym.perms.len() == 0 { s0.key.clone() } else { identity_key(m, s0.clone(), view.clone(), sym.clone())? }
+                let s = if view.len() == 0 && sym.perms.len() == 0 {
+                    s0.clone()
+                } else {
+                    State { values: s0.values.clone(), key: k, tlc: s0.tlc.clone() }
+                }
                 generated += 1
                 let new_id = nodes.len()
                 let added = !seen.contains(s.key.clone()) && !limit_hit
@@ -975,9 +1000,9 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
                         queue.push(new_id)
                     }
                 }
-                if added || view.len() > 0 {
+                if (added || view.len() > 0) && invariants.len() > 0 {
                     let env0 = state_env_at(m, s.clone(), node.depth + 1)
-                    if added && nodes.len() > new_id {
+                    if need_trace && added && nodes.len() > new_id {
                         env0.locals.push(("Trace", trace_value(m, nodes.clone(), new_id)))
                     }
                     for inv in invariants.clone() {
@@ -1068,6 +1093,10 @@ pub struct StateGraph {
 /// Explore the reachable state graph and record its edges (terminal states get a
 /// stuttering self-loop for temporal evaluation).  Invariants are checked separately.
 pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name: str, cfg: CheckCfg) -> StateGraph fails { EvalError } {
+    let gr: Vec<str> = [init_name.clone(), next_name.clone()]
+    for c in cfg.constraints.clone() { gr.push(c.clone()) }
+    if cfg.view.len() > 0 { gr.push(cfg.view.clone()) }
+    let m = with_const_cache_roots(m.clone(), gr)
     let states: Vec<State> = []
     let edges: Vec<Vec<u64>> = []
     let inits: Vec<u64> = []
@@ -1082,10 +1111,10 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
 
     let init_states = initial_states(m, init_name.clone())?
     for st0 in init_states {
-        if !constraint_holds(m, constraints.clone(), st0.clone())? {
+        if !constraint_holds(m, constraints.clone(), st0)? {
         } else {
-            let k = identity_key(m, st0.clone(), view.clone(), sym)?
-            let st = State { values: st0.values.clone(), key: k, tlc: st0.tlc.clone() }
+            let k = if view.len() == 0 && sym.perms.len() == 0 { st0.key.clone() } else { identity_key(m, st0.clone(), view.clone(), sym.clone())? }
+            let st = if view.len() == 0 && sym.perms.len() == 0 { st0.clone() } else { State { values: st0.values.clone(), key: k, tlc: st0.tlc.clone() } }
             generated += 1
             if !seen.contains(st.key.clone()) {
                 if max_states is .Some(lim) && seen.len() >= lim {
@@ -1111,10 +1140,10 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
             if state_requests_exit(s0.clone()) {
                 stop_exit = true
             }
-            if !constraint_holds(m, constraints.clone(), s0.clone())? {
+            if !constraint_holds(m, constraints.clone(), s0)? {
             } else {
-                let k = identity_key(m, s0.clone(), view.clone(), sym)?
-                let s = State { values: s0.values.clone(), key: k, tlc: s0.tlc.clone() }
+                let k = if view.len() == 0 && sym.perms.len() == 0 { s0.key.clone() } else { identity_key(m, s0.clone(), view.clone(), sym.clone())? }
+                let s = if view.len() == 0 && sym.perms.len() == 0 { s0.clone() } else { State { values: s0.values.clone(), key: k, tlc: s0.tlc.clone() } }
                 generated += 1
                 match seen.lookup(s.key.clone()) {
                     .Some(sid) => {
@@ -1157,6 +1186,9 @@ priv fn next_random(seed: u64) -> u64 {
 }
 
 pub fn simulate(m: Module, invariants: Vec<str>, init_name: str, next_name: str, max_depth: u64, seed: u64, traces: u64, check_deadlock: bool, generate: bool) -> CheckResult fails { EvalError } {
+    let sr: Vec<str> = [init_name.clone(), next_name.clone()]
+    for inv in invariants.clone() { sr.push(inv.clone()) }
+    let m = with_const_cache_roots(m.clone(), sr)
     let rng: u64 = if seed == 0 { 88172645463325252 } else { seed }
     let generated: u64 = 0
     let max_reached: u64 = 0
