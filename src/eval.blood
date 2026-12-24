@@ -13,6 +13,7 @@ pub struct Env {
     pub vars: Map<str, Value>
     pub next: Map<str, Value>
     pub locals: Vec<(str, Value)>
+    pub aliases: Vec<(str, str)>
 }
 
 pub struct Outcome {
@@ -21,11 +22,11 @@ pub struct Outcome {
 }
 
 pub fn Env.new() -> Env {
-    Env { vars: Map.new(), next: Map.new(), locals: [] }
+    Env { vars: Map.new(), next: Map.new(), locals: [], aliases: [] }
 }
 
 pub fn Env.with_vars(move vars: Map<str, Value>) -> Env {
-    Env { vars, next: Map.new(), locals: [] }
+    Env { vars, next: Map.new(), locals: [], aliases: [] }
 }
 
 priv fn local_lookup(env: Env, name: str) -> Option<Value> {
@@ -36,6 +37,23 @@ priv fn local_lookup(env: Env, name: str) -> Option<Value> {
         }
     }
     found
+}
+
+priv fn alias_target(env: Env, name: str) -> Option<str> {
+    let found: Option<str> = .None
+    for a in env.aliases {
+        if a.0 == name {
+            found = .Some(a.1.clone())
+        }
+    }
+    found
+}
+
+priv fn canonical_name(env: Env, name: str) -> str {
+    match alias_target(env.clone(), name.clone()) {
+        .Some(t) => t,
+        .None => name.clone(),
+    }
 }
 
 priv fn is_module_var(m: Module, name: str) -> bool {
@@ -74,9 +92,12 @@ pub fn eval_expr(m: Module, e: Expr, move env: Env) -> Vec<Outcome> fails { Eval
             .None => fail EvalError { message: "'@' is only valid inside an EXCEPT update" },
         },
         Expr.Var(name) => eval_var(m, name, env)?,
-        Expr.Prime(name) => match env.next.lookup(name) {
-            .Some(v) => outcome(v, env),
-            .None => fail EvalError { message: "primed variable '$name' is not bound" },
+        Expr.Prime(name) => {
+            let real = canonical_name(env.clone(), name.clone())
+            match env.next.lookup(real) {
+                .Some(v) => outcome(v, env),
+                .None => fail EvalError { message: "primed variable '$name' is not bound" },
+            }
         },
         Expr.OpCall(name, args) => eval_op_call(m, name, args, env)?,
         Expr.Apply(f, args) => eval_apply(m, f, args, env)?,
@@ -159,7 +180,7 @@ pub fn eval_expr(m: Module, e: Expr, move env: Env) -> Vec<Outcome> fails { Eval
                     for d in m.defs {
                         local_defs.push(d.clone())
                     }
-                    let extended = Module { name: m.name.clone(), vars: m.vars.clone(), defs: local_defs }
+                    let extended = Module { name: m.name.clone(), vars: m.vars.clone(), defs: local_defs, extends: [], instances: [] }
                     eval_expr(extended, body, env)?
                 },
             }
@@ -192,8 +213,9 @@ pub fn eval_expr(m: Module, e: Expr, move env: Env) -> Vec<Outcome> fails { Eval
                 .None => fail EvalError { message: "CHOOSE found no satisfying value" },
             }
         },
+        Expr.ChooseAny(name, body) => eval_choose_any(m, name, body, env)?,
         Expr.PrimeExpr(inner) => {
-            let env2 = Env { vars: env.next.clone(), next: env.next.clone(), locals: env.locals.clone() }
+            let env2 = Env { vars: env.next.clone(), next: env.next.clone(), locals: env.locals.clone(), aliases: env.aliases.clone() }
             let outs = eval_expr(m, inner, env2)?
             let kept: Vec<Outcome> = []
             for o in outs {
@@ -205,6 +227,120 @@ pub fn eval_expr(m: Module, e: Expr, move env: Env) -> Vec<Outcome> fails { Eval
     }
 }
 
+
+priv fn add_cand(mut cands: Vec<Value>, v: Value) {
+    let dup = false
+    for c in cands {
+        if value_eq(c.clone(), v.clone()) {
+            dup = true
+        }
+    }
+    if !dup {
+        cands.push(v.clone())
+    }
+}
+
+priv fn try_eval_value(m: Module, e: Expr, env: Env) -> Option<Value> {
+    let out: Option<Value> = .None
+    let r = try {
+        let o = eval_single(m, e.clone(), env.clone())?
+        out = .Some(o.value.clone())
+    } catch {
+        EvalError { .. } => (),
+    }
+    out
+}
+
+priv fn collect_choose_cands(m: Module, e: Expr, name: str, env: Env, mut cands: Vec<Value>) {
+    match e {
+        Expr.Int(n) => add_cand(mut cands, Value.Int(n)),
+        Expr.Str(s) => add_cand(mut cands, Value.Str(s.clone())),
+        Expr.Bool(b) => add_cand(mut cands, Value.Bool(b)),
+        Expr.Var(v) => {
+            if v.clone() != name {
+                match try_eval_value(m, Expr.Var(v.clone()), env.clone()) {
+                    .Some(val) => {
+                        add_cand(mut cands, val.clone())
+                        match val {
+                            Value.Set(items) => { for it in items { add_cand(mut cands, it.clone()) } },
+                            _ => (),
+                        }
+                    },
+                    .None => (),
+                }
+            }
+        },
+        Expr.Binary(BinOp.Range, lo, hi) => {
+            collect_choose_cands(m, lo.clone(), name, env.clone(), mut cands)
+            collect_choose_cands(m, hi.clone(), name, env.clone(), mut cands)
+            match (try_eval_value(m, lo.clone(), env.clone()), try_eval_value(m, hi, env.clone())) {
+                (.Some(Value.Int(a)), .Some(Value.Int(b))) => {
+                    let start = if a - 2 < 0 { a - 2 } else { a - 2 }
+                    let end = if b + 2 > a + 300 { a + 300 } else { b + 2 }
+                    let x = start
+                    while x <= end {
+                        add_cand(mut cands, Value.Int(x))
+                        x += 1
+                    }
+                },
+                _ => (),
+            }
+        },
+        Expr.SetEnum(items) => {
+            for it in items {
+                collect_choose_cands(m, it.clone(), name, env.clone(), mut cands)
+            }
+        },
+        Expr.Binary(op, l, r) => {
+            collect_choose_cands(m, l, name, env.clone(), mut cands)
+            collect_choose_cands(m, r, name, env.clone(), mut cands)
+        },
+        Expr.Unary(op, inner) => collect_choose_cands(m, inner, name, env.clone(), mut cands),
+        Expr.Quant(kind, binders, body) => {
+            collect_choose_cands(m, body, name, env.clone(), mut cands)
+        },
+        Expr.OpCall(n, args) => {
+            for a in args {
+                collect_choose_cands(m, a.clone(), name, env.clone(), mut cands)
+            }
+        },
+        Expr.Apply(f, args) => {
+            collect_choose_cands(m, f, name, env.clone(), mut cands)
+            for a in args {
+                collect_choose_cands(m, a.clone(), name, env.clone(), mut cands)
+            }
+        },
+        Expr.If(c, a, b) => {
+            collect_choose_cands(m, c, name, env.clone(), mut cands)
+            collect_choose_cands(m, a, name, env.clone(), mut cands)
+            collect_choose_cands(m, b, name, env.clone(), mut cands)
+        },
+        _ => (),
+    }
+}
+
+priv fn eval_choose_any(m: Module, name: str, body: Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+    let cands: Vec<Value> = []
+    let x: i64 = 0
+    while x <= 8 {
+        add_cand(mut cands, Value.Int(x))
+        x += 1
+    }
+    for loc in env.locals {
+        add_cand(mut cands, loc.1.clone())
+    }
+    collect_choose_cands(m, body.clone(), name, env.clone(), mut cands)
+    for c in cands {
+        let e2 = env.clone()
+        e2.locals.push((name.clone(), c.clone()))
+        let o = eval_single(m, body.clone(), e2.clone())?
+        match o.value {
+            Value.Bool(true) => return outcome(c.clone(), env.clone()),
+            _ => (),
+        }
+    }
+    fail EvalError { message: "CHOOSE found no satisfying value" }
+}
 
 priv fn bind_local_values(env: Env, names: Vec<str>, values: Vec<Value>) -> Env {
     let e2 = env.clone()
@@ -388,7 +524,7 @@ priv fn eval_var(m: Module, name: str, move env: Env) -> Vec<Outcome> fails { Ev
     if env.vars.lookup(name) is .Some(v) {
         return outcome(v, env)
     }
-    match m.find(name) {
+    match find_with_arity(m, name.clone(), 0) {
         .Some(d) => {
             if d.params.len() == 0 {
                 eval_expr(m, d.body, env)?
@@ -409,7 +545,428 @@ priv fn eval_var(m: Module, name: str, move env: Env) -> Vec<Outcome> fails { Ev
     }
 }
 
+priv fn bag_combine(a: Value, b: Value, union_mode: bool) -> Value fails { EvalError } {
+    let pa = match a {
+        Value.Func(pairs) => pairs,
+        _ => fail EvalError { message: "bag operation requires a bag" },
+    }
+    let pb = match b {
+        Value.Func(pairs) => pairs,
+        _ => fail EvalError { message: "bag operation requires a bag" },
+    }
+    let keys: Vec<Value> = []
+    for p in pa.clone() { keys.push(p.0.clone()) }
+    for p in pb.clone() { if !set_contains(keys.clone(), p.0.clone()) { keys.push(p.0.clone()) } }
+    let out: Vec<(Value, Value)> = []
+    for k in keys {
+        let ca = match func_lookup(pa.clone(), k.clone()) { .Some(Value.Int(n)) => n, _ => 0i64 }
+        let cb = match func_lookup(pb.clone(), k.clone()) { .Some(Value.Int(n)) => n, _ => 0i64 }
+        let c = if union_mode { ca + cb } else { ca - cb }
+        if c > 0 {
+            out.push((k.clone(), Value.Int(c)))
+        }
+    }
+    make_func(out)
+}
+
+priv fn permute_values(items: Vec<Value>) -> Vec<Vec<Value>> fails { EvalError } {
+    if items.len() == 0 {
+        let one: Vec<Vec<Value>> = []
+        one.push([])
+        return one
+    }
+    let out: Vec<Vec<Value>> = []
+    for i in 0..items.len() {
+        let rest: Vec<Value> = []
+        for j in 0..items.len() {
+            if j != i {
+                rest.push(items[j].clone())
+            }
+        }
+        let subs = permute_values(rest)?
+        for s in subs {
+            let row: Vec<Value> = []
+            row.push(items[i].clone())
+            for x in s { row.push(x.clone()) }
+            out.push(row)
+        }
+    }
+    out
+}
+
+priv fn parse_int_text(text: str) -> Option<u64> {
+    let n: u64 = 0
+    let ok = text.len() > 0
+    for c in text.chars() {
+        if c >= 48u32 && c <= 57u32 {
+            n = n * 10 + (c - 48u32).to_u64()
+        } else {
+            ok = false
+        }
+    }
+    if ok { .Some(n) } else { .None }
+}
+
+priv fn collect_conjuncts(e: Expr, mut out: Vec<Expr>) {
+    match e {
+        Expr.Binary(BinOp.And, l, r) => {
+            collect_conjuncts(l, mut out)
+            collect_conjuncts(r, mut out)
+        },
+        _ => out.push(e.clone()),
+    }
+}
+
+priv fn select_conjunct(body: Expr, idx: u64) -> Option<Expr> {
+    let parts: Vec<Expr> = []
+    collect_conjuncts(body, mut parts)
+    if idx >= 1 && idx <= parts.len() {
+        .Some(parts[(idx - 1)].clone())
+    } else {
+        .None
+    }
+}
+
+priv fn vec_of_str(x: str) -> Vec<str> {
+    let v: Vec<str> = []
+    v.push(x.clone())
+    v
+}
+
+priv fn vec_of_val(x: Value) -> Vec<Value> {
+    let v: Vec<Value> = []
+    v.push(x.clone())
+    v
+}
+
 priv fn eval_op_call(m: Module, name: str, args: Vec<Expr>, move env: Env) -> Vec<Outcome> fails { EvalError } {
+    if name == "ENABLED" && args.len() == 1 {
+        let outs = eval_expr(m, args[0].clone(), env.clone())?
+        let any = false
+        for o in outs {
+            match o.value {
+                Value.Bool(true) => { any = true },
+                _ => (),
+            }
+        }
+        return outcome(Value.Bool(any), env)
+    }
+    if (name == "Print" || name == "PrintT") && args.len() >= 1 {
+        let cur = env.clone()
+        let last = Value.Bool(true)
+        let lv = last
+        for a in args {
+            let o = eval_single(m, a, cur.clone())?
+            lv = o.value
+        }
+        if name == "PrintT" {
+            return outcome(Value.Bool(true), env)
+        }
+        return outcome(lv, env)
+    }
+    if name == "Assert" && args.len() >= 1 {
+        let o = eval_single(m, args[0].clone(), env.clone())?
+        match o.value {
+            Value.Bool(true) => return outcome(Value.Bool(true), o.env),
+            _ => fail EvalError { message: "Assertion failed" },
+        }
+    }
+    if name == "Cardinality" && args.len() == 1 {
+        let o = eval_single(m, args[0].clone(), env)?
+        let n = match o.value {
+            Value.Set(items) => items.len().to_i64(),
+            Value.Func(pairs) => pairs.len().to_i64(),
+            Value.Rec(fields) => fields.len().to_i64(),
+            Value.Seq(items) => items.len().to_i64(),
+            Value.Tuple(items) => items.len().to_i64(),
+            _ => fail EvalError { message: "Cardinality requires a set" },
+        }
+        return outcome(Value.Int(n), o.env)
+    }
+    if name == "IsFiniteSet" && args.len() == 1 {
+        return outcome(Value.Bool(true), env)
+    }
+    if name == "ToString" && args.len() == 1 {
+        let o = eval_single(m, args[0].clone(), env)?
+        return outcome(Value.Str(value_show(o.value.clone())), o.env)
+    }
+    if name == "Range" && args.len() == 1 {
+        let o = eval_single(m, args[0].clone(), env)?
+        let items: Vec<Value> = []
+        match o.value {
+            Value.Func(pairs) => { for p in pairs { items.push(p.1.clone()) } },
+            Value.Seq(items0) => { for x in items0 { items.push(x.clone()) } },
+            Value.Tuple(items0) => { for x in items0 { items.push(x.clone()) } },
+            _ => fail EvalError { message: "Range requires a function or sequence" },
+        }
+        return outcome(make_set(items), o.env)
+    }
+    if name == "SetToSeq" && args.len() == 1 {
+        let o = eval_single(m, args[0].clone(), env)?
+        let items = match o.value {
+            Value.Set(xs) => xs,
+            _ => fail EvalError { message: "SetToSeq requires a set" },
+        }
+        let sorted = sort_values(items)
+        return outcome(Value.Seq(sorted), o.env)
+    }
+    if name == "TLCGet" && args.len() == 1 {
+        return outcome(Value.Int(0), env)
+    }
+    if name == "TLCSet" && args.len() == 2 {
+        return outcome(Value.Bool(true), env)
+    }
+    if name == ":>" && args.len() == 2 {
+        let ko = eval_single(m, args[0].clone(), env)?
+        let vo = eval_single(m, args[1].clone(), ko.env.clone())?
+        let pairs: Vec<(Value, Value)> = []
+        pairs.push((ko.value.clone(), vo.value.clone()))
+        return outcome(make_func(pairs), vo.env)
+    }
+    if name == "@@" && args.len() == 2 {
+        let fo = eval_single(m, args[0].clone(), env)?
+        let go = eval_single(m, args[1].clone(), fo.env.clone())?
+        let fp = match fo.value.clone() {
+            Value.Func(p) => p,
+            Value.Rec(fields) => { let p: Vec<(Value, Value)> = []; for f in fields { p.push((Value.Str(f.0.clone()), f.1.clone())) }; p },
+            _ => fail EvalError { message: "@@ requires functions" },
+        }
+        let gp = match go.value.clone() {
+            Value.Func(p) => p,
+            Value.Rec(fields) => { let p: Vec<(Value, Value)> = []; for f in fields { p.push((Value.Str(f.0.clone()), f.1.clone())) }; p },
+            _ => fail EvalError { message: "@@ requires functions" },
+        }
+        let merged: Vec<(Value, Value)> = []
+        for p in fp {
+            match func_lookup(gp.clone(), p.0.clone()) {
+                .Some(_) => (),
+                .None => merged.push((p.0.clone(), p.1.clone())),
+            }
+        }
+        for p in gp {
+            merged.push((p.0.clone(), p.1.clone()))
+        }
+        if fo.value.clone() is Value.Rec(_) {
+            // return as function; close enough for most uses
+        }
+        return outcome(make_func(merged), go.env)
+    }
+    if name == "Seq" && args.len() == 1 {
+        fail EvalError { message: "Seq(S) is an infinite set; only membership is supported" }
+    }
+    if name == "Flatten" && args.len() == 1 {
+        let o = eval_single(m, args[0].clone(), env)?
+        let outer = match o.value {
+            Value.Seq(xs) => xs,
+            Value.Tuple(xs) => xs,
+            _ => fail EvalError { message: "Flatten requires a sequence of sequences" },
+        }
+        let out: Vec<Value> = []
+        for part in outer {
+            match part {
+                Value.Seq(xs) => { for x in xs { out.push(x.clone()) } },
+                Value.Tuple(xs) => { for x in xs { out.push(x.clone()) } },
+                _ => fail EvalError { message: "Flatten requires a sequence of sequences" },
+            }
+        }
+        return outcome(Value.Seq(out), o.env)
+    }
+    if name == "Permutations" && args.len() == 1 {
+        let o = eval_single(m, args[0].clone(), env)?
+        let items = match o.value {
+            Value.Set(xs) => xs,
+            _ => fail EvalError { message: "Permutations requires a set" },
+        }
+        if items.len() > 7 {
+            fail EvalError { message: "Permutations of more than 7 elements is too large" }
+        }
+        let perms = permute_values(items.clone())?
+        let out: Vec<Value> = []
+        for p in perms { out.push(Value.Seq(p.clone())) }
+        return outcome(make_set(out), o.env)
+    }
+    if name == "SetToBag" && args.len() == 1 {
+        let o = eval_single(m, args[0].clone(), env)?
+        let items = match o.value {
+            Value.Set(xs) => xs,
+            _ => fail EvalError { message: "SetToBag requires a set" },
+        }
+        let pairs: Vec<(Value, Value)> = []
+        for it in items { pairs.push((it.clone(), Value.Int(1))) }
+        return outcome(make_func(pairs), o.env)
+    }
+    if name == "BagToSet" && args.len() == 1 {
+        let o = eval_single(m, args[0].clone(), env)?
+        let keys: Vec<Value> = []
+        match o.value {
+            Value.Func(pairs) => { for p in pairs { keys.push(p.0.clone()) } },
+            _ => fail EvalError { message: "BagToSet requires a bag" },
+        }
+        return outcome(make_set(keys), o.env)
+    }
+    if name == "BagIn" && args.len() == 2 {
+        let xo = eval_single(m, args[0].clone(), env)?
+        let bo = eval_single(m, args[1].clone(), xo.env.clone())?
+        let inside = match bo.value {
+            Value.Func(pairs) => match func_lookup(pairs, xo.value.clone()) {
+                .Some(c) => match c { Value.Int(n) => n > 0, _ => true },
+                .None => false,
+            },
+            _ => false,
+        }
+        return outcome(Value.Bool(inside), bo.env)
+    }
+    if (name == "\\oplus" || name == "(+)") && args.len() == 2 {
+        let ao = eval_single(m, args[0].clone(), env)?
+        let bo = eval_single(m, args[1].clone(), ao.env.clone())?
+        let merged = bag_combine(ao.value.clone(), bo.value.clone(), true)?
+        return outcome(merged, bo.env)
+    }
+    if (name == "\\ominus" || name == "(-)") && args.len() == 2 {
+        let ao = eval_single(m, args[0].clone(), env)?
+        let bo = eval_single(m, args[1].clone(), ao.env.clone())?
+        let merged = bag_combine(ao.value.clone(), bo.value.clone(), false)?
+        return outcome(merged, bo.env)
+    }
+    if name == "\\circ" && args.len() == 2 {
+        let ao = eval_single(m, args[0].clone(), env)?
+        let bo = eval_single(m, args[1].clone(), ao.env.clone())?
+        let merged = apply_binop_value("\\o", ao.value.clone(), bo.value.clone())?
+        return outcome(merged, bo.env)
+    }
+    if name == "IODeserialize" && args.len() >= 1 {
+        return outcome(Value.Seq([]), env)
+    }
+    if name == "IOSerialize" && args.len() >= 1 {
+        return outcome(Value.Str(""), env)
+    }
+    if name == "IOExec" && args.len() >= 1 {
+        let rec: Vec<(str, Value)> = []
+        rec.push(("exit", Value.Int(0)))
+        rec.push(("stdout", Value.Str("")))
+        rec.push(("stderr", Value.Str("")))
+        return outcome(make_rec(rec), env)
+    }
+    if name == "IOEnv" && args.len() == 1 {
+        let rec: Vec<(str, Value)> = []
+        let all: Vec<Value> = []
+        all.push(make_rec(rec))
+        return outcome(make_set(all), env)
+    }
+    if name == "CSVWrite" && args.len() >= 1 {
+        return outcome(Value.Bool(true), env)
+    }
+    if name == "CSVRead" && args.len() >= 1 {
+        return outcome(Value.Seq([]), env)
+    }
+    if name == "^" && args.len() == 2 {
+        let ao = eval_single(m, args[0].clone(), env)?
+        let bo = eval_single(m, args[1].clone(), ao.env.clone())?
+        match (ao.value.clone(), bo.value.clone()) {
+            (Value.Int(base), Value.Int(exp)) => {
+                if exp < 0 {
+                    fail EvalError { message: "negative exponent is not an integer" }
+                }
+                let result: i64 = 1
+                let i: i64 = 0
+                while i < exp {
+                    result = result * base
+                    i += 1
+                }
+                return outcome(Value.Int(result), bo.env)
+            },
+            _ => fail EvalError { message: "^ requires integers" },
+        }
+    }
+    if name == "Last" && args.len() == 1 {
+        let o = eval_single(m, args[0].clone(), env)?
+        let items = match o.value.clone() {
+            Value.Seq(xs) => xs,
+            Value.Tuple(xs) => xs,
+            _ => fail EvalError { message: "Last requires a sequence" },
+        }
+        if items.len() == 0 { fail EvalError { message: "Last of empty sequence" } }
+        return outcome(items[items.len() - 1].clone(), o.env)
+    }
+    if name == "Front" && args.len() == 1 {
+        let o = eval_single(m, args[0].clone(), env)?
+        let items = match o.value.clone() {
+            Value.Seq(xs) => xs,
+            Value.Tuple(xs) => xs,
+            _ => fail EvalError { message: "Front requires a sequence" },
+        }
+        if items.len() == 0 { fail EvalError { message: "Front of empty sequence" } }
+        let out: Vec<Value> = []
+        for i in 0..items.len() - 1 { out.push(items[i].clone()) }
+        let seq = o.value.clone() is Value.Seq(_)
+        if seq { return outcome(Value.Seq(out), o.env) }
+        return outcome(Value.Tuple(out), o.env)
+    }
+    if name == "Reverse" && args.len() == 1 {
+        let o = eval_single(m, args[0].clone(), env)?
+        let items = match o.value.clone() {
+            Value.Seq(xs) => xs,
+            Value.Tuple(xs) => xs,
+            _ => fail EvalError { message: "Reverse requires a sequence" },
+        }
+        let out: Vec<Value> = []
+        let i = items.len()
+        while i > 0 {
+            i -= 1
+            out.push(items[i].clone())
+        }
+        let seq = o.value.clone() is Value.Seq(_)
+        if seq { return outcome(Value.Seq(out), o.env) }
+        return outcome(Value.Tuple(out), o.env)
+    }
+    if name == "SortSeq" && args.len() >= 1 {
+        let o = eval_single(m, args[0].clone(), env)?
+        let items = match o.value.clone() {
+            Value.Seq(xs) => xs,
+            Value.Tuple(xs) => xs,
+            _ => fail EvalError { message: "SortSeq requires a sequence" },
+        }
+        return outcome(Value.Seq(sort_values(items)), o.env)
+    }
+    if (name == "Max" || name == "Min") && (args.len() == 1 || args.len() == 2) {
+        let vals: Vec<i64> = []
+        for a in args.clone() {
+            let o = eval_single(m, a, env.clone())?
+            match o.value.clone() {
+                Value.Int(n) => vals.push(n),
+                Value.Set(xs) => { for x in xs { match x { Value.Int(n) => vals.push(n), _ => () } } },
+                Value.Seq(xs) => { for x in xs { match x { Value.Int(n) => vals.push(n), _ => () } } },
+                _ => (),
+            }
+        }
+        if vals.len() == 0 { fail EvalError { message: "${name} requires integers" } }
+        let best = vals[0]
+        for v in vals.clone() {
+            if name == "Max" && v > best { best = v }
+            if name == "Min" && v < best { best = v }
+        }
+        return outcome(Value.Int(best), env)
+    }
+    if name == "IsInjective" && args.len() >= 1 {
+        let o = eval_single(m, args[0].clone(), env)?
+        let pairs = match o.value.clone() {
+            Value.Func(p) => p,
+            _ => fail EvalError { message: "IsInjective requires a function" },
+        }
+        let injective = true
+        for i in 0..pairs.len() {
+            for j in 0..pairs.len() {
+                if i != j && value_eq(pairs[i].1.clone(), pairs[j].1.clone()) {
+                    injective = false
+                }
+            }
+        }
+        return outcome(Value.Bool(injective), o.env)
+    }
+    if name == "TLCEval" && args.len() == 1 {
+        let o = eval_single(m, args[0].clone(), env)?
+        return outcome(o.value.clone(), o.env)
+    }
     if name == "Len" && args.len() == 1 {
         let o = eval_single(m, args[0].clone(), env)?
         let n = match o.value {
@@ -679,13 +1236,41 @@ priv fn eval_op_call(m: Module, name: str, args: Vec<Expr>, move env: Env) -> Ve
         }
         return outcome(make_set(keys), o.env)
     }
-    match m.find(name) {
+    if name == "!" && args.len() == 2 {
+        match (args[0].clone(), args[1].clone()) {
+            (Expr.Var(base), Expr.Str(field)) => {
+                if base == "TLC" || base == "TCLExt" {
+                    return eval_op_call(m, field.clone(), [], env)?
+                }
+                let joined = "${base}!${field}"
+                if m.find(joined.clone()) is .Some(_) {
+                    return eval_op_call(m, joined, [], env)?
+                }
+                // Conjunct selection: `Op!N` picks the N-th conjunct of Op.
+                match parse_int_text(field.clone()) {
+                    .Some(idx) => {
+                        match m.find(base.clone()) {
+                            .Some(d) => match select_conjunct(d.body.clone(), idx) {
+                                .Some(part) => return eval_expr(m, part, env)?,
+                                .None => fail EvalError { message: "operator '$base' has no conjunct $idx" },
+                            },
+                            .None => fail EvalError { message: "unknown operator '$base'" },
+                        }
+                    },
+                    .None => fail EvalError { message: "unknown identifier '${base}!${field}'" },
+                }
+            },
+            _ => fail EvalError { message: "unsupported ! application" },
+        }
+    }
+    match find_with_arity(m, name.clone(), args.len()) {
         .None => fail EvalError { message: "unknown operator '$name'" },
         .Some(d) => {
             if d.params.len() != args.len() {
                 fail EvalError { message: "'$name' takes ${d.params.len()} arguments, got ${args.len()}" }
             }
             let values: Vec<Value> = []
+            let argexprs = args.clone()
             let cur = env
             for a in args {
                 let o = eval_single(m, a, move cur)?
@@ -695,6 +1280,17 @@ priv fn eval_op_call(m: Module, name: str, args: Vec<Expr>, move env: Env) -> Ve
             let e2 = cur
             for i in 0..d.params.len() {
                 e2.locals.push((d.params[i].clone(), values[i].clone()))
+                if i < argexprs.len() {
+                    match argexprs[i].clone() {
+                        Expr.Var(av) => {
+                            let target = canonical_name(e2.clone(), av.clone())
+                            if is_module_var(m, target.clone()) {
+                                e2.aliases.push((d.params[i].clone(), target.clone()))
+                            }
+                        },
+                        _ => (),
+                    }
+                }
             }
             eval_expr(m, d.body, e2)?
         },
@@ -742,7 +1338,53 @@ priv fn eval_single_slow(m: Module, e: Expr, move env: Env) -> Outcome fails { E
     fail EvalError { message: "expression produced no value" }
 }
 
+priv fn find_with_arity(m: Module, name: str, n: u64) -> Option<Def> {
+    let exact: Option<Def> = .None
+    let any_name: Option<Def> = .None
+    for d in m.defs {
+        if d.name == name {
+            if any_name is .None {
+                any_name = .Some(d.clone())
+            }
+            if d.params.len() == n && exact is .None {
+                exact = .Some(d.clone())
+            }
+        }
+    }
+    match exact {
+        .Some(d) => .Some(d),
+        .None => any_name,
+    }
+}
+
 priv fn eval_apply(m: Module, f: Expr, args: Vec<Expr>, move env: Env) -> Vec<Outcome> fails { EvalError } {
+    match f.clone() {
+        Expr.OpCall(nm, a) => {
+            if nm == "!" && a.len() == 2 {
+                match (a[0].clone(), a[1].clone()) {
+                    (Expr.Var(base), Expr.Str(field)) => {
+                        let joined = "${base}!${field}"
+                        if m.find(joined.clone()) is .Some(_) {
+                            return eval_op_call(m, joined, args, move env)? 
+                        }
+                    },
+                    _ => (),
+                }
+            }
+        },
+        Expr.Var(name) => {
+            let bound = local_lookup(env.clone(), name.clone()) is .Some(_) || env.vars.contains(name.clone());
+            if !bound {
+                match m.find(name.clone()) {
+                    .Some(d) => if d.params.len() == args.len() && d.params.len() > 0 {
+                        return eval_op_call(m, name, args, move env)?
+                    },
+                    .None => (),
+                }
+            }
+        },
+        _ => (),
+    }
     let fo = eval_single(m, f, env)?
     let fval = fo.value
     let keys: Vec<Value> = []
@@ -1147,8 +1789,9 @@ priv fn var_of(e: Expr) -> Option<str> {
 priv fn eval_eq(m: Module, left: Expr, right: Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     let lp = prime_of(left.clone())
     if lp is .Some(pn) {
+        let target = canonical_name(env.clone(), pn.clone())
         let ro = eval_single(m, right, move env)?
-        return bind_next(ro.env, pn.clone(), ro.value)
+        return bind_next(ro.env, target, ro.value)
     }
     let lv = var_of(left.clone())
     if lv is .Some(vn) {
@@ -1159,8 +1802,9 @@ priv fn eval_eq(m: Module, left: Expr, right: Expr, move env: Env) -> Vec<Outcom
     }
     let rp = prime_of(right.clone())
     if rp is .Some(pn2) {
+        let target = canonical_name(env.clone(), pn2.clone())
         let lo = eval_single(m, left, move env)?
-        return bind_next(lo.env, pn2.clone(), lo.value)
+        return bind_next(lo.env, target, lo.value)
     }
     let rv = var_of(right.clone())
     if rv is .Some(vn2) {
@@ -1189,6 +1833,53 @@ priv fn eval_eq_plain(m: Module, left: Expr, right: Expr, move env: Env) -> Vec<
 }
 
 priv fn eval_in(m: Module, left: Expr, right: Expr, env: Env, negated: bool) -> Vec<Outcome> fails { EvalError } {
+    match right.clone() {
+        Expr.OpCall(nm, sargs) => {
+            if nm == "Seq" && sargs.len() == 1 {
+                let special_set = match sargs[0].clone() {
+                    Expr.Var(nm2) => nm2,
+                    _ => "",
+                }
+                if special_set == "Nat" || special_set == "Int" {
+                    let lo = eval_single(m, left.clone(), env.clone())?
+                    let seq = match lo.value.clone() {
+                        Value.Seq(xs) => xs,
+                        Value.Tuple(xs) => xs,
+                        _ => return outcome(Value.Bool(negated), lo.env),
+                    }
+                    let inside = true
+                    for x in seq {
+                        match x {
+                            Value.Int(n) => if special_set == "Nat" && n < 0 { inside = false },
+                            _ => { inside = false },
+                        }
+                    }
+                    let res = if negated { !inside } else { inside }
+                    return outcome(Value.Bool(res), lo.env)
+                }
+                let so = eval_single(m, sargs[0].clone(), env.clone())?
+                let alph = match so.value.clone() {
+                    Value.Set(xs) => xs,
+                    _ => fail EvalError { message: "Seq requires a set" },
+                }
+                let lo = eval_single(m, left.clone(), so.env.clone())?
+                let seq = match lo.value.clone() {
+                    Value.Seq(xs) => xs,
+                    Value.Tuple(xs) => xs,
+                    _ => return outcome(Value.Bool(negated), lo.env),
+                }
+                let inside = true
+                for x in seq {
+                    if !set_contains(alph.clone(), x.clone()) {
+                        inside = false
+                    }
+                }
+                let res = if negated { !inside } else { inside }
+                return outcome(Value.Bool(res), lo.env)
+            }
+        },
+        _ => (),
+    }
     let special = match right.clone() {
         Expr.Var(n) => n,
         _ => "",
@@ -1205,7 +1896,10 @@ priv fn eval_in(m: Module, left: Expr, right: Expr, env: Env, negated: bool) -> 
     match right.clone() {
         Expr.Binary(BinOp.Range, rlo, rhi) => {
             let bind_left = match left.clone() {
-                Expr.Prime(pn) => !env.clone().next.contains(pn),
+                Expr.Prime(pn) => {
+                    let real = canonical_name(env.clone(), pn.clone())
+                    !env.clone().next.contains(real)
+                },
                 Expr.Var(vn) => is_unbound_var(m, env.clone(), vn),
                 _ => false,
             }
@@ -1243,14 +1937,15 @@ priv fn eval_in(m: Module, left: Expr, right: Expr, env: Env, negated: bool) -> 
     if !negated {
         match left {
             Expr.Prime(name) => {
-                if ro.env.next.lookup(name) is .Some(_) {
+                let real = canonical_name(ro.env.clone(), name.clone())
+                if ro.env.next.lookup(real.clone()) is .Some(_) {
                     let lo = eval_single(m, left, ro.env.clone())?
                     return outcome(Value.Bool(set_contains(items, lo.value)), ro.env)
                 }
                 let outs: Vec<Outcome> = []
                 for item in items {
                     let e2 = ro.env.clone()
-                    e2.next.insert(name.clone(), item.clone())
+                    e2.next.insert(real.clone(), item.clone())
                     outs.push(Outcome { value: Value.Bool(true), env: e2 })
                 }
                 if outs.len() == 0 {
@@ -1303,7 +1998,23 @@ priv fn collect_bindings(m: Module, binders: Vec<Binder>, idx: u64, env: Env) ->
     let out: Vec<Env> = []
     for item in move items {
         let e2 = dom.env.clone()
-        e2.locals.push((b.name.clone(), item))
+        if b.name.contains(",") {
+            match item {
+                Value.Tuple(parts) => {
+                    let names = b.name.split(",")
+                    for j in 0..names.len() {
+                        if j < parts.len() {
+                            e2.locals.push((names[j].clone(), parts[j].clone()))
+                        }
+                    }
+                },
+                _ => {
+                    e2.locals.push((b.name.clone(), item.clone()))
+                },
+            }
+        } else {
+            e2.locals.push((b.name.clone(), item))
+        }
         let deeper = collect_bindings(m, binders.clone(), idx + 1, e2)?
         for d in deeper {
             out.push(d.clone())
@@ -1536,20 +2247,25 @@ priv fn eval_except(m: Module, base: Expr, updates: Vec<ExceptUpdate>, move env:
 }
 
 priv fn unchanged_var(m: Module, move env: Env, name: str) -> Vec<Outcome> fails { EvalError } {
-    if !is_module_var(m, name) {
+    let real = canonical_name(env.clone(), name.clone())
+    if !is_module_var(m, real.clone()) {
         fail EvalError { message: "UNCHANGED applies to a state variable" }
     }
-    let current = match env.vars.lookup(name) {
+    let current = match env.vars.lookup(real.clone()) {
         .Some(v) => v,
         .None => fail EvalError { message: "UNCHANGED '$name' is not bound in the current state" },
     }
-    bind_next(move env, name, current)
+    bind_next(move env, real, current)
 }
 
 priv fn eval_unchanged(m: Module, inner: Expr, env: Env) -> Vec<Outcome> fails { EvalError } {
     match inner {
         Expr.Var(name) => {
             if !is_module_var(m, name.clone()) {
+                match alias_target(env.clone(), name.clone()) {
+                    .Some(t) => return unchanged_var(m, env.clone(), t)?,
+                    .None => (),
+                }
                 match m.find(name.clone()) {
                     .Some(d) => {
                         if d.params.len() == 0 {

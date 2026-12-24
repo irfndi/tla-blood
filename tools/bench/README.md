@@ -61,9 +61,31 @@ that material (tla-blood itself is MIT).
 | community-fpaxos-tlaplus | fpaxos/fpaxos-tlaplus | all specs/configs | 1 |
 | community-raft-tla | ongardie/raft.tla | all specs | parse-only (no cfg) |
 | community-azure-cosmos-tla | Azure/azure-cosmos-tla | all specs | parse-only (no cfg) |
+| community-ewd998 | tlaplus-workshops/ewd998 | all specs/configs | 9 |
+| community-blockingqueue | lemmy/BlockingQueue | all specs/configs | 10 |
+| community-raft-tlaplus | Vanlightly/raft-tlaplus | all specs/configs | 9 |
+| community-bookkeeper-tlaplus | Vanlightly/bookkeeper-tlaplus | all specs/configs | 4 |
+| community-vsr-tlaplus | Vanlightly/vsr-tlaplus | all specs/configs | 18 |
+| community-s3-wal-tlaplus | Vanlightly/s3-wal-collection | all specs/configs | 15 |
+| community-table-formats-tlaplus | Vanlightly/table-formats-tlaplus | all specs/configs | 2 |
+| community-linux-formal | brauner/linux-formal | all specs/configs | 2208 |
+| community-irontla | miolini/irontla | all specs/configs | 74 |
+| community-fuzztla | tlaplus/fuzztla | all specs/configs | 1404 |
+| community-tlx | tlaplus-x/tlx | all specs/configs | 692 |
+| community-tezedge | tezedge/tezedge-specification | all specs/configs | 19 |
+| community-tidb-tlaplus | pingcap/tla-plus | all specs/configs | 24 |
+| community-pragmatic-formal | ElliotSwart/pragmaticformalmodeling | all specs/configs | 31 |
+| community-jolt-tla | CharlesHoskinson/jolt-tla | all specs/configs | 10 |
+| community-ceph-consensus | afonsonf/ceph-consensus-spec | all specs/configs | 11 |
+| community-radix-tree | mitchellh/tlaplus-radix-tree | all specs/configs | 5 |
+| community-mongodb-tla | muratdem/MDBTLA | all specs/configs | 13 |
+| community-paxos-simple | nano-o/PaxosMadeSimple | all specs/configs | 2 |
 
-Total vendored: 2508 `.tla`, 2063 `.cfg` (126 configs have no pair and are
-reported as `no-spec`).
+Total vendored: 5430 `.tla`, 6623 `.cfg` across 37 sources (126 configs have no
+pair and are reported as `no-spec`). The corpus spans PlusCal tutorials,
+blockchain specs, Linux kernel protocols, consensus protocols, TLA+ fuzzing
+regressions and another model checker's test suite; each source keeps its own
+LICENSE file and commit in `corpus/manifest.json`.
 
 ## Results
 
@@ -73,17 +95,17 @@ Run on a 1-vCPU machine, 2 s timeout per checker, `--max-states 20000`.
 |---|---|---:|---|
 | `results-pre-28.md` | `bf75fa9` (before #28) | 29 / 2063 (1.4%) | dogfood-era reference |
 | `results-before.md` | main `1130718` (after #28) | 210 / 2063 (10.2%) | tla-blood only |
-| `results-after.md` | this PR | 545 / 2063 (26.4%) | with everystate oracle |
+| `results-after.md` | corpus expansion (TLAB-22) | 1172 / 6623 (17.7%) | tla-blood only; 1172 / 5452 (21.5%) of cases without unsupported PROPERTY |
 
-Differential vs everystate on `results-after`: of 1230 cases where everystate
-returns a verdict (`ok` / `violated`), tla-blood produces a verdict on 398
-(32.4%) and matches everystate exactly on verdict + violated invariant name +
-distinct-state count on 328 (26.7%). Remaining mismatches are mostly
-liveness/fairness properties (unsupported by design), timeouts under the 1 s
-cap, and initial-state invariant naming. The top remaining error groups are
-Bags operators (`:>`, `@@`, `\oplus`), `INSTANCE ... WITH`, `Seq(S)`, unknown
-`Init` for specs whose `SPECIFICATION` is a formula, missing extended-module
-definitions, LET bounded parameters, `CONSTANT Op(_)`, and stack overflows on
-the kafka specs; these are filed as issues #31-#40.
+The TLAB-22 sweep expands the corpus from 2,063 to 6,623 configs (37 sources)
+and makes unsupported liveness `PROPERTY` configs fail closed instead of
+silently ignoring them: 1,171 configs now report
+`liveness properties are not supported: <name>`. Excluding those, 21.5% of
+remaining configs produce a verdict. The largest remaining groups are liveness
+(1,171), undeclared/state-constraint identifiers (300), specs with no `Init`
+or unresolved `INSTANCE`/standard modules (221), parser gaps at `(` (207),
+`RandomSubset` and other standard-module operators (125), unknown invariants
+(106), and timeouts. Root causes are tracked in issues #53-#62 plus the
+pre-existing #31-#40/#51 set.
 
 Regenerate after any core change and diff the failure groups.

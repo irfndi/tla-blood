@@ -23,6 +23,15 @@ pub struct CliOptions {
     pub emit_cfg: bool = false
     pub lang: str = ""
     pub bounds: Vec<str>
+    pub workers: u64 = 1
+    pub simulate: bool = false
+    pub generate: bool = false
+    pub depth: u64 = 0
+    pub seed: u64 = 0
+    pub tool: bool = false
+    pub dump: str = ""
+    pub disable_deadlock: bool = false
+    pub continue_flag: bool = false
 }
 
 pub struct UsageError {
@@ -95,6 +104,60 @@ priv fn parse_cli(args: Vec<str>) -> CliOptions fails { UsageError } {
             }
             opts.max_states = .Some(parsed)
             i += 2
+        } else if a == "-workers" || a == "--workers" {
+            if i + 1 >= args.len() {
+                fail UsageError { message: "missing value for $a" }
+            }
+            let text = args[i + 1].clone()
+            let n: u64 = if text == "auto" { 1u64 } else { std.num.parse_u64(text) ?? 1u64 }
+            opts.workers = n
+            i += 2
+        } else if a == "-deadlock" {
+            opts.disable_deadlock = true
+            i += 1
+        } else if a == "-continue" {
+            opts.continue_flag = true
+            i += 1
+        } else if a == "-tool" {
+            opts.tool = true
+            i += 1
+        } else if a == "-simulate" {
+            opts.simulate = true
+            i += 1
+            if i < args.len() && !args[i].starts_with("-") && !args[i].ends_with(".tla") && !args[i].ends_with(".cfg") {
+                i += 1
+            }
+        } else if a == "-generate" {
+            opts.generate = true
+            i += 1
+            if i < args.len() && !args[i].starts_with("-") && !args[i].ends_with(".tla") && !args[i].ends_with(".cfg") {
+                i += 1
+            }
+        } else if a == "-depth" || a == "--depth" {
+            if i + 1 >= args.len() {
+                fail UsageError { message: "missing value for $a" }
+            }
+            opts.depth = std.num.parse_u64(args[i + 1].clone()) ?? 100u64
+            i += 2
+        } else if a == "-seed" || a == "-aril" {
+            if i + 1 >= args.len() {
+                fail UsageError { message: "missing value for $a" }
+            }
+            opts.seed = std.num.parse_u64(args[i + 1].clone()) ?? 0u64
+            i += 2
+        } else if a == "-dump" {
+            if i + 1 >= args.len() {
+                fail UsageError { message: "missing value for -dump" }
+            }
+            opts.dump = args[i + 1].clone()
+            i += 2
+        } else if a == "-store" || a == "-lncheck" || a == "-fp" || a == "-metadir" || a == "-DTLA-Library" {
+            i += 1
+            if i < args.len() && !args[i].starts_with("-") {
+                i += 1
+            }
+        } else if a.starts_with("-Xmx") || a.starts_with("-DTLA-Library=") || a == "-restore" || a == "-recover" || a == "-coverage" || a == "-difftrace" || a == "-cleanup" || a == "-nocoverage" || a == "-gzip" || a == "-notrace" || a == "-nowarning" || a == "-noProgress" || a == "-noDeadlockCheck" || a == "-debugger" {
+            i += 1
         } else if a == "--report" {
             if i + 1 >= args.len() {
                 fail UsageError { message: "missing value for --report" }
@@ -131,6 +194,269 @@ priv fn read_file(path: str) -> Option<str> needs { std.sys.Fs } {
     }
 }
 
+priv fn dir_name(path: str) -> str {
+    let idx: Option<u64> = .None
+    let i: u64 = 0
+    for c in path.chars() {
+        if c == 47u32 {
+            idx = .Some(i)
+        }
+        i += 1
+    }
+    match idx {
+        .Some(k) => if k == 0 { "/" } else { path[0..k].clone() },
+        .None => ".",
+    }
+}
+
+priv fn subst_lookup(subs: Vec<(str, Expr)>, shadow: Vec<str>, name: str) -> Option<Expr> {
+    let hidden = false
+    for sh in shadow {
+        if sh == name {
+            hidden = true
+        }
+    }
+    if hidden {
+        .None
+    } else {
+        let found: Option<Expr> = .None
+        for s in subs {
+            if s.0 == name {
+                found = .Some(s.1.clone())
+            }
+        }
+        found
+    }
+}
+
+priv fn subst_expr(e: Expr, subs: Vec<(str, Expr)>, shadow: Vec<str>) -> Expr {
+    match e.clone() {
+        Expr.Var(name) => match subst_lookup(subs.clone(), shadow.clone(), name.clone()) {
+            .Some(r) => r,
+            .None => Expr.Var(name.clone()),
+        },
+        Expr.Prime(name) => match subst_lookup(subs.clone(), shadow.clone(), name.clone()) {
+            .Some(Expr.Var(real)) => Expr.Prime(real.clone()),
+            _ => Expr.Prime(name.clone()),
+        },
+        Expr.OpCall(name, args) => {
+            let out: Vec<Expr> = []
+            for a in args {
+                out.push(subst_expr(a.clone(), subs.clone(), shadow.clone()))
+            }
+            match subst_lookup(subs.clone(), shadow.clone(), name.clone()) {
+                .Some(Expr.Var(real)) => Expr.OpCall(real.clone(), out),
+                _ => Expr.OpCall(name.clone(), out),
+            }
+        },
+        Expr.Binary(op, l, r) => Expr.Binary(op, subst_expr(l.clone(), subs.clone(), shadow.clone()), subst_expr(r.clone(), subs.clone(), shadow.clone())),
+        Expr.Unary(op, inner) => Expr.Unary(op, subst_expr(inner.clone(), subs.clone(), shadow.clone())),
+        Expr.If(c, a, b) => Expr.If(subst_expr(c.clone(), subs.clone(), shadow.clone()), subst_expr(a.clone(), subs.clone(), shadow.clone()), subst_expr(b.clone(), subs.clone(), shadow.clone())),
+        Expr.SetEnum(items) => {
+            let out: Vec<Expr> = []
+            for it in items { out.push(subst_expr(it.clone(), subs.clone(), shadow.clone())) }
+            Expr.SetEnum(out)
+        },
+        Expr.SetFilter(binders, body) => {
+            let out: Vec<Binder> = []
+            let sh: Vec<str> = shadow.clone()
+            for b in binders {
+                out.push(Binder { name: b.name.clone(), domain: subst_expr(b.domain.clone(), subs.clone(), shadow.clone()) })
+                sh.push(b.name.clone())
+            }
+            Expr.SetFilter(out, subst_expr(body.clone(), subs.clone(), sh))
+        },
+        Expr.SetMap(body, binders) => {
+            let out: Vec<Binder> = []
+            let sh: Vec<str> = shadow.clone()
+            for b in binders {
+                out.push(Binder { name: b.name.clone(), domain: subst_expr(b.domain.clone(), subs.clone(), shadow.clone()) })
+                sh.push(b.name.clone())
+            }
+            Expr.SetMap(subst_expr(body.clone(), subs.clone(), sh), out)
+        },
+        Expr.FuncCtor(binders, body) => {
+            let out: Vec<Binder> = []
+            let sh: Vec<str> = shadow.clone()
+            for b in binders {
+                out.push(Binder { name: b.name.clone(), domain: subst_expr(b.domain.clone(), subs.clone(), shadow.clone()) })
+                sh.push(b.name.clone())
+            }
+            Expr.FuncCtor(out, subst_expr(body.clone(), subs.clone(), sh))
+        },
+        Expr.Quant(kind, binders, body) => {
+            let out: Vec<Binder> = []
+            let sh: Vec<str> = shadow.clone()
+            for b in binders {
+                out.push(Binder { name: b.name.clone(), domain: subst_expr(b.domain.clone(), subs.clone(), shadow.clone()) })
+                sh.push(b.name.clone())
+            }
+            Expr.Quant(kind, out, subst_expr(body.clone(), subs.clone(), sh))
+        },
+        Expr.Choose(binders, body) => {
+            let out: Vec<Binder> = []
+            let sh: Vec<str> = shadow.clone()
+            for b in binders {
+                out.push(Binder { name: b.name.clone(), domain: subst_expr(b.domain.clone(), subs.clone(), shadow.clone()) })
+                sh.push(b.name.clone())
+            }
+            Expr.Choose(out, subst_expr(body.clone(), subs.clone(), sh))
+        },
+        Expr.ChooseAny(name, body) => {
+            let sh = shadow.clone()
+            sh.push(name.clone())
+            Expr.ChooseAny(name.clone(), subst_expr(body.clone(), subs.clone(), sh))
+        },
+        Expr.Lambda(params, body) => {
+            let sh = shadow.clone()
+            for prm in params.clone() { sh.push(prm.clone()) }
+            Expr.Lambda(params.clone(), subst_expr(body.clone(), subs.clone(), sh))
+        },
+        Expr.Tuple(items) => {
+            let out: Vec<Expr> = []
+            for it in items { out.push(subst_expr(it.clone(), subs.clone(), shadow.clone())) }
+            Expr.Tuple(out)
+        },
+        Expr.Record(fields) => {
+            let out: Vec<(str, Expr)> = []
+            for f in fields { out.push((f.0.clone(), subst_expr(f.1.clone(), subs.clone(), shadow.clone()))) }
+            Expr.Record(out)
+        },
+        Expr.RecordSet(fields) => {
+            let out: Vec<(str, Expr)> = []
+            for f in fields { out.push((f.0.clone(), subst_expr(f.1.clone(), subs.clone(), shadow.clone()))) }
+            Expr.RecordSet(out)
+        },
+        Expr.Except(base, updates) => {
+            let nu: Vec<ExceptUpdate> = []
+            for u in updates {
+                let path: Vec<ExceptPath> = []
+                for step in u.path {
+                    match step {
+                        ExceptPath.Index(ix) => path.push(ExceptPath.Index(subst_expr(ix.clone(), subs.clone(), shadow.clone()))),
+                        ExceptPath.Field(f) => path.push(ExceptPath.Field(f.clone())),
+                    }
+                }
+                nu.push(ExceptUpdate { path, value: subst_expr(u.value.clone(), subs.clone(), shadow.clone()) })
+            }
+            Expr.Except(subst_expr(base.clone(), subs.clone(), shadow.clone()), nu)
+        },
+        Expr.Unchanged(inner) => Expr.Unchanged(subst_expr(inner.clone(), subs.clone(), shadow.clone())),
+        Expr.ActionOp(inner, names) => Expr.ActionOp(subst_expr(inner.clone(), subs.clone(), shadow.clone()), names.clone()),
+        Expr.FuncSet(d, c) => Expr.FuncSet(subst_expr(d.clone(), subs.clone(), shadow.clone()), subst_expr(c.clone(), subs.clone(), shadow.clone())),
+        Expr.Apply(f, args) => {
+            let out: Vec<Expr> = []
+            for a in args { out.push(subst_expr(a.clone(), subs.clone(), shadow.clone())) }
+            Expr.Apply(subst_expr(f.clone(), subs.clone(), shadow.clone()), out)
+        },
+        Expr.Field(base, name) => Expr.Field(subst_expr(base.clone(), subs.clone(), shadow.clone()), name.clone()),
+        Expr.Let(defs, body) => {
+            let nd: Vec<(str, Vec<str>, Expr)> = []
+            let sh: Vec<str> = shadow.clone()
+            for d in defs {
+                let psh = sh.clone()
+                for prm in d.1.clone() { psh.push(prm.clone()) }
+                nd.push((d.0.clone(), d.1.clone(), subst_expr(d.2.clone(), subs.clone(), psh)))
+                sh.push(d.0.clone())
+            }
+            Expr.Let(nd, subst_expr(body.clone(), subs.clone(), sh))
+        },
+        Expr.Case(arms, default) => {
+            let na: Vec<(Expr, Expr)> = []
+            for (c, v) in arms {
+                na.push((subst_expr(c.clone(), subs.clone(), shadow.clone()), subst_expr(v.clone(), subs.clone(), shadow.clone())))
+            }
+            let nd: Option<Expr> = match default {
+                .Some(d) => .Some(subst_expr(d.clone(), subs.clone(), shadow.clone())),
+                .None => .None,
+            }
+            Expr.Case(na, nd)
+        },
+        Expr.Always(inner) => Expr.Always(subst_expr(inner.clone(), subs.clone(), shadow.clone())),
+        Expr.Eventually(inner) => Expr.Eventually(subst_expr(inner.clone(), subs.clone(), shadow.clone())),
+        other => other,
+    }
+}
+
+priv fn instance_filename(name: str) -> str {
+    "${name}.tla"
+}
+
+priv fn load_extends(mut m: Module, dir: str, depth: u64) -> Module needs { std.sys.Fs } {
+    if depth > 8 {
+        return m.clone()
+    }
+    let defs = m.defs.clone()
+    let vars = m.vars.clone()
+    for ext in m.extends {
+        let path = std.path.join(dir.clone(), "${ext}.tla")
+        match read_file(path) {
+            .Some(text) => {
+                let toks = try { lex(text)? } catch { SyntaxError { line, message } => {
+                    let _ = line; let _ = message; []
+                } }
+                if toks.len() > 0 {
+                    let child = try { parse_module(move toks.clone())? } catch { SyntaxError { line, message } => {
+                        let _ = line; let _ = message; empty_module()
+                    } }
+                    if child.name.len() > 0 && child.name != m.name {
+                        let loaded = load_extends(mut child.clone(), dir.clone(), depth + 1)
+                        for d in loaded.defs {
+                            defs.push(d.clone())
+                        }
+                        for v in loaded.vars {
+                            let dup = false
+                            for existing in vars {
+                                if existing == v {
+                                    dup = true
+                                }
+                            }
+                            if !dup {
+                                vars.push(v.clone())
+                            }
+                        }
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+    for inst in m.instances.clone() {
+        let path = std.path.join(dir.clone(), instance_filename(inst.module.clone()))
+        match read_file(path) {
+            .Some(text) => {
+                let toks = try { lex(text)? } catch { SyntaxError { line, message } => {
+                    let _ = line; let _ = message; []
+                } }
+                if toks.len() > 0 {
+                    let child = try { parse_module(move toks.clone())? } catch { SyntaxError { line, message } => {
+                        let _ = line; let _ = message; empty_module()
+                    } }
+                    if child.name.len() > 0 {
+                        let loaded = load_extends(mut child.clone(), dir.clone(), depth + 1)
+                        let local_subs = inst.subs.clone()
+                        if inst.alias.len() > 0 {
+                            for d in loaded.defs.clone() {
+                                local_subs.push((d.name.clone(), Expr.Var("${inst.alias}!${d.name}")))
+                            }
+                        }
+                        for d in loaded.defs {
+                            let body = subst_expr(d.body.clone(), local_subs.clone(), [])
+                            if inst.alias.len() == 0 {
+                                defs.push(Def { name: d.name.clone(), params: d.params.clone(), body })
+                            } else {
+                                defs.push(Def { name: "${inst.alias}!${d.name}", params: d.params.clone(), body })
+                            }
+                        }
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+    Module { name: m.name.clone(), vars: vars.clone(), defs: defs.clone(), extends: m.extends.clone(), instances: m.instances.clone() }
+}
+
 priv fn error_result(message: str) -> CheckResult {
     CheckResult {
         status: Status.Error,
@@ -145,7 +471,118 @@ priv fn error_result(message: str) -> CheckResult {
 }
 
 priv fn empty_module() -> Module {
-    Module { name: "", vars: [], defs: [] }
+    Module { name: "", vars: [], defs: [], extends: [], instances: [] }
+}
+
+priv fn is_builtin_name(name: str) -> bool {
+    name == "TRUE" || name == "FALSE" || name == "BOOLEAN" || name == "Nat" || name == "Int" || name == "String" || name == "Seq" || name == "SUBSET" || name == "UNION" || name == "DOMAIN" || name == "ENABLED" || name == "CHOOSE" || name == "CASE" || name == "IF" || name == "LET" || name == "LAMBDA" || name == "UNCHANGED"
+}
+
+priv fn model_value_expr(e: Expr, m: Module, local: Vec<str>) -> Expr {
+    match e.clone() {
+        Expr.Var(name) => {
+            let bound = false
+            for l in local.clone() {
+                if l == name {
+                    bound = true
+                }
+            }
+            if !bound && m.find(name.clone()) is .None && !is_builtin_name(name.clone()) {
+                Expr.Str(name.clone())
+            } else {
+                Expr.Var(name.clone())
+            }
+        },
+        Expr.OpCall(name, args) => {
+            let out: Vec<Expr> = []
+            for a in args {
+                out.push(model_value_expr(a.clone(), m.clone(), local.clone()))
+            }
+            Expr.OpCall(name.clone(), out)
+        },
+        Expr.Binary(op, l, r) => Expr.Binary(op, model_value_expr(l.clone(), m.clone(), local.clone()), model_value_expr(r.clone(), m.clone(), local.clone())),
+        Expr.Unary(op, inner) => Expr.Unary(op, model_value_expr(inner.clone(), m.clone(), local.clone())),
+        Expr.SetEnum(items) => {
+            let out: Vec<Expr> = []
+            for it in items {
+                out.push(model_value_expr(it.clone(), m.clone(), local.clone()))
+            }
+            Expr.SetEnum(out)
+        },
+        Expr.Tuple(items) => {
+            let out: Vec<Expr> = []
+            for it in items {
+                out.push(model_value_expr(it.clone(), m.clone(), local.clone()))
+            }
+            Expr.Tuple(out)
+        },
+        Expr.Record(fields) => {
+            let out: Vec<(str, Expr)> = []
+            for f in fields {
+                out.push((f.0.clone(), model_value_expr(f.1.clone(), m.clone(), local.clone())))
+            }
+            Expr.Record(out)
+        },
+        Expr.RecordSet(fields) => {
+            let out: Vec<(str, Expr)> = []
+            for f in fields {
+                out.push((f.0.clone(), model_value_expr(f.1.clone(), m.clone(), local.clone())))
+            }
+            Expr.RecordSet(out)
+        },
+        Expr.If(c, a, b) => Expr.If(model_value_expr(c.clone(), m.clone(), local.clone()), model_value_expr(a.clone(), m.clone(), local.clone()), model_value_expr(b.clone(), m.clone(), local.clone())),
+        Expr.Quant(kind, binders, body) => {
+            let out: Vec<Binder> = []
+            let names: Vec<str> = local.clone()
+            for b in binders {
+                out.push(Binder { name: b.name.clone(), domain: model_value_expr(b.domain.clone(), m.clone(), local.clone()) })
+                names.push(b.name.clone())
+            }
+            Expr.Quant(kind, out, model_value_expr(body.clone(), m.clone(), names))
+        },
+        Expr.SetFilter(binders, body) => {
+            let out: Vec<Binder> = []
+            let names: Vec<str> = local.clone()
+            for b in binders {
+                out.push(Binder { name: b.name.clone(), domain: model_value_expr(b.domain.clone(), m.clone(), local.clone()) })
+                names.push(b.name.clone())
+            }
+            Expr.SetFilter(out, model_value_expr(body.clone(), m.clone(), names))
+        },
+        Expr.SetMap(body, binders) => {
+            let out: Vec<Binder> = []
+            let names: Vec<str> = local.clone()
+            for b in binders {
+                out.push(Binder { name: b.name.clone(), domain: model_value_expr(b.domain.clone(), m.clone(), local.clone()) })
+                names.push(b.name.clone())
+            }
+            Expr.SetMap(model_value_expr(body.clone(), m.clone(), names), out)
+        },
+        Expr.FuncCtor(binders, body) => {
+            let out: Vec<Binder> = []
+            let names: Vec<str> = local.clone()
+            for b in binders {
+                out.push(Binder { name: b.name.clone(), domain: model_value_expr(b.domain.clone(), m.clone(), local.clone()) })
+                names.push(b.name.clone())
+            }
+            Expr.FuncCtor(out, model_value_expr(body.clone(), m.clone(), names))
+        },
+        Expr.FuncSet(d, c) => Expr.FuncSet(model_value_expr(d.clone(), m.clone(), local.clone()), model_value_expr(c.clone(), m.clone(), local.clone())),
+        Expr.Apply(f, args) => {
+            let oa: Vec<Expr> = []
+            for a in args {
+                oa.push(model_value_expr(a.clone(), m.clone(), local.clone()))
+            }
+            Expr.Apply(model_value_expr(f.clone(), m.clone(), local.clone()), oa)
+        },
+        Expr.Field(base, name) => Expr.Field(model_value_expr(base.clone(), m.clone(), local.clone()), name.clone()),
+        Expr.Except(base, updates) => Expr.Except(model_value_expr(base.clone(), m.clone(), local.clone()), updates),
+        Expr.Unchanged(inner) => Expr.Unchanged(model_value_expr(inner.clone(), m.clone(), local.clone())),
+        Expr.Choose(binders, body) => Expr.Choose(binders, model_value_expr(body.clone(), m.clone(), local.clone())),
+        Expr.ChooseAny(name, body) => Expr.ChooseAny(name.clone(), model_value_expr(body.clone(), m.clone(), local.clone())),
+        Expr.Let(defs, body) => Expr.Let(defs, model_value_expr(body.clone(), m.clone(), local.clone())),
+        other => other,
+    }
 }
 
 priv fn apply_constants(m: Module, constants: Vec<(str, str)>) -> (Module, str) {
@@ -158,7 +595,8 @@ priv fn apply_constants(m: Module, constants: Vec<(str, str)>) -> (Module, str) 
             let parsed = try {
                 let value_toks = lex(value_text)?
                 let vp = Parser { toks: value_toks, pos: 0 }
-                parse_expr(mut vp, 0)?
+                let parsed0 = parse_expr(mut vp, 0)?
+                model_value_expr(parsed0, m.clone(), [])
             } catch {
                 SyntaxError { line, message } => {
                     let _ = line
@@ -181,7 +619,7 @@ priv fn apply_constants(m: Module, constants: Vec<(str, str)>) -> (Module, str) 
         for d in m.defs {
             all_defs.push(d.clone())
         }
-        (Module { name: m.name.clone(), vars: m.vars.clone(), defs: all_defs }, "")
+        (Module { name: m.name.clone(), vars: m.vars.clone(), defs: all_defs, extends: m.extends.clone(), instances: m.instances.clone() }, "")
     }
 }
 
@@ -350,6 +788,7 @@ priv fn issue_title(ctx: ReportContext, result: CheckResult) -> str {
     let name = base_name(ctx.spec_path)
     match result.status {
         Status.Invariant => "tla-blood: invariant ${result.invariant} violated in ${name}",
+        Status.Deadlock => "tla-blood: deadlock reached in ${name}",
         Status.Incomplete => "tla-blood: check incomplete (max states reached) on ${name}",
         Status.Error => "tla-blood: ${result.message} in ${name}",
         Status.Ok => "tla-blood: report for ${name}",
@@ -367,6 +806,10 @@ priv fn build_issue_body(ctx: ReportContext, result: CheckResult, module: Module
     match result.status {
         Status.Invariant => {
             out.push("- Result: invariant `${result.invariant}` violated\n")
+            out.push("- States: ${result.generated} generated, ${result.distinct} distinct, depth ${result.depth}\n")
+        },
+        Status.Deadlock => {
+            out.push("- Result: deadlock reached\n")
             out.push("- States: ${result.generated} generated, ${result.distinct} distinct, depth ${result.depth}\n")
         },
         Status.Incomplete => {
@@ -671,6 +1114,7 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall,
             return 150u8
         },
     }
+    module = load_extends(mut module, dir_name(opts.spec_path.clone()), 0)
     let cfg = match cfg_text {
         .Some(t) => parse_cfg(t),
         .None => Config { invariants: [], constants: [] },
@@ -688,7 +1132,7 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall,
             std.sys.Stdio.write_out("${out}\n") ?? ()
         }
         std.sys.Stdio.eprintln("Error: $msg")
-        return 150u8
+        return 151u8
     }
 
     let init_name = if cfg.init.len() > 0 { cfg.init.clone() } else { "Init" }
@@ -703,7 +1147,7 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall,
                 .Some(res) => {
                     let defs = module.defs.clone()
                     defs.push(Def { name: "__SpecInit", params: [], body: res.0.clone() })
-                    module = Module { name: module.name.clone(), vars: module.vars.clone(), defs }
+                    module = Module { name: module.name.clone(), vars: module.vars.clone(), defs, extends: module.extends.clone(), instances: module.instances.clone() }
                     init_name = "__SpecInit".clone()
                     next_name = res.1.clone()
                 },
@@ -747,10 +1191,14 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall,
             std.sys.Stdio.eprintln("Error: $msg")
             151u8
         } else {
-            let result = try {
-                check(module.clone(), invariants, opts.max_states, init_name, next_name)?
-            } catch {
-                EvalError { message } => error_result(message),
+            let result = if cfg.properties.len() > 0 {
+                error_result("liveness properties are not supported: ${cfg.properties[0]}")
+            } else {
+                try {
+                    check_with_options(module.clone(), invariants, opts.max_states, init_name, next_name, cfg.check_deadlock && !opts.disable_deadlock)?
+                } catch {
+                    EvalError { message } => error_result(message),
+                }
             }
             let failed = !(result.status is .Ok)
             let rp = if failed {

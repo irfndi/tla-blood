@@ -9,6 +9,7 @@ pub struct State {
 pub enum Status {
     Ok
     Invariant
+    Deadlock
     Incomplete
     Error
 }
@@ -28,6 +29,7 @@ pub fn status_name(s: Status) -> str {
     match s {
         Status.Ok => "ok",
         Status.Invariant => "invariant",
+        Status.Deadlock => "deadlock",
         Status.Incomplete => "incomplete",
         Status.Error => "error",
     }
@@ -37,6 +39,7 @@ pub fn status_exit_code(r: CheckResult) -> u8 {
     match r.status {
         Status.Ok => 0u8,
         Status.Invariant => 12u8,
+        Status.Deadlock => 11u8,
         Status.Incomplete => 0u8,
         Status.Error => 75u8,
     }
@@ -191,17 +194,73 @@ pub fn split_spec(m: Module, spec_name: str) -> Option<(Expr, str)> {
     }
 }
 
+priv fn expr_has_temporal(e: Expr) -> bool {
+    match e {
+        Expr.Always(_) => true,
+        Expr.Eventually(_) => true,
+        Expr.ActionOp(_, _) => true,
+        Expr.Binary(_, l, r) => expr_has_temporal(l.clone()) || expr_has_temporal(r.clone()),
+        Expr.Unary(_, inner) => expr_has_temporal(inner.clone()),
+        Expr.Quant(_, _, body) => expr_has_temporal(body.clone()),
+        Expr.If(c, a, b) => expr_has_temporal(c.clone()) || expr_has_temporal(a.clone()) || expr_has_temporal(b.clone()),
+        Expr.OpCall(name, args) => {
+            if name.starts_with("WF_") || name.starts_with("SF_") {
+                true
+            } else {
+                let found = false
+                for a in args {
+                    if expr_has_temporal(a.clone()) {
+                        found = true
+                    }
+                }
+                found
+            }
+        },
+        _ => false,
+    }
+}
+
 pub fn resolve_spec(m: Module, spec_name: str) -> Option<(str, str)> {
-    match m.find(spec_name) {
+    resolve_spec_depth(m, spec_name, 0)
+}
+
+priv fn resolve_spec_depth(m: Module, spec_name: str, depth: u64) -> Option<(str, str)> {
+    if depth > 8 {
+        return .Some((spec_name.clone(), "Next"))
+    }
+    match m.find(spec_name.clone()) {
         .None => .None,
         .Some(d) => match d.body.clone() {
-            Expr.Var(n) => .Some((n.clone(), "Next")),
+            Expr.Var(n) => {
+                match m.find(n.clone()) {
+                    .Some(nd) => if expr_has_temporal(nd.body.clone()) {
+                        resolve_spec_depth(m, n, depth + 1)
+                    } else {
+                        .Some((n.clone(), "Next"))
+                    },
+                    .None => .Some((n.clone(), "Next")),
+                }
+            },
             body => {
                 let (init_name, next_name) = walk_spec(body, "", "")
                 if init_name.len() > 0 && next_name.len() > 0 {
-                    .Some((init_name, next_name))
+                    match m.find(init_name.clone()) {
+                        .Some(id) => if expr_has_temporal(id.body.clone()) && init_name != spec_name {
+                            resolve_spec_depth(m, init_name, depth + 1)
+                        } else {
+                            .Some((init_name, next_name))
+                        },
+                        .None => .Some((init_name, next_name)),
+                    }
                 } else if init_name.len() > 0 {
-                    .Some((init_name, "Next"))
+                    match m.find(init_name.clone()) {
+                        .Some(id) => if expr_has_temporal(id.body.clone()) && init_name != spec_name {
+                            resolve_spec_depth(m, init_name, depth + 1)
+                        } else {
+                            .Some((init_name, "Next"))
+                        },
+                        .None => .Some((init_name, "Next")),
+                    }
                 } else {
                     .None
                 }
@@ -322,6 +381,10 @@ priv fn max_depth_of(nodes: Vec<Node>) -> u64 {
 }
 
 pub fn check(m: Module, invariants: Vec<str>, max_states: Option<u64>, init_name: str, next_name: str) -> CheckResult fails { EvalError } {
+    check_with_options(m, invariants, max_states, init_name, next_name, false)?
+}
+
+pub fn check_with_options(m: Module, invariants: Vec<str>, max_states: Option<u64>, init_name: str, next_name: str, check_deadlock: bool) -> CheckResult fails { EvalError } {
     let nodes: Vec<Node> = []
     let queue: Vec<u64> = []
     let seen: Map<str, u64> = Map.new()
@@ -365,6 +428,18 @@ pub fn check(m: Module, invariants: Vec<str>, max_states: Option<u64>, init_name
         head += 1
         let node = nodes[id].clone()
         let succs = successors(m, next_name, node.state)?
+        if succs.len() == 0 && check_deadlock {
+            return CheckResult {
+                status: Status.Deadlock,
+                invariant: "",
+                message: "Deadlock reached",
+                generated,
+                distinct: seen.len(),
+                queue: queue.len() - head,
+                depth: node.depth,
+                trace: build_trace(nodes, id),
+            }
+        }
         for s in succs {
             generated += 1
             if !seen.contains(s.key) {
