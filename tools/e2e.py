@@ -870,6 +870,18 @@ def wave3_soundness_regressions():
     assert r.returncode == 0
 
 
+@case
+def constant_operator_cache_and_property_constraint_deep():
+    r, d = check_counts(SPEC_DIR / 'ConstTable.tla',
+                        {'status': 'ok', 'generated': 5, 'distinct': 4, 'depth': 4},
+                        ['--cfg', str(SPEC_DIR / 'ConstTable.cfg')])
+    assert r.returncode == 0
+    r, d = check_counts(SPEC_DIR / 'PropertyConstraintBase.tla',
+                        {'status': 'ok', 'generated': 3, 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'PropertyConstraintBase.cfg')])
+    assert r.returncode == 0
+
+
 if __name__ == '__main__':
     sys.exit(main())
 

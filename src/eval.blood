@@ -1421,6 +1421,9 @@ priv fn eval_var(m: Module, name: str, move env: Env) -> Vec<Outcome> fails { Ev
     if env.vars.lookup(name) is .Some(v) {
         return outcome(v, env)
     }
+    if m.cached.lookup(name.clone()) is .Some(v) {
+        return outcome(v, env)
+    }
     match find_with_arity_idx(m, name.clone(), 0) {
         .Some(idx) => {
             if m.defs[idx].params.len() == 0 {
@@ -3353,6 +3356,9 @@ priv fn eval_op_call(m: Module, name: str, args: Vec<Expr>, move env: Env) -> Ve
             _ => fail EvalError { message: "unsupported ! application" },
         }
     }
+    if args.len() == 0 && m.cached.lookup(name.clone()) is .Some(v) {
+        return outcome(v, env)
+    }
     match find_with_arity_idx(m, name.clone(), args.len()) {
         .None => fail EvalError { message: "unknown operator '$name'" },
         .Some(idx) => {
@@ -3436,6 +3442,9 @@ fn eval_single(m: Module, e: Expr, move env: Env) -> Outcome fails { EvalError }
                 return Outcome { value: o.value, env: o.env }
             }
             if env.vars.lookup(nm.clone()) is .Some(v) {
+                return Outcome { value: v, env }
+            }
+            if m.cached.lookup(nm.clone()) is .Some(v) {
                 return Outcome { value: v, env }
             }
             eval_single_slow(m, Expr.Var(nm.clone()), move env)?
@@ -4114,6 +4123,9 @@ pub fn eval_value(m: Module, e: Expr, env: Env) -> Value fails { EvalError, NotP
                 return v
             }
             if env.vars.lookup(name) is .Some(v) {
+                return v
+            }
+            if m.cached.lookup(name.clone()) is .Some(v) {
                 return v
             }
             match find_with_arity_idx(m, name.clone(), 0) {
@@ -5997,3 +6009,454 @@ priv fn eval_unchanged(m: Module, inner: Expr, env: Env) -> Vec<Outcome> fails {
         outcome(Value.Bool(true), e2)
     }
 }
+
+priv fn bound_has(bound: Vec<str>, name: str) -> bool {
+    let found = false
+    for b in bound {
+        if b == name { found = true }
+    }
+    found
+}
+
+priv fn visiting_has(visiting: Vec<u64>, idx: u64) -> bool {
+    let found = false
+    for v in visiting {
+        if v == idx { found = true }
+    }
+    found
+}
+
+priv fn expr_is_const_def(m: Module, name: str, arity: u64, visiting: Vec<u64>) -> bool {
+    match find_with_arity_idx(m, name.clone(), arity) {
+        .Some(idx) => {
+            if m.defs[idx].op_params.len() != 0 {
+                return false
+            }
+            if visiting_has(visiting.clone(), idx) {
+                return false
+            }
+            let v2 = visiting.clone()
+            v2.push(idx)
+            let bound: Vec<str> = []
+            if arity > 0 {
+                let ps = m.defs[idx].params.clone()
+                for p in ps { bound.push(p.clone()) }
+            }
+            expr_is_const(m, m.defs[idx].body, bound, v2)
+        },
+        .None => true,
+    }
+}
+
+priv fn expr_is_const(m: Module, e: Expr, bound: Vec<str>, visiting: Vec<u64>) -> bool {
+    match e {
+        Expr.Int(_) => true,
+        Expr.Bool(_) => true,
+        Expr.Str(_) => true,
+        Expr.At => false,
+        Expr.Var(name) => {
+            if bound_has(bound, name.clone()) {
+                return true
+            }
+            if is_module_var(m, name.clone()) {
+                return false
+            }
+            expr_is_const_def(m, name, 0, visiting)
+        },
+        Expr.Prime(_) => false,
+        Expr.OpCall(name, args) => {
+            if name == "TLCGet" || name == "TLCSet" || name == "Print" || name == "PrintT" {
+                return false
+            }
+            for a in args.clone() {
+                if !expr_is_const(m, a, bound.clone(), visiting.clone()) {
+                    return false
+                }
+            }
+            expr_is_const_def(m, name, args.len(), visiting)
+        },
+        Expr.Apply(_, _) => false,
+        Expr.Field(base, _) => expr_is_const(m, base, bound, visiting),
+        Expr.Unary(_, inner) => expr_is_const(m, inner, bound, visiting),
+        Expr.Binary(op, l, r) => {
+            if op is .LeadsTo {
+                return false
+            }
+            expr_is_const(m, l, bound.clone(), visiting.clone()) && expr_is_const(m, r, bound, visiting)
+        },
+        Expr.Quant(_, binders, body) => {
+            let b2 = bound.clone()
+            for bi in binders {
+                if !expr_is_const(m, bi.domain, bound.clone(), visiting.clone()) {
+                    return false
+                }
+                for nm in split_names(bi.name) { b2.push(nm.clone()) }
+            }
+            expr_is_const(m, body, b2, visiting)
+        },
+        Expr.If(c, a, b) => {
+            expr_is_const(m, c, bound.clone(), visiting.clone())
+                && expr_is_const(m, a, bound.clone(), visiting.clone())
+                && expr_is_const(m, b, bound, visiting)
+        },
+        Expr.SetEnum(items) => {
+            for it in items {
+                if !expr_is_const(m, it, bound.clone(), visiting.clone()) {
+                    return false
+                }
+            }
+            true
+        },
+        Expr.SetFilter(binders, body) => {
+            let b2 = bound.clone()
+            for bi in binders {
+                if !expr_is_const(m, bi.domain, bound.clone(), visiting.clone()) {
+                    return false
+                }
+                for nm in split_names(bi.name) { b2.push(nm.clone()) }
+            }
+            expr_is_const(m, body, b2, visiting)
+        },
+        Expr.SetMap(body, binders) => {
+            let b2 = bound.clone()
+            for bi in binders {
+                if !expr_is_const(m, bi.domain, bound.clone(), visiting.clone()) {
+                    return false
+                }
+                for nm in split_names(bi.name) { b2.push(nm.clone()) }
+            }
+            expr_is_const(m, body, b2, visiting)
+        },
+        Expr.Tuple(items) => {
+            for it in items {
+                if !expr_is_const(m, it, bound.clone(), visiting.clone()) {
+                    return false
+                }
+            }
+            true
+        },
+        Expr.Record(fields) => {
+            for f in fields {
+                if !expr_is_const(m, f.1, bound.clone(), visiting.clone()) {
+                    return false
+                }
+            }
+            true
+        },
+        Expr.FuncCtor(binders, body) => {
+            let b2 = bound.clone()
+            for bi in binders {
+                if !expr_is_const(m, bi.domain, bound.clone(), visiting.clone()) {
+                    return false
+                }
+                for nm in split_names(bi.name) { b2.push(nm.clone()) }
+            }
+            expr_is_const(m, body, b2, visiting)
+        },
+        Expr.Except(base, updates) => {
+            if !expr_is_const(m, base, bound.clone(), visiting.clone()) {
+                return false
+            }
+            for u in updates {
+                for p in u.path.clone() {
+                    match p {
+                        ExceptPath.Index(ix) => {
+                            if !expr_is_const(m, ix, bound.clone(), visiting.clone()) {
+                                return false
+                            }
+                        },
+                        ExceptPath.Field(_) => (),
+                    }
+                }
+                if !expr_is_const(m, u.value, bound.clone(), visiting.clone()) {
+                    return false
+                }
+            }
+            true
+        },
+        Expr.Unchanged(_) => false,
+        Expr.ActionOp(_, _) => false,
+        Expr.Let(defs, body) => {
+            let b2 = bound.clone()
+            for d in defs.clone() {
+                let db = bound.clone()
+                for nm in split_names(d.0.clone()) { b2.push(nm.clone()); db.push(nm.clone()) }
+                for p in d.1.clone() { db.push(p.clone()) }
+                if !expr_is_const(m, d.2, db, visiting.clone()) {
+                    return false
+                }
+            }
+            expr_is_const(m, body, b2, visiting)
+        },
+        Expr.Case(arms, default) => {
+            for arm in arms {
+                if !expr_is_const(m, arm.0, bound.clone(), visiting.clone()) {
+                    return false
+                }
+                if !expr_is_const(m, arm.1, bound.clone(), visiting.clone()) {
+                    return false
+                }
+            }
+            match default {
+                .Some(d) => expr_is_const(m, d, bound, visiting),
+                .None => true,
+            }
+        },
+        Expr.FuncSet(a, b) => {
+            expr_is_const(m, a, bound.clone(), visiting.clone()) && expr_is_const(m, b, bound, visiting)
+        },
+        Expr.Always(_) => false,
+        Expr.Eventually(_) => false,
+        Expr.Lambda(_, _) => false,
+        Expr.PrimeExpr(_) => false,
+        Expr.Choose(binders, body) => {
+            let b2 = bound.clone()
+            for bi in binders {
+                if !expr_is_const(m, bi.domain, bound.clone(), visiting.clone()) {
+                    return false
+                }
+                for nm in split_names(bi.name) { b2.push(nm.clone()) }
+            }
+            expr_is_const(m, body, b2, visiting)
+        },
+        Expr.ChooseAny(name, body) => {
+            let b2 = bound.clone()
+            b2.push(name.clone())
+            expr_is_const(m, body, b2, visiting)
+        },
+        Expr.RecordSet(fields) => {
+            for f in fields {
+                if !expr_is_const(m, f.1, bound.clone(), visiting.clone()) {
+                    return false
+                }
+            }
+            true
+        },
+    }
+}
+
+priv fn collect_ref_names(e: Expr) -> Vec<str> {
+    let out: Vec<str> = []
+    match e {
+        Expr.Var(n) => out.push(n.clone()),
+        Expr.Prime(_) => (),
+        Expr.OpCall(n, args) => {
+            out.push(n.clone())
+            for a in args {
+                for r in collect_ref_names(a) { out.push(r.clone()) }
+            }
+        },
+        Expr.Apply(f, args) => {
+            for r in collect_ref_names(f) { out.push(r.clone()) }
+            for a in args {
+                for r in collect_ref_names(a) { out.push(r.clone()) }
+            }
+        },
+        Expr.Field(b, _) => {
+            for r in collect_ref_names(b) { out.push(r.clone()) }
+        },
+        Expr.Unary(_, inner) => {
+            for r in collect_ref_names(inner) { out.push(r.clone()) }
+        },
+        Expr.Binary(_, l, r) => {
+            for x in collect_ref_names(l) { out.push(x.clone()) }
+            for x in collect_ref_names(r) { out.push(x.clone()) }
+        },
+        Expr.Quant(_, binders, body) => {
+            for bi in binders {
+                for r in collect_ref_names(bi.domain) { out.push(r.clone()) }
+            }
+            for r in collect_ref_names(body) { out.push(r.clone()) }
+        },
+        Expr.If(c, a, b) => {
+            for r in collect_ref_names(c) { out.push(r.clone()) }
+            for r in collect_ref_names(a) { out.push(r.clone()) }
+            for r in collect_ref_names(b) { out.push(r.clone()) }
+        },
+        Expr.SetEnum(items) => {
+            for it in items {
+                for r in collect_ref_names(it) { out.push(r.clone()) }
+            }
+        },
+        Expr.SetFilter(binders, body) => {
+            for bi in binders {
+                for r in collect_ref_names(bi.domain) { out.push(r.clone()) }
+            }
+            for r in collect_ref_names(body) { out.push(r.clone()) }
+        },
+        Expr.SetMap(body, binders) => {
+            for bi in binders {
+                for r in collect_ref_names(bi.domain) { out.push(r.clone()) }
+            }
+            for r in collect_ref_names(body) { out.push(r.clone()) }
+        },
+        Expr.Tuple(items) => {
+            for it in items {
+                for r in collect_ref_names(it) { out.push(r.clone()) }
+            }
+        },
+        Expr.Record(fields) => {
+            for f in fields {
+                for r in collect_ref_names(f.1) { out.push(r.clone()) }
+            }
+        },
+        Expr.FuncCtor(binders, body) => {
+            for bi in binders {
+                for r in collect_ref_names(bi.domain) { out.push(r.clone()) }
+            }
+            for r in collect_ref_names(body) { out.push(r.clone()) }
+        },
+        Expr.Except(base, updates) => {
+            for r in collect_ref_names(base) { out.push(r.clone()) }
+            for u in updates {
+                for p in u.path.clone() {
+                    match p {
+                        ExceptPath.Index(ix) => {
+                            for r in collect_ref_names(ix) { out.push(r.clone()) }
+                        },
+                        ExceptPath.Field(_) => (),
+                    }
+                }
+                for r in collect_ref_names(u.value) { out.push(r.clone()) }
+            }
+        },
+        Expr.Unchanged(inner) => {
+            for r in collect_ref_names(inner) { out.push(r.clone()) }
+        },
+        Expr.ActionOp(inner, _) => {
+            for r in collect_ref_names(inner) { out.push(r.clone()) }
+        },
+        Expr.Let(defs, body) => {
+            for d in defs {
+                for r in collect_ref_names(d.2) { out.push(r.clone()) }
+            }
+            for r in collect_ref_names(body) { out.push(r.clone()) }
+        },
+        Expr.Case(arms, default) => {
+            for arm in arms {
+                for r in collect_ref_names(arm.0) { out.push(r.clone()) }
+                for r in collect_ref_names(arm.1) { out.push(r.clone()) }
+            }
+            match default {
+                .Some(d) => {
+                    for r in collect_ref_names(d) { out.push(r.clone()) }
+                },
+                .None => (),
+            }
+        },
+        Expr.FuncSet(a, b) => {
+            for r in collect_ref_names(a) { out.push(r.clone()) }
+            for r in collect_ref_names(b) { out.push(r.clone()) }
+        },
+        Expr.Always(inner) => {
+            for r in collect_ref_names(inner) { out.push(r.clone()) }
+        },
+        Expr.Eventually(inner) => {
+            for r in collect_ref_names(inner) { out.push(r.clone()) }
+        },
+        Expr.Lambda(_, b) => {
+            for r in collect_ref_names(b) { out.push(r.clone()) }
+        },
+        Expr.PrimeExpr(inner) => {
+            for r in collect_ref_names(inner) { out.push(r.clone()) }
+        },
+        Expr.Choose(binders, body) => {
+            for bi in binders {
+                for r in collect_ref_names(bi.domain) { out.push(r.clone()) }
+            }
+            for r in collect_ref_names(body) { out.push(r.clone()) }
+        },
+        Expr.ChooseAny(_, body) => {
+            for r in collect_ref_names(body) { out.push(r.clone()) }
+        },
+        Expr.RecordSet(fields) => {
+            for f in fields {
+                for r in collect_ref_names(f.1) { out.push(r.clone()) }
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+priv fn refs_from_roots(m: Module, roots: Vec<str>) -> Vec<str> {
+    let names: Vec<str> = []
+    let queue: Vec<str> = []
+    for r in roots { queue.push(r.clone()) }
+    let head = 0u64
+    while head < queue.len() {
+        let nm = queue[head].clone()
+        head += 1
+        if !names.contains(nm.clone()) {
+            names.push(nm.clone())
+            match m.find(nm.clone()) {
+                .Some(d) => {
+                    let refs = collect_ref_names(d.body)
+                    for r in refs {
+                        if !names.contains(r.clone()) {
+                            queue.push(r.clone())
+                        }
+                    }
+                },
+                .None => (),
+            }
+        }
+    }
+    names
+}
+
+pub fn with_const_cache_roots(move m: Module, roots: Vec<str>) -> Module {
+    if m.cached.len() > 0 || m.defs.len() == 0 {
+        return m
+    }
+    let reachable = refs_from_roots(m, roots)
+    if reachable.len() == 0 {
+        return m
+    }
+    let work = Module {
+        name: m.name.clone(),
+        vars: m.vars.clone(),
+        defs: m.defs.clone(),
+        extends: m.extends.clone(),
+        instances: m.instances.clone(),
+        nested: m.nested.clone(),
+        constants: m.constants.clone(),
+        index: m.index.clone(),
+        cached: m.cached.clone(),
+    }
+    for idx in 0..m.defs.len() {
+        let name = m.defs[idx].name.clone()
+        if m.defs[idx].params.len() != 0 || m.defs[idx].op_params.len() != 0 {
+        } else if work.cached.contains(name.clone()) {
+        } else if !reachable.contains(name.clone()) {
+        } else if expr_is_const_def(m, name.clone(), 0, []) {
+            let val: Option<Value> = try {
+                let outs = eval_expr(work, m.defs[idx].body.clone(), Env.new())?
+                if outs.len() == 1 && outs[0].env.next.len() == 0 {
+                    Option.Some(outs[0].value.clone())
+                } else {
+                    Option.None
+                }
+            } catch {
+                EvalError { .. } => .None,
+            }
+            match val {
+                .Some(v) => work.cached.insert(name.clone(), v),
+                .None => (),
+            }
+        }
+    }
+    work
+}
+
+/// Pre-evaluate state-independent zero-argument operators once and cache their
+/// values on the module so repeated references do not rebuild constant tables.
+pub fn with_const_cache(move m: Module) -> Module {
+    if m.cached.len() > 0 || m.defs.len() == 0 {
+        return m
+    }
+    let roots: Vec<str> = []
+    for d in m.defs { roots.push(d.name.clone()) }
+    return with_const_cache_roots(m, roots)
+}
+
