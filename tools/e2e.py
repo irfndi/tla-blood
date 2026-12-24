@@ -641,6 +641,66 @@ def module_system_extends_nested_instances_and_op_arity():
     assert r.returncode == 0
 
 
+@case
+def cfg_block_syntax_and_spec_alias_resolution():
+    spec = SPEC_DIR / 'SpecResolution.tla'
+    cfg = ['--cfg', str(SPEC_DIR / 'SpecResolution.cfg')]
+    r, d = check_counts(spec, {'status': 'ok', 'generated': 6, 'distinct': 5, 'depth': 5}, cfg)
+    assert r.returncode == 0
+    assert d['vars'] == ['x', 'y']
+    r, d = check_counts(spec, {'status': 'invariant', 'name': 'InvFail', 'depth': 4},
+                        cfg + ['--invariant', 'InvFail'])
+    assert r.returncode == 12
+    assert [s['state']['x'] for s in d['trace']] == ['0', '1', '2', '3']
+
+
+@case
+def spec_formula_extracts_explicit_init_and_action_expression():
+    spec = SPEC_DIR / 'SpecActionExpr.tla'
+    cfg = ['--cfg', str(SPEC_DIR / 'SpecActionExpr.cfg')]
+    r, d = check_counts(spec, {'status': 'ok', 'generated': 4, 'distinct': 3, 'depth': 3}, cfg)
+    assert r.returncode == 0
+    r, d = check_counts(spec, {'status': 'invariant', 'name': 'InvFail', 'depth': 3},
+                        cfg + ['--invariant', 'InvFail'])
+    assert r.returncode == 12
+    assert [s['state']['s'] for s in d['trace']] == ['0', '1', '2']
+
+
+@case
+def unqualified_instance_supplies_init_and_next():
+    spec = SPEC_DIR / 'InstanceInit.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'generated': 4, 'distinct': 3, 'depth': 3},
+                        ['--cfg', str(SPEC_DIR / 'InstanceInit.cfg')])
+    assert r.returncode == 0
+    assert d['vars'] == ['n']
+
+
+@case
+def missing_init_and_initless_spec_formula_are_zero_state_models():
+    for name in ('NoInitModel', 'NoInitSpec'):
+        spec = SPEC_DIR / f'{name}.tla'
+        r, d = check_counts(spec, {'status': 'ok', 'generated': 0, 'distinct': 0, 'queue': 0},
+                            ['--cfg', str(SPEC_DIR / f'{name}.cfg')])
+        assert r.returncode == 0, name
+        if name == 'NoInitModel':
+            assert d['vars'] == ['x']
+    t = run(SPEC_DIR / 'NoInitModel.tla', ['--cfg', str(SPEC_DIR / 'NoInitModel.cfg')])
+    assert t.returncode == 0
+    assert '0 states generated, 0 distinct states found' in t.stdout
+
+
+@case
+def liveness_property_from_block_cfg_and_action_expression_spec():
+    spec = SPEC_DIR / 'LivenessFromSpecFormula.tla'
+    cfg = ['--cfg', str(SPEC_DIR / 'LivenessFromSpecFormula.cfg')]
+    r, d = check_counts(spec, {'status': 'liveness', 'name': 'Prop', 'generated': 7,
+                               'distinct': 4, 'loopTo': 0}, cfg)
+    assert r.returncode == 13
+    t = run(spec, cfg)
+    assert t.returncode == 13
+    assert 'Temporal property Prop is violated' in t.stdout
+
+
 def main():
     global BINARY
     ap = argparse.ArgumentParser()

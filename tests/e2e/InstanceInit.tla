@@ -1,0 +1,3 @@
+---- MODULE InstanceInit ----
+INSTANCE InitBase
+====
