@@ -1437,6 +1437,32 @@ priv fn freshen_def_params(params: Vec<str>, alias_params: Vec<str>) -> (Vec<str
     (out, ren)
 }
 
+priv fn qualified_spec_pair(m: Module, spec_name: str) -> Option<(Expr, Expr)> {
+    match m.find(spec_name.clone()) {
+        .Some(d) => match d.body.clone() {
+            Expr.OpCall(nm, args) => {
+                if nm == "!" && args.len() == 2 {
+                    match args[1].clone() {
+                        Expr.Str(field) => {
+                            if field == "Spec" || field == "Specification" {
+                                let init_body = Expr.OpCall("!".clone(), [args[0].clone(), Expr.Str("Init".clone())])
+                                let next_body = Expr.OpCall("!".clone(), [args[0].clone(), Expr.Str("Next".clone())])
+                                return .Some((init_body, next_body))
+                            }
+                            .None
+                        },
+                        _ => .None,
+                    }
+                } else {
+                    .None
+                }
+            },
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
 priv fn load_extends(m: Module, dir: str, depth: u64, reg: Vec<Module>) -> Module needs { std.sys.Fs } {
     if depth > 8 {
         return m.clone()
@@ -1492,14 +1518,18 @@ priv fn load_extends(m: Module, dir: str, depth: u64, reg: Vec<Module>) -> Modul
                         let body = rewrite_qualified(b1, inst.alias.clone(), child_aliases.clone(), inst.params.clone(), loaded_names.clone())
                         let parms = inst.params.clone()
                         for p in rparams.clone() { parms.push(p.clone()) }
-                        defs.push(Def { name: "${inst.alias}!${d.name}", params: parms, body })
+                        let dname = if d.name.starts_with("infix:") { d.name[6..].clone() } else { d.name.clone() }
+                        defs.push(Def { name: "${inst.alias}!${dname}", params: parms, body })
                     }
                 }
                 for v in child.vars.clone() {
                     let add = true
                     let mapped = v.clone()
+                    let covered_by_param = inst.params.contains(v.clone())
+                    if covered_by_param {
+                        add = false
+                    }
                     match subst_lookup(subs.clone(), [], v.clone()) {
-                        .Some(Expr.Var(real)) => mapped = real.clone(),
                         .Some(_) => add = false,
                         .None => (),
                     }

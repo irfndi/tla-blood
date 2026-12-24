@@ -769,6 +769,41 @@ def crash_and_std_gap_regressions():
                         ['--cfg', str(SPEC_DIR / 'BuiltinSets.cfg')])
     assert r.returncode == 0
 
+@case
+def module_instance_scoping_deep():
+    spec = SPEC_DIR / 'ModuleInstanceScoping.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'generated': 6, 'distinct': 3, 'depth': 1},
+                        ['--cfg', str(SPEC_DIR / 'ModuleInstanceScoping.cfg')])
+    assert r.returncode == 0
+    assert d['vars'] == ['value']
+    r, d = check_counts(spec, {'status': 'ok', 'generated': 6, 'distinct': 3, 'depth': 1},
+                        ['--cfg', str(SPEC_DIR / 'ModuleInstanceScoping.cfg'), '--invariant', 'TypeOK'])
+    assert r.returncode == 0
+    assert 'trace' not in d
+
+    alias = SPEC_DIR / 'AliasInstance.tla'
+    r, d = check_counts(alias, {'status': 'ok', 'generated': 16, 'distinct': 8, 'depth': 2},
+                        ['--cfg', str(SPEC_DIR / 'AliasInstance.cfg')])
+    assert r.returncode == 0
+    assert d['vars'] == ['chan']
+    t = run(alias, ['--cfg', str(SPEC_DIR / 'AliasInstance.cfg')])
+    assert 'Error: unknown identifier' not in t.stderr
+    assert 'Model checking completed' in t.stdout
+
+
+@case
+def set_function_comprehension_deep():
+    spec = SPEC_DIR / 'ComprehensionSets.tla'
+    cfg = ['--cfg', str(SPEC_DIR / 'ComprehensionSets.cfg')]
+    r, d = check_counts(spec, {'status': 'ok', 'generated': 4, 'distinct': 3, 'depth': 3}, cfg)
+    assert r.returncode == 0
+    assert d['vars'] == ['x', 'f']
+    assert d['trace'] if 'trace' in d else True
+    t = run(spec, cfg + ['--invariant', 'TypeOK'])
+    assert t.returncode == 0
+    assert 'Model checking completed. No error has been found.' in t.stdout
+    assert 'Error' not in t.stderr
+
 
 @case
 def soundness_regressions_bullets_let_except_mod_and_value_equality():
