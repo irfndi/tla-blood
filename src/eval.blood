@@ -334,11 +334,29 @@ priv fn free_vars_paths(m: Module, env: Env, bound: Vec<str>, path: Vec<ExceptPa
     }
 }
 
+priv fn follow_op_aliases(env: Env, name: str) -> str {
+    let cur = name.clone()
+    let hops: u64 = 0
+    while hops < 16 {
+        let next = match op_local_lookup(env.clone(), cur.clone()) {
+            .Some(Expr.Var(v)) => canonical_name(env.clone(), v.clone()),
+            _ => cur.clone(),
+        }
+        if next == cur {
+            return cur.clone()
+        }
+        cur = next
+        hops += 1
+    }
+    cur.clone()
+}
+
 priv fn collect_free_vars(m: Module, env: Env, bound: Vec<str>, e: Expr, mut out: Vec<str>) {
     match e.clone() {
         Expr.Var(n) => {
             if !name_in(bound.clone(), n.clone()) {
-                let real = canonical_name(env.clone(), n.clone())
+                let real0 = canonical_name(env.clone(), n.clone())
+                let real = follow_op_aliases(env.clone(), real0)
                 if is_module_var(m, real.clone()) {
                     push_var(mut out, real)
                 } else {
@@ -361,12 +379,34 @@ priv fn collect_free_vars(m: Module, env: Env, bound: Vec<str>, e: Expr, mut out
         },
         Expr.Int(_) | Expr.Bool(_) | Expr.Str(_) | Expr.At => (),
         Expr.OpCall(n, args) => {
-            let _ = n;
-            for a in args { collect_free_vars(m, env.clone(), bound.clone(), a, mut out) }
+            for a in args.clone() { collect_free_vars(m, env.clone(), bound.clone(), a, mut out) }
+            match m.find(n.clone()) {
+                .Some(d) => {
+                    if d.params.len() == args.len() && bound.len() < 32 {
+                        let mut_nb: Vec<str> = bound.clone()
+                        for pn in d.params { mut_nb = add_bound(mut_nb, pn.clone()) }
+                        collect_free_vars(m, env.clone(), mut_nb, d.body, mut out)
+                    }
+                },
+                .None => (),
+            }
         },
         Expr.Apply(f, args) => {
             collect_free_vars(m, env.clone(), bound.clone(), f, mut out)
-            for a in args { collect_free_vars(m, env.clone(), bound.clone(), a, mut out) }
+            for a in args.clone() { collect_free_vars(m, env.clone(), bound.clone(), a, mut out) }
+            match f.clone() {
+                Expr.Var(n) => match m.find(n) {
+                    .Some(d) => {
+                        if d.params.len() == args.len() && bound.len() < 32 {
+                            let mut_nb: Vec<str> = bound.clone()
+                            for pn in d.params { mut_nb = add_bound(mut_nb, pn.clone()) }
+                            collect_free_vars(m, env.clone(), mut_nb, d.body, mut out)
+                        }
+                    },
+                    .None => (),
+                },
+                _ => (),
+            }
         },
         Expr.Field(b, _) => collect_free_vars(m, env.clone(), bound, b, mut out),
         Expr.Unary(_, x) => collect_free_vars(m, env.clone(), bound, x, mut out),
@@ -2329,7 +2369,8 @@ priv fn eval_op_call(m: Module, name: str, args: Vec<Expr>, move env: Env) -> Ve
             },
             _ => (),
         }
-        return outcome(Value.Bool(true), env)
+        let o = eval_single(m, args[0].clone(), env)?
+        return outcome(Value.Bool(o.value is Value.Set(_)), o.env)
     }
     if name == "ToString" && args.len() == 1 {
         let o = eval_single(m, args[0].clone(), env)?
@@ -2379,7 +2420,29 @@ priv fn eval_op_call(m: Module, name: str, args: Vec<Expr>, move env: Env) -> Ve
         return outcome(Value.Int(0), a.env)
     }
     if name == "TLCSet" && args.len() == 2 {
-        return outcome(Value.Bool(true), env)
+        let ko = eval_single(m, args[0].clone(), env.clone())?
+        let vo = eval_single(m, args[1].clone(), ko.env.clone())?
+        let key = match ko.value.clone() {
+            Value.Str(text) => text.clone(),
+            Value.Int(n) => "${n}",
+            _ => "",
+        }
+        if key.len() == 0 {
+            return outcome(Value.Bool(true), vo.env)
+        }
+        let lname = "__tlc_${key}"
+        let ne = vo.env.clone()
+        let replaced = false
+        for i in 0..ne.locals.len() {
+            if ne.locals[i].0 == lname {
+                ne.locals[i].1 = vo.value.clone()
+                replaced = true
+            }
+        }
+        if !replaced {
+            ne.locals.push((lname, vo.value.clone()))
+        }
+        return outcome(Value.Bool(true), ne)
     }
     if name == ":>" && args.len() == 2 {
         let ko = eval_single(m, args[0].clone(), env)?
@@ -2807,7 +2870,7 @@ priv fn eval_op_call(m: Module, name: str, args: Vec<Expr>, move env: Env) -> Ve
             _ => (),
         }
         let o = eval_single(m, args[0].clone(), env)?
-        return outcome(Value.Bool(true), o.env)
+        return outcome(Value.Bool(o.value is Value.Set(_)), o.env)
     }
     if name == "SelectSeq" && args.len() == 2 {
         let so = eval_single(m, args[0].clone(), env)?
@@ -3316,6 +3379,9 @@ priv fn eval_op_call(m: Module, name: str, args: Vec<Expr>, move env: Env) -> Ve
                 }
             }
             let e2 = cur
+            let saved_locals = e2.locals.len()
+            let saved_aliases = e2.aliases.len()
+            let saved_oplocals = e2.oplocals.len()
             for i in 0..m.defs[idx].params.len() {
                 let pname = m.defs[idx].params[i].clone()
                 match opexprs[i].clone() {
@@ -3341,6 +3407,9 @@ priv fn eval_op_call(m: Module, name: str, args: Vec<Expr>, move env: Env) -> Ve
             for o in outs {
                 let eo = o.env.clone()
                 eo.depth = saved
+                eo.locals.truncate(saved_locals)
+                eo.aliases.truncate(saved_aliases)
+                eo.oplocals.truncate(saved_oplocals)
                 restored.push(Outcome { value: o.value.clone(), env: eo })
             }
             restored
@@ -4194,8 +4263,8 @@ pub fn eval_value(m: Module, e: Expr, env: Env) -> Value fails { EvalError, NotP
                 }
             }
             if name == "IsFiniteSet" && args.len() == 1 {
-                let _v = eval_value(m, args[0].clone(), env)?
-                return Value.Bool(true)
+                let v = eval_value(m, args[0].clone(), env)?
+                return Value.Bool(v is Value.Set(_))
             }
             if name == "ToString" && args.len() == 1 {
                 let v = eval_value(m, args[0].clone(), env)?
@@ -5542,15 +5611,15 @@ priv fn eval_quant(m: Module, kind: QuantKind, binders: Vec<Binder>, body: Expr,
             if kind is .Exists {
                 let e2 = bind_binder(dom.env.clone(), b.name.clone(), Value.Set([]))
                 let bos = eval_expr(m, body.clone(), e2)?
-                let hit = false
+                let hits: Vec<Outcome> = []
                 for o in bos {
                     match o.value {
-                        Value.Bool(true) => { hit = true },
+                        Value.Bool(true) => { hits.push(o.clone()) },
                         _ => (),
                     }
                 }
-                if hit {
-                    return outcome(Value.Bool(true), env)
+                if hits.len() > 0 {
+                    return hits
                 }
             } else {
                 if !expr_uses_name(body.clone(), b.name.clone()) {
