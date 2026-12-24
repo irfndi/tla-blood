@@ -65,6 +65,7 @@ priv fn infix_info(text: str) -> Option<(BinOp, u8, bool)> {
     else if text == "<=" { .Some((BinOp.Le, 5, false)) }
     else if text == ">" { .Some((BinOp.Gt, 5, false)) }
     else if text == ">=" { .Some((BinOp.Ge, 5, false)) }
+    else if text == "#" { .Some((BinOp.Neq, 5, false)) }
     else if text == "\\in" { .Some((BinOp.In, 5, false)) }
     else if text == "\\notin" { .Some((BinOp.NotIn, 5, false)) }
     else if text == "\\subseteq" { .Some((BinOp.Subseteq, 5, false)) }
@@ -217,9 +218,15 @@ priv fn parse_unary(mut p: Parser) -> Expr fails { SyntaxError } {
         let inner = parse_unary(mut p)?
         Expr.Unary(UnOp.Not, inner)
     } else if t.kind is .Symbol && t.text == "-" {
-        p.advance()
-        let inner = parse_unary(mut p)?
-        Expr.Unary(UnOp.Neg, inner)
+        let nxt = peek_at(p, 1)
+        if nxt.kind is .Symbol && (nxt.text == "," || nxt.text == ")") {
+            p.advance()
+            Expr.Var("-")
+        } else {
+            p.advance()
+            let inner = parse_unary(mut p)?
+            Expr.Unary(UnOp.Neg, inner)
+        }
     } else {
         parse_postfix(mut p)?
     }
@@ -233,7 +240,7 @@ priv fn parse_postfix(mut p: Parser) -> Expr fails { SyntaxError } {
             p.advance()
             match base {
                 Expr.Var(name) => base = Expr.Prime(name),
-                _ => fail SyntaxError { line: t.line, message: "prime (') applies only to a variable" },
+                other => base = Expr.PrimeExpr(other),
             }
         } else if t.kind is .Symbol && t.text == "[" {
             let after = peek_at(p, 1)
@@ -302,6 +309,8 @@ priv fn parse_args(mut p: Parser) -> Vec<Expr> fails { SyntaxError } {
 
 priv fn parse_if(mut p: Parser) -> Expr fails { SyntaxError } {
     p.advance() // IF
+    let prev_stop = p.stop_bullets
+    p.stop_bullets = false
     let cond = parse_expr(mut p, 0)?
     let then_tok = expect_ident(mut p)?
     if then_tok.text != "THEN" {
@@ -313,6 +322,7 @@ priv fn parse_if(mut p: Parser) -> Expr fails { SyntaxError } {
         fail SyntaxError { line: else_tok.line, message: "expected ELSE, found '${else_tok.text}'" }
     }
     let else_expr = parse_branch_expr(mut p)?
+    p.stop_bullets = prev_stop
     Expr.If(cond, then_expr, else_expr)
 }
 
@@ -362,9 +372,15 @@ priv fn parse_case(mut p: Parser) -> Expr fails { SyntaxError } {
             default = .Some(parse_branch_expr(mut p)?)
             done = true
         } else {
+            let prev_stop = p.stop_bullets
+            p.stop_bullets = false
             let cond = parse_expr(mut p, 0)?
+            p.stop_bullets = prev_stop
             expect_sym(mut p, "->")?
-            let value = parse_branch_expr(mut p)?
+            let prev_stop2 = p.stop_bullets
+            p.stop_bullets = false
+            let value = parse_expr(mut p, 0)?
+            p.stop_bullets = prev_stop2
             arms.push((cond, value))
             let close = peek_at(p, 1)
             if is_sym(p, "[") && close.kind is .Symbol && close.text == "]" {
@@ -461,6 +477,24 @@ priv fn parse_bracket(mut p: Parser) -> Expr fails { SyntaxError } {
         return Expr.Always(inner)
     }
     let t1 = peek_at(p, 1)
+    if t0.kind is .Ident && t1.kind is .Symbol && t1.text == ":" {
+        // Record set: [a : S, b : T]
+        let fields: Vec<(str, Expr)> = []
+        let more = true
+        while more {
+            let name = expect_ident(mut p)?
+            expect_sym(mut p, ":")?
+            let dom = parse_expr(mut p, 0)?
+            fields.push((name.text, dom))
+            if is_sym(p, ",") {
+                p.advance()
+            } else {
+                more = false
+            }
+        }
+        expect_sym(mut p, "]")?
+        return Expr.RecordSet(fields)
+    }
     if t0.kind is .Ident && t1.kind is .Symbol && t1.text == "|->" {
         // Record literal: [a |-> 1, b |-> 2]
         let fields: Vec<(str, Expr)> = []
@@ -489,7 +523,7 @@ priv fn parse_bracket(mut p: Parser) -> Expr fails { SyntaxError } {
         p.stop_bullets = saved
         return Expr.FuncCtor(binders, body)
     }
-    let base = parse_expr(mut p, 0)?
+    let base = parse_expr(mut p, 3)?
     let after = p.peek()
     if after.kind is .Symbol && after.text == "->" {
         p.advance()
@@ -591,6 +625,10 @@ priv fn parse_primary(mut p: Parser) -> Expr fails { SyntaxError } {
             p.stop_bullets = saved
             return Expr.Tuple(items)
         }
+        if t.text == "+" || t.text == "*" || t.text == "/" || t.text == ".." || t.text == "\\cup" || t.text == "\\cap" || t.text == "\\union" || t.text == "\\intersect" || t.text == "\\o" || t.text == "\\subseteq" || t.text == "=" || t.text == "#" || t.text == "/=" || t.text == "<" || t.text == "<=" || t.text == ">" || t.text == ">=" || t.text == "\\in" || t.text == "/\\" || t.text == "\\/" || t.text == "=>" || t.text == "<=>" {
+            p.advance()
+            return Expr.Var(t.text)
+        }
         if t.text == "\\E" || t.text == "\\A" {
             p.advance()
             let kind = if t.text == "\\E" { QuantKind.Exists } else { QuantKind.Forall }
@@ -616,6 +654,30 @@ priv fn parse_primary(mut p: Parser) -> Expr fails { SyntaxError } {
         if t.text == "LET" {
             return parse_let(mut p)?
         }
+        if t.text == "CHOOSE" {
+            p.advance()
+            let binders = parse_binders(mut p)?
+            expect_sym(mut p, ":")?
+            let body = parse_expr(mut p, 0)?
+            return Expr.Choose(binders, body)
+        }
+        if t.text == "LAMBDA" {
+            p.advance()
+            let params: Vec<str> = []
+            let more = true
+            while more {
+                let prm = expect_ident(mut p)?
+                params.push(prm.text)
+                if is_sym(p, ",") {
+                    p.advance()
+                } else {
+                    more = false
+                }
+            }
+            expect_sym(mut p, ":")?
+            let body = parse_expr(mut p, 0)?
+            return Expr.Lambda(params, body)
+        }
         if t.text == "CASE" {
             return parse_case(mut p)?
         }
@@ -625,6 +687,32 @@ priv fn parse_primary(mut p: Parser) -> Expr fails { SyntaxError } {
             let args: Vec<Expr> = []
             args.push(operand)
             return Expr.OpCall("DOMAIN", args)
+        }
+        if t.text == "SUBSET" || t.text == "UNION" {
+            p.advance()
+            let operand = parse_unary(mut p)?
+            let args: Vec<Expr> = []
+            args.push(operand)
+            return Expr.OpCall(t.text, args)
+        }
+        if t.text.starts_with("WF_") || t.text.starts_with("SF_") {
+            p.advance()
+            let nxt = p.peek()
+            if nxt.kind is .Symbol && nxt.text == "<<" {
+                p.advance()
+                while !(p.peek().kind is .Eof) && !is_sym(p, ">>") {
+                    p.advance()
+                }
+                if is_sym(p, ">>") { p.advance() }
+            } else if nxt.kind is .Ident {
+                p.advance()
+            }
+            let fargs: Vec<Expr> = []
+            if is_sym(p, "(") {
+                let inner_args = parse_args(mut p)?
+                for a in inner_args { fargs.push(a.clone()) }
+            }
+            return Expr.OpCall(t.text.clone(), fargs)
         }
         if t.text == "UNCHANGED" {
             p.advance()

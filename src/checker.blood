@@ -106,6 +106,91 @@ priv fn walk_spec(e: Expr, init: str, next: str) -> (str, str) {
     }
 }
 
+priv fn is_temporal_conjunct(e: Expr) -> bool {
+    match e {
+        Expr.ActionOp(_, _) => true,
+        Expr.Always(_) => true,
+        Expr.Eventually(_) => true,
+        Expr.OpCall(name, _) => name.starts_with("WF_") || name.starts_with("SF_") || name == "~>",
+        _ => false,
+    }
+}
+
+priv fn clone_exprs(parts: Vec<Expr>) -> Vec<Expr> {
+    let out: Vec<Expr> = []
+    for x in parts { out.push(x.clone()) }
+    out
+}
+
+priv fn collect_init_conjuncts(e: Expr, parts: Vec<Expr>, found_next: str) -> (Vec<Expr>, str) {
+    match e {
+        Expr.Binary(BinOp.And, lhs, rhs) => {
+            let (p1, n1) = collect_init_conjuncts(lhs.clone(), parts.clone(), found_next.clone())
+            collect_init_conjuncts(rhs.clone(), p1, n1)
+        },
+        Expr.ActionOp(inner, _) => {
+            let n = match inner { Expr.Var(v) => v.clone(), _ => "" }
+            let nn = if found_next.len() == 0 && n.len() > 0 { n.clone() } else { found_next.clone() }
+            (clone_exprs(parts), nn)
+        },
+        Expr.Always(inner) => {
+            let n2 = match inner.clone() {
+                Expr.ActionOp(a, _) => match a { Expr.Var(v) => v.clone(), _ => "" },
+                Expr.Var(v) => v.clone(),
+                _ => "",
+            }
+            let nn = if found_next.len() == 0 && n2.len() > 0 { n2.clone() } else { found_next.clone() }
+            (clone_exprs(parts), nn)
+        },
+        Expr.Var(v) => {
+            if found_next.len() == 0 {
+                (clone_exprs(parts), v.clone())
+            } else {
+                let ps: Vec<Expr> = []
+                for x in parts { ps.push(x.clone()) }
+                ps.push(Expr.Var(v.clone()))
+                (ps, found_next.clone())
+            }
+        },
+        other => {
+            if is_temporal_conjunct(other.clone()) {
+                (clone_exprs(parts), found_next.clone())
+            } else {
+                let ps: Vec<Expr> = []
+                for x in parts { ps.push(x.clone()) }
+                ps.push(other.clone())
+                (ps, found_next.clone())
+            }
+        },
+    }
+}
+
+/// Split a SPECIFICATION operator body into its initial-state conjuncts and the
+/// next-state action name, for configs whose SPECIFICATION is a full formula
+/// (not the `Init /\ [][Next]_v` alias).
+pub fn split_spec(m: Module, spec_name: str) -> Option<(Expr, str)> {
+    match m.find(spec_name) {
+        .None => .None,
+        .Some(d) => {
+            let (parts, next_name) = collect_init_conjuncts(d.body.clone(), [], "")
+            if parts.len() == 0 || next_name.len() == 0 {
+                .None
+            } else {
+                let body = if parts.len() == 1 {
+                    parts[0].clone()
+                } else {
+                    let acc = parts[0].clone()
+                    for i in 1..parts.len() {
+                        acc = Expr.Binary(BinOp.And, acc, parts[i].clone())
+                    }
+                    acc
+                }
+                .Some((body, next_name))
+            }
+        },
+    }
+}
+
 pub fn resolve_spec(m: Module, spec_name: str) -> Option<(str, str)> {
     match m.find(spec_name) {
         .None => .None,
