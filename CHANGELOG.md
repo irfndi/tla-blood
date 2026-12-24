@@ -32,6 +32,15 @@ release workflow.
 
 ### Fixed
 
+- `SPECIFICATION` resolution now follows `LET`-bound expressions and `LET`
+  bodies instead of treating every `LET` as temporal, so an `Init` wrapped in
+  `LET` (including the `DentryAtomic`/`DentryTree`/`DentryLockref` family)
+  produces its real initial states again (#111). Configs with no resolvable
+  initial-state predicate (missing `Init`, or a `SPECIFICATION` with no
+  initial conjunct) now fail with a config error (exit 151) instead of a
+  silent `ok` with zero states.
+
+
 - Differential soundness fixes from the wave-2 everystate triage (#90): cfg
   parser now reads standard multi-line keyword lists (#94); invariants are
   checked on states pruned by `CONSTRAINT` (#95); unary `~` over bulleted

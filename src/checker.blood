@@ -425,6 +425,17 @@ priv fn expr_has_temporal(e: Expr) -> bool {
         Expr.Binary(_, l, r) => expr_has_temporal(l.clone()) || expr_has_temporal(r.clone()),
         Expr.Unary(_, inner) => expr_has_temporal(inner.clone()),
         Expr.Quant(_, _, body) => expr_has_temporal(body.clone()),
+        Expr.Let(defs, body) => {
+            if expr_has_temporal(body.clone()) {
+                return true
+            }
+            for d in defs {
+                if expr_has_temporal(d.2.clone()) {
+                    return true
+                }
+            }
+            false
+        },
         Expr.If(c, a, b) => expr_has_temporal(c.clone()) || expr_has_temporal(a.clone()) || expr_has_temporal(b.clone()),
         Expr.OpCall(name, args) => {
             if name.starts_with("WF_") || name.starts_with("SF_") {
@@ -443,7 +454,20 @@ priv fn expr_has_temporal(e: Expr) -> bool {
     }
 }
 
+priv fn name_in_list(names: Vec<str>, name: str) -> bool {
+    for n in names {
+        if n == name {
+            return true
+        }
+    }
+    false
+}
+
 priv fn expr_is_temporal_through(m: Module, e: Expr, depth: u64) -> bool {
+    expr_is_temporal_bound(m, e, depth, [])
+}
+
+priv fn expr_is_temporal_bound(m: Module, e: Expr, depth: u64, bound: Vec<str>) -> bool {
     if depth > 8 {
         return false
     }
@@ -452,35 +476,50 @@ priv fn expr_is_temporal_through(m: Module, e: Expr, depth: u64) -> bool {
     }
     match e.clone() {
         Expr.OpCall(name, args) => {
-            match m.find(name) {
-                .Some(d) => if expr_is_temporal_through(m, d.body.clone(), depth + 1) { return true },
-                .None => (),
+            if !name_in_list(bound.clone(), name.clone()) {
+                match m.find(name) {
+                    .Some(d) => if expr_is_temporal_bound(m, d.body.clone(), depth + 1, bound.clone()) { return true },
+                    .None => (),
+                }
             }
             for a in args {
-                if expr_is_temporal_through(m, a.clone(), depth + 1) { return true }
+                if expr_is_temporal_bound(m, a.clone(), depth + 1, bound.clone()) { return true }
             }
             false
         },
         Expr.Apply(base, args) => {
-            if expr_is_temporal_through(m, base.clone(), depth + 1) {
+            if expr_is_temporal_bound(m, base.clone(), depth + 1, bound.clone()) {
                 return true
             }
             for a in args {
-                if expr_is_temporal_through(m, a.clone(), depth + 1) { return true }
+                if expr_is_temporal_bound(m, a.clone(), depth + 1, bound.clone()) { return true }
             }
             false
         },
-        Expr.Binary(_, l, r) => expr_is_temporal_through(m, l.clone(), depth + 1) || expr_is_temporal_through(m, r.clone(), depth + 1),
-        Expr.Quant(_, _, body) => expr_is_temporal_through(m, body.clone(), depth + 1),
-        Expr.Unary(_, inner) => expr_is_temporal_through(m, inner.clone(), depth + 1),
+        Expr.Binary(_, l, r) => expr_is_temporal_bound(m, l.clone(), depth + 1, bound.clone()) || expr_is_temporal_bound(m, r.clone(), depth + 1, bound),
+        Expr.Quant(_, _, body) => expr_is_temporal_bound(m, body.clone(), depth + 1, bound),
+        Expr.Unary(_, inner) => expr_is_temporal_bound(m, inner.clone(), depth + 1, bound),
         Expr.Var(v) => {
-            match m.find(v.clone()) {
-                .Some(d) => expr_is_temporal_through(m, d.body.clone(), depth + 1),
-                .None => false,
+            if name_in_list(bound.clone(), v.clone()) {
+                false
+            } else {
+                match m.find(v.clone()) {
+                    .Some(d) => expr_is_temporal_bound(m, d.body.clone(), depth + 1, bound),
+                    .None => false,
+                }
             }
         },
-        Expr.Let(_, _) => true,
-        Expr.If(c, a, b) => expr_is_temporal_through(m, c.clone(), depth + 1) || expr_is_temporal_through(m, a.clone(), depth + 1) || expr_is_temporal_through(m, b.clone(), depth + 1),
+        Expr.Let(defs, body) => {
+            let local: Vec<str> = []
+            for d in defs {
+                local.push(d.0.clone())
+            }
+            for d in defs {
+                if expr_is_temporal_bound(m, d.2.clone(), depth + 1, local.clone()) { return true }
+            }
+            expr_is_temporal_bound(m, body, depth + 1, local)
+        },
+        Expr.If(c, a, b) => expr_is_temporal_bound(m, c.clone(), depth + 1, bound.clone()) || expr_is_temporal_bound(m, a.clone(), depth + 1, bound.clone()) || expr_is_temporal_bound(m, b.clone(), depth + 1, bound),
         _ => false,
     }
 }
@@ -561,6 +600,14 @@ priv fn spec_actions_expr(m: Module, e: Expr, depth: u64) -> SpecActions {
         },
         Expr.ActionOp(a, _) => SpecActions { init: .None, next: Option.Some(a.clone()) },
         Expr.Eventually(_) => SpecActions { init: .None, next: .None },
+        Expr.Let(defs, body) => {
+            for d in defs {
+                if d.0 == "Init" || d.0 == "Next" {
+                    return SpecActions { init: .None, next: .None }
+                }
+            }
+            spec_actions_expr(m, body.clone(), depth + 1)
+        },
         other => {
             if expr_is_temporal_through(m, other.clone(), 0) {
                 SpecActions { init: .None, next: .None }
