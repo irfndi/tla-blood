@@ -1126,7 +1126,25 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall,
         repro: default_repro(opts.spec_path.clone(), cfg_path_resolved.clone()),
     }
 
-    let toks = try { lex(spec_text.clone())? } catch {
+    let work_text = try {
+        match translate_pluscal(spec_text.clone())? {
+            .Some(t) => t,
+            .None => spec_text.clone(),
+        }
+    } catch {
+        PcalError { message } => {
+            let msg = "pluscal error: $message"
+            let r = error_result(msg.clone())
+            let rp = failure_bundle(ctx.clone(), opts.clone(), .None, r.clone())
+            if opts.json {
+                let out = with_report_pointer(result_json(empty_module(), r), rp)
+                std.sys.Stdio.write_out("${out}\n") ?? ()
+            }
+            std.sys.Stdio.eprintln("Error: $msg")
+            return 150u8
+        },
+    }
+    let toks = try { lex(work_text.clone())? } catch {
         SyntaxError { line, message } => {
             let msg = "parse error at line $line: $message"
             let r = error_result(msg.clone())

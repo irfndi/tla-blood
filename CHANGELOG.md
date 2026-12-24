@@ -22,6 +22,13 @@ release workflow.
   `ENABLED` inside actions no longer observes outer primed assignments.
 
 
+- PlusCal frontend (`#54`): specs with `(* --algorithm ... *)` blocks (P and C
+  syntax) are translated to explicit TLA+ (variables, `pc`, `Init`, `Next`,
+  fairness and procedure stack) before checking. Sequential algorithms,
+  processes, procedures, macros, `either`/`or`, `with`, `await`/`when`,
+  `goto`, `define`, `fair` and unlabeled termination are covered; e2e specs
+  `PlusCalSequential` and `PlusCalProcesses` check the translated behavior.
+
 ## [0.3.0] - 2026-12-24
 
 ### Added

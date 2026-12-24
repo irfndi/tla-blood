@@ -1,0 +1,2668 @@
+/// PlusCal frontend: extracts `--algorithm` blocks from a TLA+ module, parses the
+/// common PlusCal subset and emits an explicit TLA+ translation (pc, Init, Next).
+namespace tla_blood
+
+pub struct PcalError {
+    pub message: str
+}
+
+@derive(Copy, Eq)
+enum PTKind {
+    Ident
+    Int
+    Str
+    Sym
+    Eof
+}
+
+struct PToken {
+    kind: PTKind
+    text: str
+    pos: u64
+    end_pos: u64
+    line: u64
+}
+
+fn starts_at(src: str, at: u64, pat: str) -> bool {
+    if at + pat.len() > src.len() {
+        false
+    } else {
+        let ok = true
+        let i: u64 = 0
+        while i < pat.len() {
+            if src.byte(at + i) != pat.byte(i) {
+                ok = false
+                break
+            }
+            i += 1
+        }
+        ok
+    }
+}
+
+fn p_is_letter(b: u8) -> bool {
+    (b >= 97 && b <= 122) || (b >= 65 && b <= 90)
+}
+
+fn p_is_digit(b: u8) -> bool {
+    b >= 48 && b <= 57
+}
+
+fn p_is_ident_start(b: u8) -> bool {
+    p_is_letter(b) || b == 95
+}
+
+fn p_is_ident_cont(b: u8) -> bool {
+    p_is_letter(b) || p_is_digit(b) || b == 95
+}
+
+fn p_tok(kind: PTKind, text: str, pos: u64, end_pos: u64, line: u64) -> PToken {
+    PToken { kind, text: text.clone(), pos, end_pos, line }
+}
+
+fn pcal_tokenize(src: str) -> Vec<PToken> {
+    let toks: Vec<PToken> = []
+    let n: u64 = src.len()
+    let i: u64 = 0
+    let line: u64 = 1
+    while i < n {
+        let c: u8 = src.byte(i)
+        if c == 10 {
+            line += 1
+            i += 1
+        } else if c == 32 || c == 9 || c == 13 {
+            i += 1
+        } else if c == 92 && i + 1 < n && src.byte(i + 1) == 42 {
+            i += 2
+            while i < n && src.byte(i) != 10 {
+                i += 1
+            }
+        } else if c == 40 && i + 1 < n && src.byte(i + 1) == 42 {
+            i += 2
+            let depth: u64 = 1
+            while i < n && depth > 0 {
+                if src.byte(i) == 40 && i + 1 < n && src.byte(i + 1) == 42 {
+                    depth += 1
+                    i += 2
+                } else if src.byte(i) == 42 && i + 1 < n && src.byte(i + 1) == 41 {
+                    depth -= 1
+                    i += 2
+                } else {
+                    if src.byte(i) == 10 {
+                        line += 1
+                    }
+                    i += 1
+                }
+            }
+        } else if c == 34 {
+            let start = i
+            i += 1
+            let closed = false
+            while i < n && !closed {
+                let b = src.byte(i)
+                if b == 92 && i + 1 < n {
+                    i += 2
+                } else if b == 34 {
+                    i += 1
+                    closed = true
+                } else {
+                    if b == 10 {
+                        line += 1
+                    }
+                    i += 1
+                }
+            }
+            toks.push(p_tok(.Str, src[start..i].clone(), start, i, line))
+        } else if p_is_ident_start(c) {
+            let start = i
+            i += 1
+            while i < n && p_is_ident_cont(src.byte(i)) {
+                i += 1
+            }
+            toks.push(p_tok(.Ident, src[start..i].clone(), start, i, line))
+        } else if p_is_digit(c) {
+            let start = i
+            while i < n && p_is_digit(src.byte(i)) {
+                i += 1
+            }
+            if i < n && p_is_ident_start(src.byte(i)) {
+                while i < n && p_is_ident_cont(src.byte(i)) {
+                    i += 1
+                }
+                toks.push(p_tok(.Ident, src[start..i].clone(), start, i, line))
+            } else {
+                toks.push(p_tok(.Int, src[start..i].clone(), start, i, line))
+            }
+        } else if c == 92 {
+            let start = i
+            if i + 1 < n && src.byte(i + 1) == 47 {
+                i += 2
+                toks.push(p_tok(.Sym, "\\/", start, i, line))
+            } else if i + 1 < n && src.byte(i + 1) == 92 {
+                i += 2
+                toks.push(p_tok(.Sym, "\\\\", start, i, line))
+            } else {
+                i += 1
+                while i < n && p_is_letter(src.byte(i)) {
+                    i += 1
+                }
+                if i == start + 1 {
+                    toks.push(p_tok(.Sym, "\\", start, i, line))
+                } else {
+                    toks.push(p_tok(.Sym, src[start..i].clone(), start, i, line))
+                }
+            }
+        } else {
+            let multi = ["<=>", "|->", ":=", "===", "==>", "==", ":in", "||", "/\\", "<<", ">>", "@@", "->", "=>", "<=", ">=", "/=", "..", "::", "<->", "-+->", "<>"]
+            let matched: str = ""
+            for m in multi {
+                if matched.len() == 0 && starts_at(src, i, m.clone()) {
+                    matched = m.clone()
+                }
+            }
+            if matched.len() > 0 {
+                let start = i
+                i += matched.len()
+                toks.push(p_tok(.Sym, matched.clone(), start, i, line))
+            } else {
+                let start = i
+                i += 1
+                let text = src[start..i].clone()
+                toks.push(p_tok(.Sym, text, start, i, line))
+            }
+        }
+    }
+    toks.push(p_tok(.Eof, "", n, n, line))
+    toks
+}
+
+struct PCalLoc {
+    start: u64
+    end: u64
+    c_syntax: bool
+    name: str
+}
+
+fn find_word(src: str, from: u64, word: str) -> Option<u64> {
+    let n = src.len()
+    let i = from
+    let found: Option<u64> = .None
+    while i + word.len() <= n {
+        if starts_at(src, i, word.clone()) {
+            let before_ok = if i == 0 { true } else {
+                let b = src.byte(i - 1)
+                !(p_is_ident_cont(b) || b == 45)
+            }
+            let after = i + word.len()
+            let after_ok = if after >= n { true } else {
+                !p_is_ident_cont(src.byte(after))
+            }
+            if before_ok && after_ok {
+                found = .Some(i)
+                break
+            }
+        }
+        i += 1
+    }
+    found
+}
+
+fn find_algorithm(src: str) -> Option<PCalLoc> fails { PcalError } {
+    let n = src.len()
+    let at: u64 = 0
+    let found: Option<u64> = .None
+    while at < n {
+        match find_word(src, at, "--algorithm") {
+            .Some(p) => { found = .Some(p); break },
+            .None => {
+                match find_word(src, at, "--fair algorithm") {
+                    .Some(p) => { found = .Some(p); break },
+                    .None => break,
+                }
+            },
+        }
+    }
+    let p0 = match found {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let p: u64 = p0
+    if starts_at(src, p, "--fair algorithm") {
+        p += 16
+    } else {
+        p += 11
+    }
+    while p < n && (src.byte(p) == 32 || src.byte(p) == 9 || src.byte(p) == 10 || src.byte(p) == 13) {
+        p += 1
+    }
+    let name_start = p
+    while p < n && p_is_ident_cont(src.byte(p)) {
+        p += 1
+    }
+    let name = src[name_start..p].clone()
+    while p < n && (src.byte(p) == 32 || src.byte(p) == 9 || src.byte(p) == 10 || src.byte(p) == 13) {
+        p += 1
+    }
+    if p < n && src.byte(p) == 123 {
+        // C syntax: body inside matching braces.
+        let body_start = p + 1
+        let depth: u64 = 1
+        let i = body_start
+        let in_str = false
+        while i < n && depth > 0 {
+            let b = src.byte(i)
+            if in_str {
+                if b == 92 && i + 1 < n {
+                    i += 2
+                } else if b == 34 {
+                    in_str = false
+                    i += 1
+                } else {
+                    i += 1
+                }
+            } else if b == 34 {
+                in_str = true
+                i += 1
+            } else if b == 92 && i + 1 < n && src.byte(i + 1) == 42 {
+                while i < n && src.byte(i) != 10 { i += 1 }
+            } else if b == 40 && i + 1 < n && src.byte(i + 1) == 42 {
+                let cd: u64 = 1
+                i += 2
+                while i < n && cd > 0 {
+                    if src.byte(i) == 40 && i + 1 < n && src.byte(i + 1) == 42 { cd += 1; i += 2 }
+                    else if src.byte(i) == 42 && i + 1 < n && src.byte(i + 1) == 41 { cd -= 1; i += 2 }
+                    else { i += 1 }
+                }
+            } else if b == 123 {
+                depth += 1
+                i += 1
+            } else if b == 125 {
+                depth -= 1
+                if depth > 0 { i += 1 } else { break }
+            } else {
+                i += 1
+            }
+        }
+        if depth != 0 {
+            fail PcalError { message: "unterminated PlusCal algorithm body" }
+        }
+        return .Some(PCalLoc { start: body_start, end: i, c_syntax: true, name })
+    } else {
+        // P syntax: body ends at `end algorithm`.
+        match find_word(src, p, "end algorithm") {
+            .Some(e) => return .Some(PCalLoc { start: p, end: e, c_syntax: false, name }),
+            .None => fail PcalError { message: "PlusCal algorithm has no 'end algorithm'" },
+        }
+    }
+}
+
+struct VarDecl {
+    name: str
+    init_kind: str
+    init_tokens: Vec<PToken>
+}
+
+struct MacroDef {
+    name: str
+    params: Vec<str>
+    body: Vec<PToken>
+}
+
+struct ProcParam {
+    name: str
+    default_tokens: Vec<PToken>
+    has_default: bool
+}
+
+struct ProcDef {
+    name: str
+    params: Vec<ProcParam>
+    locals: Vec<VarDecl>
+    body: Vec<PcalNode>
+}
+
+struct ProcessDef {
+    name: str
+    domain: Vec<PToken>
+    single: bool
+    fair: bool
+    locals: Vec<VarDecl>
+    body: Vec<PcalNode>
+}
+
+enum WithKind {
+    InSet(Vec<PToken>)
+    EqVal(Vec<PToken>)
+}
+
+struct WithBinder {
+    name: str
+    kind: WithKind
+}
+
+enum PcalNodeKind {
+    Assign(Vec<(Vec<PToken>, Vec<PToken>)>)
+    Nondet(Vec<(Vec<PToken>, Vec<PToken>)>)
+    Skip
+    Await(Vec<PToken>)
+    Assert(Vec<PToken>)
+    Print(Vec<PToken>)
+    Goto(str)
+    Call(str, Vec<Vec<PToken>>)
+    Return(Vec<PToken>)
+    If(Vec<(Vec<PToken>, Vec<PcalNode>)>, Vec<PcalNode>)
+    While(Vec<PToken>, Vec<PcalNode>)
+    With(Vec<WithBinder>, Vec<PcalNode>)
+    Either(Vec<Vec<PcalNode>>)
+    Block(Vec<PcalNode>)
+}
+
+struct PcalNode {
+    label: str
+    kind: PcalNodeKind
+}
+
+struct AlgDef {
+    name: str
+    globals: Vec<VarDecl>
+    defines: Vec<str>
+    macros: Vec<MacroDef>
+    procedures: Vec<ProcDef>
+    processes: Vec<ProcessDef>
+    main_stmts: Vec<PcalNode>
+    fair_alg: bool
+    c_syntax: bool
+}
+
+struct PCalParser {
+    toks: Vec<PToken>
+    pos: u64
+    src: str
+    macros: Vec<MacroDef>
+    gen: u64
+}
+
+fn PCalParser.peek(p: PCalParser) -> PToken {
+    if p.pos < p.toks.len() {
+        p.toks[p.pos].clone()
+    } else {
+        p_tok(.Eof, "", p.src.len(), p.src.len(), 0)
+    }
+}
+
+fn pp_at(p: PCalParser, off: u64) -> PToken {
+    let i = p.pos + off
+    if i < p.toks.len() {
+        p.toks[i].clone()
+    } else {
+        p_tok(.Eof, "", p.src.len(), p.src.len(), 0)
+    }
+}
+
+fn PCalParser.advance(mut p: PCalParser) -> PToken {
+    let t = p.peek()
+    if p.pos + 1 < p.toks.len() {
+        p.pos += 1
+    }
+    t
+}
+
+fn pp_is_kw(p: PCalParser, text: str) -> bool {
+    let t = p.peek()
+    t.kind is .Ident && t.text == text
+}
+
+fn pp_is_sym(p: PCalParser, text: str) -> bool {
+    let t = p.peek()
+    t.kind is .Sym && t.text == text
+}
+
+fn pp_is(p: PCalParser, text: str) -> bool {
+    p.peek().text == text
+}
+
+fn pp_expect_sym(mut p: PCalParser, text: str) fails { PcalError } {
+    if !pp_is_sym(p, text) {
+        let t = p.peek()
+        fail PcalError { message: "expected '$text', found '${t.text}' at pluscal line ${t.line}" }
+    }
+    let _ = p.advance()
+}
+
+fn pp_expect_kw(mut p: PCalParser, text: str) fails { PcalError } {
+    if !pp_is_kw(p, text) {
+        let t = p.peek()
+        fail PcalError { message: "expected '$text', found '${t.text}' at pluscal line ${t.line}" }
+    }
+    let _ = p.advance()
+}
+
+fn pp_expect_ident(mut p: PCalParser) -> str fails { PcalError } {
+    let t = p.peek()
+    if t.kind is .Ident {
+        p.advance()
+        t.text.clone()
+    } else {
+        fail PcalError { message: "expected identifier, found '${t.text}' at pluscal line ${t.line}" }
+    }
+}
+
+fn is_stmt_terminator_kw(t: PToken) -> bool {
+    if !(t.kind is .Ident) {
+        false
+    } else {
+        t.text == "begin" || t.text == "end" || t.text == "process" || t.text == "procedure" || t.text == "macro" || t.text == "define" || t.text == "fair" || t.text == "variables" || t.text == "variable"
+    }
+}
+
+fn pcal_scan_expr_tokens(mut p: PCalParser, stops: Vec<str>) -> Vec<PToken> {
+    let out: Vec<PToken> = []
+    let stack: Vec<str> = []
+    let running = true
+    while running {
+        let t = p.peek()
+        if t.kind is .Eof {
+            break
+        }
+        let is_stop = stack.len() == 0 && !t.text.starts_with("_")
+        let hit = false
+        if is_stop {
+            for s in stops.clone() {
+                if t.text == s {
+                    hit = true
+                }
+            }
+        }
+        if hit {
+            break
+        }
+        let text = t.text.clone()
+        if text == "(" { stack.push(")".clone()) }
+        else if text == "[" { stack.push("]".clone()) }
+        else if text == "{" { stack.push("}".clone()) }
+        else if text == "<<" { stack.push(">>".clone()) }
+        else if text == ")" || text == "]" || text == "}" || text == ">>" {
+            if stack.len() > 0 && stack[stack.len() - 1] == text {
+                let nl: Vec<str> = []
+                let kk: u64 = 0
+                while kk + 1 < stack.len() {
+                    nl.push(stack[kk].clone())
+                    kk += 1
+                }
+                stack = nl
+            }
+        }
+        out.push(p.advance())
+    }
+    out
+}
+
+fn pcal_split_top(toks: Vec<PToken>, seps: Vec<str>) -> Vec<Vec<PToken>> {
+    let parts: Vec<Vec<PToken>> = []
+    let cur: Vec<PToken> = []
+    let stack: Vec<str> = []
+    for t in toks.clone() {
+        let text = t.text.clone()
+        let top = stack.len() == 0
+        let is_sep = false
+        if top {
+            for s in seps.clone() {
+                if text == s {
+                    is_sep = true
+                }
+            }
+        }
+        if is_sep {
+            parts.push(cur.clone())
+            cur.clear()
+        } else {
+            if text == "(" { stack.push(")".clone()) }
+            else if text == "[" { stack.push("]".clone()) }
+            else if text == "{" { stack.push("}".clone()) }
+            else if text == "<<" { stack.push(">>".clone()) }
+            else if text == ")" || text == "]" || text == "}" || text == ">>" {
+                if stack.len() > 0 && stack[stack.len() - 1] == text {
+                    let nl: Vec<str> = []
+                    let kk: u64 = 0
+                    while kk + 1 < stack.len() {
+                        nl.push(stack[kk].clone())
+                        kk += 1
+                    }
+                    stack = nl
+                }
+            }
+            cur.push(t.clone())
+        }
+    }
+    parts.push(cur.clone())
+    parts
+}
+
+fn pcal_parse_var_list(mut p: PCalParser) -> Vec<VarDecl> fails { PcalError } {
+    let decls: Vec<VarDecl> = []
+    let going = true
+    while going {
+        while pp_is_sym(p, ",") || pp_is_sym(p, ";") {
+            p.advance()
+        }
+        let t = p.peek()
+        if t.kind is .Eof || pp_is_sym(p, "{") || pp_is_sym(p, "}") || is_stmt_terminator_kw(t) {
+            break
+        }
+        if !(t.kind is .Ident) {
+            break
+        }
+        let name = p.advance().text.clone()
+        let kind: str = "none"
+        let toks: Vec<PToken> = []
+        if pp_is_sym(p, "=") {
+            p.advance()
+            kind = "eq"
+            let expr = pcal_scan_expr_tokens(mut p, [",", ";", "begin", "end", "process", "procedure", "macro", "define", "fair", "variables", "variable"])
+            toks = expr
+        } else if pp_is(p, "\\in") {
+            p.advance()
+            kind = "in"
+            let expr = pcal_scan_expr_tokens(mut p, [",", ";", "begin", "end", "process", "procedure", "macro", "define", "fair", "variables", "variable"])
+            toks = expr
+        }
+        decls.push(VarDecl { name, init_kind: kind, init_tokens: toks })
+        if pp_is_sym(p, ",") || pp_is_sym(p, ";") {
+            p.advance()
+            let nt = p.peek()
+            let n1 = pp_at(p, 1)
+            let plausible = nt.kind is .Ident && (n1.text == "=" || n1.text == "\\in" || n1.text == "," || n1.text == ";")
+            if nt.kind is .Eof || is_stmt_terminator_kw(nt) || pp_is_sym(p, "{") || pp_is_sym(p, "}") || !plausible {
+                break
+            }
+        } else {
+            going = false
+        }
+    }
+    decls
+}
+
+fn find_matching_brace_tokens(p: PCalParser, open_pos: u64) -> u64 fails { PcalError } {
+    let depth: u64 = 0
+    let i = open_pos
+    while i < p.toks.len() {
+        let t = p.toks[i].clone()
+        if t.text == "{" {
+            depth += 1
+        } else if t.text == "}" {
+            depth -= 1
+            if depth == 0 {
+                return i
+            }
+        }
+        i += 1
+    }
+    fail PcalError { message: "unterminated '{' in pluscal" }
+}
+
+fn pcal_parse_define_block(mut p: PCalParser) -> str fails { PcalError } {
+    let start_tok = p.advance()
+    let t = p.peek()
+    let raw: str = ""
+    if pp_is_sym(p, "{") {
+        let open = p.pos
+        let close = find_matching_brace_tokens(p, open)?
+        let open_tok = p.toks[open].clone()
+        let close_tok = p.toks[close].clone()
+        raw = p.src[open_tok.end_pos..close_tok.pos].clone()
+        p.pos = close + 1
+    } else {
+        let start_pos = t.pos
+        let done = false
+        while !done {
+            let cur = p.peek()
+            if cur.kind is .Eof {
+                break
+            }
+            if pp_is_kw(p, "end") && pp_at(p, 1).kind is .Ident && pp_at(p, 1).text == "define" {
+                raw = p.src[start_pos..cur.pos].clone()
+                p.advance()
+                p.advance()
+                done = true
+            } else {
+                p.advance()
+            }
+        }
+    }
+    let _ = start_tok
+    raw
+}
+
+fn pcal_parse_macro_def(mut p: PCalParser) -> MacroDef fails { PcalError } {
+    let _kw = p.advance()
+    let name = pp_expect_ident(mut p)?
+    let params: Vec<str> = []
+    if pp_is_sym(p, "(") {
+        p.advance()
+        while !pp_is_sym(p, ")") && !(p.peek().kind is .Eof) {
+            if p.peek().kind is .Ident {
+                params.push(p.advance().text.clone())
+            } else {
+                p.advance()
+            }
+        }
+        pp_expect_sym(mut p, ")")?
+    }
+    let body_start = p.pos
+    let body_end = p.pos
+    if pp_is_sym(p, "{") {
+        let open = p.pos
+        let close = find_matching_brace_tokens(p, open)?
+        body_start = open + 1
+        body_end = close
+        p.pos = close + 1
+    } else if pp_is_kw(p, "begin") {
+        p.advance()
+        body_start = p.pos
+        body_end = p.pos
+        let done = false
+        while !done {
+            if p.peek().kind is .Eof {
+                break
+            }
+            if pp_is_kw(p, "end") && pp_at(p, 1).kind is .Ident && pp_at(p, 1).text == "macro" {
+                body_end = p.pos
+                p.advance()
+                p.advance()
+                done = true
+            } else {
+                p.advance()
+            }
+        }
+    } else {
+        // Single-statement macro body up to ';' or end macro.
+        let expr = pcal_scan_expr_tokens(mut p, [";", "end"])
+        let _ = expr
+        body_end = p.pos
+        if pp_is_sym(p, ";") { p.advance() }
+        if pp_is_kw(p, "end") && pp_at(p, 1).kind is .Ident && pp_at(p, 1).text == "macro" {
+            p.advance()
+            p.advance()
+        }
+    }
+    let body: Vec<PToken> = []
+    let bi = body_start
+    while bi < body_end {
+        body.push(p.toks[bi].clone())
+        bi += 1
+    }
+    MacroDef { name, params, body }
+}
+
+fn pcal_parse_proc_params(mut p: PCalParser) -> Vec<ProcParam> fails { PcalError } {
+    let params: Vec<ProcParam> = []
+    if !pp_is_sym(p, "(") {
+        return params
+    }
+    p.advance()
+    while !pp_is_sym(p, ")") && !(p.peek().kind is .Eof) {
+        let name = pp_expect_ident(mut p)?
+        let has_default = false
+        let def: Vec<PToken> = []
+        if pp_is_sym(p, "=") {
+            p.advance()
+            has_default = true
+            def = pcal_scan_expr_tokens(mut p, [",", ")"])
+        }
+        params.push(ProcParam { name, default_tokens: def, has_default })
+        if pp_is_sym(p, ",") { p.advance() }
+    }
+    pp_expect_sym(mut p, ")")?
+    params
+}
+
+fn pcal_parse_procedure(mut p: PCalParser) -> ProcDef fails { PcalError } {
+    let _kw = p.advance()
+    let name = pp_expect_ident(mut p)?
+    let params = pcal_parse_proc_params(mut p)?
+    let locals: Vec<VarDecl> = []
+    if pp_is_kw(p, "variables") || pp_is_kw(p, "variable") {
+        p.advance()
+        locals = pcal_parse_var_list(mut p)?
+    }
+    let body: Vec<PcalNode> = []
+    if pp_is_sym(p, "{") {
+        body = pcal_parse_block_nodes(mut p)?
+    } else if pp_is_kw(p, "begin") {
+        p.advance()
+        body = pcal_parse_stmt_list(mut p, "procedure")?
+        if pp_is_kw(p, "end") {
+            p.advance()
+            if pp_is_kw(p, "procedure") { p.advance() }
+        }
+    }
+    ProcDef { name, params, locals, body }
+}
+
+fn pcal_parse_process_header(mut p: PCalParser) -> (str, Vec<PToken>, bool) fails { PcalError } {
+    let name: str = ""
+    let domain: Vec<PToken> = []
+    let single = false
+    if pp_is_sym(p, "(") {
+        p.advance()
+        let inner = pcal_scan_expr_tokens(mut p, [")"])
+        pp_expect_sym(mut p, ")")?
+        let idx: u64 = 0
+        let stack: Vec<str> = []
+        while idx < inner.len() {
+            let tx = inner[idx].text.clone()
+            if stack.len() == 0 && (tx == "\\in" || tx == "=") { break }
+            if tx == "(" { stack.push(")".clone()) }
+            else if tx == "[" { stack.push("]".clone()) }
+            else if tx == "{" { stack.push("}".clone()) }
+            else if tx == "<<" { stack.push(">>".clone()) }
+            else if tx == ")" || tx == "]" || tx == "}" || tx == ">>" {
+                if stack.len() > 0 && stack[stack.len() - 1] == tx {
+                    let nl: Vec<str> = []
+                    let kk: u64 = 0
+                    while kk + 1 < stack.len() {
+                        nl.push(stack[kk].clone())
+                        kk += 1
+                    }
+                    stack = nl
+                }
+            }
+            idx += 1
+        }
+        if idx >= inner.len() || inner.len() == 0 {
+            fail PcalError { message: "invalid process header" }
+        }
+        name = inner[0].text.clone()
+        let op = inner[idx].text.clone()
+        let dom: Vec<PToken> = []
+        let di = idx + 1
+        while di < inner.len() {
+            dom.push(inner[di].clone())
+            di += 1
+        }
+        domain = dom
+        if op == "=" { single = true }
+    } else {
+        name = pp_expect_ident(mut p)?
+        if pp_is(p, "\\in") {
+            p.advance()
+            domain = pcal_scan_expr_tokens(mut p, ["variables", "variable", "begin", "end"])
+        } else if pp_is_sym(p, "=") {
+            p.advance()
+            single = true
+            domain = pcal_scan_expr_tokens(mut p, ["variables", "variable", "begin", "end"])
+        } else {
+            fail PcalError { message: "expected '\\in' or '=' in process declaration" }
+        }
+    }
+    (name, domain, single)
+}
+
+fn pcal_parse_process(mut p: PCalParser, fair: bool) -> ProcessDef fails { PcalError } {
+    let _kw = p.advance()
+    let hdr = pcal_parse_process_header(mut p)?
+    let name = hdr.0
+    let domain = hdr.1
+    let single = hdr.2
+    let locals: Vec<VarDecl> = []
+    if pp_is_kw(p, "variables") || pp_is_kw(p, "variable") {
+        p.advance()
+        locals = pcal_parse_var_list(mut p)?
+    }
+    let body: Vec<PcalNode> = []
+    if pp_is_sym(p, "{") {
+        p.advance()
+        if pp_is_kw(p, "variables") || pp_is_kw(p, "variable") {
+            p.advance()
+            let inner_locals = pcal_parse_var_list(mut p)?
+            for lv in inner_locals.clone() { locals.push(lv.clone()) }
+        }
+        body = pcal_parse_stmt_list(mut p, "block")?
+        pp_expect_sym(mut p, "}")?
+    } else if pp_is_kw(p, "begin") {
+        p.advance()
+        body = pcal_parse_stmt_list(mut p, "process")?
+        if pp_is_kw(p, "end") {
+            p.advance()
+            if pp_is_kw(p, "process") { p.advance() }
+        }
+    }
+    ProcessDef { name, domain, single, fair, locals, body }
+}
+
+fn first_has_body_brace(p: PCalParser) -> bool {
+    pp_is_sym(p, "{")
+}
+
+fn pcal_parse_block_nodes(mut p: PCalParser) -> Vec<PcalNode> fails { PcalError } {
+    if pp_is_sym(p, "{") {
+        p.advance()
+        let stmts = pcal_parse_stmt_list(mut p, "block")?
+        pp_expect_sym(mut p, "}")?
+        stmts
+    } else {
+        fail PcalError { message: "expected '{' in pluscal block" }
+    }
+}
+
+fn pcal_parse_stmt_list(mut p: PCalParser, stop: str) -> Vec<PcalNode> fails { PcalError } {
+    let out: Vec<PcalNode> = []
+    while !(p.peek().kind is .Eof) {
+        let t = p.peek()
+        let is_stop = false
+        if t.kind is .Sym && t.text == "}" { is_stop = true }
+        if stop == "if" {
+            if (t.kind is .Ident && t.text == "else") || (t.kind is .Ident && t.text == "elsif") || (pp_is_kw(p, "end") && pp_at(p, 1).text == "if") {
+                is_stop = true
+            }
+        }
+        if stop == "either" {
+            if (t.kind is .Ident && t.text == "or") || (pp_is_kw(p, "end") && pp_at(p, 1).text == "either") {
+                is_stop = true
+            }
+        }
+        if stop == "with" && pp_is_kw(p, "end") && pp_at(p, 1).text == "with" { is_stop = true }
+        if stop == "while" && pp_is_kw(p, "end") && pp_at(p, 1).text == "while" { is_stop = true }
+        if stop == "process" && pp_is_kw(p, "end") && (pp_at(p, 1).text == "process" || pp_at(p, 1).text == "algorithm") { is_stop = true }
+        if stop == "procedure" && pp_is_kw(p, "end") && pp_at(p, 1).text == "procedure" { is_stop = true }
+        if stop == "algorithm" && pp_is_kw(p, "end") && pp_at(p, 1).text == "algorithm" { is_stop = true }
+        if is_stop { break }
+        if t.kind is .Sym && t.text == ";" {
+            p.advance()
+        } else {
+            let stmt = pcal_parse_statement(mut p)?
+            match stmt.kind.clone() {
+                PcalNodeKind.Block(inner) => {
+                    if stmt.label.len() > 0 {
+                        out.push(stmt)
+                    } else {
+                        for c in inner.clone() { out.push(c.clone()) }
+                    }
+                },
+                _ => out.push(stmt),
+            }
+        }
+    }
+    out
+}
+
+fn current_label(p: PCalParser) -> (str, u64) {
+    let t = p.peek()
+    if t.kind is .Ident && pp_at(p, 1).kind is .Sym && pp_at(p, 1).text == ":" {
+        (t.text.clone(), 2)
+    } else {
+        ("", 0)
+    }
+}
+
+fn pcal_parse_if(mut p: PCalParser, label: str) -> PcalNode fails { PcalError } {
+    p.advance()
+    let c_style = pp_is_sym(p, "(")
+    let cond: Vec<PToken> = []
+    if c_style {
+        p.advance()
+        cond = pcal_scan_expr_tokens(mut p, [")"])
+        pp_expect_sym(mut p, ")")?
+    } else {
+        cond = pcal_scan_expr_tokens(mut p, ["then"])
+    }
+    let arms: Vec<(Vec<PToken>, Vec<PcalNode>)> = []
+    let els: Vec<PcalNode> = []
+    if pp_is_kw(p, "then") {
+        p.advance()
+        let b = pcal_parse_stmt_list(mut p, "if")?
+        arms.push((cond.clone(), b))
+        while pp_is_kw(p, "elsif") {
+            p.advance()
+            let c2 = pcal_scan_expr_tokens(mut p, ["then"])
+            pp_expect_kw(mut p, "then")?
+            let b2 = pcal_parse_stmt_list(mut p, "if")?
+            arms.push((c2, b2))
+        }
+        if pp_is_kw(p, "else") {
+            p.advance()
+            els = pcal_parse_stmt_list(mut p, "if")?
+        }
+        if pp_is_kw(p, "end") {
+            p.advance()
+            if pp_is_kw(p, "if") { p.advance() }
+        }
+    } else {
+        // C syntax body
+        let b = pcal_parse_c_body(mut p)?
+        arms.push((cond.clone(), b))
+        if pp_is_kw(p, "else") {
+            p.advance()
+            if pp_is_kw(p, "if") {
+                let nested = pcal_parse_if(mut p, "")?
+                els.push(nested)
+            } else {
+                els = pcal_parse_c_body(mut p)?
+            }
+        }
+    }
+    PcalNode { label: label.clone(), kind: PcalNodeKind.If(arms, els) }
+}
+
+fn pcal_parse_c_body(mut p: PCalParser) -> Vec<PcalNode> fails { PcalError } {
+    if pp_is_sym(p, "{") {
+        pcal_parse_block_nodes(mut p)?
+    } else {
+        let n = pcal_parse_statement(mut p)?
+        let v: Vec<PcalNode> = []
+        v.push(n)
+        v
+    }
+}
+
+fn pcal_parse_while(mut p: PCalParser, label: str) -> PcalNode fails { PcalError } {
+    p.advance()
+    let c_style = pp_is_sym(p, "(")
+    let cond: Vec<PToken> = []
+    if c_style {
+        p.advance()
+        cond = pcal_scan_expr_tokens(mut p, [")"])
+        pp_expect_sym(mut p, ")")?
+    } else {
+        cond = pcal_scan_expr_tokens(mut p, ["do"])
+    }
+    let body: Vec<PcalNode> = []
+    if pp_is_kw(p, "do") {
+        p.advance()
+        body = pcal_parse_stmt_list(mut p, "while")?
+        if pp_is_kw(p, "end") {
+            p.advance()
+            if pp_is_kw(p, "while") { p.advance() }
+        }
+    } else {
+        body = pcal_parse_c_body(mut p)?
+    }
+    PcalNode { label: label.clone(), kind: PcalNodeKind.While(cond, body) }
+}
+
+fn pcal_parse_with(mut p: PCalParser, label: str) -> PcalNode fails { PcalError } {
+    p.advance()
+    let binder_toks: Vec<PToken> = []
+    if pp_is_sym(p, "(") {
+        p.advance()
+        binder_toks = pcal_scan_expr_tokens(mut p, [")"])
+        pp_expect_sym(mut p, ")")?
+    } else {
+        binder_toks = pcal_scan_expr_tokens(mut p, ["do"])
+    }
+    let segs = pcal_split_top(binder_toks, [",", ";"])
+    let binders: Vec<WithBinder> = []
+    for seg in segs.clone() {
+        if seg.len() == 0 { continue }
+        let idx: u64 = 0
+        let stack: Vec<str> = []
+        while idx < seg.len() {
+            let tx = seg[idx].text.clone()
+            if stack.len() == 0 && (tx == "=" || tx == "\\in") { break }
+            if tx == "(" { stack.push(")".clone()) }
+            else if tx == "[" { stack.push("]".clone()) }
+            else if tx == "{" { stack.push("}".clone()) }
+            else if tx == "<<" { stack.push(">>".clone()) }
+            else if tx == ")" || tx == "]" || tx == "}" || tx == ">>" {
+                if stack.len() > 0 && stack[stack.len() - 1] == tx {
+                    let nl: Vec<str> = []
+                    let kk: u64 = 0
+                    while kk + 1 < stack.len() {
+                        nl.push(stack[kk].clone())
+                        kk += 1
+                    }
+                    stack = nl
+                }
+            }
+            idx += 1
+        }
+        if idx >= seg.len() { continue }
+        let nm = seg[0].text.clone()
+        let op = seg[idx].text.clone()
+        let rhs: Vec<PToken> = []
+        let ri = idx + 1
+        while ri < seg.len() {
+            rhs.push(seg[ri].clone())
+            ri += 1
+        }
+        if op == "=" {
+            binders.push(WithBinder { name: nm, kind: WithKind.EqVal(rhs) })
+        } else {
+            binders.push(WithBinder { name: nm, kind: WithKind.InSet(rhs) })
+        }
+    }
+    let body: Vec<PcalNode> = []
+    if pp_is_kw(p, "do") {
+        p.advance()
+        body = pcal_parse_stmt_list(mut p, "with")?
+        if pp_is_kw(p, "end") {
+            p.advance()
+            if pp_is_kw(p, "with") { p.advance() }
+        }
+    } else {
+        body = pcal_parse_c_body(mut p)?
+    }
+    PcalNode { label: label.clone(), kind: PcalNodeKind.With(binders, body) }
+}
+
+fn pcal_parse_either(mut p: PCalParser, label: str) -> PcalNode fails { PcalError } {
+    p.advance()
+    let branches: Vec<Vec<PcalNode>> = []
+    if pp_is_sym(p, "{") {
+        let more = true
+        while more {
+            let branch: Vec<PcalNode> = []
+            if pp_is_sym(p, "{") {
+                branch = pcal_parse_block_nodes(mut p)?
+            } else {
+                let n = pcal_parse_statement(mut p)?
+                branch.push(n)
+            }
+            if pp_is_sym(p, ";") { p.advance() }
+            branches.push(branch)
+            if pp_is_kw(p, "or") {
+                p.advance()
+            } else {
+                more = false
+            }
+        }
+        if pp_is_kw(p, "end") && pp_at(p, 1).text == "either" {
+            p.advance()
+            p.advance()
+        }
+    } else {
+        let going = true
+        while going {
+            let branch = pcal_parse_stmt_list(mut p, "either")?
+            branches.push(branch)
+            if pp_is_kw(p, "or") {
+                p.advance()
+            } else if pp_is_kw(p, "end") && pp_at(p, 1).text == "either" {
+                p.advance()
+                p.advance()
+                going = false
+            } else {
+                going = false
+            }
+        }
+    }
+    PcalNode { label: label.clone(), kind: PcalNodeKind.Either(branches) }
+}
+
+fn pcal_find_stmt_op(seg: Vec<PToken>) -> Option<(u64, str)> {
+    let stack: Vec<str> = []
+    let i: u64 = 0
+    while i < seg.len() {
+        let tx = seg[i].text.clone()
+        if stack.len() == 0 && (tx == ":=" || tx == ":in" || tx == "=") {
+            if tx != "=" {
+                return .Some((i, tx))
+            }
+        }
+        if tx == "(" { stack.push(")".clone()) }
+        else if tx == "[" { stack.push("]".clone()) }
+        else if tx == "{" { stack.push("}".clone()) }
+        else if tx == "<<" { stack.push(">>".clone()) }
+        else if tx == ")" || tx == "]" || tx == "}" || tx == ">>" {
+            if stack.len() > 0 && stack[stack.len() - 1] == tx {
+                let nl: Vec<str> = []
+                let kk: u64 = 0
+                while kk + 1 < stack.len() {
+                    nl.push(stack[kk].clone())
+                    kk += 1
+                }
+                stack = nl
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+fn pcal_macro_call_args(mut p: PCalParser) -> Vec<Vec<PToken>> fails { PcalError } {
+    let args: Vec<Vec<PToken>> = []
+    if pp_is_sym(p, "(") {
+        p.advance()
+        while !pp_is_sym(p, ")") && !(p.peek().kind is .Eof) {
+            let arg = pcal_scan_expr_tokens(mut p, [",", ")"])
+            args.push(arg)
+            if pp_is_sym(p, ",") { p.advance() }
+        }
+        pp_expect_sym(mut p, ")")?
+    }
+    args
+}
+
+fn pcal_find_macro(p: PCalParser, name: str) -> Option<MacroDef> {
+    for m in p.macros {
+        if m.name == name {
+            return .Some(MacroDef { name: m.name.clone(), params: m.params.clone(), body: m.body.clone() })
+        }
+    }
+    .None
+}
+
+fn pcal_substitute_macro_body(m: MacroDef, args: Vec<Vec<PToken>>) -> Vec<PToken> {
+    let out: Vec<PToken> = []
+    for t in m.body.clone() {
+        if t.kind is .Ident {
+            let replaced = false
+            let pi: u64 = 0
+            for prm in m.params.clone() {
+                if prm == t.text && pi < args.len() {
+                    for a in args[pi].clone() {
+                        out.push(a.clone())
+                    }
+                    replaced = true
+                }
+                pi += 1
+            }
+            if !replaced { out.push(t.clone()) }
+        } else {
+            out.push(t.clone())
+        }
+    }
+    out
+}
+
+fn pcal_parse_statement(mut p: PCalParser) -> PcalNode fails { PcalError } {
+    let lbl = current_label(p)
+    let label = lbl.0
+    if lbl.1 > 0 {
+        p.pos += lbl.1
+    }
+    let t = p.peek()
+    if t.kind is .Eof {
+        fail PcalError { message: "unexpected end of pluscal" }
+    }
+    if t.kind is .Sym && t.text == "{" {
+        let inner = pcal_parse_block_nodes(mut p)?
+        return PcalNode { label: label.clone(), kind: PcalNodeKind.Block(inner) }
+    }
+    if t.kind is .Ident && t.text == "if" {
+        return pcal_parse_if(mut p, label)?
+    }
+    if t.kind is .Ident && t.text == "while" {
+        return pcal_parse_while(mut p, label)?
+    }
+    if t.kind is .Ident && t.text == "with" {
+        return pcal_parse_with(mut p, label)?
+    }
+    if t.kind is .Ident && t.text == "either" {
+        return pcal_parse_either(mut p, label)?
+    }
+    if t.kind is .Ident && (t.text == "await" || t.text == "when") {
+        p.advance()
+        let cond = pcal_scan_expr_tokens(mut p, [";", "}", "else", "elsif", "end", "or", "otherwise"])
+        if pp_is_sym(p, ";") { p.advance() }
+        return PcalNode { label: label.clone(), kind: PcalNodeKind.Await(cond) }
+    }
+    if t.kind is .Ident && t.text == "assert" {
+        p.advance()
+        let cond = pcal_scan_expr_tokens(mut p, [";", "}", "else", "elsif", "end", "or"])
+        if pp_is_sym(p, ";") { p.advance() }
+        return PcalNode { label: label.clone(), kind: PcalNodeKind.Assert(cond) }
+    }
+    if t.kind is .Ident && t.text == "print" {
+        p.advance()
+        let e = pcal_scan_expr_tokens(mut p, [";", "}", "else", "elsif", "end", "or"])
+        if pp_is_sym(p, ";") { p.advance() }
+        return PcalNode { label: label.clone(), kind: PcalNodeKind.Print(e) }
+    }
+    if t.kind is .Ident && t.text == "skip" {
+        p.advance()
+        if pp_is_sym(p, ";") { p.advance() }
+        return PcalNode { label: label.clone(), kind: PcalNodeKind.Skip }
+    }
+    if t.kind is .Ident && t.text == "goto" {
+        p.advance()
+        let target = pp_expect_ident(mut p)?
+        if pp_is_sym(p, ";") { p.advance() }
+        return PcalNode { label: label.clone(), kind: PcalNodeKind.Goto(target) }
+    }
+    if t.kind is .Ident && t.text == "call" {
+        p.advance()
+        let pname = pp_expect_ident(mut p)?
+        let args = pcal_macro_call_args(mut p)?
+        if pp_is_sym(p, ";") { p.advance() }
+        return PcalNode { label: label.clone(), kind: PcalNodeKind.Call(pname, args) }
+    }
+    if t.kind is .Ident && t.text == "return" {
+        p.advance()
+        let e = pcal_scan_expr_tokens(mut p, [";", "}", "else", "elsif", "end"])
+        if pp_is_sym(p, ";") { p.advance() }
+        return PcalNode { label: label.clone(), kind: PcalNodeKind.Return(e) }
+    }
+    if t.kind is .Ident && (t.text == "variable" || t.text == "variables") {
+        // local declarations inside process were parsed earlier; tolerate/ignore
+        p.advance()
+        let _ = pcal_parse_var_list(mut p)?
+        return PcalNode { label: label.clone(), kind: PcalNodeKind.Skip }
+    }
+    // macro invocation as statement, e.g. Lock(lock);
+    if t.kind is .Ident {
+        let m = pcal_find_macro(p, t.text.clone())
+        match m {
+            .Some(md) => {
+                if pp_at(p, 1).text == "(" {
+                    p.advance()
+                    let args = pcal_macro_call_args(mut p)?
+                    if pp_is_sym(p, ";") { p.advance() }
+                    let body = pcal_substitute_macro_body(md, args)
+                    body.push(p_tok(.Eof, "", 0, 0, 0))
+                    let temp = PCalParser { toks: body, pos: 0, src: "", macros: p.macros.clone(), gen: p.gen }
+                    let nodes = pcal_parse_stmt_list(mut temp.clone(), "eof")?
+                    return PcalNode { label: label.clone(), kind: PcalNodeKind.Block(nodes) }
+                }
+            },
+            .None => (),
+        }
+    }
+    // Assignment / nondeterministic assignment.
+    let rhs_stops: Vec<str> = [";", "}", "||", "else", "elsif", "end", "or"]
+    let lhs = pcal_scan_expr_tokens(mut p, [":=", ":in", ";", "}", "else", "elsif", "end", "or"])
+    if pp_is_sym(p, ":=") || pp_is(p, ":in") {
+        let first_op = p.advance().text.clone()
+        let list: Vec<(Vec<PToken>, Vec<PToken>)> = []
+        let cur_lhs = lhs.clone()
+        let going = true
+        while going {
+            let rhs = pcal_scan_expr_tokens(mut p, rhs_stops.clone())
+            list.push((cur_lhs.clone(), rhs))
+            if pp_is_sym(p, "||") {
+                p.advance()
+                let next_lhs = pcal_scan_expr_tokens(mut p, [":=", ":in", ";", "}", "else", "elsif", "end", "or"])
+                if pp_is_sym(p, ":=") || pp_is(p, ":in") {
+                    p.advance()
+                    cur_lhs = next_lhs
+                } else {
+                    going = false
+                }
+            } else {
+                going = false
+            }
+        }
+        if pp_is_sym(p, ";") { p.advance() }
+        if first_op == ":in" {
+            return PcalNode { label: label.clone(), kind: PcalNodeKind.Nondet(list) }
+        }
+        // PlusCal idiom `x := x \\in S` is a nondeterministic assignment to S.
+        let nd_flag = false
+        let conv: Vec<(Vec<PToken>, Vec<PToken>)> = []
+        for ent in list.clone() {
+            let lhs_t = ent.0.clone()
+            let rhs_t = ent.1.clone()
+            if lhs_t.len() == 1 && rhs_t.len() >= 3 && rhs_t[0].text == lhs_t[0].text && rhs_t[1].text == "\\in" {
+                let dom: Vec<PToken> = []
+                let di: u64 = 2
+                while di < rhs_t.len() {
+                    dom.push(rhs_t[di].clone())
+                    di += 1
+                }
+                conv.push((lhs_t.clone(), dom))
+                nd_flag = true
+            } else {
+                conv.push((lhs_t.clone(), rhs_t.clone()))
+            }
+        }
+        if nd_flag {
+            return PcalNode { label: label.clone(), kind: PcalNodeKind.Nondet(conv) }
+        }
+        return PcalNode { label: label.clone(), kind: PcalNodeKind.Assign(list) }
+    }
+    // Unknown statement: skip to ';' to avoid infinite loop.
+    let skipped = pcal_scan_expr_tokens(mut p, [";", "}", "else", "elsif", "end"])
+    if skipped.len() == 0 {
+        let bad = p.peek()
+        p.advance()
+        PcalNode { label: label.clone(), kind: PcalNodeKind.Skip }
+    } else {
+        if pp_is_sym(p, ";") { p.advance() }
+        PcalNode { label: label.clone(), kind: PcalNodeKind.Skip }
+    }
+}
+
+fn pcal_parse_top(mut p: PCalParser, name: str, fair_alg: bool, c_syntax: bool) -> AlgDef fails { PcalError } {
+    let globals: Vec<VarDecl> = []
+    let defines: Vec<str> = []
+    let procedures: Vec<ProcDef> = []
+    let processes: Vec<ProcessDef> = []
+    let main_stmts: Vec<PcalNode> = []
+    let fair_alg_flag = fair_alg
+    let going = true
+    while going {
+        let t = p.peek()
+        if t.kind is .Eof {
+            break
+        }
+        if t.kind is .Sym && t.text == ";" {
+            p.advance()
+        } else if pp_is_kw(p, "variables") || pp_is_kw(p, "variable") {
+            p.advance()
+            let ds = pcal_parse_var_list(mut p)?
+            for d in ds.clone() { globals.push(d.clone()) }
+        } else if pp_is_kw(p, "define") {
+            let raw = pcal_parse_define_block(mut p)?
+            defines.push(raw)
+        } else if pp_is_kw(p, "macro") {
+            let md = pcal_parse_macro_def(mut p)?
+            p.macros.push(md)
+        } else if pp_is_kw(p, "procedure") {
+            let pr = pcal_parse_procedure(mut p)?
+            procedures.push(pr)
+        } else if pp_is_kw(p, "fair") {
+            p.advance()
+            if pp_is_kw(p, "process") {
+                let pd = pcal_parse_process(mut p, true)?
+                processes.push(pd)
+            } else if pp_is_sym(p, "{") {
+                let stmts = pcal_parse_block_nodes(mut p)?
+                for s in stmts.clone() { main_stmts.push(s.clone()) }
+                fair_alg_flag = true
+            } else if pp_is_kw(p, "begin") {
+                p.advance()
+                let stmts = pcal_parse_stmt_list(mut p, "algorithm")?
+                for s in stmts.clone() { main_stmts.push(s.clone()) }
+                fair_alg_flag = true
+            } else {
+                let st = pcal_parse_statement(mut p)?
+                main_stmts.push(st.clone())
+                fair_alg_flag = true
+            }
+        } else if pp_is_kw(p, "process") {
+            let pd = pcal_parse_process(mut p, false)?
+            processes.push(pd)
+        } else if pp_is_kw(p, "begin") {
+            p.advance()
+            let stmts = pcal_parse_stmt_list(mut p, "algorithm")?
+            for s in stmts.clone() { main_stmts.push(s.clone()) }
+            if pp_is_kw(p, "end") {
+                p.advance()
+                if pp_is_kw(p, "algorithm") { p.advance() }
+            }
+        } else if pp_is_sym(p, "{") {
+            let stmts = pcal_parse_block_nodes(mut p)?
+            for s in stmts.clone() { main_stmts.push(s.clone()) }
+        } else if pp_is_kw(p, "end") && pp_at(p, 1).text == "algorithm" {
+            p.advance()
+            p.advance()
+            break
+        } else {
+            let st = pcal_parse_statement(mut p)?
+            main_stmts.push(st.clone())
+        }
+    }
+    AlgDef { name: name.clone(), globals, defines, macros: p.macros.clone(), procedures, processes, main_stmts, fair_alg: fair_alg_flag, c_syntax }
+}
+
+// ---------- CFG lowering ----------
+
+enum Instr {
+    Mark(str, bool)
+    Assign(Vec<(Vec<PToken>, Vec<PToken>)>)
+    Nondet(Vec<(Vec<PToken>, Vec<PToken>)>)
+    Await(Vec<PToken>)
+    Assert(Vec<PToken>)
+    GotoI(str)
+    IfGoto(Vec<PToken>, str)
+    Choice(Vec<str>)
+    WithStart(Vec<WithBinder>)
+    WithEnd
+    Call(str, Vec<Vec<PToken>>, str)
+    Return(Vec<PToken>)
+}
+
+struct PcalLowerCtx {
+    instrs: Vec<Instr>
+    gen: u64
+    user_labels: Vec<str>
+}
+
+fn pcal_first_label_from(stmts: Vec<PcalNode>, from: u64, fallback: str) -> str {
+    let i = from
+    while i < stmts.len() {
+        if stmts[i].label.len() > 0 {
+            return stmts[i].label.clone()
+        }
+        i += 1
+    }
+    fallback.clone()
+}
+
+fn pcal_lower_stmts(move ctx: PcalLowerCtx, stmts: Vec<PcalNode>, index: u64, cont_instr: str, cont_pc: str) -> PcalLowerCtx fails { PcalError } {
+    let mut_c = ctx
+    if index >= stmts.len() {
+        mut_c.instrs.push(Instr.GotoI(cont_instr.clone()))
+        return mut_c
+    }
+    let has_next = index + 1 < stmts.len()
+    let next_instr = if has_next {
+        mut_c.gen += 1
+        "__j_${mut_c.gen}"
+    } else { cont_instr.clone() }
+    let next_pc = if has_next { pcal_first_label_from(stmts.clone(), index + 1, cont_pc.clone()) } else { cont_pc.clone() }
+    mut_c = pcal_lower_node(mut_c, stmts[index].clone(), next_instr.clone(), next_pc)?
+    if has_next {
+        mut_c.instrs.push(Instr.Mark(next_instr, false))
+        mut_c = pcal_lower_stmts(mut_c, stmts, index + 1, cont_instr, cont_pc)?
+    }
+    mut_c
+}
+
+fn pcal_lower_node(move ctx: PcalLowerCtx, n: PcalNode, cont_instr: str, cont_pc: str) -> PcalLowerCtx fails { PcalError } {
+    let mut_c = ctx
+    if n.label.len() > 0 {
+        mut_c.instrs.push(Instr.Mark(n.label.clone(), true))
+        mut_c.user_labels.push(n.label.clone())
+    }
+    match n.kind.clone() {
+        PcalNodeKind.Assign(entries) => {
+            mut_c.instrs.push(Instr.Assign(entries))
+            mut_c.instrs.push(Instr.GotoI(cont_instr.clone()))
+            mut_c
+        },
+        PcalNodeKind.Nondet(entries) => {
+            mut_c.instrs.push(Instr.Nondet(entries))
+            mut_c.instrs.push(Instr.GotoI(cont_instr.clone()))
+            mut_c
+        },
+        PcalNodeKind.Skip => {
+            mut_c.instrs.push(Instr.GotoI(cont_instr.clone()))
+            mut_c
+        },
+        PcalNodeKind.Await(cond) => {
+            mut_c.instrs.push(Instr.Await(cond))
+            mut_c.instrs.push(Instr.GotoI(cont_instr.clone()))
+            mut_c
+        },
+        PcalNodeKind.Assert(cond) => {
+            mut_c.instrs.push(Instr.Assert(cond))
+            mut_c.instrs.push(Instr.GotoI(cont_instr.clone()))
+            mut_c
+        },
+        PcalNodeKind.Print(_) => {
+            mut_c.instrs.push(Instr.GotoI(cont_instr.clone()))
+            mut_c
+        },
+        PcalNodeKind.Goto(target) => {
+            mut_c.instrs.push(Instr.GotoI(target.clone()))
+            mut_c
+        },
+        PcalNodeKind.Call(name, args) => {
+            mut_c.instrs.push(Instr.Call(name, args, cont_pc.clone()))
+            mut_c
+        },
+        PcalNodeKind.Return(expr) => {
+            mut_c.instrs.push(Instr.Return(expr))
+            mut_c
+        },
+        PcalNodeKind.Block(inner) => {
+            pcal_lower_stmts(mut_c, inner, 0, cont_instr.clone(), cont_pc.clone())?
+        },
+        PcalNodeKind.If(arms, els) => {
+            let then_lbls: Vec<str> = []
+            for arm in arms.clone() {
+                mut_c.gen += 1
+                let lbl = "__then_${mut_c.gen}"
+                then_lbls.push(lbl.clone())
+                mut_c.instrs.push(Instr.IfGoto(arm.0.clone(), lbl))
+            }
+            if els.len() > 0 {
+                mut_c = pcal_lower_stmts(mut_c, els, 0, cont_instr.clone(), cont_pc.clone())?
+            } else {
+                mut_c.instrs.push(Instr.GotoI(cont_instr.clone()))
+            }
+            let i: u64 = 0
+            for arm in arms.clone() {
+                mut_c.instrs.push(Instr.Mark(then_lbls[i].clone(), false))
+                mut_c = pcal_lower_stmts(mut_c, arm.1.clone(), 0, cont_instr.clone(), cont_pc.clone())?
+                i += 1
+            }
+            mut_c
+        },
+        PcalNodeKind.While(cond, body) => {
+            let header: str = if n.label.len() > 0 {
+                n.label.clone()
+            } else {
+                mut_c.gen += 1
+                let synth = "PcalLbl_${mut_c.gen}"
+                mut_c.instrs.push(Instr.Mark(synth.clone(), true))
+                mut_c.user_labels.push(synth.clone())
+                synth
+            }
+            mut_c.gen += 1
+            let body_lbl = "__whilebody_${mut_c.gen}"
+            mut_c.instrs.push(Instr.IfGoto(cond, body_lbl.clone()))
+            mut_c.instrs.push(Instr.GotoI(cont_instr.clone()))
+            mut_c.instrs.push(Instr.Mark(body_lbl, false))
+            pcal_lower_stmts(mut_c, body, 0, header.clone(), header)?
+        },
+        PcalNodeKind.With(binders, body) => {
+            mut_c.instrs.push(Instr.WithStart(binders))
+            mut_c.gen += 1
+            let with_end = "__with_end_${mut_c.gen}"
+            mut_c = pcal_lower_stmts(mut_c, body, 0, with_end.clone(), cont_pc)?
+            mut_c.instrs.push(Instr.Mark(with_end, false))
+            mut_c.instrs.push(Instr.WithEnd)
+            mut_c.instrs.push(Instr.GotoI(cont_instr.clone()))
+            mut_c
+        },
+        PcalNodeKind.Either(branches) => {
+            let lbls: Vec<str> = []
+            for b in branches.clone() {
+                mut_c.gen += 1
+                lbls.push("__either_${mut_c.gen}")
+            }
+            mut_c.instrs.push(Instr.Choice(lbls.clone()))
+            let i: u64 = 0
+            for b in branches.clone() {
+                mut_c.instrs.push(Instr.Mark(lbls[i].clone(), false))
+                mut_c = pcal_lower_stmts(mut_c, b, 0, cont_instr.clone(), cont_pc.clone())?
+                i += 1
+            }
+            mut_c
+        },
+    }
+}
+
+struct CompiledCfg {
+    instrs: Vec<Instr>
+    marks: Vec<(str, u64)>
+    user_actions: Vec<(str, u64)>
+    start_label: str
+}
+
+fn pcal_compile_body(stmts_in: Vec<PcalNode>) -> CompiledCfg fails { PcalError } {
+    let ctx0 = PcalLowerCtx { instrs: [], gen: 0, user_labels: [] }
+    let stmts = stmts_in.clone()
+    if stmts.len() > 0 && stmts[0].label.len() == 0 {
+        // Label the first statement with a synthetic entry action.
+        let first = stmts[0].clone()
+        stmts[0] = PcalNode { label: "PcalStart".clone(), kind: first.kind.clone() }
+    } else if stmts.len() == 0 {
+        stmts.push(PcalNode { label: "PcalStart".clone(), kind: PcalNodeKind.Skip })
+    }
+    let ctx = pcal_lower_stmts(ctx0, stmts.clone(), 0, "__pcal_done", "Done")?
+    ctx.instrs.push(Instr.Mark("__pcal_done", false))
+    let marks: Vec<(str, u64)> = []
+    let user_actions: Vec<(str, u64)> = []
+    let i: u64 = 0
+    for ins in ctx.instrs.clone() {
+        match ins.clone() {
+            Instr.Mark(name, is_user) => {
+                marks.push((name.clone(), i))
+                if is_user {
+                    if !has_label(user_actions.clone(), name.clone()) {
+                        user_actions.push((name.clone(), i))
+                    }
+                }
+            },
+            _ => (),
+        }
+        i += 1
+    }
+    let start_label = if user_actions.len() > 0 { user_actions[0].0.clone() } else { "PcalStart".clone() }
+    CompiledCfg { instrs: ctx.instrs, marks, user_actions, start_label }
+}
+
+fn has_label(labels: Vec<(str, u64)>, name: str) -> bool {
+    for l in labels {
+        if l.0 == name { return true }
+    }
+    false
+}
+
+fn jump_index(cfg: CompiledCfg, label: str) -> Option<u64> {
+    for m in cfg.marks {
+        if m.0 == label {
+            return .Some(m.1)
+        }
+    }
+    .None
+}
+
+// ---------- expression rewriting ----------
+
+fn tok_ident(text: str) -> PToken {
+    PToken { kind: .Ident, text: text.clone(), pos: 0, end_pos: 0, line: 0 }
+}
+
+fn tok_sym(text: str) -> PToken {
+    PToken { kind: .Sym, text: text.clone(), pos: 0, end_pos: 0, line: 0 }
+}
+
+fn pcal_contains_str(v: Vec<str>, s: str) -> bool {
+    for x in v {
+        if x == s { return true }
+    }
+    false
+}
+
+fn collect_expr_bound(toks: Vec<PToken>, bound_in: Vec<str>) -> Vec<str> {
+    let bound = bound_in.clone()
+    let n = toks.len()
+    let i: u64 = 0
+    while i < n {
+        let t = toks[i].clone()
+        if t.text == "\\A" || t.text == "\\E" {
+            let j = i + 1
+            while j < n {
+                let tj = toks[j].clone()
+                if tj.text == ":" { break }
+                if tj.kind is .Ident {
+                    if !pcal_contains_str(bound.clone(), tj.text.clone()) {
+                        bound.push(tj.text.clone())
+                    }
+                }
+                j += 1
+            }
+        }
+        if t.text == "\\in" && i > 0 {
+            let prev = toks[(i - 1)].clone()
+            if prev.kind is .Ident {
+                let prev2 = if i >= 2 { toks[(i - 2)].text.clone() } else { "".clone() }
+                if prev2 == "[" || prev2 == "{" || prev2 == "," {
+                    if !pcal_contains_str(bound.clone(), prev.text.clone()) {
+                        bound.push(prev.text.clone())
+                    }
+                }
+            }
+        }
+        i += 1
+    }
+    bound
+}
+
+fn pcal_rewrite_toks(toks: Vec<PToken>, locals: Vec<str>, bound_in: Vec<str>, substs: Vec<(str, Vec<PToken>)>, proc_ctx: bool) -> Vec<PToken> {
+    let bound = collect_expr_bound(toks.clone(), bound_in)
+    let out: Vec<PToken> = []
+    let n = toks.len()
+    let i: u64 = 0
+    while i < n {
+        let t = toks[i].clone()
+        if t.kind is .Ident {
+            let prev_dot = i > 0 && toks[(i - 1)].text == ".";
+            let next_field = i + 1 < n && toks[(i + 1)].text == "|->";
+            let did_subst = false
+            if !prev_dot && !next_field {
+                for s in substs.clone() {
+                    if s.0 == t.text {
+                        for rt in s.1.clone() {
+                            out.push(rt.clone())
+                        }
+                        did_subst = true
+                    }
+                }
+            }
+            if did_subst {
+                i += 1
+                continue
+            }
+            if proc_ctx && !prev_dot && !next_field && pcal_contains_str(locals.clone(), t.text.clone()) && !pcal_contains_str(bound.clone(), t.text.clone()) {
+                out.push(tok_ident(t.text.clone()))
+                out.push(tok_sym("["))
+                out.push(tok_ident("self"))
+                out.push(tok_sym("]"))
+            } else {
+                out.push(t.clone())
+            }
+        } else {
+            out.push(t.clone())
+        }
+        i += 1
+    }
+    out
+}
+
+fn pcal_toks_text(toks: Vec<PToken>) -> str {
+    let s: str = ""
+    let first = true
+    for t in toks {
+        if first {
+            s.push(t.text.clone())
+            first = false
+        } else {
+            s.push(" ")
+            s.push(t.text.clone())
+        }
+    }
+    s
+}
+
+fn pcal_rewrite_text(toks: Vec<PToken>, locals: Vec<str>, bound: Vec<str>, substs: Vec<(str, Vec<PToken>)>, proc_ctx: bool) -> str {
+    pcal_toks_text(pcal_rewrite_toks(toks, locals, bound, substs, proc_ctx))
+}
+
+struct LhsStep {
+    kind: str
+    index_tokens: Vec<PToken>
+    field: str
+}
+
+struct LhsInfo {
+    root: str
+    steps: Vec<LhsStep>
+}
+
+fn pcal_parse_lhs(lhs_toks: Vec<PToken>) -> LhsInfo {
+    let root = if lhs_toks.len() > 0 { lhs_toks[0].text.clone() } else { "" }
+    let steps: Vec<LhsStep> = []
+    let n = lhs_toks.len()
+    let i: u64 = 1
+    while i < n {
+        let tx = lhs_toks[i].text.clone()
+        if tx == "[" {
+            let depth: u64 = 1
+            let inner: Vec<PToken> = []
+            i += 1
+            while i < n && depth > 0 {
+                let cur = lhs_toks[i].clone()
+                if cur.text == "[" { depth += 1; inner.push(cur) }
+                else if cur.text == "]" {
+                    depth -= 1
+                    if depth > 0 { inner.push(cur) }
+                } else { inner.push(cur) }
+                i += 1
+            }
+            steps.push(LhsStep { kind: "index", index_tokens: inner, field: "" })
+        } else if tx == "." {
+            i += 1
+            if i < n {
+                steps.push(LhsStep { kind: "field", index_tokens: [], field: lhs_toks[i].text.clone() })
+                i += 1
+            }
+        } else if tx == "'" {
+            steps.push(LhsStep { kind: "field", index_tokens: [], field: "" })
+            i += 1
+        } else {
+            i += 1
+        }
+    }
+    LhsInfo { root, steps }
+}
+
+fn lhs_path_text(info: LhsInfo, locals: Vec<str>, bound: Vec<str>, substs: Vec<(str, Vec<PToken>)>, proc_ctx: bool) -> (str, bool) {
+    let parts: str = ""
+    for st in info.steps.clone() {
+        if st.kind == "index" {
+            let ix = pcal_rewrite_text(st.index_tokens.clone(), locals.clone(), bound.clone(), substs.clone(), proc_ctx)
+            parts.push("[")
+            parts.push(ix)
+            parts.push("]")
+        } else if st.kind == "field" {
+            parts.push(".")
+            parts.push(st.field.clone())
+        }
+    }
+    let is_local = proc_ctx && pcal_contains_str(locals.clone(), info.root.clone())
+    if is_local {
+        let p = "![self]${parts}"
+        return (p, true)
+    }
+    if parts.len() == 0 {
+        return ("".clone(), false)
+    }
+    ("!${parts}".clone(), true)
+}
+
+struct EPath {
+    idx: u64
+    conds: Vec<str>
+    updates: Vec<(str, str)>
+    exists: Vec<(str, str)>
+    substs: Vec<(str, Vec<PToken>)>
+    bound: Vec<str>
+    done: bool
+    pc_target: str
+    pc_dyn: str
+}
+
+fn path_set_update(mut p: EPath, name: str, expr: str) {
+    let found = false
+    let i: u64 = 0
+    while i < p.updates.len() {
+        if p.updates[i].0 == name {
+            p.updates[i] = (name.clone(), expr.clone())
+            found = true
+        }
+        i += 1
+    }
+    if !found {
+        p.updates.push((name.clone(), expr.clone()))
+    }
+}
+
+fn path_get_update(p: EPath, name: str) -> Option<str> {
+    for u in p.updates {
+        if u.0 == name {
+            return .Some(u.1.clone())
+        }
+    }
+    .None
+}
+
+fn path_add_subst(mut p: EPath, name: str, toks: Vec<PToken>) {
+    let found = false
+    let i: u64 = 0
+    while i < p.substs.len() {
+        if p.substs[i].0 == name {
+            p.substs[i] = (name.clone(), toks.clone())
+            found = true
+        }
+        i += 1
+    }
+    if !found {
+        p.substs.push((name.clone(), toks.clone()))
+    }
+}
+
+fn apply_assignments(p_in: EPath, entries_in: Vec<(Vec<PToken>, Vec<PToken>)>, locals: Vec<str>, proc_ctx: bool, gen_in: u64, nondet: bool) -> (EPath, u64) {
+    let p = p_in.clone()
+    let gen = gen_in
+    let roots: Vec<str> = []
+    let path_texts: Vec<str> = []
+    let excepts: Vec<bool> = []
+    let wholes: Vec<bool> = []
+    let rhs_list: Vec<str> = []
+    let rhs_toks_list: Vec<Vec<PToken>> = []
+    for entry in entries_in.clone() {
+        let info = pcal_parse_lhs(entry.0.clone())
+        let (ptxt, is_except) = lhs_path_text(info.clone(), locals.clone(), p.bound.clone(), p.substs.clone(), proc_ctx)
+        let rhs_txt = ""
+        let rtoks: Vec<PToken> = []
+        if nondet {
+            gen += 1
+            let binder = "__nd_${gen}"
+            let dom = pcal_rewrite_text(entry.1.clone(), locals.clone(), p.bound.clone(), p.substs.clone(), proc_ctx)
+            p.exists.push((binder.clone(), dom))
+            p.bound.push(binder.clone())
+            rhs_txt = binder.clone()
+            rtoks.push(tok_ident(binder.clone()))
+        } else {
+            rtoks = pcal_rewrite_toks(entry.1.clone(), locals.clone(), p.bound.clone(), p.substs.clone(), proc_ctx)
+            rhs_txt = pcal_toks_text(rtoks.clone())
+        }
+        roots.push(info.root.clone())
+        path_texts.push(ptxt)
+        excepts.push(is_except)
+        wholes.push(info.steps.len() == 0)
+        rhs_list.push(rhs_txt)
+        rhs_toks_list.push(rtoks)
+    }
+    let seen_roots: Vec<str> = []
+    let ri: u64 = 0
+    while ri < roots.len() {
+        let root = roots[ri].clone()
+        if pcal_contains_str(seen_roots.clone(), root.clone()) {
+            ri += 1
+            continue
+        }
+        seen_roots.push(root.clone())
+        let whole_rhs = ""
+        let whole_idx: u64 = 0
+        let has_whole = false
+        let specs: str = ""
+        let spec_count: u64 = 0
+        let j: u64 = 0
+        while j < roots.len() {
+            if roots[j] == root {
+                if excepts[j] {
+                    if spec_count > 0 { specs.push(", ") }
+                    specs.push("${path_texts[j]} = (${rhs_list[j]})")
+                    spec_count += 1
+                } else {
+                    whole_rhs = rhs_list[j].clone()
+                    whole_idx = j
+                    has_whole = true
+                }
+                if wholes[j] {
+                    whole_idx = j
+                    has_whole = true
+                }
+            }
+            j += 1
+        }
+        if spec_count > 0 {
+            let prev = match path_get_update(p.clone(), root.clone()) {
+                .Some(e) => e,
+                .None => root.clone(),
+            }
+            let new_expr = "[${prev} EXCEPT ${specs}]"
+            path_set_update(mut p, root.clone(), new_expr)
+        } else if has_whole {
+            path_set_update(mut p, root.clone(), whole_rhs.clone())
+        }
+        if has_whole {
+            // Subsequent statements in the same atomic action read the updated value.
+            let wrapped: Vec<PToken> = []
+            wrapped.push(tok_sym("("))
+            for rt in rhs_toks_list[whole_idx].clone() {
+                wrapped.push(rt.clone())
+            }
+            wrapped.push(tok_sym(")"))
+            path_add_subst(mut p, root.clone(), wrapped)
+        }
+        ri += 1
+    }
+    (p, gen)
+}
+
+// ---------- executor ----------
+
+struct ProcExec {
+    name: str
+    params: Vec<str>
+    locals: Vec<str>
+    var_inits: Vec<(str, str, Vec<PToken>)> // name, kind, init tokens
+    start_label: str
+}
+
+struct ExecCtx {
+    locals: Vec<str>
+    proc_ctx: bool
+    state_vars: Vec<str>
+    procs: Vec<ProcExec>
+    proc_var_local: bool
+    current_proc: str
+    return_val: str
+    gen: u64
+}
+
+fn find_proc(ctx: ExecCtx, name: str) -> Option<ProcExec> {
+    for p in ctx.procs {
+        if p.name == name {
+            return .Some(ProcExec { name: p.name.clone(), params: p.params.clone(), locals: p.locals.clone(), var_inits: p.var_inits.clone(), start_label: p.start_label.clone() })
+        }
+    }
+    .None
+}
+
+fn finish_path(p: EPath, target: str, dyn_expr: str) -> EPath {
+    let q = p.clone()
+    q.done = true
+    q.pc_target = target.clone()
+    q.pc_dyn = dyn_expr.clone()
+    q.clone()
+}
+
+fn pcal_run_action(cfg: CompiledCfg, start_idx: u64, ctx_in: ExecCtx) -> Vec<EPath> {
+    let ctx = ctx_in.clone()
+    let work: Vec<EPath> = []
+    let out: Vec<EPath> = []
+    work.push(EPath { idx: start_idx + 1, conds: [], updates: [], exists: [], substs: [], bound: [], done: false, pc_target: "", pc_dyn: "" })
+    let guard: u64 = 0
+    while work.len() > 0 && guard < 2000 {
+        guard += 1
+        let last = work.len() - 1
+        let p = work[last].clone()
+        let trimmed: Vec<EPath> = []
+        let wi: u64 = 0
+        while wi < last {
+            trimmed.push(work[wi].clone())
+            wi += 1
+        }
+        work.clear()
+        for w in trimmed { work.push(w.clone()) }
+        let keep = true
+        let inner_steps: u64 = 0
+        while keep && !p.done && inner_steps < 5000 {
+            inner_steps += 1
+            if p.idx >= cfg.instrs.len() {
+                p = finish_path(p, "Done", "")
+                keep = false
+                break
+            }
+            let ins = cfg.instrs[p.idx].clone()
+            match ins {
+                Instr.Mark(name, is_user) => {
+                    if is_user {
+                        p = finish_path(p, name, "")
+                        keep = false
+                    } else {
+                        p.idx += 1
+                    }
+                },
+                Instr.GotoI(target) => {
+                    if target == "Done" || target == "__pcal_done" {
+                        p = finish_path(p, "Done", "")
+                        keep = false
+                    } else {
+                        match jump_index(cfg.clone(), target.clone()) {
+                            .Some(j) => p.idx = j,
+                            .None => { p = finish_path(p, target, ""); keep = false },
+                        }
+                    }
+                },
+                Instr.IfGoto(cond, target) => {
+                    let c = pcal_rewrite_text(cond.clone(), ctx.locals.clone(), p.bound.clone(), p.substs.clone(), ctx.proc_ctx)
+                    let pt = p.clone()
+                    pt.conds.push(c.clone())
+                    match jump_index(cfg.clone(), target.clone()) {
+                        .Some(j) => pt.idx = j,
+                        .None => pt = finish_path(pt, target, ""),
+                    }
+                    work.push(pt)
+                    p.conds.push("~ (${c})")
+                    p.idx += 1
+                },
+                Instr.Choice(targets) => {
+                    for t in targets.clone() {
+                        let pc = p.clone()
+                        match jump_index(cfg.clone(), t.clone()) {
+                            .Some(j) => pc.idx = j,
+                            .None => pc = finish_path(pc, t, ""),
+                        }
+                        work.push(pc)
+                    }
+                    keep = false
+                },
+                Instr.WithStart(binders) => {
+                    for b in binders.clone() {
+                        match b.kind.clone() {
+                            WithKind.InSet(dom) => {
+                                let dtxt = pcal_rewrite_text(dom, ctx.locals.clone(), p.bound.clone(), p.substs.clone(), ctx.proc_ctx)
+                                p.exists.push((b.name.clone(), dtxt))
+                                p.bound.push(b.name.clone())
+                            },
+                            WithKind.EqVal(val) => {
+                                let vtoks = pcal_rewrite_toks(val, ctx.locals.clone(), p.bound.clone(), p.substs.clone(), ctx.proc_ctx)
+                                path_add_subst(mut p, b.name.clone(), vtoks)
+                                p.bound.push(b.name.clone())
+                            },
+                        }
+                    }
+                    p.idx += 1
+                },
+                Instr.WithEnd => {
+                    p.idx += 1
+                },
+                Instr.Await(cond) => {
+                    let c = pcal_rewrite_text(cond, ctx.locals.clone(), p.bound.clone(), p.substs.clone(), ctx.proc_ctx)
+                    p.conds.push(c)
+                    p.idx += 1
+                },
+                Instr.Assert(cond) => {
+                    let c = pcal_rewrite_text(cond, ctx.locals.clone(), p.bound.clone(), p.substs.clone(), ctx.proc_ctx)
+                    p.conds.push("Assert(${c}, \"Failure of assertion\")")
+                    p.idx += 1
+                },
+                Instr.Assign(entries) => {
+                    let res = apply_assignments(p.clone(), entries, ctx.locals.clone(), ctx.proc_ctx, ctx.gen, false)
+                    p = res.0
+                    ctx.gen = res.1
+                    p.idx += 1
+                },
+                Instr.Nondet(entries) => {
+                    let res = apply_assignments(p.clone(), entries, ctx.locals.clone(), ctx.proc_ctx, ctx.gen, true)
+                    p = res.0
+                    ctx.gen = res.1
+                    p.idx += 1
+                },
+                Instr.Call(name, args, ret_pc) => {
+                    match find_proc(ctx.clone(), name.clone()) {
+                        .Some(pr) => {
+                            // save callee variables in the stack frame
+                            let frame: str = "[ procedure |-> \"${name}\", pc |-> \"${ret_pc}\""
+                            for (vn, _k, _it) in pr.var_inits.clone() {
+                                let cur = match path_get_update(p.clone(), vn.clone()) {
+                                    .Some(u) => u.clone(),
+                                    .None => if ctx.proc_var_local { "${vn}[self]" } else { "${vn}" },
+                                }
+                                frame.push(", ${vn} |-> ${cur}")
+                            }
+                            frame.push(" ]")
+                            let pushed = if ctx.proc_var_local {
+                                "[stack EXCEPT ![self] = << ${frame} >> \\o stack[self]]"
+                            } else {
+                                "<< ${frame} >> \\o stack"
+                            }
+                            path_set_update(mut p, "stack".clone(), pushed)
+                            // bind parameters
+                            let nparams = pr.params.len()
+                            let pi: u64 = 0
+                            while pi < nparams {
+                                let pn = pr.params[pi].clone()
+                                let val_txt = "defaultInitValue".clone()
+                                if pi < args.len() {
+                                    val_txt = pcal_rewrite_text(args[pi].clone(), ctx.locals.clone(), p.bound.clone(), p.substs.clone(), ctx.proc_ctx)
+                                } else {
+                                    // default value if declared
+                                    for (vn, kind, itoks) in pr.var_inits.clone() {
+                                        if vn == pn && kind == "eq" {
+                                            val_txt = pcal_rewrite_text(itoks, [], [], [], false)
+                                        }
+                                    }
+                                }
+                                if ctx.proc_var_local {
+                                    path_set_update(mut p, pn.clone(), "[${pn} EXCEPT ![self] = ${val_txt}]")
+                                } else {
+                                    path_set_update(mut p, pn.clone(), val_txt)
+                                }
+                                pi += 1
+                            }
+                            // reset locals to their initial values
+                            for (vn, kind, itoks) in pr.var_inits.clone() {
+                                let is_param = false
+                                for pn in pr.params.clone() { if pn == vn { is_param = true } }
+                                if !is_param {
+                                    let vtxt = "defaultInitValue".clone()
+                                    if kind == "eq" {
+                                        vtxt = pcal_rewrite_text(itoks, [], [], [], false)
+                                    }
+                                    if ctx.proc_var_local {
+                                        path_set_update(mut p, vn.clone(), "[${vn} EXCEPT ![self] = ${vtxt}]")
+                                    } else {
+                                        path_set_update(mut p, vn.clone(), vtxt)
+                                    }
+                                }
+                            }
+                            p = finish_path(p, pr.start_label, "")
+                        },
+                        .None => {
+                            p = finish_path(p, "Done", "")
+                        },
+                    }
+                    keep = false
+                },
+                Instr.Return(expr) => {
+                    match find_proc(ctx.clone(), ctx.current_proc.clone()) {
+                        .Some(pr) => {
+                            for (vn, _k, _it) in pr.var_inits.clone() {
+                                if ctx.proc_var_local {
+                                    path_set_update(mut p, vn.clone(), "[${vn} EXCEPT ![self] = Head(stack[self]).${vn}]")
+                                } else {
+                                    path_set_update(mut p, vn.clone(), "Head(stack).${vn}")
+                                }
+                            }
+                            if ctx.proc_var_local {
+                                path_set_update(mut p, "stack".clone(), "[stack EXCEPT ![self] = Tail(stack[self])]")
+                                if expr.len() > 0 && ctx.return_val.len() > 0 {
+                                    let rv = pcal_rewrite_text(expr, ctx.locals.clone(), p.bound.clone(), p.substs.clone(), ctx.proc_ctx)
+                                    path_set_update(mut p, ctx.return_val.clone(), rv)
+                                }
+                                p = finish_path(p, "", "Head(stack[self]).pc")
+                            } else {
+                                path_set_update(mut p, "stack".clone(), "Tail(stack)")
+                                if expr.len() > 0 && ctx.return_val.len() > 0 {
+                                    let rv = pcal_rewrite_text(expr, ctx.locals.clone(), p.bound.clone(), p.substs.clone(), ctx.proc_ctx)
+                                    path_set_update(mut p, ctx.return_val.clone(), rv)
+                                }
+                                p = finish_path(p, "", "Head(stack).pc")
+                            }
+                        },
+                        .None => { p = finish_path(p, "Done", "") },
+                    }
+                    keep = false
+                },
+            }
+        }
+        if p.done {
+            out.push(p)
+        } else if keep {
+            let p2 = finish_path(p, "Done", "")
+            out.push(p2)
+        }
+    }
+    out
+}
+
+fn updated_var(updates: Vec<(str, str)>, name: str) -> bool {
+    for u in updates {
+        if u.0 == name { return true }
+    }
+    false
+}
+
+fn pcal_build_formula(path: EPath, ctx: ExecCtx) -> str {
+    let parts: Vec<str> = []
+    for c in path.conds.clone() {
+        parts.push("(${c})")
+    }
+    for u in path.updates.clone() {
+        parts.push("${u.0}' = (${u.1})")
+    }
+    let pc_rhs = if path.pc_dyn.len() > 0 { path.pc_dyn.clone() } else { "\"${path.pc_target}\"" }
+    if ctx.proc_ctx {
+        parts.push("pc' = [pc EXCEPT ![self] = ${pc_rhs}]")
+    } else {
+        parts.push("pc' = ${pc_rhs}")
+    }
+    let unchanged: Vec<str> = []
+    for v in ctx.state_vars.clone() {
+        if !updated_var(path.updates.clone(), v.clone()) {
+            unchanged.push(v.clone())
+        }
+    }
+    if unchanged.len() > 0 {
+        let list = pcal_join_strings(unchanged.clone(), ", ")
+        parts.push("UNCHANGED << ${list} >>")
+    }
+    let body = pcal_join_strings(parts.clone(), " /\\ ")
+    if body.len() == 0 { body = "TRUE".clone() }
+    let bi = path.exists.len()
+    let i = bi
+    while i > 0 {
+        i -= 1
+        let b = path.exists[i].clone()
+        body = "\\E ${b.0} \\in (${b.1}) : (${body})"
+    }
+    body
+}
+
+fn pcal_join_strings(items: Vec<str>, sep: str) -> str {
+    let s: str = ""
+    let i: u64 = 0
+    for it in items {
+        if i > 0 { s.push(sep.clone()) }
+        s.push(it.clone())
+        i += 1
+    }
+    s
+}
+
+fn pcal_sanitize_ident(s: str) -> str {
+    let out: str = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95
+        if ok { out.push_byte(b) } else { out.push("_") }
+        i += 1
+    }
+    out
+}
+
+fn var_decl_init_text(d: VarDecl) -> (str, bool) {
+    if d.init_kind == "eq" {
+        ("${d.name} = ${pcal_toks_text(d.init_tokens)}".clone(), false)
+    } else if d.init_kind == "in" {
+        ("${d.name} \\in ${pcal_toks_text(d.init_tokens)}".clone(), false)
+    } else {
+        ("${d.name} = defaultInitValue".clone(), true)
+    }
+}
+
+fn expr_domain(pd: ProcessDef) -> str {
+    let text = pcal_toks_text(pd.domain.clone())
+    if pd.single {
+        "{${text}}"
+    } else {
+        text
+    }
+}
+
+fn local_init_line(d: VarDecl, procset: str, as_function: bool) -> (str, bool) {
+    if !as_function {
+        return var_decl_init_text(d)
+    }
+    if d.init_kind == "eq" {
+        ("${d.name} = [ self \\in ${procset} |-> ${pcal_toks_text(d.init_tokens)} ]".clone(), false)
+    } else if d.init_kind == "in" {
+        ("${d.name} \\in [ ${procset} -> ${pcal_toks_text(d.init_tokens)} ]".clone(), false)
+    } else {
+        ("${d.name} = [ self \\in ${procset} |-> defaultInitValue ]".clone(), true)
+    }
+}
+
+fn proc_var_init_line(name: str, kind: str, toks: Vec<PToken>, procset: str, as_function: bool) -> (str, bool) {
+    let val = if kind == "eq" { pcal_toks_text(toks) } else if kind == "in" { "".clone() } else { "defaultInitValue".clone() }
+    if as_function {
+        if kind == "in" {
+            ("${name} \\in [ ${procset} -> ${pcal_toks_text(toks)} ]".clone(), false)
+        } else {
+            ("${name} = [ self \\in ${procset} |-> ${val} ]".clone(), kind == "none")
+        }
+    } else {
+        if kind == "in" {
+            ("${name} \\in ${pcal_toks_text(toks)}".clone(), false)
+        } else {
+            ("${name} = ${val}".clone(), kind == "none")
+        }
+    }
+}
+
+fn proc_vars(pr: ProcDef) -> Vec<(str, str, Vec<PToken>)> {
+    let out: Vec<(str, str, Vec<PToken>)> = []
+    for par in pr.params.clone() {
+        if par.has_default {
+            out.push((par.name.clone(), "eq".clone(), par.default_tokens.clone()))
+        } else {
+            out.push((par.name.clone(), "none".clone(), []))
+        }
+    }
+    for lv in pr.locals.clone() {
+        out.push((lv.name.clone(), lv.init_kind.clone(), lv.init_tokens.clone()))
+    }
+    out
+}
+
+fn translate_alg(alg: AlgDef) -> str fails { PcalError } {
+    let has_processes = alg.processes.len() > 0
+    let uses_procedures = alg.procedures.len() > 0
+    let proc_var_local = has_processes
+
+    // Compile all CFGs.
+    let main_cfg = pcal_compile_body(alg.main_stmts.clone())?
+    let proc_cfgs: Vec<(ProcessDef, CompiledCfg)> = []
+    for pd in alg.processes.clone() {
+        let c = pcal_compile_body(pd.body.clone())?
+        proc_cfgs.push((pd.clone(), c))
+    }
+    let procedure_cfgs: Vec<(ProcDef, CompiledCfg)> = []
+    for pr in alg.procedures.clone() {
+        let c = pcal_compile_body(pr.body.clone())?
+        procedure_cfgs.push((pr.clone(), c))
+    }
+
+    // State variables.
+    let state_vars: Vec<str> = []
+    let full_vars: Vec<str> = []
+    let need_default = false
+    full_vars.push("pc".clone())
+    for g in alg.globals.clone() {
+        if !pcal_contains_str(state_vars.clone(), g.name.clone()) {
+            state_vars.push(g.name.clone())
+            full_vars.push(g.name.clone())
+        }
+        if g.init_kind == "none" { need_default = true }
+    }
+    for (pd, _c) in proc_cfgs.clone() {
+        for lv in pd.locals.clone() {
+            if !pcal_contains_str(state_vars.clone(), lv.name.clone()) {
+                state_vars.push(lv.name.clone())
+                full_vars.push(lv.name.clone())
+            }
+            if lv.init_kind == "none" { need_default = true }
+        }
+    }
+    for (pr, _c) in procedure_cfgs.clone() {
+        for (vn, kind, _it) in proc_vars(pr.clone()) {
+            if !pcal_contains_str(state_vars.clone(), vn.clone()) {
+                state_vars.push(vn.clone())
+                full_vars.push(vn.clone())
+            }
+            if kind == "none" { need_default = true }
+        }
+    }
+    if uses_procedures {
+        state_vars.push("stack".clone())
+        full_vars.push("stack".clone())
+    }
+
+    // ProcSet and per-process domains.
+    let procset_expr: str = if has_processes {
+        let parts: Vec<str> = []
+        for (pd, _c) in proc_cfgs.clone() {
+            parts.push(expr_domain(pd))
+        }
+        pcal_join_strings(parts, " \\cup ")
+    } else { "{}".clone() }
+
+    // Procedure info for executor.
+    let procs_exec: Vec<ProcExec> = []
+    for (pr, c) in procedure_cfgs.clone() {
+        let params: Vec<str> = []
+        for par in pr.params.clone() { params.push(par.name.clone()) }
+        let locals: Vec<str> = []
+        for lv in pr.locals.clone() { locals.push(lv.name.clone()) }
+        procs_exec.push(ProcExec { name: pr.name.clone(), params, locals, var_inits: proc_vars(pr.clone()), start_label: c.start_label.clone() })
+    }
+    let return_val: str = if pcal_contains_str(state_vars.clone(), "returnVal".clone()) { "returnVal".clone() } else { "".clone() }
+
+    // Init clauses.
+    let init_parts: Vec<str> = []
+    for g in alg.globals.clone() {
+        let (line, used_def) = var_decl_init_text(g)
+        if used_def { need_default = true }
+        init_parts.push(line)
+    }
+    for (pd, _c) in proc_cfgs.clone() {
+        for lv in pd.locals.clone() {
+            let (line, used_def) = local_init_line(lv, procset_expr.clone(), true)
+            if used_def { need_default = true }
+            init_parts.push(line)
+        }
+    }
+    for (pr, _c) in procedure_cfgs.clone() {
+        for (vn, kind, itoks) in proc_vars(pr.clone()) {
+            let (line, used_def) = proc_var_init_line(vn, kind, itoks, procset_expr.clone(), proc_var_local)
+            if used_def { need_default = true }
+            init_parts.push(line)
+        }
+    }
+    if uses_procedures {
+        if proc_var_local || has_processes {
+            init_parts.push("stack = [ self \\in ${procset_expr} |-> << >> ]".clone())
+        } else {
+            init_parts.push("stack = << >>".clone())
+        }
+    }
+    let pc_init: str = if has_processes {
+        let start_expr = if proc_cfgs.len() == 1 {
+            "\"${proc_cfgs[0].1.start_label}\"".clone()
+        } else {
+            let e: str = "\"Done\"".clone()
+            let i = proc_cfgs.len()
+            while i > 0 {
+                i -= 1
+                let ent = proc_cfgs[i].clone()
+                let dom = expr_domain(ent.0.clone())
+                e = "IF self \\in ${dom} THEN \"${ent.1.start_label}\" ELSE ${e}"
+            }
+            e
+        }
+        "pc = [ self \\in ProcSet |-> ${start_expr} ]"
+    } else {
+        "pc = \"${main_cfg.start_label}\""
+    }
+    init_parts.push(pc_init)
+
+    // Action definitions.
+    let act_defs: Vec<str> = []
+    let main_actions: Vec<str> = []
+    let main_ctx = ExecCtx { locals: [], proc_ctx: false, state_vars: state_vars.clone(), procs: procs_exec.clone(), proc_var_local, current_proc: "", return_val: return_val.clone(), gen: 0 }
+    if !has_processes || alg.main_stmts.len() > 0 {
+        for ua in main_cfg.user_actions.clone() {
+            let label = ua.0.clone()
+            let idx = ua.1
+            let paths = pcal_run_action(main_cfg.clone(), idx, main_ctx.clone())
+            let forms: Vec<str> = []
+            for p in paths { forms.push(pcal_build_formula(p, main_ctx.clone())) }
+            let joined = pcal_join_strings(forms, " \\/ ")
+            let defname = "PcalAct_main_${pcal_sanitize_ident(label.clone())}"
+            let guard = "pc = \"${label}\""
+            let def = "${defname} == /\\ ${guard} /\\ (${joined})"
+            act_defs.push(def)
+            main_actions.push(defname)
+        }
+    }
+    let proc_wrappers: Vec<str> = []
+    let fair_wrappers: Vec<str> = []
+    let pci: u64 = 0
+    while pci < proc_cfgs.len() {
+        let pd = proc_cfgs[pci].0.clone()
+        let cfg = proc_cfgs[pci].1.clone()
+        let locals: Vec<str> = []
+        for lv in pd.locals.clone() { locals.push(lv.name.clone()) }
+        let ctx = ExecCtx { locals, proc_ctx: true, state_vars: state_vars.clone(), procs: procs_exec.clone(), proc_var_local, current_proc: "", return_val: return_val.clone(), gen: 0 }
+        let anames: Vec<str> = []
+        for ua in cfg.user_actions.clone() {
+            let label = ua.0.clone()
+            let idx = ua.1
+            let paths = pcal_run_action(cfg.clone(), idx, ctx.clone())
+            let forms: Vec<str> = []
+            for p in paths { forms.push(pcal_build_formula(p, ctx.clone())) }
+            let joined = pcal_join_strings(forms, " \\/ ")
+            let defname = "PcalAct_${pcal_sanitize_ident(pd.name.clone())}_${pcal_sanitize_ident(label.clone())}"
+            let guard = "pc[self] = \"${label}\""
+            let def = "${defname}(self) == /\\ ${guard} /\\ (${joined})"
+            act_defs.push(def)
+            anames.push("${defname}(self)")
+        }
+        let wrapper = "PcalProc_${pcal_sanitize_ident(pd.name.clone())}"
+        let dis = pcal_join_strings(anames, " \\/ ")
+        let wdef = "${wrapper} == \\E self \\in (${expr_domain(pd.clone())}) : (${dis})"
+        act_defs.push(wdef)
+        proc_wrappers.push(wrapper.clone())
+        if pd.fair {
+            fair_wrappers.push(wrapper.clone())
+        }
+        pci += 1
+    }
+    let proc_action_wrappers: Vec<str> = []
+    let pri: u64 = 0
+    while pri < procedure_cfgs.len() {
+        let pr = procedure_cfgs[pri].0.clone()
+        let cfg = procedure_cfgs[pri].1.clone()
+        let locals: Vec<str> = []
+        for (vn, _k, _it) in proc_vars(pr.clone()) { locals.push(vn.clone()) }
+        let ctx = ExecCtx { locals, proc_ctx: proc_var_local, state_vars: state_vars.clone(), procs: procs_exec.clone(), proc_var_local, current_proc: pr.name.clone(), return_val: return_val.clone(), gen: 0 }
+        let anames: Vec<str> = []
+        for ua in cfg.user_actions.clone() {
+            let label = ua.0.clone()
+            let idx = ua.1
+            let paths = pcal_run_action(cfg.clone(), idx, ctx.clone())
+            let forms: Vec<str> = []
+            for p in paths { forms.push(pcal_build_formula(p, ctx.clone())) }
+            let joined = pcal_join_strings(forms, " \\/ ")
+            let defname = "PcalAct_proc_${pcal_sanitize_ident(pr.name.clone())}_${pcal_sanitize_ident(label.clone())}"
+            let guard = if ctx.proc_ctx { "pc[self] = \"${label}\"" } else { "pc = \"${label}\"" }
+            let params_txt = if ctx.proc_ctx { "(self)" } else { "" }
+            let def = "${defname}${params_txt} == /\\ ${guard} /\\ (${joined})"
+            act_defs.push(def)
+            if ctx.proc_ctx { anames.push("${defname}(self)") } else { anames.push(defname) }
+        }
+        let dis = pcal_join_strings(anames, " \\/ ")
+        if ctx.proc_ctx {
+            let wrapper = "PcalProcActions_${pcal_sanitize_ident(pr.name.clone())}"
+            let wdef = "${wrapper} == \\E self \\in ProcSet : (${dis})"
+            act_defs.push(wdef)
+            proc_action_wrappers.push(wrapper)
+        } else {
+            for a in anames { proc_action_wrappers.push(a.clone()) }
+        }
+        pri += 1
+    }
+
+    // Next and Spec.
+    let next_parts: Vec<str> = []
+    for a in main_actions.clone() { next_parts.push(a.clone()) }
+    for a in proc_wrappers.clone() { next_parts.push(a.clone()) }
+    for a in proc_action_wrappers.clone() { next_parts.push(a.clone()) }
+    next_parts.push("Terminating".clone())
+    let slash_or = " \\/ ".clone()
+    let next_def = "Next == ${pcal_join_strings(next_parts, slash_or.clone())}"
+
+    let termin_def = if has_processes {
+        "Terminating == /\\ \\A self \\in ProcSet : pc[self] = \"Done\" /\\ UNCHANGED vars"
+    } else {
+        "Terminating == pc = \"Done\" /\\ UNCHANGED vars"
+    }
+    let fair_parts: Vec<str> = []
+    if alg.fair_alg {
+        fair_parts.push("WF_vars(Next)".clone())
+    }
+    for fw in fair_wrappers {
+        fair_parts.push("WF_vars(${fw})".clone())
+    }
+    let slash_and = " /\\ ".clone()
+    let spec_extra = if fair_parts.len() > 0 { " /\\ ${pcal_join_strings(fair_parts, slash_and.clone())}" } else { "".clone() }
+    let spec_def = "Spec == /\\ Init /\\ [][Next]_vars${spec_extra}"
+
+    // Compose translation text.
+    let out: str = ""
+    if need_default {
+        out.push("CONSTANT defaultInitValue\n")
+    }
+    let comma_sep = ", ".clone()
+    out.push("VARIABLES ${pcal_join_strings(full_vars.clone(), comma_sep.clone())}\n\n")
+    out.push("vars == << ${pcal_join_strings(full_vars.clone(), comma_sep.clone())} >>\n\n")
+    if has_processes {
+        out.push("ProcSet == ${procset_expr}\n\n")
+    }
+    for d in alg.defines.clone() {
+        if d.len() > 0 {
+            out.push(d.clone())
+            out.push("\n")
+        }
+    }
+    out.push("Init == /\\ ${pcal_join_strings(init_parts, slash_and.clone())}\n\n")
+    for d in act_defs.clone() {
+        out.push(d.clone())
+        out.push("\n\n")
+    }
+    out.push("${termin_def}\n\n")
+    out.push("${next_def}\n\n")
+    out.push("${spec_def}\n")
+    out
+}
+
+fn find_substr(src: str, from: u64, pat: str) -> Option<u64> {
+    let n = src.len()
+    let i = from
+    if pat.len() == 0 { return .Some(from) }
+    while i + pat.len() <= n {
+        if starts_at(src, i, pat.clone()) {
+            return .Some(i)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn find_last_module_end(src: str) -> u64 {
+    let marker = "\n===="
+    let n = src.len()
+    let last: u64 = n
+    let from: u64 = 0
+    let going = true
+    while going {
+        match find_substr(src, from, marker.clone()) {
+            .Some(p) => { last = p + 1; from = p + 1 },
+            .None => going = false,
+        }
+    }
+    last
+}
+
+fn strip_old_translation(src: str) -> (str, u64) {
+    let begin_pat = "\\* BEGIN TRANSLATION"
+    let end_pat = "\\* END TRANSLATION"
+    match find_substr(src, 0, begin_pat.clone()) {
+        .Some(b) => {
+            let after_b = b + begin_pat.len()
+            match find_substr(src, after_b, end_pat.clone()) {
+                .Some(e) => {
+                    let end_pos = e + end_pat.len()
+                    let prefix = src[0..b].clone()
+                    let suffix = src[end_pos..src.len()].clone()
+                    ("${prefix}${suffix}".clone(), b)
+                },
+                .None => (src.clone(), b),
+            }
+        },
+        .None => (src.clone(), find_last_module_end(src)),
+    }
+}
+
+pub fn translate_pluscal(src: str) -> Option<str> fails { PcalError } {
+    let loc = match find_algorithm(src.clone())? {
+        .Some(l) => l,
+        .None => return .None,
+    }
+    let body = src[loc.start..loc.end].clone()
+    let toks = pcal_tokenize(body.clone())
+    let p = PCalParser { toks, pos: 0, src: body, macros: [], gen: 0 }
+    let fair_alg = if loc.start >= 6 {
+        src[loc.start - 6..loc.start] == "--fair"
+    } else { false }
+    let alg = pcal_parse_top(mut p, loc.name.clone(), fair_alg, loc.c_syntax)?
+    let translation = translate_alg(alg)?
+    let (stripped, insert_at) = strip_old_translation(src.clone())
+    let prefix = stripped[0..insert_at].clone()
+    let suffix = stripped[insert_at..stripped.len()].clone()
+    let result = "${prefix}\\* BEGIN TRANSLATION (tla-blood pluscal)\n${translation}\\* END TRANSLATION\n${suffix}"
+    .Some(result)
+}
+
+
