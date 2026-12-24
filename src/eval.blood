@@ -1045,7 +1045,16 @@ pub fn apply_operator(m: Module, op: Expr, values: Vec<Value>, env: Env) -> Valu
             if op_local_lookup(env.clone(), name.clone()) is .Some(inner) {
                 apply_operator(m, inner, values, env)?
             } else if name == "SUBSET" && values.len() == 1 {
+                if values[0] is Value.Powerset(_) {
+                    return values[0].clone()
+                }
+                if values[0] is Value.NatSet || values[0] is Value.IntSet {
+                    return Value.Powerset(values[0].clone())
+                }
                 let items = match values[0].clone() { Value.Set(xs) => xs, _ => fail EvalError { message: "SUBSET requires a set" } }
+                if items.len() > 16 {
+                    return Value.Powerset(values[0].clone())
+                }
                 let out: Vec<Value> = []
                 let total: u64 = 1u64 << items.len()
                 let mask: u64 = 0
@@ -1085,12 +1094,25 @@ priv fn sort_values(xs: Vec<Value>) -> Vec<Value> {
 }
 
 priv fn eval_record_set(m: Module, fields: Vec<(str, Expr)>, env: Env) -> Vec<Outcome> fails { EvalError } {
+    let field_vals: Vec<(str, Value)> = []
+    let cur_env = env.clone()
+    let all_finite = true
+    for f in fields.clone() {
+        let o = eval_single(m, f.1.clone(), cur_env.clone())?
+        cur_env = o.env
+        match o.value.clone() {
+            Value.Set(_) => (),
+            _ => all_finite = false,
+        }
+        field_vals.push((f.0.clone(), o.value.clone()))
+    }
+    if !all_finite {
+        return outcome(Value.RecordSet(field_vals), cur_env)
+    }
     let partials: Vec<Vec<(str, Value)>> = []
     partials.push([])
-    let cur_env = env.clone()
-    for f in fields {
-        let o = eval_single(m, f.1.clone(), cur_env.clone())?
-        let items = match o.value {
+    for f in field_vals {
+        let items = match f.1.clone() {
             Value.Set(xs) => xs,
             _ => fail EvalError { message: "record set field '${f.0}' must be a set" },
         }
@@ -1114,40 +1136,42 @@ priv fn eval_record_set(m: Module, fields: Vec<(str, Expr)>, env: Env) -> Vec<Ou
 priv fn eval_func_set(m: Module, domain: Expr, codomain: Expr, env: Env) -> Vec<Outcome> fails { EvalError } {
     let do_ = eval_single(m, domain, env.clone())?
     let co = eval_single(m, codomain, do_.env.clone())?
-    let infinite_dom = do_.value is Value.NatSet || do_.value is Value.IntSet || do_.value is Value.StrSet || do_.value is Value.StrSet
-    let dom = match do_.value {
-        Value.Set(items) => items,
-        _ => if infinite_dom {
-            if co.value is Value.Set(cs) && cs.len() == 0 {
-                return outcome(make_set([]), co.env)
+    let dom_v = do_.value.clone()
+    let cod_v = co.value.clone()
+    let mut_out: Option<Vec<Outcome>> = .None
+    match (dom_v.clone(), cod_v.clone()) {
+        (Value.Set(dom), Value.Set(cod)) if cod.len() == 0 => {
+            if dom.len() == 0 {
+                return outcome(make_set([make_func([])]), co.env)
             }
-            fail EvalError { message: "function set domain is infinite" }
-        } else {
-            fail EvalError { message: "function set domain must be a set" }
+            return outcome(make_set([]), co.env)
         },
+        (_, Value.Set(cod)) if cod.len() == 0 => return outcome(make_set([]), co.env),
+        _ => (),
     }
-    let cod = match co.value {
-        Value.Set(items) => items,
-        _ => fail EvalError { message: "function set codomain must be a set" },
-    }
-    let partials: Vec<Vec<(Value, Value)>> = []
-    partials.push([])
-    for d in dom {
-        let next: Vec<Vec<(Value, Value)>> = []
-        for p in partials {
-            for c in cod {
-                let q = p.clone()
-                q.push((d.clone(), c.clone()))
-                next.push(q)
+    match (dom_v.clone(), cod_v.clone()) {
+        (Value.Set(dom), Value.Set(cod)) => {
+            let partials: Vec<Vec<(Value, Value)>> = []
+            partials.push([])
+            for d in dom {
+                let next: Vec<Vec<(Value, Value)>> = []
+                for p in partials {
+                    for c in cod.clone() {
+                        let q = p.clone()
+                        q.push((d.clone(), c.clone()))
+                        next.push(q)
+                    }
+                }
+                partials = next
             }
-        }
-        partials = next
+            let items: Vec<Value> = []
+            for p in partials {
+                items.push(make_func(p.clone()))
+            }
+            outcome(make_set(items), co.env)
+        },
+        _ => outcome(Value.FuncSet(dom_v, cod_v), co.env),
     }
-    let items: Vec<Value> = []
-    for p in partials {
-        items.push(make_func(p.clone()))
-    }
-    outcome(make_set(items), co.env)
 }
 
 priv fn eval_case(m: Module, arms: Vec<(Expr, Expr)>, default: Option<Expr>, move env: Env) -> Vec<Outcome> fails { EvalError } {
@@ -1355,6 +1379,512 @@ priv fn k_subsets(items: Vec<Value>, k: i64) -> Vec<Value> {
         mask += 1
     }
     out
+}
+
+priv fn op_tag(op: BinOp) -> str {
+    match op {
+        BinOp.Eq => "=",
+        BinOp.Neq => "#",
+        BinOp.Lt => "<",
+        BinOp.Le => "<=",
+        BinOp.Gt => ">",
+        BinOp.Ge => ">=",
+        BinOp.And => "/\\",
+        BinOp.Or => "\\/",
+        BinOp.Implies => "=>",
+        BinOp.Iff => "<=>",
+        BinOp.In => "\\in",
+        BinOp.NotIn => "\\notin",
+        BinOp.Subseteq => "\\subseteq",
+        BinOp.Union => "\\cup",
+        BinOp.Inter => "\\cap",
+        BinOp.Diff => "\\",
+        BinOp.Cartesian => "\\X",
+        BinOp.SeqConcat => "\\o",
+        BinOp.LeadsTo => "~>",
+        BinOp.Range => "..",
+        BinOp.Add => "+",
+        BinOp.Sub => "-",
+        BinOp.Mul => "*",
+        BinOp.Div => "/",
+        BinOp.Mod => "%",
+    }
+}
+
+priv fn expr_fingerprint(e: Expr) -> str {
+    match e {
+        Expr.Int(n) => "i${n}",
+        Expr.Bool(b) => if b { "T" } else { "F" },
+        Expr.Str(s) => "s${s.len()}:$s",
+        Expr.At => "@",
+        Expr.Var(n) => "v$n",
+        Expr.Prime(n) => "p$n",
+        Expr.Unary(op, x) => "u(${expr_fingerprint(x)})",
+        Expr.Binary(op, l, r) => "b${op_tag(op)}(${expr_fingerprint(l)},${expr_fingerprint(r)})",
+        Expr.OpCall(n, args) => {
+            let out: str = "c$n("
+            for a in args { out.push(expr_fingerprint(a.clone())) }
+            out.push(")")
+            out
+        },
+        Expr.Apply(f, args) => {
+            let out: str = "a(${expr_fingerprint(f)}:"
+            for a in args { out.push(expr_fingerprint(a.clone())) }
+            out.push(")")
+            out
+        },
+        Expr.Field(b, n) => "f(${expr_fingerprint(b)}.$n)",
+        Expr.SetEnum(items) => {
+            let out: str = "se["
+            for it in items { out.push(expr_fingerprint(it.clone())) }
+            out.push("]")
+            out
+        },
+        Expr.Tuple(items) => {
+            let out: str = "t["
+            for it in items { out.push(expr_fingerprint(it.clone())) }
+            out.push("]")
+            out
+        },
+        Expr.Record(fs) => {
+            let out: str = "r["
+            for f in fs { out.push(f.0.clone()); out.push("="); out.push(expr_fingerprint(f.1.clone())) }
+            out.push("]")
+            out
+        },
+        Expr.If(c, a, b) => "if(${expr_fingerprint(c)},${expr_fingerprint(a)},${expr_fingerprint(b)})",
+        Expr.Quant(_, bs, b) => {
+            let out: str = "q["
+            for bi in bs { out.push(bi.name.clone()); out.push(":"); out.push(expr_fingerprint(bi.domain.clone())) }
+            out.push("](")
+            out.push(expr_fingerprint(b))
+            out.push(")")
+            out
+        },
+        Expr.SetFilter(bs, b) => {
+            let out: str = "sf["
+            for bi in bs { out.push(bi.name.clone()); out.push(":"); out.push(expr_fingerprint(bi.domain.clone())) }
+            out.push("](")
+            out.push(expr_fingerprint(b))
+            out.push(")")
+            out
+        },
+        Expr.SetMap(b, bs) => {
+            let out: str = "sm["
+            for bi in bs { out.push(bi.name.clone()); out.push(":"); out.push(expr_fingerprint(bi.domain.clone())) }
+            out.push("](")
+            out.push(expr_fingerprint(b))
+            out.push(")")
+            out
+        },
+        Expr.Lambda(ps, b) => {
+            let out: str = "l["
+            for p in ps { out.push(p.clone()) }
+            out.push("](")
+            out.push(expr_fingerprint(b))
+            out.push(")")
+            out
+        },
+        _ => "x",
+    }
+}
+
+priv fn bind_binder(env: Env, name: str, item: Value) -> Env {
+    let e2 = env.clone()
+    if name.contains(",") {
+        let names = name.split(",")
+        match item {
+            Value.Tuple(parts) => {
+                for j in 0..names.len() {
+                    if j < parts.len() {
+                        e2.locals.push((names[j].clone(), parts[j].clone()))
+                    }
+                }
+            },
+            Value.Seq(parts) => {
+                for j in 0..names.len() {
+                    if j < parts.len() {
+                        e2.locals.push((names[j].clone(), parts[j].clone()))
+                    }
+                }
+            },
+            _ => e2.locals.push((name.clone(), item.clone())),
+        }
+    } else {
+        e2.locals.push((name.clone(), item.clone()))
+    }
+    e2
+}
+
+priv fn split_names(name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur: str = ""
+    for c in name.chars() {
+        if c == 44u32 {
+            out.push(cur.trim().clone())
+            cur = ""
+        } else {
+            cur.push(std.text.from_scalar(c))
+        }
+    }
+    if cur.trim().len() > 0 {
+        out.push(cur.trim().clone())
+    }
+    out
+}
+
+priv fn set_member(m: Module, elem: Value, setv: Value) -> bool fails { EvalError } {
+    match setv {
+        Value.Set(items) => set_contains(items, elem),
+        Value.NatSet => int_set_allows(Value.NatSet, elem),
+        Value.IntSet => int_set_allows(Value.IntSet, elem),
+        Value.StrSet => match elem { Value.Str(_) => true, _ => false },
+        Value.Product(a, b) => {
+            let doms: Vec<Value> = []
+            match flatten_product(a.clone()) {
+                .Some(parts) => { for p in parts { doms.push(p.clone()) } },
+                .None => doms.push(a.clone()),
+            }
+            match flatten_product(b.clone()) {
+                .Some(parts) => { for p in parts { doms.push(p.clone()) } },
+                .None => doms.push(b.clone()),
+            }
+            match elem {
+                Value.Tuple(parts) => {
+                    if parts.len() == doms.len() {
+                        let ok = true
+                        for i in 0..parts.len() {
+                            if !set_member(m, parts[i].clone(), doms[i].clone())? {
+                                ok = false
+                            }
+                        }
+                        ok
+                    } else if parts.len() == 2 && doms.len() == 2 {
+                        set_member(m, parts[0].clone(), doms[0].clone())? && set_member(m, parts[1].clone(), doms[1].clone())?
+                    } else {
+                        false
+                    }
+                },
+                Value.Seq(parts) => {
+                    if parts.len() == doms.len() {
+                        let ok = true
+                        for i in 0..parts.len() {
+                            if !set_member(m, parts[i].clone(), doms[i].clone())? {
+                                ok = false
+                            }
+                        }
+                        ok
+                    } else {
+                        false
+                    }
+                },
+                _ => false,
+            }
+        },
+        Value.FuncSet(dom, cod) => match elem {
+            Value.Func(pairs) => {
+                let keys: Vec<Value> = []
+                for p in pairs.clone() { keys.push(p.0.clone()) }
+                let same_dom = value_eq(make_set(keys), dom)
+                let vals_ok = true
+                for p in pairs {
+                    if !set_member(m, p.1.clone(), cod.clone())? {
+                        vals_ok = false
+                    }
+                }
+                same_dom && vals_ok
+            },
+            Value.LazyFunc(_, _, _, _, _, _) => {
+                // A symbolic function can only be checked when its domain matches and
+                // every domain value is known; conservative membership check.
+                false
+            },
+            Value.ConstFunc(d, v) => value_eq(d, dom) && set_member(m, v, cod)?,
+            Value.Seq(items) => {
+                let keys: Vec<Value> = []
+                let ok = true
+                for i in 0..items.len() {
+                    keys.push(Value.Int((i + 1).to_i64()))
+                    if !set_member(m, items[i].clone(), cod.clone())? { ok = false }
+                }
+                ok && value_eq(make_set(keys), dom)
+            },
+            Value.Tuple(items) => {
+                let keys: Vec<Value> = []
+                let ok = true
+                for i in 0..items.len() {
+                    keys.push(Value.Int((i + 1).to_i64()))
+                    if !set_member(m, items[i].clone(), cod.clone())? { ok = false }
+                }
+                ok && value_eq(make_set(keys), dom)
+            },
+            _ => false,
+        },
+        Value.RecordSet(fields) => match elem {
+            Value.Rec(fs) => {
+                if fs.len() != fields.len() {
+                    false
+                } else {
+                    let ok = true
+                    for i in 0..fields.len() {
+                        match rec_lookup(fs.clone(), fields[i].0.clone()) {
+                            .Some(v) => {
+                                if !set_member(m, v, fields[i].1.clone())? {
+                                    ok = false
+                                }
+                            },
+                            .None => ok = false,
+                        }
+                    }
+                    ok
+                }
+            },
+            _ => false,
+        },
+        Value.Powerset(base) => match elem {
+            Value.Set(xs) => {
+                let ok = true
+                for x in xs {
+                    if !set_member(m, x.clone(), base.clone())? {
+                        ok = false
+                    }
+                }
+                ok
+            },
+            _ => false,
+        },
+        Value.SeqSet(base) => match elem {
+            Value.Seq(xs) => {
+                let ok = true
+                for x in xs {
+                    if !set_member(m, x.clone(), base.clone())? {
+                        ok = false
+                    }
+                }
+                ok
+            },
+            Value.Tuple(xs) => {
+                let ok = true
+                for x in xs {
+                    if !set_member(m, x.clone(), base.clone())? {
+                        ok = false
+                    }
+                }
+                ok
+            },
+            _ => false,
+        },
+        Value.UnionSet(a, b) => {
+            set_member(m, elem.clone(), a)? || set_member(m, elem, b)?
+        },
+        Value.DiffSet(a, b) => {
+            set_member(m, elem.clone(), a)? && !set_member(m, elem, b)?
+        },
+        Value.LazySet(dom, name, body, captured, _) => {
+            if set_member(m, elem.clone(), dom)? {
+                let e2 = bind_binder(captured, name, elem)
+                let o = eval_single(m, body, e2)?
+                match o.value {
+                    Value.Bool(b) => b,
+                    _ => fail EvalError { message: "set filter body must be a boolean" },
+                }
+            } else {
+                false
+            }
+        },
+        _ => false,
+    }
+}
+
+priv fn flatten_product(v: Value) -> Option<Vec<Value>> {
+    match v.clone() {
+        Value.Product(a, b) => {
+            let out: Vec<Value> = []
+            match flatten_product(a.clone()) {
+                .Some(pa) => { for x in pa { out.push(x.clone()) } },
+                .None => out.push(a.clone()),
+            }
+            match flatten_product(b.clone()) {
+                .Some(pb) => { for x in pb { out.push(x.clone()) } },
+                .None => out.push(b.clone()),
+            }
+            .Some(out)
+        },
+        _ => .None,
+    }
+}
+
+priv fn set_subseteq(m: Module, a: Value, b: Value) -> bool fails { EvalError } {
+    match a.clone() {
+        Value.Set(items) => {
+            let ok = true
+            for x in items {
+                if !set_member(m, x.clone(), b.clone())? {
+                    ok = false
+                }
+            }
+            ok
+        },
+        Value.NatSet => match b.clone() {
+            Value.NatSet => true,
+            Value.IntSet => true,
+            _ => false,
+        },
+        Value.IntSet => match b.clone() {
+            Value.IntSet => true,
+            _ => false,
+        },
+        Value.StrSet => match b.clone() {
+            Value.StrSet => true,
+            _ => false,
+        },
+        Value.Powerset(x) => match b.clone() {
+            Value.Powerset(y) => set_subseteq(m, x, y)?,
+            _ => false,
+        },
+        Value.FuncSet(d1, c1) => match b.clone() {
+            Value.FuncSet(d2, c2) => value_eq(d1, d2) && set_subseteq(m, c1, c2)?,
+            _ => false,
+        },
+        Value.SeqSet(x) => match b.clone() {
+            Value.SeqSet(y) => set_subseteq(m, x, y)?,
+            _ => false,
+        },
+        Value.Product(a1, b1) => match b.clone() {
+            Value.Product(a2, b2) => set_subseteq(m, a1, a2)? && set_subseteq(m, b1, b2)?,
+            _ => false,
+        },
+        Value.RecordSet(f1) => match b.clone() {
+            Value.RecordSet(f2) => {
+                if f1.len() != f2.len() {
+                    false
+                } else {
+                    let ok = true
+                    for i in 0..f1.len() {
+                        match rec_lookup(f2.clone(), f1[i].0.clone()) {
+                            .Some(v2) => {
+                                if !set_subseteq(m, f1[i].1.clone(), v2)? { ok = false }
+                            },
+                            .None => ok = false,
+                        }
+                    }
+                    ok
+                }
+            },
+            _ => false,
+        },
+        Value.UnionSet(x, y) => set_subseteq(m, x, b.clone())? && set_subseteq(m, y, b)?,
+        Value.DiffSet(x, __y) => set_subseteq(m, x, b)?,
+        Value.ConstFunc(_, _) => set_member(m, a.clone(), b)?,
+        Value.LazyFunc(_, _, _, _, _, _) => set_member(m, a.clone(), b)?,
+        _ => value_eq(a.clone(), b.clone()),
+    }
+}
+
+priv fn set_intersect_symbolic(m: Module, a: Value, b: Value) -> Value fails { EvalError } {
+    match (a.clone(), b.clone()) {
+        (Value.SeqSet(x), Value.SeqSet(y)) => return Value.SeqSet(set_intersect_symbolic(m, x, y)?),
+        (Value.Powerset(x), Value.Powerset(y)) => return Value.Powerset(set_intersect_symbolic(m, x, y)?),
+        _ => (),
+    }
+    match a.clone() {
+        Value.Set(xs) => {
+            let out: Vec<Value> = []
+            for x in xs {
+                if set_member(m, x.clone(), b.clone())? { out.push(x.clone()) }
+            }
+            make_set(out)
+        },
+        Value.NatSet => match b.clone() {
+            Value.NatSet => Value.NatSet,
+            Value.IntSet => Value.NatSet,
+            Value.Set(xs) => {
+                let out: Vec<Value> = []
+                for x in xs { if int_set_allows(Value.NatSet, x.clone()) { out.push(x.clone()) } }
+                make_set(out)
+            },
+            _ => make_set([]),
+        },
+        Value.IntSet => match b.clone() {
+            Value.IntSet => Value.IntSet,
+            Value.NatSet => Value.NatSet,
+            Value.Set(xs) => {
+                let out: Vec<Value> = []
+                for x in xs { if int_set_allows(Value.IntSet, x.clone()) { out.push(x.clone()) } }
+                make_set(out)
+            },
+            _ => make_set([]),
+        },
+        Value.StrSet => match b.clone() {
+            Value.StrSet => Value.StrSet,
+            Value.Set(xs) => {
+                let out: Vec<Value> = []
+                for x in xs { if x is Value.Str(_) { out.push(x.clone()) } }
+                make_set(out)
+            },
+            _ => make_set([]),
+        },
+        _ => match b.clone() {
+            Value.Set(ys) => {
+                let out: Vec<Value> = []
+                for y in ys {
+                    if set_member(m, y.clone(), a.clone())? { out.push(y.clone()) }
+                }
+                make_set(out)
+            },
+            Value.NatSet => match a.clone() {
+                Value.IntSet => Value.NatSet,
+                _ => make_set([]),
+            },
+            Value.IntSet => match a.clone() {
+                Value.IntSet => Value.IntSet,
+                _ => make_set([]),
+            },
+            _ => make_set([]),
+        },
+    }
+}
+
+priv fn set_union_value(m: Module, a: Value, b: Value) -> Value fails { EvalError } {
+    match (a.clone(), b.clone()) {
+        (Value.Set(xs), Value.Set(ys)) => {
+            let items: Vec<Value> = []
+            for x in xs { items.push(x.clone()) }
+            for y in ys { items.push(y.clone()) }
+            make_set(items)
+        },
+        (Value.IntSet, _) => Value.IntSet,
+        (_, Value.IntSet) => Value.IntSet,
+        (Value.StrSet, _) => Value.StrSet,
+        (_, Value.StrSet) => Value.StrSet,
+        (Value.NatSet, Value.NatSet) => Value.NatSet,
+        (Value.NatSet, _) => Value.UnionSet(a.clone(), b.clone()),
+        (_, Value.NatSet) => Value.UnionSet(a.clone(), b.clone()),
+        (Value.Set(xs), _) => {
+            if xs.len() == 0 { b } else { Value.UnionSet(a.clone(), b.clone()) }
+        },
+        (_, Value.Set(ys)) => {
+            if ys.len() == 0 { a } else { Value.UnionSet(a.clone(), b.clone()) }
+        },
+        _ => Value.UnionSet(a.clone(), b.clone()),
+    }
+}
+
+priv fn set_diff_value(m: Module, a: Value, b: Value) -> Value fails { EvalError } {
+    match (a.clone(), b.clone()) {
+        (Value.Set(xs), Value.Set(ys)) => {
+            let items: Vec<Value> = []
+            for x in xs { if !set_contains(ys.clone(), x.clone()) { items.push(x.clone()) } }
+            make_set(items)
+        },
+        (Value.Set(xs), _) => {
+            let items: Vec<Value> = []
+            for x in xs { if !set_member(m, x.clone(), b.clone())? { items.push(x.clone()) } }
+            make_set(items)
+        },
+        (Value.StrSet, Value.StrSet) => make_set([]),
+        _ => Value.DiffSet(a.clone(), b.clone()),
+    }
 }
 
 priv fn int_set_allows(kind: Value, x: Value) -> bool {
@@ -1720,7 +2250,8 @@ priv fn eval_op_call(m: Module, name: str, args: Vec<Expr>, move env: Env) -> Ve
         return outcome(make_set(out), bo.env)
     }
     if name == "Seq" && args.len() == 1 && find_with_arity_idx(m, name.clone(), 1) is .None {
-        fail EvalError { message: "Seq(S) is an infinite set; only membership is supported" }
+        let o = eval_single(m, args[0].clone(), env)?
+        return outcome(Value.SeqSet(o.value), o.env)
     }
     if name == "Flatten" && args.len() == 1 {
         let o = eval_single(m, args[0].clone(), env)?
@@ -2006,15 +2537,18 @@ priv fn eval_op_call(m: Module, name: str, args: Vec<Expr>, move env: Env) -> Ve
     }
     if name == "SUBSET" && args.len() == 1 {
         let o = eval_single(m, args[0].clone(), env)?
-        if o.value is Value.NatSet || o.value is Value.IntSet {
+        if o.value is Value.Powerset(_) {
             return outcome(o.value.clone(), o.env)
+        }
+        if o.value is Value.NatSet || o.value is Value.IntSet {
+            return outcome(Value.Powerset(o.value.clone()), o.env)
         }
         let items = match o.value.clone() {
             Value.Set(xs) => xs,
             _ => fail EvalError { message: "SUBSET requires a set" },
         }
         if items.len() > 16 {
-            fail EvalError { message: "SUBSET of a set with more than 16 elements is too large" }
+            return outcome(Value.Powerset(o.value.clone()), o.env)
         }
         let out: Vec<Value> = []
         let total: u64 = 1u64 << items.len()
@@ -2033,22 +2567,44 @@ priv fn eval_op_call(m: Module, name: str, args: Vec<Expr>, move env: Env) -> Ve
     }
     if name == "UNION" && args.len() == 1 {
         let o = eval_single(m, args[0].clone(), env)?
-        let outer = match o.value {
+        let outer = match o.value.clone() {
             Value.Set(xs) => xs,
+            Value.Powerset(x) => return outcome(x, o.env),
             _ => fail EvalError { message: "UNION requires a set of sets" },
         }
         let merged: Vec<Value> = []
         let has_inf = 0u64
-        for inner in outer {
-            match inner {
+        let symbolic: Vec<Value> = []
+        let all_plain = true
+        for inner in outer.clone() {
+            match inner.clone() {
                 Value.Set(xs) => { for x in xs { merged.push(x.clone()) } },
-                Value.NatSet => { has_inf = 1u64 },
-                Value.IntSet => { has_inf = 2u64 },
+                Value.NatSet => { has_inf = 1u64; all_plain = false },
+                Value.IntSet => { has_inf = 2u64; all_plain = false },
+                Value.FuncSet(_, _) => { symbolic.push(inner.clone()); all_plain = false },
+                Value.RecordSet(_) => { symbolic.push(inner.clone()); all_plain = false },
+                Value.Powerset(_) => { symbolic.push(inner.clone()); all_plain = false },
+                Value.SeqSet(_) => { symbolic.push(inner.clone()); all_plain = false },
+                Value.Product(_, _) => { symbolic.push(inner.clone()); all_plain = false },
+                Value.UnionSet(_, _) => { symbolic.push(inner.clone()); all_plain = false },
+                Value.DiffSet(_, _) => { symbolic.push(inner.clone()); all_plain = false },
+                Value.LazySet(_, _, _, _, _) => { symbolic.push(inner.clone()); all_plain = false },
                 _ => fail EvalError { message: "UNION requires a set of sets" },
             }
         }
         if has_inf == 2u64 { return outcome(Value.IntSet, o.env) }
         if has_inf == 1u64 { return outcome(Value.NatSet, o.env) }
+        if !all_plain {
+            if merged.len() == 0 && symbolic.len() == 1 {
+                return outcome(symbolic[0].clone(), o.env)
+            }
+            let acc = make_set(merged)
+            for x in symbolic {
+                let acc2 = Value.UnionSet(acc.clone(), x.clone())
+                acc = acc2
+            }
+            return outcome(acc, o.env)
+        }
         return outcome(make_set(merged), o.env)
     }
     if name == "ToString" && args.len() == 1 {
@@ -2197,7 +2753,7 @@ priv fn eval_op_call(m: Module, name: str, args: Vec<Expr>, move env: Env) -> Ve
     if name == "DOMAIN" && args.len() == 1 {
         let o = eval_single(m, args[0].clone(), env)?
         let keys: Vec<Value> = []
-        match o.value {
+        match o.value.clone() {
             Value.Func(pairs) => { for p in pairs { keys.push(p.0.clone()) } },
             Value.Rec(fields) => { for f in fields { keys.push(Value.Str(f.0.clone())) } },
             Value.Seq(items) => {
@@ -2206,6 +2762,8 @@ priv fn eval_op_call(m: Module, name: str, args: Vec<Expr>, move env: Env) -> Ve
             Value.Tuple(items) => {
                 for i in 0..items.len() { keys.push(Value.Int((i + 1).to_i64())) }
             },
+            Value.LazyFunc(dom, _, _, _, _, _) => return outcome(dom, o.env),
+            Value.ConstFunc(dom, _) => return outcome(dom, o.env),
             _ => fail EvalError { message: "DOMAIN requires a function, record or sequence" },
         }
         return outcome(make_set(keys), o.env)
@@ -2937,6 +3495,67 @@ priv fn find_with_arity_idx(m: Module, name: str, n: u64) -> Option<u64> {
     }
 }
 
+priv fn apply_func_value(m: Module, fval: Value, key: Value, env: Env) -> Value fails { EvalError } {
+    match fval.clone() {
+        Value.Func(pairs) => match func_lookup(pairs, key.clone()) {
+            .Some(v) => v,
+            .None => fail EvalError { message: "function application: key not in domain" },
+        },
+        Value.Rec(fields) => match key.clone() {
+            Value.Str(name) => match rec_lookup(fields, name) {
+                .Some(v) => v,
+                .None => fail EvalError { message: "record has no field '$name'" },
+            },
+            _ => fail EvalError { message: "record index must be a string" },
+        },
+        Value.Seq(items) => match key.clone() {
+            Value.Int(i) => {
+                if i >= 1 && i <= items.len().to_i64() {
+                    items[(i - 1).to_u64()].clone()
+                } else {
+                    fail EvalError { message: "sequence index $i out of bounds" }
+                }
+            },
+            _ => fail EvalError { message: "sequence index must be an integer" },
+        },
+        Value.Tuple(items) => match key.clone() {
+            Value.Int(i) => {
+                if i >= 1 && i <= items.len().to_i64() {
+                    items[(i - 1).to_u64()].clone()
+                } else {
+                    fail EvalError { message: "tuple index $i out of bounds" }
+                }
+            },
+            _ => fail EvalError { message: "tuple index must be an integer" },
+        },
+        Value.LazyFunc(dom, name, body, cap, ovs, lk) => {
+            let found: Option<Value> = .None
+            for p in ovs.clone() {
+                if value_eq(p.0.clone(), key.clone()) { found = .Some(p.1.clone()) }
+            }
+            match found {
+                .Some(v) => v,
+                .None => {
+                    if !set_member(m, key.clone(), dom.clone())? {
+                        fail EvalError { message: "function application: key not in domain" }
+                    }
+                    let e2 = bind_binder(cap.clone(), name, key.clone())
+                    let o = eval_single(m, body, e2)?
+                    o.value
+                },
+            }
+        },
+        Value.ConstFunc(dom, v) => {
+            if set_member(m, key.clone(), dom.clone())? {
+                v
+            } else {
+                fail EvalError { message: "function application: key not in domain" }
+            }
+        },
+        _ => fail EvalError { message: "cannot apply a non-function" },
+    }
+}
+
 priv fn eval_apply(m: Module, f: Expr, args: Vec<Expr>, move env: Env) -> Vec<Outcome> fails { EvalError } {
     match f.clone() {
         Expr.OpCall(nm, a) => {
@@ -3021,40 +3640,8 @@ priv fn eval_apply(m: Module, f: Expr, args: Vec<Expr>, move env: Env) -> Vec<Ou
         cur = o.env
     }
     let key = if keys.len() == 1 { keys[0].clone() } else { Value.Tuple(keys.clone()) }
-    match fval {
-        Value.Func(pairs) => match func_lookup(pairs, key) {
-            .Some(v) => outcome(v, cur),
-            .None => fail EvalError { message: "function application: key not in domain" },
-        },
-        Value.Rec(fields) => match key {
-            Value.Str(name) => match rec_lookup(fields, name) {
-                .Some(v) => outcome(v, cur),
-                .None => fail EvalError { message: "record has no field '$name'" },
-            },
-            _ => fail EvalError { message: "record index must be a string" },
-        },
-        Value.Seq(items) => match key {
-            Value.Int(i) => {
-                if i >= 1 && i <= items.len().to_i64() {
-                    outcome(items[(i - 1).to_u64()].clone(), cur)
-                } else {
-                    fail EvalError { message: "sequence index $i out of bounds" }
-                }
-            },
-            _ => fail EvalError { message: "sequence index must be an integer" },
-        },
-        Value.Tuple(items) => match key {
-            Value.Int(i) => {
-                if i >= 1 && i <= items.len().to_i64() {
-                    outcome(items[(i - 1).to_u64()].clone(), cur)
-                } else {
-                    fail EvalError { message: "tuple index $i out of bounds" }
-                }
-            },
-            _ => fail EvalError { message: "tuple index must be an integer" },
-        },
-        _ => fail EvalError { message: "cannot apply a non-function" },
-    }
+    let res = apply_func_value(m, fval, key, cur.clone())?
+    outcome(res, cur)
 }
 
 priv fn eval_field(m: Module, base: Expr, name: str, move env: Env) -> Vec<Outcome> fails { EvalError } {
@@ -3190,40 +3777,7 @@ pub fn eval_value(m: Module, e: Expr, env: Env) -> Value fails { EvalError, NotP
                 keys.push(eval_value(m, a, env)?)
             }
             let key = if keys.len() == 1 { keys[0].clone() } else { Value.Tuple(keys.clone()) }
-            match fval {
-                Value.Func(pairs) => match func_lookup(pairs, key) {
-                    .Some(v) => v,
-                    .None => fail EvalError { message: "function application: key not in domain" },
-                },
-                Value.Rec(fields) => match key {
-                    Value.Str(name) => match rec_lookup(fields, name) {
-                        .Some(v) => v,
-                        .None => fail EvalError { message: "record has no field '$name'" },
-                    },
-                    _ => fail EvalError { message: "record index must be a string" },
-                },
-                Value.Seq(items) => match key {
-                    Value.Int(i) => {
-                        if i >= 1 && i <= items.len().to_i64() {
-                            items[(i - 1).to_u64()].clone()
-                        } else {
-                            fail EvalError { message: "sequence index $i out of bounds" }
-                        }
-                    },
-                    _ => fail EvalError { message: "sequence index must be an integer" },
-                },
-                Value.Tuple(items) => match key {
-                    Value.Int(i) => {
-                        if i >= 1 && i <= items.len().to_i64() {
-                            items[(i - 1).to_u64()].clone()
-                        } else {
-                            fail EvalError { message: "tuple index $i out of bounds" }
-                        }
-                    },
-                    _ => fail EvalError { message: "tuple index must be an integer" },
-                },
-                _ => fail EvalError { message: "cannot apply a non-function" },
-            }
+            apply_func_value(m, fval, key, env.clone())?
         },
         Expr.OpCall(name, args) => {
             if name == "Len" && args.len() == 1 {
@@ -3267,11 +3821,13 @@ pub fn eval_value(m: Module, e: Expr, env: Env) -> Value fails { EvalError, NotP
             if name == "DOMAIN" && args.len() == 1 {
                 let v = eval_value(m, args[0].clone(), env)?
                 let keys: Vec<Value> = []
-                match v {
+                match v.clone() {
                     Value.Func(pairs) => { for p in pairs { keys.push(p.0.clone()) } },
                     Value.Rec(fields) => { for f in fields { keys.push(Value.Str(f.0.clone())) } },
                     Value.Seq(items) => { for i in 0..items.len() { keys.push(Value.Int((i + 1).to_i64())) } },
                     Value.Tuple(items) => { for i in 0..items.len() { keys.push(Value.Int((i + 1).to_i64())) } },
+                    Value.LazyFunc(dom, _, _, _, _, _) => return dom,
+                    Value.ConstFunc(dom, _) => return dom,
                     _ => fail EvalError { message: "DOMAIN requires a function, record or sequence" },
                 }
                 return make_set(keys)
@@ -3291,17 +3847,24 @@ pub fn eval_value(m: Module, e: Expr, env: Env) -> Value fails { EvalError, NotP
                 let v = eval_value(m, args[0].clone(), env)?
                 return Value.Str(value_to_string(v))
             }
+            if name == "Seq" && args.len() == 1 {
+                let v = eval_value(m, args[0].clone(), env)?
+                return Value.SeqSet(v)
+            }
             if name == "SUBSET" && args.len() == 1 {
                 let v = eval_value(m, args[0].clone(), env)?
-                if v is Value.NatSet || v is Value.IntSet || v is Value.StrSet {
+                if v is Value.Powerset(_) {
                     return v
                 }
-                let items = match v {
+                if v is Value.NatSet || v is Value.IntSet || v is Value.StrSet {
+                    return Value.Powerset(v)
+                }
+                let items = match v.clone() {
                     Value.Set(xs) => xs,
                     _ => fail EvalError { message: "SUBSET requires a set" },
                 }
                 if items.len() > 16 {
-                    fail EvalError { message: "SUBSET of a set with more than 16 elements is too large" }
+                    return Value.Powerset(v)
                 }
                 let out: Vec<Value> = []
                 let total: u64 = 1u64 << items.len()
@@ -3465,39 +4028,43 @@ pub fn eval_value(m: Module, e: Expr, env: Env) -> Value fails { EvalError, NotP
                     }
                 },
                 BinOp.Subseteq => {
-                    let a = match eval_value(m, left, env)? { Value.Set(xs) => xs, _ => fail EvalError { message: "subseteq requires sets" } }
-                    let b = match eval_value(m, right, env)? { Value.Set(xs) => xs, _ => fail EvalError { message: "subseteq requires sets" } }
-                    let sub = true
-                    for x in a {
-                        if !set_contains(b.clone(), x) { sub = false }
-                    }
-                    Value.Bool(sub)
+                    let a = eval_value(m, left, env.clone())?
+                    let b = eval_value(m, right, env)?
+                    Value.Bool(set_subseteq(m, a, b)?)
                 },
                 BinOp.Union => {
-                    let a = match eval_value(m, left, env)? { Value.Set(xs) => xs, _ => fail EvalError { message: "cup requires sets" } }
-                    let b = match eval_value(m, right, env)? { Value.Set(xs) => xs, _ => fail EvalError { message: "cup requires sets" } }
-                    let items: Vec<Value> = []
-                    for x in a { items.push(x.clone()) }
-                    for x in b { items.push(x.clone()) }
-                    make_set(items)
+                    let a = eval_value(m, left, env.clone())?
+                    let b = eval_value(m, right, env)?
+                    set_union_value(m, a, b)?
                 },
                 BinOp.Inter => {
-                    let a = match eval_value(m, left, env)? { Value.Set(xs) => xs, _ => fail EvalError { message: "cap requires sets" } }
-                    let b = match eval_value(m, right, env)? { Value.Set(xs) => xs, _ => fail EvalError { message: "cap requires sets" } }
-                    let items: Vec<Value> = []
-                    for x in a {
-                        if set_contains(b.clone(), x) { items.push(x.clone()) }
-                    }
-                    make_set(items)
+                    let a = eval_value(m, left, env.clone())?
+                    let b = eval_value(m, right, env)?
+                    set_intersect_symbolic(m, a, b)?
                 },
                 BinOp.Diff => {
-                    let a = match eval_value(m, left, env)? { Value.Set(xs) => xs, _ => fail EvalError { message: "diff requires sets" } }
-                    let b = match eval_value(m, right, env)? { Value.Set(xs) => xs, _ => fail EvalError { message: "diff requires sets" } }
-                    let items: Vec<Value> = []
-                    for x in a {
-                        if !set_contains(b.clone(), x) { items.push(x.clone()) }
+                    let a = eval_value(m, left, env.clone())?
+                    let b = eval_value(m, right, env)?
+                    set_diff_value(m, a, b)?
+                },
+                BinOp.Cartesian => {
+                    let a = eval_value(m, left, env.clone())?
+                    let b = eval_value(m, right, env)?
+                    match (a.clone(), b.clone()) {
+                        (Value.Set(xs), Value.Set(ys)) => {
+                            let items: Vec<Value> = []
+                            for x in xs {
+                                for y in ys.clone() {
+                                    let pair: Vec<Value> = []
+                                    pair.push(x.clone())
+                                    pair.push(y.clone())
+                                    items.push(Value.Tuple(pair))
+                                }
+                            }
+                            make_set(items)
+                        },
+                        _ => Value.Product(a, b),
                     }
-                    make_set(items)
                 },
                 _ => fail NotPure {},
             }
@@ -3525,6 +4092,111 @@ pub fn eval_value(m: Module, e: Expr, env: Env) -> Value fails { EvalError, NotP
             make_rec(vals)
         },
         Expr.Quant(kind, binders, body) => eval_value_quant(m, kind, binders, 0, body, env)?,
+        Expr.FuncSet(d, c) => {
+            let dv = eval_value(m, d, env.clone())?
+            let cv = eval_value(m, c, env)?
+            match (dv.clone(), cv.clone()) {
+                (Value.Set(dom), Value.Set(cod)) => {
+                    let partials: Vec<Vec<(Value, Value)>> = []
+                    partials.push([])
+                    for x in dom {
+                        let next: Vec<Vec<(Value, Value)>> = []
+                        for p in partials {
+                            for y in cod.clone() {
+                                let q = p.clone()
+                                q.push((x.clone(), y.clone()))
+                                next.push(q)
+                            }
+                        }
+                        partials = next
+                    }
+                    let out: Vec<Value> = []
+                    for p in partials { out.push(make_func(p.clone())) }
+                    make_set(out)
+                },
+                _ => Value.FuncSet(dv, cv),
+            }
+        },
+        Expr.RecordSet(fields) => {
+            let vals: Vec<(str, Value)> = []
+            let all_finite = true
+            for f in fields {
+                let v = eval_value(m, f.1, env.clone())?
+                match v.clone() { Value.Set(_) => (), _ => all_finite = false }
+                vals.push((f.0.clone(), v))
+            }
+            if all_finite {
+                let partials: Vec<Vec<(str, Value)>> = []
+                partials.push([])
+                for f in vals {
+                    let items = match f.1.clone() { Value.Set(xs) => xs, _ => fail NotPure {} }
+                    let next: Vec<Vec<(str, Value)>> = []
+                    for p in partials {
+                        for x in items {
+                            let q = p.clone()
+                            q.push((f.0.clone(), x.clone()))
+                            next.push(q)
+                        }
+                    }
+                    partials = next
+                }
+                let out: Vec<Value> = []
+                for p in partials { out.push(make_rec(p.clone())) }
+                make_set(out)
+            } else {
+                Value.RecordSet(vals)
+            }
+        },
+        Expr.SetFilter(binders, body) => {
+            if binders.len() == 1 {
+                let b = binders[0].clone()
+                let domv = eval_value(m, b.domain, env.clone())?
+                match enumerable_set(m, domv.clone())? {
+                    .Some(xs) => {
+                        let out: Vec<Value> = []
+                        for x in xs {
+                            let e2 = bind_binder(env.clone(), b.name.clone(), x.clone())
+                            match eval_value(m, body.clone(), e2)? {
+                                Value.Bool(true) => out.push(x.clone()),
+                                Value.Bool(false) => (),
+                                _ => fail NotPure {},
+                            }
+                        }
+                        make_set(out)
+                    },
+                    .None => {
+                        let key = "filt:${b.name}:${value_key(domv.clone())}:${expr_fingerprint(body.clone())}"
+                        Value.LazySet(domv, b.name.clone(), body.clone(), env.clone(), key)
+                    },
+                }
+            } else {
+                let envs2 = collect_bindings(m, binders.clone(), 0, env.clone())?
+                let first_name = binders[0].name
+                let out: Vec<Value> = []
+                for e2 in envs2 {
+                    match eval_value(m, body.clone(), e2.clone())? {
+                        Value.Bool(true) => {
+                            if first_name.contains(",") {
+                                let names = first_name.split(",")
+                                let parts: Vec<Value> = []
+                                for nm in names {
+                                    match local_lookup(e2.clone(), nm.clone()) {
+                                        .Some(v) => parts.push(v),
+                                        .None => (),
+                                    }
+                                }
+                                out.push(Value.Tuple(parts))
+                            } else if local_lookup(e2, first_name.clone()) is .Some(v) {
+                                out.push(v)
+                            }
+                        },
+                        Value.Bool(false) => (),
+                        _ => fail NotPure {},
+                    }
+                }
+                make_set(out)
+            }
+        },
         _ => fail NotPure {},
     }
 }
@@ -3544,12 +4216,9 @@ priv fn eval_value_in(m: Module, left: Expr, right: Expr, env: Env, negated: boo
         },
         _ => (),
     }
-    let needle = eval_value(m, left, env)?
-    let hay = match eval_value(m, right, env)? {
-        Value.Set(xs) => xs,
-        _ => fail NotPure {},
-    }
-    let inside = set_contains(hay, needle)
+    let needle = eval_value(m, left, env.clone())?
+    let hay = eval_value(m, right, env)?
+    let inside = set_member(m, needle, hay)?
     if negated { Value.Bool(!inside) } else { Value.Bool(inside) }
 }
 
@@ -3558,10 +4227,10 @@ priv fn eval_value_quant(m: Module, kind: QuantKind, binders: Vec<Binder>, idx: 
         return eval_value(m, body, env)?
     }
     let b = binders[idx].clone()
-    let domv = eval_value(m, b.domain, env)?
-    let items = match domv {
-        Value.Set(xs) => xs,
-        _ => fail NotPure {},
+    let domv = eval_value(m, b.domain, env.clone())?
+    let items = match enumerable_set(m, domv)? {
+        .Some(xs) => xs,
+        .None => fail NotPure {},
     }
     match kind {
         QuantKind.Forall => {
@@ -3728,129 +4397,52 @@ priv fn eval_binary(m: Module, op: BinOp, left: Expr, right: Expr, move env: Env
         BinOp.Subseteq => {
             let lo = eval_single(m, left, env.clone())?
             let ro = eval_single(m, right, lo.env.clone())?
-            match lo.value {
-                Value.Set(a) => match ro.value {
-                    Value.Set(b) => {
-                        let sub = true
-                        for x in a {
-                            if !set_contains(b.clone(), x) {
-                                sub = false
-                            }
-                        }
-                        outcome(Value.Bool(sub), ro.env)
-                    },
-                    Value.NatSet => {
-                        let sub = true
-                        for x in a { if !int_set_allows(Value.NatSet, x.clone()) { sub = false } }
-                        outcome(Value.Bool(sub), ro.env)
-                    },
-                    Value.IntSet => {
-                        let sub = true
-                        for x in a { if !int_set_allows(Value.IntSet, x.clone()) { sub = false } }
-                        outcome(Value.Bool(sub), ro.env)
-                    },
-                    _ => fail EvalError { message: "\\subseteq requires sets" },
-                },
-                Value.NatSet => match ro.value {
-                    Value.NatSet => outcome(Value.Bool(true), ro.env),
-                    Value.IntSet => outcome(Value.Bool(true), ro.env),
-                    _ => outcome(Value.Bool(false), ro.env),
-                },
-                Value.IntSet => match ro.value {
-                    Value.IntSet => outcome(Value.Bool(true), ro.env),
-                    _ => outcome(Value.Bool(false), ro.env),
-                },
-                _ => fail EvalError { message: "\\subseteq requires sets" },
-            }
+            let res = set_subseteq(m, lo.value, ro.value)?
+            outcome(Value.Bool(res), ro.env)
         },
         BinOp.Union => {
             let lo = eval_single(m, left, env.clone())?
             let ro = eval_single(m, right, lo.env.clone())?
-            match lo.value {
-                Value.Set(a) => match ro.value {
-                    Value.Set(b) => {
-                        let items: Vec<Value> = []
-                        for x in a {
-                            items.push(x.clone())
-                        }
-                        for x in b {
-                            items.push(x.clone())
-                        }
-                        outcome(make_set(items), ro.env)
-                    },
-                    Value.NatSet => outcome(Value.NatSet, ro.env),
-                    Value.IntSet => outcome(Value.IntSet, ro.env),
-                    _ => fail EvalError { message: "\\cup requires sets" },
-                },
-                Value.NatSet => outcome(if ro.value is Value.IntSet { Value.IntSet } else { Value.NatSet }, ro.env),
-                Value.IntSet => outcome(Value.IntSet, ro.env),
-                _ => fail EvalError { message: "\\cup requires sets" },
-            }
+            let res = set_union_value(m, lo.value, ro.value)?
+            outcome(res, ro.env)
         },
         BinOp.Inter => {
             let lo = eval_single(m, left, env.clone())?
             let ro = eval_single(m, right, lo.env.clone())?
-            match lo.value {
-                Value.Set(_) => outcome(set_intersect_value(lo.value.clone(), ro.value.clone()), ro.env),
-                Value.NatSet => outcome(set_intersect_value(lo.value.clone(), ro.value.clone()), ro.env),
-                Value.IntSet => outcome(set_intersect_value(lo.value.clone(), ro.value.clone()), ro.env),
-                _ => fail EvalError { message: "\\cap requires sets" },
-            }
+            let res = set_intersect_symbolic(m, lo.value, ro.value)?
+            outcome(res, ro.env)
         },
         BinOp.Diff => {
             let lo = eval_single(m, left, env.clone())?
             let ro = eval_single(m, right, lo.env.clone())?
-            match lo.value {
-                Value.Set(a) => match ro.value {
-                    Value.Set(b) => {
-                        let items: Vec<Value> = []
-                        for x in a {
-                            if !set_contains(b.clone(), x) {
-                                items.push(x.clone())
-                            }
-                        }
-                        outcome(make_set(items), ro.env)
-                    },
-                    Value.NatSet => {
-                        let items: Vec<Value> = []
-                        for x in a { if !int_set_allows(Value.NatSet, x.clone()) { items.push(x.clone()) } }
-                        outcome(make_set(items), ro.env)
-                    },
-                    Value.IntSet => {
-                        let items: Vec<Value> = []
-                        for x in a { if !int_set_allows(Value.IntSet, x.clone()) { items.push(x.clone()) } }
-                        outcome(make_set(items), ro.env)
-                    },
-                    _ => fail EvalError { message: "\\ requires sets" },
-                },
-                _ => fail EvalError { message: "\\ requires sets" },
-            }
+            let res = set_diff_value(m, lo.value, ro.value)?
+            outcome(res, ro.env)
         },
         BinOp.Cartesian => {
             let lo = eval_single(m, left, env.clone())?
             let ro = eval_single(m, right, lo.env.clone())?
-            match lo.value {
-                Value.Set(a) => match ro.value {
-                    Value.Set(b) => {
-                        let items: Vec<Value> = []
-                        for x in a {
-                            let lparts: Vec<Value> = []
-                            match x.clone() {
-                                Value.Tuple(ps) => { for p in ps { lparts.push(p.clone()) } },
-                                _ => lparts.push(x.clone()),
+            match (lo.value.clone(), ro.value.clone()) {
+                (Value.Set(a), Value.Set(b)) => {
+                    let flatten_left = match left.clone() { Expr.Binary(BinOp.Cartesian, _, _) => true, _ => false }
+                    let items: Vec<Value> = []
+                    for x in a {
+                        for y in b.clone() {
+                            let pair: Vec<Value> = []
+                            if flatten_left {
+                                match x.clone() {
+                                    Value.Tuple(parts) => { for p in parts { pair.push(p.clone()) } },
+                                    _ => pair.push(x.clone()),
+                                }
+                            } else {
+                                pair.push(x.clone())
                             }
-                            for y in b.clone() {
-                                let pair: Vec<Value> = []
-                                for p in lparts.clone() { pair.push(p.clone()) }
-                                pair.push(y.clone())
-                                items.push(Value.Tuple(pair))
-                            }
+                            pair.push(y.clone())
+                            items.push(Value.Tuple(pair))
                         }
-                        outcome(make_set(items), ro.env)
-                    },
-                    _ => fail EvalError { message: "\\X requires sets" },
+                    }
+                    outcome(make_set(items), ro.env)
                 },
-                _ => fail EvalError { message: "\\X requires sets" },
+                _ => outcome(Value.Product(lo.value, ro.value), ro.env),
             }
         },
         BinOp.SeqConcat => {
@@ -3946,9 +4538,44 @@ priv fn normalize_prime_expr(m: Module, e: Expr) -> Expr {
     }
 }
 
+priv fn deref_def_expr(m: Module, e: Expr, depth: u64) -> Expr {
+    if depth > 6 { return e.clone() }
+    match e.clone() {
+        Expr.Var(n) => match m.find(n.clone()) {
+            .Some(d) => if d.params.len() == 0 { deref_def_expr(m, d.body, depth + 1) } else { e.clone() },
+            .None => e.clone(),
+        },
+        Expr.OpCall(nm, args) => {
+            if nm == "!" && args.len() == 2 {
+                match flatten_qual_call(Expr.OpCall(nm.clone(), args.clone())) {
+                    .Some((joined, fargs)) => {
+                        if fargs.len() == 0 {
+                            match m.find(joined.clone()) {
+                                .Some(d) => if d.params.len() == 0 { deref_def_expr(m, d.body, depth + 1) } else { e.clone() },
+                                .None => e.clone(),
+                            }
+                        } else {
+                            e.clone()
+                        }
+                    },
+                    .None => e.clone(),
+                }
+            } else if args.len() == 0 {
+                match m.find(nm.clone()) {
+                    .Some(d) => if d.params.len() == 0 { deref_def_expr(m, d.body, depth + 1) } else { e.clone() },
+                    .None => e.clone(),
+                }
+            } else {
+                e.clone()
+            }
+        },
+        _ => e.clone(),
+    }
+}
+
 priv fn eval_eq(m: Module, left: Expr, right: Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
-    let left = normalize_prime_expr(m, expand_identity(m, left.clone()))
-    let right = normalize_prime_expr(m, expand_identity(m, right.clone()))
+    let left = normalize_prime_expr(m, deref_def_expr(m, expand_identity(m, left.clone()), 0))
+    let right = normalize_prime_expr(m, deref_def_expr(m, expand_identity(m, right.clone()), 0))
     let lp = prime_of(left.clone())
     if lp is .Some(pn) {
         let target = canonical_name(env, resolve_prime_env(m.clone(), env.clone(), pn.clone()))
@@ -4024,26 +4651,8 @@ priv fn eval_in(m: Module, left: Expr, right: Expr, env: Env, negated: bool) -> 
                     return outcome(Value.Bool(res), lo.env)
                 }
                 let so = eval_single(m, sargs[0].clone(), env.clone())?
-                let alph = match so.value.clone() {
-                    Value.Set(xs) => xs,
-                    _ => fail EvalError { message: "Seq requires a set" },
-                }
                 let lo = eval_single(m, left.clone(), so.env.clone())?
-                let seq = match lo.value.clone() {
-                    Value.Seq(xs) => xs,
-                    Value.Tuple(xs) => xs,
-                    Value.Func(pairs) => match func_seq_values(pairs) {
-                        .Some(xs) => xs,
-                        .None => return outcome(Value.Bool(negated), lo.env),
-                    },
-                    _ => return outcome(Value.Bool(negated), lo.env),
-                }
-                let inside = true
-                for x in seq {
-                    if !set_contains(alph.clone(), x.clone()) {
-                        inside = false
-                    }
-                }
+                let inside = set_member(m, lo.value.clone(), Value.SeqSet(so.value.clone()))?
                 let res = if negated { !inside } else { inside }
                 return outcome(Value.Bool(res), lo.env)
             }
@@ -4100,17 +4709,20 @@ priv fn eval_in(m: Module, left: Expr, right: Expr, env: Env, negated: bool) -> 
         _ => (),
     }
     let ro = eval_single(m, right, env.clone())?
-    if ro.value is Value.NatSet || ro.value is Value.IntSet || ro.value is Value.StrSet {
-        let lo = eval_single(m, left, ro.env.clone())?
-        let inside = int_set_allows(ro.value.clone(), lo.value)
-        let res = if negated { !inside } else { inside }
-        return outcome(Value.Bool(res), lo.env)
-    }
-    let items = match ro.value {
+    let items = match ro.value.clone() {
         Value.Set(items) => items,
-        _ => fail EvalError { message: "\\in requires a set on the right" },
+        other => match enumerable_set(m, other.clone())? {
+            .Some(items) => items,
+            .None => {
+                let lo = eval_single(m, left, ro.env.clone())?
+                let inside = set_member(m, lo.value, other)?
+                let res = if negated { !inside } else { inside }
+                return outcome(Value.Bool(res), lo.env)
+            },
+        },
     }
     if !negated {
+        let left = deref_def_expr(m, left, 0)
         match left {
             Expr.Prime(name) => {
                 let real = canonical_name(ro.env, resolve_prime_env(m.clone(), ro.env.clone(), name.clone()))
@@ -4159,6 +4771,179 @@ priv fn eval_in(m: Module, left: Expr, right: Expr, env: Env, negated: bool) -> 
     }
 }
 
+priv fn enumerable_set(m: Module, v: Value) -> Option<Vec<Value>> fails { EvalError } {
+    match v.clone() {
+        Value.Set(items) => .Some(items),
+        Value.Product(a, b) => {
+            let ea = enumerable_set(m, a.clone())?
+            let eb = enumerable_set(m, b.clone())?
+            let empty_a = match ea.clone() { .Some(xs) => xs.len() == 0, .None => false }
+            let empty_b = match eb.clone() { .Some(ys) => ys.len() == 0, .None => false }
+            if empty_a || empty_b {
+                .Some([])
+            } else {
+                match (ea, eb) {
+                    (.Some(xs), .Some(ys)) => {
+                        let out: Vec<Value> = []
+                        for x in xs {
+                            for y in ys.clone() {
+                                let pair: Vec<Value> = []
+                                pair.push(x.clone())
+                                pair.push(y.clone())
+                                out.push(Value.Tuple(pair))
+                            }
+                        }
+                        .Some(out)
+                    },
+                    _ => .None,
+                }
+            }
+        },
+        Value.FuncSet(dom, cod) => {
+            let ds = enumerable_set(m, dom.clone())?
+            let cs = enumerable_set(m, cod.clone())?
+            match (ds, cs) {
+                (.Some(ds1), .Some(cs1)) => {
+                    if ds1.len() == 0 {
+                        let one: Vec<Value> = []
+                        one.push(make_func([]))
+                        .Some(one)
+                    } else if cs1.len() == 0 {
+                        .Some([])
+                    } else if ds1.len() > 8 || cs1.len() > 8 || ds1.len() * cs1.len() > 64 {
+                        .None
+                    } else {
+                        let partials: Vec<Vec<(Value, Value)>> = []
+                        partials.push([])
+                        for d in ds1 {
+                            let next: Vec<Vec<(Value, Value)>> = []
+                            for p in partials {
+                                for c in cs1.clone() {
+                                    let q = p.clone()
+                                    q.push((d.clone(), c.clone()))
+                                    next.push(q)
+                                }
+                            }
+                            partials = next
+                        }
+                        let out: Vec<Value> = []
+                        for p in partials { out.push(make_func(p.clone())) }
+                        .Some(out)
+                    }
+                },
+                (.None, .Some(cs1)) => {
+                    if cs1.len() == 0 {
+                        .Some([])
+                    } else if cs1.len() == 1 {
+                        let one: Vec<Value> = []
+                        one.push(Value.ConstFunc(dom, cs1[0].clone()))
+                        .Some(one)
+                    } else {
+                        .None
+                    }
+                },
+                (.Some(ds1), .None) => {
+                    if ds1.len() == 0 {
+                        let one: Vec<Value> = []
+                        one.push(make_func([]))
+                        .Some(one)
+                    } else {
+                        .None
+                    }
+                },
+                _ => .None,
+            }
+        },
+        Value.RecordSet(fields) => {
+            let field_enums: Vec<Vec<Value>> = []
+            let ok = true
+            for f in fields.clone() {
+                match enumerable_set(m, f.1.clone())? {
+                    .Some(xs) => field_enums.push(xs.clone()),
+                    .None => ok = false,
+                }
+            }
+            if !ok {
+                .None
+            } else {
+                let partials: Vec<Vec<(str, Value)>> = []
+                partials.push([])
+                for i in 0..fields.len() {
+                    let next: Vec<Vec<(str, Value)>> = []
+                    for p in partials {
+                        for x in field_enums[i].clone() {
+                            let q = p.clone()
+                            q.push((fields[i].0.clone(), x.clone()))
+                            next.push(q)
+                        }
+                    }
+                    partials = next
+                }
+                let out: Vec<Value> = []
+                for p in partials { out.push(make_rec(p.clone())) }
+                .Some(out)
+            }
+        },
+        Value.Powerset(base) => match enumerable_set(m, base)? {
+            .Some(items) => {
+                if items.len() > 16 {
+                    .None
+                } else {
+                    let out: Vec<Value> = []
+                    let total: u64 = 1u64 << items.len()
+                    let mask: u64 = 0
+                    while mask < total {
+                        let sub: Vec<Value> = []
+                        for j in 0..items.len() {
+                            if (mask >> j) & 1u64 == 1u64 { sub.push(items[j].clone()) }
+                        }
+                        out.push(make_set(sub))
+                        mask += 1
+                    }
+                    .Some(out)
+                }
+            },
+            .None => .None,
+        },
+        Value.LazySet(dom, name, body, cap, _) => match enumerable_set(m, dom)? {
+            .Some(items) => {
+                let out: Vec<Value> = []
+                for item in items {
+                    let e2 = bind_binder(cap.clone(), name.clone(), item.clone())
+                    let o = eval_single(m, body.clone(), e2)?
+                    match o.value {
+                        Value.Bool(true) => out.push(item.clone()),
+                        Value.Bool(false) => (),
+                        _ => fail EvalError { message: "set filter body must be a boolean" },
+                    }
+                }
+                .Some(out)
+            },
+            .None => .None,
+        },
+        Value.UnionSet(a, b) => match (enumerable_set(m, a)?, enumerable_set(m, b)?) {
+            (.Some(xs), .Some(ys)) => {
+                let out: Vec<Value> = []
+                for x in xs { out.push(x.clone()) }
+                for y in ys { out.push(y.clone()) }
+                .Some(out)
+            },
+            _ => .None,
+        },
+        Value.DiffSet(a, b) => match enumerable_set(m, a)? {
+            .Some(xs) => {
+                let out: Vec<Value> = []
+                for x in xs {
+                    if !set_member(m, x.clone(), b.clone())? { out.push(x.clone()) }
+                }
+                .Some(out)
+            },
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
 priv fn collect_bindings(m: Module, binders: Vec<Binder>, idx: u64, move env: Env) -> Vec<Env> fails { EvalError } {
     if idx >= binders.len() {
         let out: Vec<Env> = []
@@ -4167,30 +4952,13 @@ priv fn collect_bindings(m: Module, binders: Vec<Binder>, idx: u64, move env: En
     }
     let b = binders[idx].clone()
     let dom = eval_single(m, b.domain, env.clone())?
-    let items = match dom.value {
-        Value.Set(items) => items,
-        _ => fail EvalError { message: "quantifier domain must be a set" },
+    let items = match enumerable_set(m, dom.value.clone())? {
+        .Some(items) => items,
+        .None => fail EvalError { message: "quantifier domain must be a set" },
     }
     let out: Vec<Env> = []
     for item in move items {
-        let e2 = dom.env.clone()
-        if b.name.contains(",") {
-            match item {
-                Value.Tuple(parts) => {
-                    let names = b.name.split(",")
-                    for j in 0..names.len() {
-                        if j < parts.len() {
-                            e2.locals.push((names[j].clone(), parts[j].clone()))
-                        }
-                    }
-                },
-                _ => {
-                    e2.locals.push((b.name.clone(), item.clone()))
-                },
-            }
-        } else {
-            e2.locals.push((b.name.clone(), item.clone()))
-        }
+        let e2 = bind_binder(dom.env.clone(), b.name.clone(), item)
         let deeper = collect_bindings(m, binders.clone(), idx + 1, e2)?
         for d in move deeper {
             out.push(d)
@@ -4199,7 +4967,143 @@ priv fn collect_bindings(m: Module, binders: Vec<Binder>, idx: u64, move env: En
     out
 }
 
+priv fn expr_uses_name(e: Expr, name: str) -> bool {
+    match e {
+        Expr.Int(_) => false,
+        Expr.Bool(_) => false,
+        Expr.Str(_) => false,
+        Expr.At => false,
+        Expr.Var(n) => n == name,
+        Expr.Prime(n) => n == name,
+        Expr.OpCall(_, args) => {
+            for a in args { if expr_uses_name(a, name) { return true } }
+            false
+        },
+        Expr.Apply(f, args) => {
+            if expr_uses_name(f, name) { return true }
+            for a in args { if expr_uses_name(a, name) { return true } }
+            false
+        },
+        Expr.Unary(_, x) => expr_uses_name(x, name),
+        Expr.Binary(_, l, r) => expr_uses_name(l, name) || expr_uses_name(r, name),
+        Expr.If(c, a, b) => expr_uses_name(c, name) || expr_uses_name(a, name) || expr_uses_name(b, name),
+        Expr.SetEnum(items) => {
+            for x in items { if expr_uses_name(x, name) { return true } }
+            false
+        },
+        Expr.SetFilter(bs, b) => {
+            for bi in bs.clone() {
+                if bi.name != name && expr_uses_name(bi.domain, name) { return true }
+            }
+            expr_uses_name(b, name)
+        },
+        Expr.SetMap(b, bs) => {
+            for bi in bs { if expr_uses_name(bi.domain, name) { return true } }
+            expr_uses_name(b, name)
+        },
+        Expr.FuncCtor(bs, b) => {
+            for bi in bs { if expr_uses_name(bi.domain, name) { return true } }
+            expr_uses_name(b, name)
+        },
+        Expr.FuncSet(d, c) => expr_uses_name(d, name) || expr_uses_name(c, name),
+        Expr.Quant(_, bs, b) => {
+            for bi in bs { if expr_uses_name(bi.domain, name) { return true } }
+            expr_uses_name(b, name)
+        },
+        Expr.Choose(bs, b) => {
+            for bi in bs { if expr_uses_name(bi.domain, name) { return true } }
+            expr_uses_name(b, name)
+        },
+        Expr.Tuple(items) => {
+            for x in items { if expr_uses_name(x, name) { return true } }
+            false
+        },
+        Expr.Record(fs) => {
+            for f in fs { if expr_uses_name(f.1, name) { return true } }
+            false
+        },
+        Expr.RecordSet(fs) => {
+            for f in fs { if expr_uses_name(f.1, name) { return true } }
+            false
+        },
+        Expr.Field(b, _) => expr_uses_name(b, name),
+        Expr.Except(b, us) => {
+            if expr_uses_name(b, name) { return true }
+            for u in us { if expr_uses_name(u.value, name) { return true } }
+            false
+        },
+        Expr.Unchanged(x) => expr_uses_name(x, name),
+        Expr.Always(x) => expr_uses_name(x, name),
+        Expr.Eventually(x) => expr_uses_name(x, name),
+        Expr.Lambda(ps, b) => {
+            for p in ps { if p == name { return false } }
+            expr_uses_name(b, name)
+        },
+        Expr.Let(defs, b) => {
+            for d in defs {
+                if d.0 == name { return false }
+                if expr_uses_name(d.2, name) { return true }
+            }
+            expr_uses_name(b, name)
+        },
+        Expr.Case(arms, default) => {
+            for a in arms { if expr_uses_name(a.0, name) || expr_uses_name(a.1, name) { return true } }
+            match default {
+                .Some(d) => expr_uses_name(d, name),
+                .None => false,
+            }
+        },
+        _ => true,
+    }
+}
+
 priv fn eval_quant(m: Module, kind: QuantKind, binders: Vec<Binder>, body: Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+    for bi in binders.clone() {
+        let dv = try { eval_single(m, bi.domain.clone(), env.clone())? } catch { EvalError { .. } => Outcome { value: Value.Int(0), env: env.clone() } }
+        match dv.value {
+            Value.Set(xs) => {
+                if xs.len() == 0 {
+                    let res = if kind is .Forall { true } else { false }
+                    return outcome(Value.Bool(res), env)
+                }
+            },
+            _ => (),
+        }
+    }
+    if binders.len() == 1 {
+        let b = binders[0].clone()
+        let dom = eval_single(m, b.domain.clone(), env.clone())?
+        if dom.value is Value.Powerset(_) && enumerable_set(m, dom.value.clone())? is .None {
+            if kind is .Exists {
+                let e2 = bind_binder(dom.env.clone(), b.name.clone(), Value.Set([]))
+                let bos = eval_expr(m, body.clone(), e2)?
+                let hit = false
+                for o in bos {
+                    match o.value {
+                        Value.Bool(true) => { hit = true },
+                        _ => (),
+                    }
+                }
+                if hit {
+                    return outcome(Value.Bool(true), env)
+                }
+            } else {
+                if !expr_uses_name(body.clone(), b.name.clone()) {
+                    let e2 = bind_binder(dom.env.clone(), b.name.clone(), Value.Set([]))
+                    let bos = eval_expr(m, body.clone(), e2)?
+                    let all = true
+                    for o in bos {
+                        match o.value {
+                            Value.Bool(true) => (),
+                            Value.Bool(false) => { all = false },
+                            _ => fail EvalError { message: "\\A body must be a boolean" },
+                        }
+                    }
+                    return outcome(Value.Bool(all), env)
+                }
+            }
+        }
+    }
     let envs = collect_bindings(m, binders, 0, env.clone())?
     match kind {
         QuantKind.Exists => {
@@ -4240,6 +5144,14 @@ priv fn eval_quant(m: Module, kind: QuantKind, binders: Vec<Binder>, body: Expr,
 }
 
 priv fn eval_set_filter(m: Module, binders: Vec<Binder>, body: Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+    if binders.len() == 1 {
+        let b = binders[0].clone()
+        let dom = eval_single(m, b.domain.clone(), env.clone())?
+        if enumerable_set(m, dom.value.clone())? is .None {
+            let key = "filt:${b.name}:${value_key(dom.value.clone())}:${expr_fingerprint(body.clone())}"
+            return outcome(Value.LazySet(dom.value.clone(), b.name.clone(), body.clone(), env.clone(), key), dom.env)
+        }
+    }
     let envs = collect_bindings(m, binders.clone(), 0, env.clone())?
     let first_name = binders[0].name
     let items: Vec<Value> = []
@@ -4279,6 +5191,14 @@ priv fn eval_set_map(m: Module, body: Expr, binders: Vec<Binder>, move env: Env)
 }
 
 priv fn eval_func_ctor(m: Module, binders: Vec<Binder>, body: Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+    if binders.len() == 1 {
+        let b = binders[0].clone()
+        let dom = eval_single(m, b.domain.clone(), env.clone())?
+        if enumerable_set(m, dom.value.clone())? is .None {
+            let key = "fn:${b.name}:${value_key(dom.value.clone())}:${expr_fingerprint(body.clone())}"
+            return outcome(Value.LazyFunc(dom.value.clone(), b.name.clone(), body.clone(), env.clone(), [], key), dom.env)
+        }
+    }
     let envs = collect_bindings(m, binders.clone(), 0, env.clone())?
     let key_name = binders[0].name
     let pairs: Vec<(Value, Value)> = []
@@ -4327,6 +5247,22 @@ priv fn apply_path(move base: Value, path: Vec<ExceptPath>, value_expr: Expr, m:
             let ko = eval_single(m, key_expr, env.clone())?
             let key = ko.value
             match base {
+                Value.LazyFunc(dom, bname, body, cap, ovs, lk) => {
+                    let updated: Vec<(Value, Value)> = []
+                    for p in ovs.clone() { updated.push(p.clone()) }
+                    let base_f = Value.LazyFunc(dom.clone(), bname.clone(), body.clone(), cap.clone(), ovs.clone(), lk.clone())
+                    let old_v = apply_func_value(m, base_f, key.clone(), env.clone())?
+                    let new_v = apply_path(old_v, tail.clone(), value_expr.clone(), m, env.clone())?
+                    updated.push((key.clone(), new_v))
+                    Value.LazyFunc(dom, bname, body, cap, updated, lk)
+                },
+                Value.ConstFunc(dom, cv) => {
+                    let updated: Vec<(Value, Value)> = []
+                    let new_v = eval_update_plain(m, value_expr.clone(), env.clone())?
+                    updated.push((key.clone(), new_v))
+                    let key2 = "cfunc_ex:${value_key(Value.ConstFunc(dom.clone(), cv.clone()))}:${value_key(key.clone())}"
+                    Value.LazyFunc(dom, "__x", Expr.Int(0), env.clone(), updated, key2)
+                },
                 Value.Func(pairs) => {
                     let updated: Vec<(Value, Value)> = []
                     let found = false

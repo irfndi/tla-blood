@@ -16,6 +16,16 @@ pub enum Value {
     NatSet
     IntSet
     StrSet
+    Product(Value, Value)
+    FuncSet(Value, Value)
+    RecordSet(Vec<(str, Value)>)
+    Powerset(Value)
+    SeqSet(Value)
+    UnionSet(Value, Value)
+    DiffSet(Value, Value)
+    LazySet(Value, str, Expr, Env, str)
+    LazyFunc(Value, str, Expr, Env, Vec<(Value, Value)>, str)
+    ConstFunc(Value, Value)
 }
 
 pub fn func_seq_values(pairs: Vec<(Value, Value)>) -> Option<Vec<Value>> {
@@ -80,6 +90,16 @@ priv fn value_rank(v: Value) -> u64 {
         Value.NatSet => 8
         Value.IntSet => 8
         Value.StrSet => 8
+        Value.Product(_, _) => 9
+        Value.FuncSet(_, _) => 10
+        Value.RecordSet(_) => 11
+        Value.Powerset(_) => 12
+        Value.SeqSet(_) => 13
+        Value.UnionSet(_, _) => 14
+        Value.DiffSet(_, _) => 15
+        Value.LazySet(_, _, _, _, _) => 16
+        Value.LazyFunc(_, _, _, _, _, _) => 5
+        Value.ConstFunc(_, _) => 5
     }
 }
 
@@ -105,6 +125,15 @@ priv fn cmp_values(xs: Vec<Value>, ys: Vec<Value>) -> std.Ordering {
     } else {
         cmp_i64(xs.len().to_i64(), ys.len().to_i64())
     }
+}
+
+priv fn fs_values(fields: Vec<(str, Value)>) -> Vec<Value> {
+    let out: Vec<Value> = []
+    for f in fields {
+        out.push(Value.Str(f.0.clone()))
+        out.push(f.1.clone())
+    }
+    out
 }
 
 pub fn value_cmp(a: Value, b: Value) -> std.Ordering {
@@ -220,6 +249,71 @@ pub fn value_cmp(a: Value, b: Value) -> std.Ordering {
             Value.StrSet => match b {
                 Value.StrSet => .Equal,
                 _ => .Less,
+            },
+            Value.Product(x, y) => match b {
+                Value.Product(x2, y2) => {
+                    match value_cmp(x, x2) {
+                        .Equal => value_cmp(y, y2),
+                        other => other,
+                    }
+                },
+                _ => .Equal,
+            },
+            Value.FuncSet(x, y) => match b {
+                Value.FuncSet(x2, y2) => {
+                    match value_cmp(x, x2) {
+                        .Equal => value_cmp(y, y2),
+                        other => other,
+                    }
+                },
+                _ => .Equal,
+            },
+            Value.RecordSet(fs) => match b {
+                Value.RecordSet(fs2) => cmp_values(fs_values(fs), fs_values(fs2)),
+                _ => .Equal,
+            },
+            Value.Powerset(x) => match b {
+                Value.Powerset(x2) => value_cmp(x, x2),
+                _ => .Equal,
+            },
+            Value.SeqSet(x) => match b {
+                Value.SeqSet(x2) => value_cmp(x, x2),
+                _ => .Equal,
+            },
+            Value.UnionSet(x, y) => match b {
+                Value.UnionSet(x2, y2) => {
+                    match value_cmp(x, x2) {
+                        .Equal => value_cmp(y, y2),
+                        other => other,
+                    }
+                },
+                _ => .Equal,
+            },
+            Value.DiffSet(x, y) => match b {
+                Value.DiffSet(x2, y2) => {
+                    match value_cmp(x, x2) {
+                        .Equal => value_cmp(y, y2),
+                        other => other,
+                    }
+                },
+                _ => .Equal,
+            },
+            Value.LazySet(_, _, _, _, k) => match b {
+                Value.LazySet(_, _, _, _, k2) => k.cmp(k2),
+                _ => .Equal,
+            },
+            Value.LazyFunc(_, _, _, _, _, k) => match b {
+                Value.LazyFunc(_, _, _, _, _, k2) => k.cmp(k2),
+                _ => .Equal,
+            },
+            Value.ConstFunc(d, v) => match b {
+                Value.ConstFunc(d2, v2) => {
+                    match value_cmp(d, d2) {
+                        .Equal => value_cmp(v, v2),
+                        other => other,
+                    }
+                },
+                _ => .Equal,
             },
             Value.Rec(xs) => match b {
                 Value.Rec(ys) => {
@@ -346,7 +440,39 @@ pub fn value_key(v: Value) -> str {
         Value.NatSet => "nat;",
         Value.IntSet => "int;",
         Value.StrSet => "str;",
+        Value.Product(a, b) => "prod(${value_key(a)},${value_key(b)});",
+        Value.FuncSet(a, b) => "fset(${value_key(a)},${value_key(b)});",
+        Value.RecordSet(fs) => {
+            let out: str = "rset{"
+            for f in fs {
+                out.push("${f.0.len()}:${f.0}=>")
+                out.push(value_key(f.1))
+            }
+            out.push("}")
+            out
+        },
+        Value.Powerset(a) => "pow(${value_key(a)});",
+        Value.SeqSet(a) => "seqset(${value_key(a)});",
+        Value.UnionSet(a, b) => "union(${value_key(a)},${value_key(b)});",
+        Value.DiffSet(a, b) => "diff(${value_key(a)},${value_key(b)});",
+        Value.LazySet(_, _, _, _, k) => "lazy(${k});",
+        Value.LazyFunc(_, _, _, _, _, k) => "lfunc(${k});",
+        Value.ConstFunc(a, b) => "cfunc(${value_key(a)}=${value_key(b)});",
     }
+}
+
+pub fn seq_eq_func(seq: Vec<Value>, pairs: Vec<(Value, Value)>) -> bool {
+    if seq.len() != pairs.len() {
+        return false
+    }
+    let same = true
+    for i in 0..seq.len() {
+        match func_lookup(pairs.clone(), Value.Int((i + 1).to_i64())) {
+            .Some(v) => if !value_eq(v, seq[i].clone()) { same = false },
+            .None => { same = false },
+        }
+    }
+    same
 }
 
 pub fn value_eq(a: Value, b: Value) -> bool {
@@ -444,6 +570,58 @@ pub fn value_eq(a: Value, b: Value) -> bool {
         Value.NatSet => match b { Value.NatSet => true, _ => false },
         Value.IntSet => match b { Value.IntSet => true, _ => false },
         Value.StrSet => match b { Value.StrSet => true, _ => false },
+        Value.Product(x, y) => match b {
+            Value.Product(x2, y2) => value_eq(x, x2) && value_eq(y, y2),
+            _ => false,
+        },
+        Value.FuncSet(x, y) => match b {
+            Value.FuncSet(x2, y2) => value_eq(x, x2) && value_eq(y, y2),
+            _ => false,
+        },
+        Value.RecordSet(fs) => match b {
+            Value.RecordSet(fs2) => {
+                if fs.len() != fs2.len() {
+                    false
+                } else {
+                    let same = true
+                    for i in 0..fs.len() {
+                        if fs[i].0 != fs2[i].0 || !value_eq(fs[i].1.clone(), fs2[i].1.clone()) {
+                            same = false
+                        }
+                    }
+                    same
+                }
+            },
+            _ => false,
+        },
+        Value.Powerset(x) => match b {
+            Value.Powerset(x2) => value_eq(x, x2),
+            _ => false,
+        },
+        Value.SeqSet(x) => match b {
+            Value.SeqSet(x2) => value_eq(x, x2),
+            _ => false,
+        },
+        Value.UnionSet(x, y) => match b {
+            Value.UnionSet(x2, y2) => value_eq(x, x2) && value_eq(y, y2),
+            _ => false,
+        },
+        Value.DiffSet(x, y) => match b {
+            Value.DiffSet(x2, y2) => value_eq(x, x2) && value_eq(y, y2),
+            _ => false,
+        },
+        Value.LazySet(_, _, _, _, k) => match b {
+            Value.LazySet(_, _, _, _, k2) => k == k2,
+            _ => false,
+        },
+        Value.LazyFunc(_, _, _, _, _, k) => match b {
+            Value.LazyFunc(_, _, _, _, _, k2) => k == k2,
+            _ => false,
+        },
+        Value.ConstFunc(x, y) => match b {
+            Value.ConstFunc(x2, y2) => value_eq(x, x2) && value_eq(y, y2),
+            _ => false,
+        },
     }
 }
 
@@ -629,6 +807,26 @@ pub fn value_show(v: Value) -> str {
         Value.NatSet => "Nat",
         Value.IntSet => "Int",
         Value.StrSet => "STRING",
+        Value.Product(a, b) => "[${value_show(a)} \\X ${value_show(b)}]",
+        Value.FuncSet(a, b) => "[${value_show(a)} -> ${value_show(b)}]",
+        Value.RecordSet(fs) => {
+            let out: str = "["
+            for i in 0..fs.len() {
+                if i > 0 { out.push(", ") }
+                out.push(fs[i].0.clone())
+                out.push(" : ")
+                out.push(value_show(fs[i].1.clone()))
+            }
+            out.push("]")
+            out
+        },
+        Value.Powerset(a) => "SUBSET ${value_show(a)}",
+        Value.SeqSet(a) => "Seq(${value_show(a)})",
+        Value.UnionSet(a, b) => "${value_show(a)} \\cup ${value_show(b)}",
+        Value.DiffSet(a, b) => "${value_show(a)} \\ ${value_show(b)}",
+        Value.LazySet(_, _, _, _, k) => "lazy(${k})",
+        Value.LazyFunc(_, _, _, _, _, k) => "func(${k})",
+        Value.ConstFunc(a, b) => "[${value_show(a)} |-> ${value_show(b)}]",
     }
 }
 
