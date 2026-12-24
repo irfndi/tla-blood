@@ -1,0 +1,61 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Verify tag matches package.blood
+        run: |
+          tag="$GITHUB_REF_NAME"
+          version="${tag#v}"
+          pkg="$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*/\1/p' package.blood | head -n1)"
+          if [ "$version" != "$pkg" ]; then
+            echo "::error::tag $tag does not match package.blood version $pkg"
+            exit 1
+          fi
+          echo "Releasing tla-blood $version"
+
+      - name: Install Blood
+        run: |
+          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+          sh install.sh
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check and test
+        run: |
+          blood check
+          blood test
+
+      - name: Build and smoke-test the CLI
+        run: |
+          blood build tla_blood.main -o ./tla-blood
+          ./tla-blood examples/Counter.tla
+          set +e
+          ./tla-blood examples/Store.tla
+          code=$?
+          set -e
+          if [ "$code" -ne 12 ]; then
+            echo "expected Store.tla to exit 12, got $code"
+            exit 1
+          fi
+
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="$GITHUB_REF_NAME"
+          asset="tla-blood-${tag}-linux-x86_64"
+          cp ./tla-blood "$asset"
+          gh release create "$tag" "$asset" \
+            --title "tla-blood $tag" \
+            --generate-notes \
+            --verify-tag
