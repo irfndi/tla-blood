@@ -834,6 +834,42 @@ def soundness_regressions_bullets_let_except_mod_and_value_equality():
     assert 'trace' not in d
 
 
+@case
+def wave3_soundness_regressions():
+    r, d = check_counts(SPEC_DIR / 'StutterLiveness.tla',
+                        {'status': 'liveness', 'distinct': 4},
+                        ['--cfg', str(SPEC_DIR / 'StutterLiveness.cfg')])
+    assert r.returncode == 13
+    assert d['name'] == 'Reach'
+
+    spec = SPEC_DIR / 'TemporalLetParams.tla'
+    r, d = check_counts(spec, {'status': 'liveness', 'distinct': 2},
+                        ['--cfg', str(SPEC_DIR / 'TemporalLetParams.cfg')])
+    assert r.returncode == 13
+    assert d['name'] == 'Prop'
+    r, d = check_counts(spec, {'status': 'liveness', 'distinct': 2},
+                        ['--cfg', str(SPEC_DIR / 'TemporalLetParamsStable.cfg')])
+    assert r.returncode == 13
+    assert d['name'] == 'Stable'
+
+    r, d = check_counts(SPEC_DIR / 'Wave3EvalSoundness.tla',
+                        {'status': 'ok', 'generated': 4, 'distinct': 4, 'depth': 4},
+                        ['--cfg', str(SPEC_DIR / 'Wave3EvalSoundness.cfg')])
+    assert r.returncode == 0
+    assert d['vars'] == ['x', 'y', 'c']
+
+    r, d = check_counts(SPEC_DIR / 'SymbolicSubsetAction.tla',
+                        {'status': 'invariant', 'generated': 2, 'distinct': 2},
+                        ['--cfg', str(SPEC_DIR / 'SymbolicSubsetAction.cfg')])
+    assert r.returncode == 12
+    assert d['name'] == 'Inv'
+
+    r, d = check_counts(SPEC_DIR / 'TlcRegisters.tla',
+                        {'status': 'ok', 'generated': 5, 'distinct': 5},
+                        ['--cfg', str(SPEC_DIR / 'TlcRegisters.cfg')])
+    assert r.returncode == 0
+
+
 if __name__ == '__main__':
     sys.exit(main())
 
