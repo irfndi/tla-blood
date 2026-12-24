@@ -98,6 +98,8 @@ def demo_svg(binary: Path) -> str:
     store_code, store = run(binary, ["examples/Store.tla"])
     ts_code, ts_out = run(binary, ["check", "examples/counter.ts"])
     py_code, py_out = run(binary, ["check", "examples/counter.py"])
+    go_code, go_out = run(binary, ["check", "examples/counter.go"])
+    java_code, java_out = run(binary, ["check", "examples/Counter.java"])
 
     if counter_code != 0:
         raise SystemExit(f"Counter.tla exited {counter_code}, expected 0")
@@ -107,6 +109,10 @@ def demo_svg(binary: Path) -> str:
         raise SystemExit(f"counter.ts exited {ts_code}, expected 0")
     if py_code != 0:
         raise SystemExit(f"counter.py exited {py_code}, expected 0")
+    if go_code != 0:
+        raise SystemExit(f"counter.go exited {go_code}, expected 0")
+    if java_code != 0:
+        raise SystemExit(f"Counter.java exited {java_code}, expected 0")
 
     entries: list[tuple[str, str]] = []
     entries.append(("prompt", "$ ./tla-blood examples/Counter.tla"))
@@ -128,6 +134,16 @@ def demo_svg(binary: Path) -> str:
     entries.extend((classify(line, "out"), line) for line in py_out)
     entries.append(("prompt", "$ echo $?"))
     entries.append(("exit-ok", str(py_code)))
+    entries.append(("blank", ""))
+    entries.append(("prompt", "$ ./tla-blood check examples/counter.go"))
+    entries.extend((classify(line, "out"), line) for line in go_out)
+    entries.append(("prompt", "$ echo $?"))
+    entries.append(("exit-ok", str(go_code)))
+    entries.append(("blank", ""))
+    entries.append(("prompt", "$ ./tla-blood check examples/Counter.java"))
+    entries.extend((classify(line, "out"), line) for line in java_out)
+    entries.append(("prompt", "$ echo $?"))
+    entries.append(("exit-ok", str(java_code)))
 
     width = 900
     pad_x = 26
@@ -140,7 +156,7 @@ def demo_svg(binary: Path) -> str:
     parts.append(
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
         f'viewBox="0 0 {width} {height}" role="img" '
-        f'aria-label="tla-blood v{version} checking examples/Counter.tla, examples/Store.tla and the TS/Python source examples">'
+        f'aria-label="tla-blood v{version} checking examples/Counter.tla, examples/Store.tla and the TS/Python/Go/Java source examples">'
     )
     parts.append(
         """<style>
@@ -303,11 +319,11 @@ def architecture_svg() -> str:
     # column 1
     parts.append(box(26, 54, "examples/*.tla", [".tla modules", "TLA+ subset"]))
     parts.append(box(26, 156, "examples/*.cfg", ["SPECIFICATION / INIT", "NEXT / INVARIANT"]))
-    parts.append(box(26, 288, "source files", ["TS/JS + Python today", "more languages next"]))
+    parts.append(box(26, 288, "source files", ["TS/JS · Python · Go · Java", "more languages next"]))
     # column 2
     parts.append(box(254, 54, "lexer.blood", ["tokens", "comments"]))
     parts.append(box(254, 156, "parser.blood", ["recursive descent", "ast.blood"]))
-    parts.append(box(254, 288, "source frontends", ["ts/py frontend → ir.blood", "build_model → tla_emit"]))
+    parts.append(box(254, 288, "source frontends", ["ts/py/go/java → ir.blood", "build_model → tla_emit"]))
     # column 3
     parts.append(box(482, 54, "eval.blood", ["relational actions", "value.blood"]))
     parts.append(box(482, 156, "checker.blood", ["BFS + distinct table", "invariants, parent links"]))
@@ -327,7 +343,7 @@ def architecture_svg() -> str:
     parts.append(arrow(349, 288, 349, 230, "emits TLA+"))
     parts.append(arrow(577, 193, 577, 230))
     parts.append(arrow(577, 230, 577, 288))
-    parts.append('<text x="26" y="428" class="planned">v0.1.0 ships the TS/JS and Python frontends: extract → finite-state model → TLA+ → the same engine.</text>')
+    parts.append('<text x="26" y="428" class="planned">v0.2.0 ships the TS/JS, Python, Go and Java frontends: extract → finite-state model → TLA+ → the same engine.</text>')
     parts.append('<text x="26" y="448" class="boxline">Every .blood file compiles together into one native binary with the Blood 0.0.21 toolchain; no Java, no TLC.</text>')
     parts.append("</svg>")
     return "\n".join(parts) + "\n"
