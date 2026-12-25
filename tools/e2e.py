@@ -1592,6 +1592,34 @@ def final_four_issue_regressions():
     assert r.returncode == 0, (r.returncode, d)
 
 
+@case
+def caret_subscript_assume_enum_stack_regressions():
+    r, d = check_counts(SPEC_DIR / 'CaretPrecedence.tla', {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'CaretPrecedence.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'ActionSubscriptDefs.tla', {'status': 'ok', 'generated': 4, 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'ActionSubscriptDefs.cfg'), '--max-states', '100'])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'AssumeRuntimeBuiltin.tla', {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'AssumeRuntimeBuiltin.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = json_case(SPEC_DIR / 'EnumerationLimit.tla', ['--cfg', str(SPEC_DIR / 'EnumerationLimit.cfg')])
+    assert r.returncode == 75, (r.returncode, d)
+    assert d['status'] == 'error' and 'range 1..2000000 has too many elements' in d['message'], d
+    import resource
+
+    def small_stack():
+        lim = 2 * 1024 * 1024
+        resource.setrlimit(resource.RLIMIT_STACK, (lim, lim))
+
+    r = subprocess.run([str(BINARY), str(SPEC_DIR / 'StackDepthGuard.tla'),
+                        '--cfg', str(SPEC_DIR / 'StackDepthGuard.cfg'), '-json'],
+                       capture_output=True, text=True, timeout=30, preexec_fn=small_stack)
+    d = json.loads(r.stdout.strip().splitlines()[-1])
+    assert r.returncode == 75, (r.returncode, d)
+    assert d['status'] == 'error' and 'recursion limit' in d['message'], d
+
+
 if __name__ == '__main__':
     sys.exit(main())
 

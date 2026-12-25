@@ -35,8 +35,47 @@ pub struct Env {
     pub depth: u64 = 0
 }
 
-priv fn bump_depth(move env: Env) -> Env fails { EvalError } {
-    if env.depth >= 1000 {
+const STACK_BUDGET_KEY: str = "$$stack_depth_limit"
+const STACK_BYTES_DEFAULT: u64 = 8388608
+const STACK_BYTES_PER_LEVEL: u64 = 524288
+const DEPTH_LIMIT_DEFAULT: u64 = 1000
+
+/// Largest set the evaluator will materialise while enumerating a range,
+/// product or record set. Bigger sets fail with a clean evaluability error
+/// instead of driving the arena out of memory.
+const MAX_ENUM_SET: u64 = 1000000
+
+/// Record the evaluator's recursion budget for the process's effective stack.
+/// The budget lives in `m.index` under a `$`-prefixed key no TLA+ identifier can
+/// collide with, so every evaluator entry point sees the same limit.
+pub fn with_stack_budget(move m: Module, stack_bytes: u64) -> Module {
+    let bytes = if stack_bytes == 0 { STACK_BYTES_DEFAULT } else { stack_bytes }
+    let usable = if bytes > 1048576 { bytes - 1048576 } else { bytes }
+    let cap = usable / STACK_BYTES_PER_LEVEL
+    let limit = if cap < 2 { 2u64 } else if cap > DEPTH_LIMIT_DEFAULT { DEPTH_LIMIT_DEFAULT } else { cap }
+    m.index.insert(STACK_BUDGET_KEY.clone(), limit)
+    m
+}
+
+/// Carry the stack budget over to a derived module whose index was rebuilt
+/// from a local-operator list (LET/LAMBDA scopes).
+pub fn inherit_stack_budget(from: Module, move to: Module) -> Module {
+    match from.index.lookup(STACK_BUDGET_KEY.clone()) {
+        .Some(n) => to.index.insert(STACK_BUDGET_KEY.clone(), n),
+        .None => (),
+    }
+    to
+}
+
+priv fn depth_limit_of(m: Module) -> u64 {
+    match m.index.lookup(STACK_BUDGET_KEY.clone()) {
+        .Some(n) => if n < 1 { 1u64 } else { n },
+        .None => DEPTH_LIMIT_DEFAULT,
+    }
+}
+
+priv fn bump_depth(m: Module, move env: Env) -> Env fails { EvalError } {
+    if env.depth >= depth_limit_of(m) {
         fail EvalError { message: "evaluation recursion limit exceeded" }
     }
     let e2 = env
@@ -917,7 +956,7 @@ priv fn eval_let_eager(m: Module, defs: Vec<(str, Vec<str>, Expr)>, body: view E
             for d in m.defs {
                 local_defs.push(d.clone())
             }
-            let extended = Module { name: m.name.clone(), vars: m.vars.clone(), defs: local_defs.clone(), extends: [], instances: [], constants: m.constants.clone(), index: def_index(local_defs), assumes: m.assumes.clone() }
+            let extended = inherit_stack_budget(m.clone(), Module { name: m.name.clone(), vars: m.vars.clone(), defs: local_defs.clone(), extends: [], instances: [], constants: m.constants.clone(), index: def_index(local_defs), assumes: m.assumes.clone() })
             eval_expr(extended, body, saved)?
         },
     }
@@ -1048,7 +1087,7 @@ pub fn eval_expr(m: Module, e: view Expr, move env: Env) -> Vec<Outcome> fails {
                 for d in m.defs {
                     local_defs.push(d.clone())
                 }
-                let extended = Module { name: m.name.clone(), vars: m.vars.clone(), defs: local_defs.clone(), extends: [], instances: [], constants: m.constants.clone(), index: def_index(local_defs), assumes: m.assumes.clone() }
+                let extended = inherit_stack_budget(m.clone(), Module { name: m.name.clone(), vars: m.vars.clone(), defs: local_defs.clone(), extends: [], instances: [], constants: m.constants.clone(), index: def_index(local_defs), assumes: m.assumes.clone() })
                 eval_expr(extended, body, env)?
             }
         },
@@ -1539,6 +1578,14 @@ priv fn eval_record_set(m: Module, fields: Vec<(str, Expr)>, env: Env) -> Vec<Ou
     if !all_finite {
         return outcome(Value.RecordSet(field_vals), cur_env)
     }
+    let total: u64 = 1
+    for f in field_vals.clone() {
+        let n = match f.1.clone() { Value.Set(xs) => xs.len(), _ => 0u64 }
+        if n > 0 && total > MAX_ENUM_SET / n {
+            fail EvalError { message: "record set has too many elements to enumerate" }
+        }
+        total = total * n
+    }
     let partials: Vec<Vec<(str, Value)>> = []
     partials.push([])
     for f in field_vals {
@@ -1898,7 +1945,7 @@ priv fn eval_var(m: Module, name: str, move env: Env) -> Vec<Outcome> fails { Ev
                 let saved_oplocals = env.oplocals.clone()
                 let saved_aliases = env.aliases.clone()
                 let saved_depth = env.depth
-                let e2 = bump_depth(env)?
+                let e2 = bump_depth(m, env)?
                 let outs = eval_expr(m, m.defs[idx].body, e2)?
                 let restored: Vec<Outcome> = []
                 for o in move outs {
@@ -4407,7 +4454,7 @@ priv fn eval_op_call(m: Module, name: str, args: view Vec<Expr>, move env: Env) 
                 }
                 let body = subst_expr(m.defs[idx].body.clone(), subs, [])
                 let caller = env.clone()
-                let e3 = bump_depth(env)?
+                let e3 = bump_depth(m, env)?
                 let outs = eval_expr(m, body, e3)?
                 let restored: Vec<Outcome> = []
                 for o in outs { restored.push(restore_scope(caller.clone(), o)) }
@@ -4418,7 +4465,7 @@ priv fn eval_op_call(m: Module, name: str, args: view Vec<Expr>, move env: Env) 
             let base_aliases = env.aliases.len()
             let e2 = bind_call_args(m, idx, args, env)?
             let saved = e2.depth
-            let e3 = bump_depth(e2)?
+            let e3 = bump_depth(m, e2)?
             let outs = eval_expr(m, m.defs[idx].body, e3)?
             let restored: Vec<Outcome> = []
             for o in move outs {
@@ -5436,7 +5483,7 @@ pub fn eval_value(m: Module, e: view Expr, env: Env) -> Value fails { EvalError,
             match find_with_arity_idx(m, name, 0) {
                 .Some(idx) => {
                     if m.defs[idx].params.len() == 0 {
-                        let e2 = bump_depth(env.clone())?
+                        let e2 = bump_depth(m, env.clone())?
                         eval_value(m, m.defs[idx].body, e2)?
                     } else {
                         fail NotPure {}
@@ -5633,7 +5680,7 @@ pub fn eval_value(m: Module, e: view Expr, env: Env) -> Value fails { EvalError,
                         fail NotPure {}
                     } else {
                         if dparams.len() == 0 {
-                            let eb = bump_depth(env.clone())?
+                            let eb = bump_depth(m, env.clone())?
                             eval_value(m, m.defs[idx].body, eb)?
                         } else {
                             let e2 = env.clone()
@@ -5653,7 +5700,7 @@ pub fn eval_value(m: Module, e: view Expr, env: Env) -> Value fails { EvalError,
                                     },
                                 }
                             }
-                            let eb = bump_depth(e2)?
+                            let eb = bump_depth(m, e2)?
                             eval_value(m, m.defs[idx].body, eb)?
                         }
                     }
@@ -5810,6 +5857,9 @@ pub fn eval_value(m: Module, e: view Expr, env: Env) -> Value fails { EvalError,
                         (_, Value.Set(ys)) if ys.len() == 0 => make_set([]),
                         (Value.Set(xs), Value.Set(ys)) => {
                             let flatten_left = match left.clone() { Expr.Binary(BinOp.Cartesian, _, _) => true, _ => false }
+                            if ys.len() > 0 && xs.len() > MAX_ENUM_SET / ys.len() {
+                                fail EvalError { message: "cross product has too many elements to enumerate" }
+                            }
                             let items: Vec<Value> = []
                             for x in xs {
                                 for y in ys.clone() {
@@ -6305,6 +6355,9 @@ priv fn eval_binary(m: Module, op: BinOp, left: view Expr, right: view Expr, mov
                 (_, Value.Set(b)) if b.len() == 0 => outcome(make_set([]), ro.env),
                 (Value.Set(a), Value.Set(b)) => {
                     let flatten_left = match left.clone() { Expr.Binary(BinOp.Cartesian, _, _) => true, _ => false }
+                    if b.len() > 0 && a.len() > MAX_ENUM_SET / b.len() {
+                        fail EvalError { message: "cross product has too many elements to enumerate" }
+                    }
                     let items: Vec<Value> = []
                     for x in a {
                         for y in b.clone() {
@@ -6352,6 +6405,14 @@ priv fn eval_binary(m: Module, op: BinOp, left: view Expr, right: view Expr, mov
     }
 }
 
+priv fn range_too_large(a: i64, b: i64) -> bool {
+    let lim: i64 = 1000000
+    if b < a { return false }
+    if a >= 0 { return b - a > lim }
+    if b < 0 { return b - a > lim }
+    b > lim || a < 0 - lim || b - a > lim
+}
+
 priv fn eval_arith_cmp(m: Module, op: BinOp, left: view Expr, right: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     let lo = eval_single(m, left, move env)?
     let lv = lo.value
@@ -6360,6 +6421,9 @@ priv fn eval_arith_cmp(m: Module, op: BinOp, left: view Expr, right: view Expr, 
         BinOp.Range => match lv {
             Value.Int(a) => match ro.value {
                 Value.Int(b) => {
+                    if range_too_large(a, b) {
+                        fail EvalError { message: "range $a..$b has too many elements to enumerate" }
+                    }
                     let items: Vec<Value> = []
                     let i = a
                     while i <= b {
@@ -6758,6 +6822,9 @@ priv fn enumerable_set(m: Module, v: Value) -> Option<Vec<Value>> fails { EvalEr
             } else {
                 match (ea, eb) {
                     (.Some(xs), .Some(ys)) => {
+                        if ys.len() > 0 && xs.len() > MAX_ENUM_SET / ys.len() {
+                            fail EvalError { message: "cross product has too many elements to enumerate" }
+                        }
                         let out: Vec<Value> = []
                         for x in xs {
                             for y in ys.clone() {
@@ -6968,6 +7035,9 @@ priv fn collect_bindings(m: Module, binders: view Vec<Binder>, idx: u64, move en
     for item in move items {
         let e2 = bind_binder(dom.env.clone(), b.name.clone(), item)
         let deeper = collect_bindings(m, binders, idx + 1, e2)?
+        if deeper.len() > MAX_ENUM_SET - out.len() {
+            fail EvalError { message: "quantifier bindings have too many combinations to enumerate" }
+        }
         for d in move deeper {
             out.push(d)
         }
@@ -7529,12 +7599,13 @@ fn eval_action_op(m: Module, inner: view Expr, subscript: Vec<str>, move env: En
         names.push(Expr.Var(n.clone()))
     }
     let sub_expr = if names.len() == 1 { names[0].clone() } else { Expr.Tuple(names) }
+    let real_sub = expand_subscript(m, env.clone(), subscript.clone())
     let uo: Vec<Outcome> = if subscript.len() > 0 {
         eval_unchanged(m, sub_expr, env.clone())?
     } else {
         outcome(Value.Bool(true), env.clone())
     }
-    let same = subscript_explicitly_unchanged(m, env.clone(), subscript.clone())
+    let same = subscript_explicitly_unchanged(m, env.clone(), real_sub.clone())
     if same {
         return outcome(Value.Bool(!angle), move env)
     }
@@ -7545,7 +7616,7 @@ fn eval_action_op(m: Module, inner: view Expr, subscript: Vec<str>, move env: En
         match ov {
             Value.Bool(true) => {
                 if angle {
-                    if subscript_changed(m, env.clone(), subscript.clone(), o.env.clone()) {
+                    if subscript_changed(m, env.clone(), real_sub.clone(), o.env.clone()) {
                         result.push(o.clone())
                     }
                 } else {
@@ -7570,6 +7641,28 @@ fn eval_action_op(m: Module, inner: view Expr, subscript: Vec<str>, move env: En
     } else {
         result
     }
+}
+
+/// Resolve an action subscript to the module state variables it denotes. A
+/// subscript can name a zero-argument definition or a tuple alias (for example
+/// `<<A>>_vars` where `vars == <<x, y>>`), so expand every name to its free
+/// state variables before comparing next-state bindings.
+priv fn expand_subscript(m: Module, env: Env, subscript: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in subscript.clone() {
+        let real0 = canonical_name(env.clone(), n.clone())
+        let real = follow_op_aliases(env.clone(), real0)
+        if is_module_var(m, real.clone()) {
+            push_var(mut out, real)
+        } else {
+            let before = out.len()
+            collect_free_vars(m, env.clone(), [], Expr.Var(n.clone()), mut out)
+            if out.len() == before {
+                push_var(mut out, real.clone())
+            }
+        }
+    }
+    out
 }
 
 priv fn subscript_explicitly_unchanged(m: Module, env: Env, subscript: Vec<str>) -> bool {
@@ -8032,10 +8125,117 @@ priv fn refs_from_roots(m: Module, roots: Vec<str>) -> Vec<str> {
     names
 }
 
+/// Operators whose result depends on the TLC runtime or host I/O rather than on
+/// the module's constants; an ASSUME that reaches one cannot be decided before
+/// model checking starts, so it is left unchecked instead of reported false.
+priv fn runtime_builtin_op(name: str) -> bool {
+    let base = name.clone()
+    if name.contains("!") {
+        let parts = name.split("!")
+        if parts.len() > 0 {
+            base = parts[parts.len() - 1].clone()
+        }
+    }
+    base.starts_with("TLC") || base == "Print" || base == "PrintT" || base == "Sh"
+        || base == "AssertError" || base == "Assert" || base == "ChiSquare"
+        || base == "CSVRead" || base == "CSVWrite" || base == "IOEnv"
+        || base == "JavaTime" || base == "RandomElement" || base == "Permutations"
+}
+
+priv fn expr_refs_runtime_builtin(m: Module, e: view Expr, depth: u64) -> bool {
+    if depth > 32 { return false }
+    match e {
+        Expr.Int(_) => false,
+        Expr.Bool(_) => false,
+        Expr.Str(_) => false,
+        Expr.At => false,
+        Expr.Prime(_) => false,
+        Expr.Var(n) => match m.find(n.clone()) {
+            .Some(d) => d.params.len() == 0 && expr_refs_runtime_builtin(m, d.body, depth + 1),
+            .None => false,
+        },
+        Expr.OpCall(n, args) => {
+            if runtime_builtin_op(n.clone()) { return true }
+            if n == "!" && args.len() == 2 {
+                match args[1].clone() {
+                    Expr.Str(f) => if runtime_builtin_op(f) { return true },
+                    _ => (),
+                }
+            }
+            for a in args.clone() {
+                if expr_refs_runtime_builtin(m, a, depth + 1) { return true }
+            }
+            match m.find(n.clone()) {
+                .Some(d) => expr_refs_runtime_builtin(m, d.body, depth + 1),
+                .None => false,
+            }
+        },
+        Expr.Apply(f, args) => {
+            if expr_refs_runtime_builtin(m, f.clone(), depth + 1) { return true }
+            for a in args.clone() {
+                if expr_refs_runtime_builtin(m, a, depth + 1) { return true }
+            }
+            false
+        },
+        Expr.Field(b, _) => expr_refs_runtime_builtin(m, b, depth + 1),
+        Expr.Unary(_, x) => expr_refs_runtime_builtin(m, x, depth + 1),
+        Expr.Binary(_, l, r) => expr_refs_runtime_builtin(m, l.clone(), depth + 1) || expr_refs_runtime_builtin(m, r, depth + 1),
+        Expr.If(c, a, b) => expr_refs_runtime_builtin(m, c, depth + 1) || expr_refs_runtime_builtin(m, a, depth + 1) || expr_refs_runtime_builtin(m, b, depth + 1),
+        Expr.SetEnum(items) | Expr.Tuple(items) => {
+            for x in items.clone() {
+                if expr_refs_runtime_builtin(m, x, depth + 1) { return true }
+            }
+            false
+        },
+        Expr.SetFilter(bs, b) | Expr.SetMap(b, bs) | Expr.FuncCtor(bs, b) | Expr.Quant(_, bs, b) | Expr.Choose(bs, b) => {
+            for bi in bs.clone() {
+                if expr_refs_runtime_builtin(m, bi.domain, depth + 1) { return true }
+            }
+            expr_refs_runtime_builtin(m, b, depth + 1)
+        },
+        Expr.Record(fs) | Expr.RecordSet(fs) => {
+            for f in fs.clone() {
+                if expr_refs_runtime_builtin(m, f.1, depth + 1) { return true }
+            }
+            false
+        },
+        Expr.FuncSet(d, c) => expr_refs_runtime_builtin(m, d.clone(), depth + 1) || expr_refs_runtime_builtin(m, c, depth + 1),
+        Expr.Except(b, us) => {
+            if expr_refs_runtime_builtin(m, b, depth + 1) { return true }
+            for u in us.clone() {
+                if expr_refs_runtime_builtin(m, u.value, depth + 1) { return true }
+            }
+            false
+        },
+        Expr.Unchanged(x) | Expr.Always(x) | Expr.Eventually(x) | Expr.PrimeExpr(x) => expr_refs_runtime_builtin(m, x, depth + 1),
+        Expr.ActionOp(inner, _) => expr_refs_runtime_builtin(m, inner, depth + 1),
+        Expr.Lambda(_, b) => expr_refs_runtime_builtin(m, b, depth + 1),
+        Expr.ChooseAny(_, dom) => expr_refs_runtime_builtin(m, dom, depth + 1),
+        Expr.Let(defs, b) => {
+            for d in defs.clone() {
+                if expr_refs_runtime_builtin(m, d.2, depth + 1) { return true }
+            }
+            expr_refs_runtime_builtin(m, b, depth + 1)
+        },
+        Expr.Case(arms, default) => {
+            for a in arms.clone() {
+                if expr_refs_runtime_builtin(m, a.0, depth + 1) || expr_refs_runtime_builtin(m, a.1, depth + 1) { return true }
+            }
+            match default {
+                .Some(d) => expr_refs_runtime_builtin(m, d, depth + 1),
+                .None => false,
+            }
+        },
+    }
+}
+
 /// Evaluate the module's top-level ASSUME clauses in an empty state. Returns the
 /// TLC-style message for the first assumption that evaluates to FALSE, or None.
 pub fn check_assumptions(m: Module) -> Option<str> {
     for a in m.assumes.clone() {
+        if expr_refs_runtime_builtin(m, a.4.clone(), 0) {
+            continue
+        }
         let outs = try { eval_expr(m, a.4.clone(), Env.new())? } catch {
             EvalError { message } => {
                 return .Some("Assumption line ${a.0}, col ${a.1} to line ${a.2}, col ${a.3} of module ${m.name} could not be evaluated: $message.")
