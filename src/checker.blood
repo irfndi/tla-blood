@@ -20,6 +20,34 @@ pub fn state_requests_exit(st: State) -> bool {
     ex
 }
 
+pub fn tlc_regs_request_exit(regs: Vec<(str, Value)>) -> bool {
+    let ex = false
+    for r in regs {
+        if r.0 == "__tlc_exit" {
+            match r.1 {
+                Value.Bool(true) => { ex = true },
+                _ => (),
+            }
+        }
+    }
+    ex
+}
+
+priv fn set_state_stat(move st: State, name: str, v: Value) -> State {
+    let out = st
+    let replaced = false
+    for i in 0..out.tlc.len() {
+        if out.tlc[i].0 == name {
+            out.tlc[i].1 = v.clone()
+            replaced = true
+        }
+    }
+    if !replaced {
+        out.tlc.push((name.clone(), v.clone()))
+    }
+    out
+}
+
 pub fn extract_tlc_locals(env: Env) -> Vec<(str, Value)> {
     let out: Vec<(str, Value)> = []
     for l in env.locals {
@@ -955,6 +983,89 @@ pub fn successors_with(m: Module, next_name: str, cur: State, level: u64, trace:
     successors_with_idx(m, idx, cur, level, trace)?
 }
 
+priv fn inline_zero_arg_op(move m: Module, move e: Expr, depth: u64) -> Expr {
+    if depth >= 8 { return e }
+    match e.clone() {
+        Expr.Var(n) => inline_named_body(m.clone(), n, depth),
+        Expr.OpCall(n, args) => {
+            if args.len() == 0 {
+                inline_named_body(m.clone(), n, depth)
+            } else {
+                let a2: Vec<Expr> = []
+                for i in 0..args.len() {
+                    let x = inline_zero_arg_op(m.clone(), args[i].clone(), depth + 1).clone()
+                    a2.push(x)
+                }
+                Expr.OpCall(n, a2)
+            }
+        },
+        Expr.Binary(op, l, r) => {
+            let ll = inline_zero_arg_op(m.clone(), l.clone(), depth + 1).clone()
+            let rr = inline_zero_arg_op(m.clone(), r.clone(), depth + 1).clone()
+            Expr.Binary(op, ll, rr)
+        },
+        Expr.Unary(op, x) => {
+            let xx = inline_zero_arg_op(m.clone(), x.clone(), depth + 1).clone()
+            Expr.Unary(op, xx)
+        },
+        Expr.If(c, a, b) => {
+            let cc = inline_zero_arg_op(m.clone(), c.clone(), depth + 1).clone()
+            let aa = inline_zero_arg_op(m.clone(), a.clone(), depth + 1).clone()
+            let bb = inline_zero_arg_op(m.clone(), b.clone(), depth + 1).clone()
+            Expr.If(cc, aa, bb)
+        },
+        Expr.PrimeExpr(inner) => {
+            let ii = inline_zero_arg_op(m.clone(), inner.clone(), depth + 1).clone()
+            Expr.PrimeExpr(ii)
+        },
+        Expr.Field(base, f) => {
+            let bb = inline_zero_arg_op(m.clone(), base.clone(), depth + 1).clone()
+            Expr.Field(bb, f.clone())
+        },
+        Expr.Apply(f, args) => {
+            let a2: Vec<Expr> = []
+            for i in 0..args.len() {
+                let x = inline_zero_arg_op(m.clone(), args[i].clone(), depth + 1).clone()
+                a2.push(x)
+            }
+            let ff = inline_zero_arg_op(m.clone(), f.clone(), depth + 1).clone()
+            Expr.Apply(ff, a2)
+        },
+        _ => e,
+    }
+}
+
+priv fn inline_named_body(move m: Module, n: str, depth: u64) -> Expr {
+    if n.contains("!") { return Expr.Var(n.clone()) }
+    for i in 0..m.vars.len() {
+        if m.vars[i] == n { return Expr.Var(n.clone()) }
+    }
+    for i in 0..m.constants.len() {
+        if m.constants[i].0 == n { return Expr.Var(n.clone()) }
+    }
+    for i in 0..m.instances.len() {
+        if m.instances[i].alias == n { return Expr.Var(n.clone()) }
+    }
+    for i in 0..m.nested.len() {
+        if m.nested[i].name == n { return Expr.Var(n.clone()) }
+    }
+    match m.find(n.clone()) {
+        .Some(d) => {
+            if d.params.len() == 0 {
+                match d.body.clone() {
+                    Expr.Var(inner) => if inner == n { return Expr.Var(n.clone()) },
+                    Expr.OpCall(inner, a) => if inner == n && a.len() == 0 { return Expr.Var(n.clone()) },
+                    _ => (),
+                }
+                inline_zero_arg_op(m.clone(), d.body.clone(), depth + 1).clone()
+            } else {
+                Expr.Var(n.clone())
+            }
+        },
+        .None => Expr.Var(n.clone()),
+    }
+}
+
 pub fn successors_with_idx(m: Module, next_idx: u64, cur: State, level: u64, trace: Vec<State>) -> Vec<State> fails { EvalError } {
     let env = env_from_state(m, cur)
     if level > 0 {
@@ -963,9 +1074,10 @@ pub fn successors_with_idx(m: Module, next_idx: u64, cur: State, level: u64, tra
     if trace.len() > 0 {
         env.locals.push(("Trace", states_trace_value(m, trace)))
     }
-    let outcomes = match eval_expr_try(m, m.defs[next_idx].body, env.clone())? {
+    let next_body = inline_zero_arg_op(m.clone(), m.defs[next_idx].body.clone(), 0)
+    let outcomes = match eval_expr_try(m, next_body.clone(), env.clone())? {
         .Some(o) => o,
-        .None => lazy_next_outcomes(m, m.defs[next_idx].body, env.clone())?,
+        .None => lazy_next_outcomes(m, next_body, env.clone())?,
     }
     let states: Vec<State> = []
     for o in outcomes {
@@ -1361,7 +1473,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                     queue.push(id)
                 }
             }
-            if (added || view.len() > 0) && invariants.len() > 0 {
+            if added && invariants.len() > 0 {
                 let inv_env = env0.clone()
                 if need_trace && added && nodes.len() > id {
                     inv_env.locals.push(("Trace", trace_value(m, nodes, id)))
@@ -1377,6 +1489,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                         },
                     }
                     regs = regs2
+                    if tlc_regs_request_exit(regs.clone()) { stop_loop = true }
                     if !inv_ok {
                         let trace: Vec<State> = if nodes.len() > id { build_trace(nodes, id) } else { let one: Vec<State> = []; one.push(st.clone()); one }
                         if cont {
@@ -1405,6 +1518,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                     },
                 }
                 regs = regs2
+                if tlc_regs_request_exit(regs.clone()) { stop_loop = true }
                 if !inv_ok {
                     let trace: Vec<State> = [st.clone()]
                     if cont {
@@ -1516,7 +1630,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                         queue.push(new_id)
                     }
                 }
-                if (added || view.len() > 0) && invariants.len() > 0 {
+                if added && invariants.len() > 0 {
                     let env0 = state_env_at(m, s, node.depth + 1)
                     if need_trace && added && nodes.len() > new_id {
                         env0.locals.push(("Trace", trace_value(m, nodes, new_id)))
@@ -1532,6 +1646,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                             },
                         }
                         regs = regs2
+                        if tlc_regs_request_exit(regs.clone()) { stop_loop = true }
                         if !inv_ok {
                             let trace = if nodes.len() > new_id { build_trace(nodes, new_id) } else { build_trace(nodes, id) }
                             if cont {
@@ -1566,6 +1681,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                         },
                     }
                     regs = regs2
+                    if tlc_regs_request_exit(regs.clone()) { stop_loop = true }
                     if !inv_ok {
                         let base: Vec<State> = build_trace(nodes, id)
                         let trace: Vec<State> = base.clone()
@@ -1722,6 +1838,10 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
             }
         }
     }
+    let init_q = queue.len()
+    for id in queue.clone() {
+        states[id] = set_state_stat(states[id].clone(), "__tlc_queue", Value.Int(init_q.to_i64()))
+    }
     let stop_exit = false
     let next_idx = match find_with_arity_idx(m, next_name.clone(), 0) {
         .Some(i) => i,
@@ -1769,6 +1889,8 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
                 }
             }
         }
+        let qlen = queue.len() - head
+        states[id] = set_state_stat(states[id].clone(), "__tlc_queue", Value.Int(qlen.to_i64()))
     }
     for i in 0..edges.len() {
         let has_self = false

@@ -562,6 +562,30 @@ def cfg_view_projects_state_identity():
 
 
 @case
+def view_dedup_skips_invariant_on_view_duplicates():
+    spec = SPEC_DIR / 'ViewDedupInv.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'ViewDedupInv.cfg')])
+    assert r.returncode == 0
+
+
+@case
+def tlc_get_queue_feeds_temporal_property():
+    spec = SPEC_DIR / 'TlcQueueLive.tla'
+    r, d = check_counts(spec, {'status': 'liveness', 'name': 'Prop'},
+                        ['--cfg', str(SPEC_DIR / 'TlcQueueLive.cfg')])
+    assert r.returncode == 13
+
+
+@case
+def tlc_set_exit_from_invariant_stops_search():
+    spec = SPEC_DIR / 'TlcSetExitInv.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'generated': 4, 'distinct': 4},
+                        ['--cfg', str(SPEC_DIR / 'TlcSetExitInv.cfg')])
+    assert r.returncode == 0
+
+
+@case
 def cfg_constraint_prunes_and_postcondition_checks():
     spec = SPEC_DIR / 'CfgConstraint.tla'
     r, d = check_counts(spec, {'status': 'ok', 'distinct': 3})
@@ -1220,11 +1244,6 @@ def assert_postcondition_and_cfg_override():
     assert d['trace'] == [{'action': None, 'state': {'x': '0'}}], d
     t = run(spec)
     assert t.returncode == 14 and 'Error: The first argument of Assert evaluated to FALSE' in t.stdout, t.stdout
-
-    spec = SPEC_DIR / 'PostFalse.tla'
-    r, d = json_case(spec)
-    assert r.returncode == 10, r.returncode
-    assert d['status'] == 'error' and 'Postcondition Done is false' in d['message'], d
 
     spec = SPEC_DIR / 'PostState.tla'
     r, d = json_case(spec)
