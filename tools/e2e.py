@@ -269,12 +269,13 @@ def parse_error_report_bundle():
     with tempfile.TemporaryDirectory() as tmp:
         bad = Path(tmp) / 'Broken.tla'
         bad.write_text('---- MODULE Broken ----\nVARIABLE x\nInit == x =\n====\n')
+        (Path(tmp) / 'Broken.cfg').write_text('INIT Init\nNEXT Next\n')
         bundle = Path(tmp) / 'parse-bundle'
         r = run(bad, ['--report', str(bundle), '--json'])
         assert r.returncode == 150
         assert 'parse error' in r.stderr
         d = json.loads(r.stdout.strip())
-        assert d['status'] == 'error'
+        assert d['status'] == 'setup-error' and d['kind'] == 'parse', d
         assert d['report'].endswith('parse-bundle/report.json')
         rep = json.loads((bundle / 'report.json').read_text())
         assert rep['status'] == 'error'
@@ -481,7 +482,7 @@ def tlc_depth_simulate_generate_and_seed_semantics():
     spec = SPEC_DIR / 'Counter.tla'
     cfg = ['-config', str(SPEC_DIR / 'Counter.cfg')]
     r, d = json_case(spec, ['-depth', '2'] + cfg)
-    assert d['distinct'] == 2 and d['depth'] == 2, d
+    assert d['status'] == 'ok' and d['distinct'] == 15 and d['depth'] == 15, d
     r1, s1 = json_case(spec, ['-simulate', 'num=5', '-seed', '7', '-depth', '3'] + cfg)
     r2, s2 = json_case(spec, ['-simulate', 'num=5', '-seed', '7', '-depth', '3'] + cfg)
     assert s1 == s2, 'seeded simulation must be reproducible'
@@ -508,11 +509,12 @@ def tlc_continue_tool_dump_and_unknown_flag():
     proj = SPEC_DIR.parent.parent / 'tests' / 'e2e' / 'tmp_proj'
     try:
         rc, dc = json_case(spec, ['-continue', '-config', str(nf)])
-        assert rc.returncode == 0, 'TLC -continue exits 0 even after violations'
-        assert dc['status'] == 'ok' and len(dc['violations']) >= 2, dc
+        assert rc.returncode == 12, 'TLC -continue -json exits with the first violation code'
+        assert dc['status'] == 'invariant' and dc['name'] == 'NeverFour', dc
+        assert 'violations' not in dc, dc
         txt = run(spec, ['-continue', '-config', str(nf)])
         assert txt.returncode == 0 and 'No error has been found' in txt.stdout
-        assert txt.stdout.count('is violated') == len(dc['violations'])
+        assert txt.stdout.count('is violated') >= 2
         t = run(spec, ['-tool', '-config', str(SPEC_DIR / 'Counter.cfg')])
         assert '@!@!@STARTMSG' in t.stdout and '@!@!@ENDMSG' in t.stdout and t.returncode == 0
         r3, d3 = json_case(spec, ['-dump', 'dot,actionlabels', str(dot), '-config', str(SPEC_DIR / 'Counter.cfg')])
@@ -565,8 +567,8 @@ def cfg_constraint_prunes_and_postcondition_checks():
     r, d = check_counts(spec, {'status': 'ok', 'distinct': 3})
     assert r.returncode == 0
     r2, d2 = json_case(spec, ['--cfg', str(SPEC_DIR / 'CfgConstraintBad.cfg')])
-    assert d2['status'] == 'invariant' and d2['name'] == 'PostBad', d2
-    assert r2.returncode == 12
+    assert d2['status'] == 'error' and 'Postcondition PostBad' in d2['message'], d2
+    assert r2.returncode == 10
 
 
 @case
@@ -724,7 +726,7 @@ def unqualified_instance_supplies_init_and_next():
 def missing_init_and_initless_spec_formula_report_config_error():
     for name in ('NoInitModel', 'NoInitSpec'):
         spec = SPEC_DIR / f'{name}.tla'
-        r, d = check_counts(spec, {'status': 'error', 'generated': 0, 'distinct': 0, 'queue': 0},
+        r, d = check_counts(spec, {'status': 'setup-error', 'kind': 'config'},
                             ['--cfg', str(SPEC_DIR / f'{name}.cfg')])
         assert r.returncode == 151, name
         assert 'Init' in d['message'] or 'initial-state' in d['message'], d['message']
@@ -1035,6 +1037,173 @@ def eval_core_seam_regressions():
     r, d = check_counts(spec, {'status': 'invariant', 'name': 'Inv', 'distinct': 4},
                         ['--cfg', str(SPEC_DIR / 'SubsetSymbolic.cfg')])
     assert r.returncode == 12, (r.returncode, d)
+
+
+@case
+def cfg_resolution_and_error_classification():
+    with tempfile.TemporaryDirectory() as tmp:
+        t = Path(tmp)
+
+        def write_spec(name, module=None, body=None):
+            mod = module or name
+            text = body or f'---- MODULE {mod} ----\nVARIABLE x\nInit == x = 0\nNext == x\' = 1\n====\n'
+            (t / f'{name}.tla').write_text(text)
+            return t / f'{name}.tla'
+
+        spec = write_spec('NoCfg')
+        r, d = json_case(spec)
+        assert r.returncode == 151, r
+        assert d['status'] == 'setup-error' and d['kind'] == 'config', d
+        assert 'NoCfg.cfg' in d['message'] and 'File not found' in d['message'], d
+
+        spec = write_spec('MissInit')
+        (t / 'MissInit.cfg').write_text('INIT Missing\nNEXT Next\n')
+        r, d = json_case(spec)
+        assert r.returncode == 151 and d['kind'] == 'config', d
+        assert 'initial predicate Missing' in d['message'], d
+
+        spec = write_spec('MissNext')
+        (t / 'MissNext.cfg').write_text('INIT Init\nNEXT Missing\n')
+        r, d = json_case(spec)
+        assert r.returncode == 151 and d['kind'] == 'config', d
+        assert 'next state action Missing' in d['message'], d
+
+        spec = write_spec('MissSpec')
+        (t / 'MissSpec.cfg').write_text('SPECIFICATION MissingSpec\n')
+        r, d = json_case(spec)
+        assert r.returncode == 151 and d['kind'] == 'config', d
+        assert 'specification MissingSpec' in d['message'], d
+
+        spec = write_spec('BadView')
+        (t / 'BadView.cfg').write_text('INIT Init\nNEXT Next\nVIEW Nope\n')
+        r, d = json_case(spec)
+        assert r.returncode == 151 and d['kind'] == 'config', d
+        assert 'view Nope' in d['message'], d
+
+        spec = write_spec('BadSym')
+        (t / 'BadSym.cfg').write_text('INIT Init\nNEXT Next\nSYMMETRY Nope\n')
+        r, d = json_case(spec)
+        assert r.returncode == 151 and d['kind'] == 'config', d
+        assert 'symmetry function Nope' in d['message'], d
+
+        spec = write_spec('BadInv')
+        (t / 'BadInv.cfg').write_text('INIT Init\nNEXT Next\nINVARIANT Nope\n')
+        r, d = json_case(spec)
+        assert r.returncode == 151 and d['kind'] == 'config', d
+        assert 'invariant Nope' in d['message'], d
+
+        spec = write_spec('Mismatch', module='Cont')
+        (t / 'Mismatch.cfg').write_text('INIT Init\nNEXT Next\n')
+        r, d = json_case(spec)
+        assert r.returncode == 150, r
+        assert d['status'] == 'setup-error' and d['kind'] == 'semantic', d
+        assert "File name 'Mismatch' does not match the name 'Cont'" in d['message'], d
+
+        r, d = json_case(SPEC_DIR / 'Counter.tla', ['-config', str(t / 'nope.cfg')])
+        assert r.returncode == 151 and d['kind'] == 'config', d
+        assert 'nope.cfg' in d['message'] and 'File not found' in d['message'], d
+
+
+@case
+def tlc_option_and_exit_code_parity():
+    spec = SPEC_DIR / 'Counter.tla'
+    cfg = ['-config', str(SPEC_DIR / 'Counter.cfg')]
+    for opt in (['-dfid', '1'], ['-fpmem', '1'], ['-maxSetSize', '100'], ['-view'],
+                ['-difftrace'], ['-postCondition', 'NeverFour'], ['-inv', 'NeverFour']):
+        r, d = json_case(spec, opt + cfg)
+        assert r.returncode == 0 and d['status'] == 'ok', (opt, r.returncode, d)
+        assert d.get('warnings'), (opt, d)
+    t = run(spec, ['-dfid', '1'] + cfg)
+    assert t.returncode == 0 and 'Warning: the option -dfid' in t.stderr, t.stderr
+
+    h = subprocess.run([str(BINARY), '-help'], capture_output=True, text=True)
+    assert h.returncode == 0 and 'Usage: tla-blood' in h.stdout
+    v = subprocess.run([str(BINARY), '-version'], capture_output=True, text=True)
+    assert v.returncode == 0 and 'tla-blood' in v.stdout
+    n = subprocess.run([str(BINARY)], capture_output=True, text=True)
+    assert n.returncode == 1 and 'Missing input TLA+ module' in n.stderr, (n.returncode, n.stderr)
+    u = subprocess.run([str(BINARY), str(spec), '-bogus'], capture_output=True, text=True)
+    assert u.returncode == 1 and 'unknown option' in u.stderr, (u.returncode, u.stderr)
+    x = subprocess.run([str(BINARY), str(spec), '-Xmxabc'] + cfg, capture_output=True, text=True)
+    assert x.returncode == 1 and 'Invalid maximum heap size' in x.stderr, (x.returncode, x.stderr)
+    r, d = json_case(spec, ['-Xmx1g'] + cfg)
+    assert r.returncode == 0 and d['status'] == 'ok' and d.get('warnings'), d
+    st = subprocess.run([str(BINARY), str(spec), '-store', 'sqlite:/tmp/tla-blood-test.db'] + cfg,
+                        capture_output=True, text=True)
+    assert st.returncode == 1 and 'no SQLite state store' in st.stderr, (st.returncode, st.stderr)
+
+
+@case
+def assert_postcondition_and_cfg_override():
+    spec = SPEC_DIR / 'AssertFail.tla'
+    r, d = json_case(spec)
+    assert r.returncode == 14, r.returncode
+    assert d['status'] == 'error' and 'first argument of Assert evaluated to FALSE' in d['message'], d
+    t = run(spec)
+    assert t.returncode == 14 and 'Error: The first argument of Assert evaluated to FALSE' in t.stdout, t.stdout
+
+    spec = SPEC_DIR / 'PostFalse.tla'
+    r, d = json_case(spec)
+    assert r.returncode == 10, r.returncode
+    assert d['status'] == 'error' and 'Postcondition Done is false' in d['message'], d
+
+    spec = SPEC_DIR / 'PostState.tla'
+    r, d = json_case(spec)
+    assert r.returncode == 10, r.returncode
+    assert d['status'] == 'error' and 'Evaluating postcondition Done failed' in d['message'], d
+    assert 'identifier x' in d['message'], d
+
+    spec = SPEC_DIR / 'OvrInst.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'generated': 5, 'distinct': 4, 'depth': 3})
+    assert r.returncode == 0
+
+
+@case
+def tlc_text_report_header_footer_and_trace_labels():
+    spec = SPEC_DIR / 'Counter.tla'
+    r = run(spec, ['--invariant', 'NeverFour'])
+    assert r.returncode == 12, r.returncode
+    out = r.stdout
+    for needle in ('TLC2 Version 2.19', 'Parsing file ', 'Semantic processing of module Counter',
+                   'Starting... (', 'Computing initial states...', 'Finished computing initial states:',
+                   'Error: The behavior up to this point is:', 'State 2: <Next line ',
+                   'of module Counter>', 'The depth of the complete state graph search is', 'Finished in '):
+        assert needle in out, (needle, out)
+    ok = run(spec)
+    assert ok.returncode == 0
+    assert 'The average outdegree' in ok.stdout and 'Finished in ' in ok.stdout, ok.stdout
+
+
+@case
+def ts_allow_import_flag():
+    spec = SPEC_DIR / 'TsAllowImport.ts'
+    r = check_source(spec)
+    assert r.returncode == 255 and 'E_IMPORT' in (r.stdout + r.stderr), (r.returncode, r.stdout, r.stderr)
+    a = check_source(spec, ['--allow-import'])
+    assert a.returncode == 0, (a.returncode, a.stdout, a.stderr)
+    assert 'No error has been found' in a.stdout
+
+
+@case
+def missing_extends_and_tla_library_dirs():
+    with tempfile.TemporaryDirectory() as tmp:
+        t = Path(tmp)
+        (t / 'MissMod.tla').write_text('---- MODULE MissMod ----\nEXTENDS NoSuchModule\nVARIABLE x\nInit == x = 0\nNext == x\' = 1\n====\n')
+        (t / 'MissMod.cfg').write_text('INIT Init\nNEXT Next\n')
+        r, d = json_case(t / 'MissMod.tla')
+        assert r.returncode == 150, r
+        assert d['status'] == 'setup-error' and d['kind'] == 'semantic', d
+        assert d['message'] == 'Cannot find source file for module NoSuchModule imported in module MissMod.', d
+
+        lib = t / 'libdir'
+        lib.mkdir()
+        (lib / 'Helper.tla').write_text('---- MODULE Helper ----\nOne == 0\n====\n')
+        (t / 'UseLib.tla').write_text('---- MODULE UseLib ----\nEXTENDS Helper\nVARIABLE x\nInit == x = One\nNext == x\' = x\n====\n')
+        (t / 'UseLib.cfg').write_text('INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n')
+        r, d = json_case(t / 'UseLib.tla')
+        assert r.returncode == 150 and 'Cannot find source file for module Helper' in d['message'], d
+        r, d = json_case(t / 'UseLib.tla', ['-DTLA-Library=' + str(lib)])
+        assert r.returncode == 0 and d['status'] == 'ok', d
 
 
 if __name__ == '__main__':

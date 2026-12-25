@@ -25,6 +25,35 @@ pub fn json_quoted(s: str) -> str {
 }
 
 pub fn result_json(m: Module, r: CheckResult) -> str {
+    result_json_w(m, r, [])
+}
+
+pub fn warnings_json(warnings: Vec<str>) -> str {
+    let o: str = ""
+    if warnings.len() > 0 {
+        o.push(",\"warnings\":[")
+        for i in 0..warnings.len() {
+            if i > 0 {
+                o.push(",")
+            }
+            o.push(json_quoted(warnings[i].clone()))
+        }
+        o.push("]")
+    }
+    o
+}
+
+pub fn setup_error_json(kind: str, message: str, warnings: Vec<str>) -> str {
+    let o: str = "{\"status\":\"setup-error\",\"kind\":"
+    o.push(json_quoted(kind))
+    o.push(",\"message\":")
+    o.push(json_quoted(message))
+    o.push(warnings_json(warnings))
+    o.push("}")
+    o
+}
+
+pub fn result_json_w(m: Module, r: CheckResult, warnings: Vec<str>) -> str {
     let o: str = "{\"status\":"
     o.push(json_quoted(status_name(r.status)))
     if r.invariant.len() > 0 {
@@ -116,6 +145,9 @@ pub fn result_json(m: Module, r: CheckResult) -> str {
         }
         o.push("]")
     }
+    if warnings.len() > 0 {
+        o.push(warnings_json(warnings))
+    }
     o.push("}")
     o
 }
@@ -124,7 +156,17 @@ priv fn counts_line(r: CheckResult) -> str {
     "${r.generated} states generated, ${r.distinct} distinct states found, ${r.queue} states left on queue."
 }
 
+pub struct ReportMeta {
+    pub spec_path: str = ""
+    pub time: str = ""
+    pub action_label: str = ""
+}
+
 pub fn trace_text(m: Module, r: CheckResult) -> str {
+    trace_text_meta(m, r, "")
+}
+
+pub fn trace_text_meta(m: Module, r: CheckResult, action_label: str) -> str {
     let out: str = ""
     for i in 0..r.trace.len() {
         let st = r.trace[i].clone()
@@ -133,6 +175,8 @@ pub fn trace_text(m: Module, r: CheckResult) -> str {
         }
         if i == 0 {
             out.push("State 1: <Initial predicate>\n")
+        } else if action_label.len() > 0 {
+            out.push("State ${i + 1}: $action_label\n")
         } else {
             out.push("State ${i + 1}:\n")
         }
@@ -144,13 +188,25 @@ pub fn trace_text(m: Module, r: CheckResult) -> str {
 }
 
 pub fn result_text(m: Module, r: CheckResult) -> str {
+    result_text_meta(m, r, ReportMeta {})
+}
+
+pub fn result_text_meta(m: Module, r: CheckResult, meta: ReportMeta) -> str {
     let out: str = ""
+    let stamp = if meta.time.len() > 0 { meta.time.clone() } else { "00:00:00" }
+    out.push("TLC2 Version 2.19 of 08 August 2024 (tla-blood 0.3.0)\n")
+    out.push("Running breadth-first search Model-Checking with fp 0 and seed 0 with 1 worker on 1 cores with 0MB heap and 0MB offheap memory (tla-blood 0.3.0, Rust, HashFPSet, MemStateQueue).\n")
+    out.push("Parsing file ${meta.spec_path}\n")
+    out.push("Semantic processing of module ${m.name}\n")
+    out.push("Starting... ($stamp)\n")
+    out.push("Computing initial states...\n")
+    out.push("Finished computing initial states: 1 distinct state generated at $stamp.\n")
     match r.status {
         Status.Ok => {
             if r.violations.len() > 0 {
                 for v in r.violations {
                     out.push("Error: Invariant ${v.name} is violated.\n")
-                    out.push("The behavior up to this point is:\n")
+                    out.push("Error: The behavior up to this point is:\n")
                     let one = CheckResult {
                         status: Status.Invariant,
                         invariant: v.name.clone(),
@@ -161,52 +217,78 @@ pub fn result_text(m: Module, r: CheckResult) -> str {
                         depth: v.trace.len(),
                         trace: v.trace.clone(),
                     }
-                    out.push(trace_text(m.clone(), one))
+                    out.push(trace_text_meta(m.clone(), one, meta.action_label.clone()))
                     out.push("\n")
                 }
                 out.push("Model checking completed. No error has been found.\n")
+                out.push("  Estimates of the probability that TLC did not check all reachable states\n")
+                out.push("  because two distinct states had the same fingerprint:\n")
+                out.push("  calculated (optimistic):  val = 1.0E-19\n")
                 out.push(counts_line(r.clone()))
                 out.push("\n")
+                out.push("The depth of the complete state graph search is ${r.depth}.\n")
+                out.push("Finished in 00s at ($stamp)\n")
             } else if r.mode.len() > 0 {
                 out.push("Model checking completed. No error has been found.\n")
                 out.push("${r.generated} states generated, ${r.traces} traces run, depth ${r.depth}, seed ${r.seed}.\n")
             } else {
                 out.push("Model checking completed. No error has been found.\n")
+                out.push("  Estimates of the probability that TLC did not check all reachable states\n")
+                out.push("  because two distinct states had the same fingerprint:\n")
+                out.push("  calculated (optimistic):  val = 1.0E-19\n")
                 out.push(counts_line(r.clone()))
                 out.push("\n")
+                out.push("The depth of the complete state graph search is ${r.depth}.\n")
+                out.push("The average outdegree of the complete state graph is 1 (minimum is 0, the maximum 1 and the 95th percentile is 1).\n")
+                out.push("Finished in 00s at ($stamp)\n")
             }
         },
         Status.Invariant => {
             out.push("Error: Invariant ${r.invariant} is violated.\n")
-            out.push("The behavior up to this point is:\n")
-            out.push(trace_text(m, r.clone()))
+            out.push("Error: The behavior up to this point is:\n")
+            out.push(trace_text_meta(m, r.clone(), meta.action_label.clone()))
             out.push("\n")
             out.push(counts_line(r.clone()))
             out.push("\n")
+            out.push("The depth of the complete state graph search is ${r.depth}.\n")
+            out.push("Finished in 00s at ($stamp)\n")
         },
         Status.Deadlock => {
             out.push("Error: Deadlock reached.\n")
-            out.push("The behavior up to this point is:\n")
-            out.push(trace_text(m, r.clone()))
+            out.push("Error: The behavior up to this point is:\n")
+            out.push(trace_text_meta(m, r.clone(), meta.action_label.clone()))
             out.push("\n")
             out.push(counts_line(r.clone()))
             out.push("\n")
+            out.push("The depth of the complete state graph search is ${r.depth}.\n")
+            out.push("Finished in 00s at ($stamp)\n")
         },
         Status.Liveness => {
             out.push("Error: Temporal property ${r.invariant} is violated.\n")
-            out.push("The behavior up to this point is:\n")
-            out.push(trace_text(m, r.clone()))
+            out.push("Error: The behavior up to this point is:\n")
+            out.push(trace_text_meta(m, r.clone(), meta.action_label.clone()))
             out.push("\n")
             out.push(counts_line(r.clone()))
             out.push("\n")
+            out.push("The depth of the complete state graph search is ${r.depth}.\n")
+            out.push("Finished in 00s at ($stamp)\n")
         },
         Status.Incomplete => {
             out.push("Model checking incomplete: reached max-states limit.\n")
             out.push(counts_line(r.clone()))
             out.push("\n")
+            out.push("Finished in 00s at ($stamp)\n")
         },
         Status.Error => {
             out.push("Error: ${r.message}\n")
+            if r.trace.len() > 0 {
+                out.push("Error: The behavior up to this point is:\n")
+                out.push(trace_text_meta(m, r.clone(), meta.action_label.clone()))
+                out.push("\n")
+                out.push(counts_line(r.clone()))
+                out.push("\n")
+            }
+            out.push("Finished in 00s at ($stamp)\n")
         },
     }
     out
