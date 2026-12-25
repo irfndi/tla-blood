@@ -785,7 +785,7 @@ priv fn ts_annotations_for_line(source: str, decl_line: u64) -> Vec<str> {
     out
 }
 
-pub fn js_parse_program(source: str, path: str, types: bool) -> SProgram {
+pub fn js_parse_program(source: str, path: str, types: bool, allow_import: bool) -> SProgram {
     let bag = diag_bag()
     let toks = js_tokenize(source, mut bag)
     let p = JsParser { toks, pos: 0 }
@@ -871,8 +871,12 @@ pub fn js_parse_program(source: str, path: str, types: bool) -> SProgram {
                 skip_to_semicolon(mut p)
             }
         } else if t.kind == "ident" && t.text == "import" {
-            bag.err(IrDiagCode.Import, "import of 'module' is outside the single-file model", "inline the used functions or pass --allow-import to extend scope", ir_span(t.line, 1))
-            skip_to_semicolon(mut p)
+            if allow_import {
+                skip_to_semicolon(mut p)
+            } else {
+                bag.err(IrDiagCode.Import, "import of 'module' is outside the single-file model", "inline the used functions or pass --allow-import to extend scope", ir_span(t.line, 1))
+                skip_to_semicolon(mut p)
+            }
         } else if t.kind == "ident" && t.text == "type" {
             skip_to_semicolon(mut p)
         } else if t.kind == "ident" && t.text == "interface" {
@@ -1027,6 +1031,6 @@ priv fn jp_looks_like_arrow(p: JsParser) -> bool {
 }
 
 pub fn extract_ts(source: str, path: str, opts: IrModelOptions, bounds: Vec<SBound>, types: bool) -> IrExtractResult {
-    let prog = js_parse_program(source.clone(), path.clone(), types)
+    let prog = js_parse_program(source.clone(), path.clone(), types, opts.allow_import)
     build_model(prog, if types { IrLang.Ts } else { IrLang.Js }, source, path, opts, bounds)
 }

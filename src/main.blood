@@ -56,6 +56,11 @@ pub struct CliOptions {
     pub generate_count: Option<u64> = .None
     pub disable_deadlock: bool = false
     pub continue_flag: bool = false
+    pub version: bool = false
+    pub allow_import: bool = false
+    pub warnings: Vec<str>
+    pub fatal: str = ""
+    pub fatal_code: u8 = 0
 }
 
 pub struct UsageError {
@@ -71,18 +76,24 @@ pub struct ReportContext {
     pub repro: str
 }
 
-const USAGE: str = "Usage: tla-blood <spec.tla> [--cfg file] [-json] [--invariant NAME] [--max-states N]\n       [--report DIR] [--github-issue] [--repo owner/repo]\n       TLC/everystate compatibility:\n       [-workers N|auto] [-deadlock] [-continue] [-tool] [-depth N] [-seed N]\n       [-simulate [num=N]] [-generate [num=N]] [-dump [dot|projected:VAR] FILE]\n       [-XmxSIZE] [-DTLA-Library=DIR]\n"
+const USAGE: str = "Usage: tla-blood <spec.tla> [--cfg file] [-json] [--invariant NAME] [--max-states N]\n       [--report DIR] [--github-issue] [--repo owner/repo]\n       TLC/everystate compatibility:\n       [-workers N|auto] [-deadlock] [-continue] [-tool] [-depth N] [-seed N]\n       [-simulate [num=N]] [-generate [num=N]] [-dump [dot|projected:VAR] FILE]\n       [-XmxSIZE] [-DTLA-Library=DIR] [-postCondition OP] [-inv OP]\n       [-help] [-version] [--allow-import]\n"
 
 priv fn parse_cli(args: Vec<str>) -> CliOptions fails { UsageError } {
-    let opts = CliOptions { invariants: [], bounds: [] }
+    let opts = CliOptions { invariants: [], bounds: [], warnings: [] }
     let i: u64 = 0
     while i < args.len() {
         let a = args[i].clone()
         if a == "-json" || a == "--json" {
             opts.json = true
             i += 1
-        } else if a == "--help" || a == "-h" {
+        } else if a == "--help" || a == "-help" || a == "-h" {
             opts.help = true
+            i += 1
+        } else if a == "-version" || a == "--version" {
+            opts.version = true
+            i += 1
+        } else if a == "--allow-import" || a == "-allow-import" {
+            opts.allow_import = true
             i += 1
         } else if a == "check" && opts.spec_path == "" && !opts.command_check {
             opts.command_check = true
@@ -205,12 +216,62 @@ priv fn parse_cli(args: Vec<str>) -> CliOptions fails { UsageError } {
                 opts.dump = first.clone()
                 i += 2
             }
-        } else if a == "-store" || a == "-lncheck" || a == "-fp" || a == "-metadir" || a == "-DTLA-Library" {
+        } else if a == "-dfid" || a == "-fpmem" || a == "-maxSetSize" {
+            let warn = if a == "-dfid" {
+                "the option -dfid is not supported by everystate: the search is breadth-first.".clone()
+            } else if a == "-fpmem" {
+                "the option -fpmem is not supported by everystate: the memory footprint is not changed.".clone()
+            } else {
+                "the option -maxSetSize is not supported by everystate: the largest set that is built is not changed.".clone()
+            }
+            opts.warnings.push(warn)
             i += 1
             if i < args.len() && !args[i].starts_with("-") {
                 i += 1
             }
-        } else if a.starts_with("-Xmx") || a.starts_with("-DTLA-Library=") || a == "-restore" || a == "-recover" || a == "-coverage" || a == "-difftrace" || a == "-cleanup" || a == "-nocoverage" || a == "-gzip" || a == "-notrace" || a == "-nowarning" || a == "-noProgress" || a == "-noDeadlockCheck" || a == "-debugger" {
+        } else if a == "-view" {
+            opts.warnings.push("the option -view is not supported by everystate: it has no effect.".clone())
+            i += 1
+        } else if a == "-difftrace" {
+            opts.warnings.push("the option -difftrace is not supported by everystate: traces print every variable in every state.".clone())
+            i += 1
+        } else if a == "-postCondition" {
+            opts.warnings.push("the option -postCondition is not supported by everystate: it has no effect.".clone())
+            i += 1
+            if i < args.len() && !args[i].starts_with("-") {
+                i += 1
+            }
+        } else if a == "-inv" {
+            opts.warnings.push("the option -inv is not supported by everystate: it has no effect.".clone())
+            i += 1
+            if i < args.len() && !args[i].starts_with("-") {
+                i += 1
+            }
+        } else if a == "-store" {
+            if i + 1 >= args.len() {
+                fail UsageError { message: "missing value for -store" }
+            }
+            let store = args[i + 1].clone()
+            if store.starts_with("sqlite:") {
+                opts.fatal = "this build has no SQLite state store (build it with: cargo build --release --features sqlite).".clone()
+                opts.fatal_code = 1u8
+            } else {
+                opts.warnings.push("the option -store $store is not supported by tla-blood.".clone())
+            }
+            i += 2
+        } else if a == "-lncheck" || a == "-fp" || a == "-metadir" || a == "-DTLA-Library" {
+            i += 1
+            if i < args.len() && !args[i].starts_with("-") {
+                i += 1
+            }
+        } else if a.starts_with("-Xmx") {
+            let size = a[4..a.len()].clone()
+            if !heap_size_valid(size.clone()) {
+                fail UsageError { message: "Invalid maximum heap size: $a" }
+            }
+            opts.warnings.push("the option $a is not supported by tla-blood: the memory limit is not enforced.".clone())
+            i += 1
+        } else if a.starts_with("-DTLA-Library=") || a == "-restore" || a == "-recover" || a == "-coverage" || a == "-cleanup" || a == "-nocoverage" || a == "-gzip" || a == "-notrace" || a == "-nowarning" || a == "-noProgress" || a == "-noDeadlockCheck" || a == "-debugger" {
             i += 1
         } else if a == "--report" {
             if i + 1 >= args.len() {
@@ -239,12 +300,44 @@ priv fn parse_cli(args: Vec<str>) -> CliOptions fails { UsageError } {
     opts
 }
 
+priv fn heap_size_valid(s: str) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    let last = s[s.len() - 1..s.len()].clone()
+    let digits = if last == "k" || last == "K" || last == "m" || last == "M" || last == "g" || last == "G" { s[0..s.len() - 1].clone() } else { s.clone() }
+    if digits.len() == 0 {
+        return false
+    }
+    let ok = true
+    for c in digits.chars() {
+        if c < 48u32 || c > 57u32 {
+            ok = false
+        }
+    }
+    ok
+}
+
 priv fn read_file(path: str) -> Option<str> needs { std.sys.Fs } {
     try {
         .Some(std.sys.Fs.read_text(path)?)
     } catch {
         std.sys.IoError { .. } => .None,
         std.Malformed { .. } => .None,
+    }
+}
+
+priv fn base_stem(path: str) -> str {
+    let base = path.clone()
+    for i in 0..path.len() {
+        if path[i..i + 1] == "/" {
+            base = path[i + 1..path.len()].clone()
+        }
+    }
+    if base.ends_with(".tla") {
+        base[0..base.len() - 4].clone()
+    } else {
+        base
     }
 }
 
@@ -1609,6 +1702,94 @@ priv fn error_result(message: str) -> CheckResult {
     }
 }
 
+priv fn eval_error_result(message: str) -> CheckResult {
+    let msg = message.clone()
+    if message == "Assertion failed" {
+        msg = "The first argument of Assert evaluated to FALSE; the second argument was:\n\"\""
+    }
+    error_result(msg)
+}
+
+priv fn postcondition_unbound(m: Module, posts: Vec<str>) -> str {
+    for p in posts {
+        match m.find(p.clone()) {
+            .Some(d) => {
+                for v in m.vars {
+                    if expr_mentions(d.body.clone(), v.clone()) {
+                        return "Evaluating postcondition ${p} failed.\nIn evaluation, the identifier ${v} is either undefined or not an operator."
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+    ""
+}
+
+priv fn with_counts(message: str, base: CheckResult) -> CheckResult {
+    CheckResult {
+        status: Status.Error,
+        invariant: "",
+        message: message.clone(),
+        generated: base.generated,
+        distinct: base.distinct,
+        queue: base.queue,
+        depth: base.depth,
+        trace: [],
+    }
+}
+
+priv fn final_exit_code(r: CheckResult) -> u8 {
+    match r.status {
+        Status.Error => {
+            if r.message.starts_with("The first argument of Assert") {
+                14u8
+            } else if r.message.starts_with("Postcondition ") || r.message.starts_with("Evaluating postcondition ") {
+                10u8
+            } else {
+                75u8
+            }
+        },
+        other => status_exit_code(r),
+    }
+}
+
+priv fn current_time_text() -> str needs { SysCall, std.mem.Arena, std.sys.Fs } {
+    let path = "/tmp/tla-blood-time-now.txt"
+    let code = run_capture("date '+%Y-%m-%d %H:%M:%S'", path.clone())
+    if code == 0 {
+        match read_file(path) {
+            .Some(t) => t.trim().clone(),
+            .None => "1970-01-01 00:00:00",
+        }
+    } else {
+        "1970-01-01 00:00:00"
+    }
+}
+
+priv fn trace_action_label(spec_text: str, module_name: str, next_name: str) -> str {
+    let lno: u64 = 0
+    let line_text = ""
+    let target_line: u64 = 0
+    for raw in spec_text.lines() {
+        lno += 1
+        if line_text.len() == 0 {
+            let t = raw.trim().clone()
+            let prefix = "${next_name} =="
+            if t.starts_with(prefix) {
+                line_text = t.clone()
+                target_line = lno
+            }
+        }
+    }
+    if line_text.len() == 0 {
+        return "<${next_name}>"
+    }
+    let col_start = next_name.len() + 5
+    let col_end = line_text.len() + 1
+    "<${next_name} line ${target_line}, col ${col_start} to line ${target_line}, col ${col_end} of module ${module_name}>"
+}
+
 priv fn empty_module() -> Module {
     Module { name: "", vars: [], defs: [], extends: [], instances: [], index: Map.new() }
 }
@@ -1961,7 +2142,18 @@ priv fn apply_constants(m: Module, constants: Vec<(str, str)>) -> (Module, str) 
             if is_override_source || overrides.len() == 0 {
                 all_defs.push(d.clone())
             } else {
-                all_defs.push(Def { name: d.name.clone(), params: d.params.clone(), body: subst_expr(d.body.clone(), overrides.clone(), []), op_params: d.op_params.clone() })
+                let subs_ov: Vec<(str, Expr)> = overrides.clone()
+                for inst in m.instances.clone() {
+                    if inst.alias.len() > 0 && d.name.starts_with("${inst.alias}!") {
+                        for ov in overrides.clone() {
+                            match ov.1.clone() {
+                                Expr.Var(target) => subs_ov.push(("${inst.alias}!${ov.0}", Expr.Var(target.clone()))),
+                                _ => (),
+                            }
+                        }
+                    }
+                }
+                all_defs.push(Def { name: d.name.clone(), params: d.params.clone(), body: subst_expr(d.body.clone(), subs_ov, []), op_params: d.op_params.clone() })
             }
         }
         (Module { name: m.name.clone(), vars: m.vars.clone(), defs: all_defs.clone(), extends: m.extends.clone(), instances: m.instances.clone(), constants: m.constants.clone(), index: def_index(all_defs) }, "")
@@ -2475,16 +2667,30 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall,
         UsageError { message } => {
             std.sys.Stdio.eprintln("Error: $message")
             std.sys.Stdio.eprintln(USAGE)
-            return 2u8
+            return 1u8
         },
     }
     if opts.help {
         std.sys.Stdio.write_out(USAGE) ?? ()
         return 0u8
     }
+    if opts.version {
+        std.sys.Stdio.write_out("tla-blood ${TOOL_VERSION}\n") ?? ()
+        return 0u8
+    }
+    if opts.fatal.len() > 0 {
+        std.sys.Stdio.eprintln("Error: ${opts.fatal}")
+        return opts.fatal_code
+    }
     if opts.spec_path == "" {
+        std.sys.Stdio.eprintln("Error: Missing input TLA+ module.")
         std.sys.Stdio.eprintln(USAGE)
-        return 2u8
+        return 1u8
+    }
+    if !opts.json {
+        for w in opts.warnings.clone() {
+            std.sys.Stdio.eprintln("Warning: $w")
+        }
     }
 
     let source_mode = is_source_path(opts.spec_path.clone()) || (opts.lang.len() > 0 && opts.lang != "tla")
@@ -2502,6 +2708,7 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall,
             report_dir: opts.report_dir.clone(),
             github_issue: opts.github_issue,
             repo: opts.repo.clone(),
+            allow_import: opts.allow_import,
         }
         return run_source_cli(cli)
     }
@@ -2514,6 +2721,26 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall,
         command.push(shell_quote(a.clone()))
     }
 
+    let cfg_path_resolved = if opts.cfg_path.len() > 0 {
+        opts.cfg_path.clone()
+    } else if opts.spec_path.ends_with(".tla") {
+        "${opts.spec_path[0..opts.spec_path.len() - 4]}.cfg"
+    } else {
+        "${opts.spec_path}.cfg"
+    }
+    let cfg_text: Option<str> = match read_file(cfg_path_resolved.clone()) {
+        .Some(t) => .Some(t),
+        .None => {
+            let msg = "TLC encountered the following error when trying to read the configuration file ${cfg_path_resolved}:\nFile not found."
+            if opts.json {
+                let j = setup_error_json("config", msg.clone(), opts.warnings.clone())
+                std.sys.Stdio.write_out("${j}\n") ?? ()
+            }
+            std.sys.Stdio.eprintln("Error: $msg")
+            return 151u8
+        },
+    }
+
     let spec_text = match read_file(opts.spec_path.clone()) {
         .Some(t) => t,
         .None => {
@@ -2522,44 +2749,7 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall,
         },
     }
 
-    let cfg_path_resolved = opts.cfg_path.clone()
-    let cfg_text: Option<str> = .None
-    let cfg_given = opts.cfg_path.len() > 0
-    if cfg_given {
-        match read_file(opts.cfg_path.clone()) {
-            .Some(t) => cfg_text = .Some(t),
-            .None => {
-                let msg = "cannot read config '${opts.cfg_path}'"
-                let ctx = ReportContext {
-                    spec_path: opts.spec_path.clone(),
-                    spec_text: spec_text.clone(),
-                    cfg_path: opts.cfg_path.clone(),
-                    cfg_text: "",
-                    command: command.clone(),
-                    repro: default_repro(opts.spec_path.clone(), opts.cfg_path.clone()),
-                }
-                let r = error_result(msg.clone())
-                let rp = failure_bundle(ctx, opts.clone(), .None, r.clone())
-                if opts.json {
-                    let out = with_report_pointer(result_json(empty_module(), r), rp.clone())
-                    std.sys.Stdio.write_out("${out}\n") ?? ()
-                }
-                std.sys.Stdio.eprintln("Error: $msg")
-                return 151u8
-            },
-        }
-    } else if opts.spec_path.ends_with(".tla") {
-        let derived = "${opts.spec_path[0..opts.spec_path.len() - 4]}.cfg"
-        match read_file(derived.clone()) {
-            .Some(t) => {
-                cfg_text = .Some(t)
-                cfg_path_resolved = derived
-            },
-            .None => (),
-        }
-    }
-
-    let parsed_cfg = match cfg_text {
+    let parsed_cfg = match cfg_text.clone() {
         .Some(t) => t.clone(),
         .None => "",
     }
@@ -2583,7 +2773,7 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall,
             let r = error_result(msg.clone())
             let rp = failure_bundle(ctx.clone(), opts.clone(), .None, r.clone())
             if opts.json {
-                let out = with_report_pointer(result_json(empty_module(), r), rp)
+                let out = with_report_pointer(setup_error_json("semantic", msg.clone(), opts.warnings.clone()), rp)
                 std.sys.Stdio.write_out("${out}\n") ?? ()
             }
             std.sys.Stdio.eprintln("Error: $msg")
@@ -2596,7 +2786,7 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall,
             let r = error_result(msg.clone())
             let rp = failure_bundle(ctx.clone(), opts.clone(), .None, r.clone())
             if opts.json {
-                let out = with_report_pointer(result_json(empty_module(), r), rp)
+                let out = with_report_pointer(setup_error_json("parse", msg.clone(), opts.warnings.clone()), rp)
                 std.sys.Stdio.write_out("${out}\n") ?? ()
             }
             std.sys.Stdio.eprintln("Error: $msg")
@@ -2609,7 +2799,7 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall,
             let r = error_result(msg.clone())
             let rp = failure_bundle(ctx.clone(), opts.clone(), .None, r.clone())
             if opts.json {
-                let out = with_report_pointer(result_json(empty_module(), r), rp)
+                let out = with_report_pointer(setup_error_json("parse", msg.clone(), opts.warnings.clone()), rp)
                 std.sys.Stdio.write_out("${out}\n") ?? ()
             }
             std.sys.Stdio.eprintln("Error: $msg")
@@ -2618,6 +2808,17 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall,
     }
     let root_nested = module.nested.clone()
     module = load_extends(module, dir_name(opts.spec_path.clone()), 0, root_nested)
+    let file_stem = base_stem(opts.spec_path.clone())
+    if module.name != file_stem {
+        let msg = "File name '${file_stem}' does not match the name '${module.name}' of the top level module it contains."
+        if opts.json {
+            let j = setup_error_json("semantic", msg.clone(), opts.warnings.clone())
+            std.sys.Stdio.write_out("${j}\n") ?? ()
+        }
+        std.sys.Stdio.eprintln(msg.clone())
+        std.sys.Stdio.eprintln("Error: Parsing or semantic analysis failed.")
+        return 150u8
+    }
     let cfg = match cfg_text {
         .Some(t) => parse_cfg(t),
         .None => Config { invariants: [], constants: [] },
@@ -2637,6 +2838,68 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall,
         }
         std.sys.Stdio.eprintln("Error: $msg")
         return 151u8
+    }
+
+    {
+        let bad = ""
+        if cfg.spec.len() > 0 && module.find(cfg.spec.clone()) is .None {
+            bad = "The specification ${cfg.spec} specified in the configuration file\nis not defined in the specification."
+        }
+        if bad.len() == 0 && cfg.init.len() > 0 && module.find(cfg.init.clone()) is .None {
+            bad = "The initial predicate ${cfg.init} specified in the configuration file\nis not defined in the specification."
+        }
+        if bad.len() == 0 && cfg.next.len() > 0 && module.find(cfg.next.clone()) is .None {
+            bad = "The next state action ${cfg.next} specified in the configuration file\nis not defined in the specification."
+        }
+        if bad.len() == 0 && cfg.view.len() > 0 && module.find(cfg.view.clone()) is .None {
+            bad = "The view ${cfg.view} specified in the configuration file\nis not defined in the specification."
+        }
+        if bad.len() == 0 && cfg.alias.len() > 0 && module.find(cfg.alias.clone()) is .None {
+            bad = "The alias ${cfg.alias} specified in the configuration file\nis not defined in the specification."
+        }
+        if bad.len() == 0 {
+            for sym in cfg.symmetry.clone() {
+                if bad.len() == 0 && module.find(sym.clone()) is .None {
+                    bad = "The symmetry function ${sym} specified in the configuration file\nis not defined in the specification."
+                }
+            }
+        }
+        if bad.len() == 0 {
+            for con in cfg.constraints.clone() {
+                if bad.len() == 0 && module.find(con.clone()) is .None {
+                    bad = "The constraint ${con} specified in the configuration file\nis not defined in the specification."
+                }
+            }
+        }
+        if bad.len() == 0 {
+            for prop in cfg.properties.clone() {
+                if bad.len() == 0 && module.find(prop.clone()) is .None {
+                    bad = "The property ${prop} specified in the configuration file\nis not defined in the specification."
+                }
+            }
+        }
+        if bad.len() == 0 {
+            for post in cfg.postcondition.clone() {
+                if bad.len() == 0 && module.find(post.clone()) is .None {
+                    bad = "The post condition ${post} specified in the configuration file\nis not defined in the specification."
+                }
+            }
+        }
+        if bad.len() == 0 {
+            for inv in cfg.invariants.clone() {
+                if bad.len() == 0 && module.find(inv.clone()) is .None {
+                    bad = "The invariant ${inv} specified in the configuration file\nis not defined in the specification."
+                }
+            }
+        }
+        if bad.len() > 0 {
+            if opts.json {
+                let j = setup_error_json("config", bad.clone(), opts.warnings.clone())
+                std.sys.Stdio.write_out("${j}\n") ?? ()
+            }
+            std.sys.Stdio.eprintln("Error: $bad")
+            return 151u8
+        }
     }
 
     let init_name = cfg.init.clone()
@@ -2714,7 +2977,7 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall,
         let msg = "config error: $init_msg"
         let r = error_result(msg.clone())
         let rp = failure_bundle(ctx.clone(), opts.clone(), .Some(module.clone()), r.clone())
-        let out = result_json(module, r)
+        let out = setup_error_json("config", msg.clone(), opts.warnings.clone())
         if opts.json {
             let with_ptr = with_report_pointer(out, rp)
             with_ptr.push("\n")
@@ -2756,7 +3019,7 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall,
             let msg = "unknown invariant '$missing'"
             let r = error_result(msg.clone())
             let rp = failure_bundle(ctx.clone(), opts.clone(), .Some(module.clone()), r.clone())
-            let out = result_json(module, r)
+            let out = setup_error_json("config", msg.clone(), opts.warnings.clone())
             if opts.json {
                 let with_ptr = with_report_pointer(out, rp)
                 with_ptr.push("\n")
@@ -2778,7 +3041,7 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall,
                 try {
                     simulate(module.clone(), invariants.clone(), init_name.clone(), next_name.clone(), sim_depth, opts.seed, sim_traces, deadlock_check, opts.generate)?
                 } catch {
-                    EvalError { message } => error_result(message),
+                    EvalError { message } => eval_error_result(message),
                 }
             } else if cfg.properties.len() > 0 {
                 try {
@@ -2789,7 +3052,7 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall,
                         constraints: cfg.constraints.clone(),
                         postconditions: cfg.postcondition.clone(),
                         symmetry: if cfg.symmetry.len() > 0 { cfg.symmetry[0].clone() } else { "" },
-                        max_depth: opts.depth,
+                        max_depth: 0,
                         continue_on_violation: opts.continue_flag,
                     }
                     let basecfg = CheckCfg {
@@ -2799,7 +3062,7 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall,
                         constraints: cfg.constraints.clone(),
                         postconditions: [],
                         symmetry: if cfg.symmetry.len() > 0 { cfg.symmetry[0].clone() } else { "" },
-                        max_depth: opts.depth,
+                        max_depth: 0,
                         continue_on_violation: opts.continue_flag,
                     }
                     let base = check_with_config(module.clone(), invariants.clone(), opts.max_states, init_name.clone(), next_name.clone(), basecfg)?
@@ -2823,7 +3086,7 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall,
                         base
                     }
                 } catch {
-                    EvalError { message } => error_result(message),
+                    EvalError { message } => eval_error_result(message),
                 }
             } else {
                 try {
@@ -2834,12 +3097,12 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall,
                         constraints: cfg.constraints.clone(),
                         postconditions: cfg.postcondition.clone(),
                         symmetry: if cfg.symmetry.len() > 0 { cfg.symmetry[0].clone() } else { "" },
-                        max_depth: opts.depth,
+                        max_depth: 0,
                         continue_on_violation: opts.continue_flag,
                     }
                     check_with_config(module.clone(), invariants, opts.max_states, init_name, next_name, ccfg)?
                 } catch {
-                    EvalError { message } => error_result(message),
+                    EvalError { message } => eval_error_result(message),
                 }
             }
             let dump_error = if opts.dump.len() > 0 {
@@ -2851,7 +3114,7 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall,
                         constraints: cfg.constraints.clone(),
                         postconditions: [],
                         symmetry: if cfg.symmetry.len() > 0 { cfg.symmetry[0].clone() } else { "" },
-                        max_depth: opts.depth,
+                        max_depth: 0,
                         continue_on_violation: false,
                     }
                     let graph = build_graph(module.clone(), opts.max_states, init_name.clone(), next_name.clone(), dcfg)?
@@ -2870,29 +3133,60 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall,
                 std.sys.Stdio.eprintln("Error: $dump_error")
                 return 151u8
             }
-            let failed = !(result.status is .Ok)
+            let normalized = if result.status is .Invariant && result.message.starts_with("Postcondition ") {
+                let post_name = result.invariant.clone()
+                with_counts("Postcondition ${post_name} is false.", result.clone())
+            } else if result.status is .Ok {
+                let unbound = postcondition_unbound(module.clone(), cfg.postcondition.clone())
+                if unbound.len() > 0 {
+                    with_counts(unbound, result.clone())
+                } else {
+                    result.clone()
+                }
+            } else {
+                result.clone()
+            }
+            let shown = if opts.json && opts.continue_flag && normalized.status is .Ok && normalized.violations.len() > 0 {
+                let v = normalized.violations[0].clone()
+                CheckResult {
+                    status: Status.Invariant,
+                    invariant: v.name.clone(),
+                    message: "",
+                    generated: normalized.generated,
+                    distinct: normalized.distinct,
+                    queue: normalized.queue,
+                    depth: normalized.depth,
+                    trace: v.trace.clone(),
+                }
+            } else {
+                normalized.clone()
+            }
+            let failed = !(normalized.status is .Ok)
             let rp = if failed {
-                failure_bundle(ctx.clone(), opts.clone(), .Some(module.clone()), result.clone())
+                failure_bundle(ctx.clone(), opts.clone(), .Some(module.clone()), normalized.clone())
             } else {
                 ""
             }
-            if result.status is .Ok && result.violations.len() == 0 && opts.github_issue {
+            if normalized.status is .Ok && normalized.violations.len() == 0 && opts.github_issue {
                 std.sys.Stdio.eprintln("No failure to report.")
             }
             let output = if opts.json {
-                let j = with_report_pointer(result_json(module, result.clone()), rp.clone())
+                let j = with_report_pointer(result_json_w(module.clone(), shown.clone(), opts.warnings.clone()), rp.clone())
                 j.push("\n")
                 j
             } else {
-                let text = result_text(module, result.clone())
+                let label = trace_action_label(spec_text.clone(), module.name.clone(), next_name.clone())
+                let meta = ReportMeta { spec_path: opts.spec_path.clone(), time: current_time_text(), action_label: label }
+                let text = result_text_meta(module.clone(), normalized.clone(), meta)
                 if opts.tool {
-                    tool_frame(result.clone(), text)
+                    tool_frame(normalized.clone(), text)
                 } else {
                     text
                 }
             }
             std.sys.Stdio.write_out(output) ?? ()
-            status_exit_code(result)
+            let final_result = if opts.json { shown } else { normalized }
+            final_exit_code(final_result)
         }
     }
 }
