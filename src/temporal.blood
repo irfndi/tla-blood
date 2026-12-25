@@ -1151,7 +1151,7 @@ fn expand_atom_defs(m: Module, e: Expr, bound: Vec<str>, visiting: Vec<str>, dep
             for a in args.clone() {
                 out.push(expand_atom_defs(m, a.clone(), bound.clone(), visiting.clone(), depth + 1))
             }
-            if !n.starts_with("WF_") && !n.starts_with("SF_") && n != "ENABLED" && !visiting.contains(n.clone()) {
+            if n.contains("!") && !n.starts_with("WF_") && !n.starts_with("SF_") && n != "ENABLED" && !visiting.contains(n.clone()) {
                 match find_def_exact(m, n.clone(), out.len()) {
                     .Some(d) => {
                         let body = apply_call_def(m, d, out.clone())
@@ -1278,16 +1278,7 @@ fn rewrite_unchanged(m: Module, e: Expr, bound: Vec<str>, depth: u64) -> Expr {
             }
             Expr.Quant(kind, b2, rewrite_unchanged(m, body.clone(), nb, depth + 1))
         },
-        Expr.Let(defs, body) => {
-            let nb: Vec<str> = []
-            for b in bound.clone() { nb.push(b.clone()) }
-            for d in defs.clone() { if !nb.contains(d.0.clone()) { nb.push(d.0.clone()) } }
-            let nd: Vec<(str, Vec<str>, Expr)> = []
-            for d in defs.clone() {
-                nd.push((d.0.clone(), d.1.clone(), rewrite_unchanged(m, d.2.clone(), nb.clone(), depth + 1)))
-            }
-            Expr.Let(nd, rewrite_unchanged(m, body.clone(), nb, depth + 1))
-        },
+        Expr.Let(_, _) => e.clone(),
         _ => e.clone(),
     }
 }
@@ -3033,10 +3024,9 @@ fn check_ltl(m: Module, graph: StateGraph, phi: LFormula, until_keys: Vec<str>, 
     let cap = if product_limit > 0 { product_limit } else { 200000u64 }
 
     for s0 in graph.inits.clone() {
-        let s0_state = if s0 < graph.reps.len() { graph.reps[s0].clone() } else { graph.states[s0].clone() }
         for aid in 0..auto_nodes.len() {
             let node = auto_nodes[aid].clone()
-            if node_state_ok(m, node, s0_state.clone(), s0, mut s_cache)? {
+            if node_state_ok(m, node, graph.states[s0].clone(), s0, mut s_cache)? {
                 let pkey = "${s0}:${aid}"
                 if !p_seen.contains(pkey.clone()) {
                     let pid = p_states.len()
@@ -3063,16 +3053,12 @@ fn check_ltl(m: Module, graph: StateGraph, phi: LFormula, until_keys: Vec<str>, 
         let s_estates: Vec<State> = if s < graph.edge_states.len() { graph.edge_states[s].clone() } else { [] }
         for ek in 0..s_edges.len() {
             let t = s_edges[ek]
-            if t == s && s_edges.len() > 1 {
-                let rs = if s < graph.real_self.len() { graph.real_self[s] } else { false }
-                if !rs { continue }
-            }
             let t_state = graph.states[t].clone()
             let act_target = if ek < s_estates.len() { s_estates[ek].clone() } else { t_state.clone() }
             if node_action_ok(m, node.clone(), s_state.clone(), act_target, s, t * 1000000u64 + ek, mut a_cache)? {
                 for bid in asucc.clone() {
                     let bnode = auto_nodes[bid].clone()
-                    if node_state_ok(m, bnode, act_target.clone(), t, mut s_cache)? {
+                    if node_state_ok(m, bnode, t_state.clone(), t, mut s_cache)? {
                         let pkey = "${t}:${bid}"
                         match p_seen.lookup(pkey.clone()) {
                             .Some(pid2) => {
