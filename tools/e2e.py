@@ -1068,6 +1068,27 @@ def eval_core_seam_regressions():
 
 
 @case
+def evaluator_semantics_wave_regressions():
+    cases = [
+        ('QuantShortCircuit', {'generated': 3, 'distinct': 3, 'depth': 3}),
+        ('AngleActionShortCircuit', {'generated': 4, 'distinct': 2, 'depth': 1}),
+        ('ChoosePattern', {'generated': 2, 'distinct': 1}),
+        ('FuncCtorMultiBinder', {'generated': 2, 'distinct': 1}),
+        ('SeqConcatLazyFunc', {'generated': 2, 'distinct': 1}),
+        ('TlcLevelPrimed', {'generated': 4, 'distinct': 4, 'depth': 4}),
+        ('TlcGetAll', {'generated': 2, 'distinct': 1}),
+        ('SetFilterDomain', {'generated': 2, 'distinct': 1}),
+        ('BagAddCounts', {'generated': 2, 'distinct': 1}),
+    ]
+    for name, counts in cases:
+        expected = dict(counts)
+        expected['status'] = 'ok'
+        r, d = check_counts(SPEC_DIR / f'{name}.tla', expected,
+                            ['--cfg', str(SPEC_DIR / f'{name}.cfg')])
+        assert r.returncode == 0, (name, r.returncode, d)
+
+
+@case
 def cfg_resolution_and_error_classification():
     with tempfile.TemporaryDirectory() as tmp:
         t = Path(tmp)
