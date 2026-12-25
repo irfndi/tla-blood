@@ -2888,6 +2888,271 @@ priv fn expr_arg_is_unbound(m: Module, env: Env, e: view Expr) -> bool {
     }
 }
 
+priv fn tlc_io_values(v: Value) -> Vec<Value> {
+    match v.clone() {
+        Value.Seq(xs) => {
+            let out: Vec<Value> = []
+            for x in xs { out.push(x.clone()) }
+            out
+        },
+        Value.Tuple(xs) => {
+            let out: Vec<Value> = []
+            for x in xs { out.push(x.clone()) }
+            out
+        },
+        Value.Func(pairs) => match func_seq_values(pairs.clone()) {
+            .Some(xs) => {
+                let out: Vec<Value> = []
+                for x in xs { out.push(x.clone()) }
+                out
+            },
+            .None => [],
+        },
+        _ => { let one: Vec<Value> = []; one.push(v.clone()); one },
+    }
+}
+
+priv fn tlc_io_str_list(v: Value) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in tlc_io_values(v) {
+        match x {
+            Value.Str(s) => out.push(s.clone()),
+            Value.Int(n) => out.push("$n"),
+            other => out.push(value_show(other.clone())),
+        }
+    }
+    out
+}
+
+priv fn tlc_io_upper(s: str) -> str {
+    let up: str = ""
+    for c in s.chars() {
+        if c >= 97u32 && c <= 122u32 {
+            up.push(std.text.from_scalar(c - 32u32))
+        } else {
+            up.push(std.text.from_scalar(c))
+        }
+    }
+    up
+}
+
+priv fn tlc_io_is_digit(ch: str) -> bool {
+    ch == "0" || ch == "1" || ch == "2" || ch == "3" || ch == "4" || ch == "5" || ch == "6" || ch == "7" || ch == "8" || ch == "9"
+}
+
+priv fn tlc_io_digit(ch: str) -> u64 {
+    if ch == "0" { 0u64 }
+    else if ch == "1" { 1u64 }
+    else if ch == "2" { 2u64 }
+    else if ch == "3" { 3u64 }
+    else if ch == "4" { 4u64 }
+    else if ch == "5" { 5u64 }
+    else if ch == "6" { 6u64 }
+    else if ch == "7" { 7u64 }
+    else if ch == "8" { 8u64 }
+    else if ch == "9" { 9u64 }
+    else { 0u64 }
+}
+
+priv fn tlc_io_pad(s: str, width: i64, left: bool) -> str {
+    if width <= 0 { return s.clone() }
+    if s.len().to_i64() >= width { return s.clone() }
+    let pad_n = width - s.len().to_i64()
+    let pad = ""
+    let k: i64 = 0
+    while k < pad_n {
+        pad.push(" ")
+        k += 1
+    }
+    if left { "${s}${pad}" } else { "${pad}${s}" }
+}
+
+priv fn tlc_io_format(template: str, vals: Vec<Value>) -> str {
+    let chars: Vec<str> = []
+    for c in template.chars() { chars.push(std.text.from_scalar(c)) }
+    let out: str = ""
+    let i: u64 = 0
+    let next_implicit: u64 = 1
+    while i < chars.len() {
+        let c = chars[i].clone()
+        if c != "%" {
+            out.push(c.clone())
+            i += 1
+        } else if i + 1 < chars.len() && chars[i + 1] == "%" {
+            out.push("%")
+            i += 2
+        } else {
+            let j = i + 1
+            let numstart = j
+            let num: u64 = 0
+            let has_digits = false
+            while j < chars.len() && tlc_io_is_digit(chars[j].clone()) {
+                num = num * 10 + tlc_io_digit(chars[j].clone())
+                j += 1
+                has_digits = true
+            }
+            let idx: u64 = 1
+            if has_digits && j < chars.len() && chars[j] == "$" {
+                idx = num
+                j += 1
+            } else {
+                j = numstart
+                idx = next_implicit
+                next_implicit += 1
+            }
+            let left = false
+            let flags = true
+            while flags && j < chars.len() {
+                let fc = chars[j].clone()
+                if fc == "-" {
+                    left = true
+                    j += 1
+                } else if fc == "+" || fc == " " || fc == "0" || fc == "#" {
+                    j += 1
+                } else {
+                    flags = false
+                }
+            }
+            let width: i64 = 0
+            while j < chars.len() && tlc_io_is_digit(chars[j].clone()) {
+                width = width * 10 + tlc_io_digit(chars[j].clone()).to_i64()
+                j += 1
+            }
+            if j < chars.len() && chars[j] == "." {
+                j += 1
+                while j < chars.len() && tlc_io_is_digit(chars[j].clone()) {
+                    j += 1
+                }
+            }
+            let conv = if j < chars.len() { chars[j].clone() } else { "s" }
+            let rendered = if idx >= 1 && idx <= vals.len() {
+                let v = vals[idx - 1].clone()
+                let s = value_show(v)
+                if conv == "S" { tlc_io_upper(s) } else { s }
+            } else {
+                ""
+            }
+            out.push(tlc_io_pad(rendered, width, left))
+            i = j + 1
+        }
+    }
+    out
+}
+
+priv fn tlc_io_get_lines(env: Env, path: str) -> Vec<Value> {
+    match local_lookup(env.clone(), "__tlc_csv:${path}") {
+        .Some(Value.Seq(xs)) => xs,
+        .Some(Value.Tuple(xs)) => xs,
+        _ => [],
+    }
+}
+
+priv fn tlc_io_set_lines(move env: Env, path: str, lines: Vec<Value>) -> Env {
+    let lname = "__tlc_csv:${path}"
+    let ne = env
+    let replaced = false
+    for i in 0..ne.locals.len() {
+        if ne.locals[i].0 == lname {
+            ne.locals[i].1 = Value.Seq(lines.clone())
+            replaced = true
+        }
+    }
+    if !replaced {
+        ne.locals.push((lname.clone(), Value.Seq(lines.clone())))
+    }
+    ne
+}
+
+priv fn tlc_io_fields(v: Value) -> Vec<(str, Value)> {
+    match v.clone() {
+        Value.Rec(fs) => fs,
+        Value.Func(pairs) => match func_rec_fields(pairs) {
+            .Some(fs) => fs,
+            .None => [],
+        },
+        _ => [],
+    }
+}
+
+priv fn tlc_io_lines(lines: Vec<Value>) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in lines {
+        match l {
+            Value.Str(s) => {
+                if s.trim().len() > 0 { out.push(s.clone()) }
+            },
+            _ => (),
+        }
+    }
+    out
+}
+
+priv fn tlc_io_unescape(delim: str) -> str {
+    let out: str = ""
+    let esc = false
+    for c in delim.chars() {
+        if esc {
+            out.push(std.text.from_scalar(c))
+            esc = false
+        } else if c == 92u32 {
+            esc = true
+        } else {
+            out.push(std.text.from_scalar(c))
+        }
+    }
+    out
+}
+
+priv fn tlc_io_split(line: str, delim: str) -> Vec<str> {
+    let d = tlc_io_unescape(delim)
+    let out: Vec<str> = []
+    if d.len() == 1 {
+        for p in line.split(d.clone()) {
+            out.push(p.clone())
+        }
+        return out
+    }
+    let cur = ""
+    let chars: Vec<str> = []
+    for c in line.chars() { chars.push(std.text.from_scalar(c)) }
+    let dchars: Vec<str> = []
+    for c in d.chars() { dchars.push(std.text.from_scalar(c)) }
+    let i: u64 = 0
+    while i < chars.len() {
+        let match_here = i + dchars.len() <= chars.len()
+        if match_here {
+            for k in 0..dchars.len() {
+                if chars[i + k] != dchars[k] { match_here = false }
+            }
+        }
+        if match_here && dchars.len() > 0 {
+            out.push(cur.clone())
+            cur = ""
+            i += dchars.len()
+        } else {
+            cur.push(chars[i].clone())
+            i += 1
+        }
+    }
+    out.push(cur.clone())
+    out
+}
+
+priv fn tlc_io_csv_read(columns: Vec<str>, delim: str, env: Env, path: str) -> Value {
+    let text_lines = tlc_io_lines(tlc_io_get_lines(env.clone(), path))
+    let recs: Vec<Value> = []
+    for line in text_lines {
+        let fields = tlc_io_split(line.clone(), delim.clone())
+        let rec: Vec<(str, Value)> = []
+        for k in 0..columns.len() {
+            let val = if k < fields.len() { fields[k].clone() } else { "" }
+            rec.push((columns[k].clone(), Value.Str(val.clone())))
+        }
+        recs.push(make_rec(rec))
+    }
+    Value.Seq(recs)
+}
+
 priv fn eval_op_call(m: Module, name: str, args: view Vec<Expr>, move env: Env) -> Vec<Outcome> fails { EvalError } {
     if (name == "^^" || name == "&" || name == "|" || name == "BitwiseAnd" || name == "BitwiseOr" || name == "BitwiseXor" || name == "ShiftLeft" || name == "ShiftRight") && args.len() == 2 {
         let lo = eval_single(m, args[0], env)?
@@ -3286,11 +3551,12 @@ priv fn eval_op_call(m: Module, name: str, args: view Vec<Expr>, move env: Env) 
         return outcome(Value.Bool(true), env)
     }
     if name == "IOExec" && args.len() >= 1 {
+        let co = eval_single(m, args[0], env)?
         let rec: Vec<(str, Value)> = []
         rec.push(("exitValue", Value.Int(0)))
         rec.push(("stdout", Value.Str("")))
         rec.push(("stderr", Value.Str("")))
-        return outcome(make_rec(rec), env)
+        return outcome(make_rec(rec), co.env)
     }
     if name == "IOEnv" && args.len() == 1 {
         let rec: Vec<(str, Value)> = []
@@ -3298,11 +3564,29 @@ priv fn eval_op_call(m: Module, name: str, args: view Vec<Expr>, move env: Env) 
         all.push(make_rec(rec))
         return outcome(make_set(all), env)
     }
-    if name == "CSVWrite" && args.len() >= 1 {
-        return outcome(Value.Bool(true), env)
+    if name == "CSVWrite" && args.len() >= 3 {
+        let to = eval_single(m, args[0], env)?
+        let vo = eval_single(m, args[1], to.env.clone())?
+        let fo = eval_single(m, args[2], vo.env.clone())?
+        let tmpl = match to.value.clone() { Value.Str(s) => s.clone(), _ => "" }
+        let path = match fo.value.clone() { Value.Str(s) => s.clone(), _ => "" }
+        let line = tlc_io_format(tmpl.clone(), tlc_io_values(vo.value.clone()))
+        if path.len() > 0 {
+            let lines = tlc_io_get_lines(fo.env.clone(), path.clone())
+            lines.push(Value.Str(line.clone()))
+            let ne = tlc_io_set_lines(fo.env.clone(), path.clone(), lines)
+            return outcome(Value.Bool(true), ne)
+        }
+        return outcome(Value.Bool(true), fo.env)
     }
-    if name == "CSVRead" && args.len() >= 1 {
-        return outcome(Value.Seq([]), env)
+    if name == "CSVRead" && args.len() >= 3 {
+        let co = eval_single(m, args[0], env)?
+        let do = eval_single(m, args[1], co.env.clone())?
+        let fo = eval_single(m, args[2], do.env.clone())?
+        let cols = tlc_io_str_list(co.value.clone())
+        let delim = match do.value.clone() { Value.Str(s) => s.clone(), _ => "," }
+        let path = match fo.value.clone() { Value.Str(s) => s.clone(), _ => "" }
+        return outcome(tlc_io_csv_read(cols, delim, fo.env.clone(), path), fo.env)
     }
     if name == "^" && args.len() == 2 {
         let ao = eval_single(m, args[0], env)?
@@ -3966,7 +4250,37 @@ priv fn eval_op_call(m: Module, name: str, args: view Vec<Expr>, move env: Env) 
             .None => return outcome(Value.Int(0), o.env),
         }
     }
-    if (name == "ndJsonSerialize" || name == "CSVWriteRecord") && args.len() >= 2 {
+    if name == "CSVWriteRecord" && args.len() >= 4 {
+        let ro = eval_single(m, args[0], env)?
+        let do = eval_single(m, args[1], ro.env.clone())?
+        let ho = eval_single(m, args[2], do.env.clone())?
+        let fo = eval_single(m, args[3], ho.env.clone())?
+        let fields = tlc_io_fields(ro.value.clone())
+        let delim = match do.value.clone() { Value.Str(s) => s.clone(), _ => "," }
+        let want_headers = match ho.value.clone() { Value.Bool(b) => b, _ => false }
+        let path = match fo.value.clone() { Value.Str(s) => s.clone(), _ => "" }
+        if path.len() > 0 {
+            let lines = tlc_io_get_lines(fo.env.clone(), path.clone())
+            if want_headers && lines.len() == 0 {
+                let hdr: str = ""
+                for i in 0..fields.len() {
+                    if i > 0 { hdr.push(delim.clone()) }
+                    hdr.push(fields[i].0.clone())
+                }
+                lines.push(Value.Str(hdr.clone()))
+            }
+            let line: str = ""
+            for i in 0..fields.len() {
+                if i > 0 { line.push(delim.clone()) }
+                line.push(value_show(fields[i].1.clone()))
+            }
+            lines.push(Value.Str(line.clone()))
+            let ne = tlc_io_set_lines(fo.env.clone(), path.clone(), lines)
+            return outcome(Value.Bool(true), ne)
+        }
+        return outcome(Value.Bool(true), fo.env)
+    }
+    if name == "ndJsonSerialize" && args.len() >= 2 {
         for i in 0..args.len() {
             let a = args[i]
             let _ = eval_single(m, a, env.clone())?
@@ -3985,8 +4299,13 @@ priv fn eval_op_call(m: Module, name: str, args: view Vec<Expr>, move env: Env) 
         return outcome(Value.Seq([]), env)
     }
     if name == "CSVRecords" && args.len() >= 1 {
-        let _ = eval_single(m, args[0], env.clone())?
-        return outcome(Value.Int(0), env)
+        let fo = eval_single(m, args[0], env)?
+        let path = match fo.value.clone() { Value.Str(s) => s.clone(), _ => "" }
+        let n: u64 = 0
+        for line in tlc_io_lines(tlc_io_get_lines(fo.env.clone(), path.clone())) {
+            if line.len() > 0 { n += 1 }
+        }
+        return outcome(Value.Int(n.to_i64()), fo.env)
     }
     if name == "SetToSortSeq" && args.len() == 2 {
         let so = eval_single(m, args[0], env)?

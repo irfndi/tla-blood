@@ -193,6 +193,7 @@ pub struct CheckCfg {
     pub continue_on_violation: bool = false
     pub workers: u64 = 1
     pub invariants: Vec<str> = []
+    pub swallow_next_errors: bool = false
 }
 
 priv fn default_check_cfg(check_deadlock: bool) -> CheckCfg {
@@ -1067,7 +1068,12 @@ priv fn inline_named_body(move m: Module, n: str, depth: u64) -> Expr {
     }
 }
 
-pub fn successors_with_idx(m: Module, next_idx: u64, cur: State, level: u64, trace: Vec<State>) -> Vec<State> fails { EvalError } {
+priv struct SuccRegs {
+    states: Vec<State>
+    regs: Vec<(str, Value)>
+}
+
+priv fn successors_with_idx_regs(m: Module, next_idx: u64, cur: State, level: u64, trace: Vec<State>) -> SuccRegs fails { EvalError } {
     let env = env_from_state(m, cur)
     if level > 0 {
         env.locals.push(("__tlc_level", Value.Int(level.to_i64())))
@@ -1081,7 +1087,10 @@ pub fn successors_with_idx(m: Module, next_idx: u64, cur: State, level: u64, tra
         .None => lazy_next_outcomes(m, next_body, env.clone())?,
     }
     let states: Vec<State> = []
+    let regs: Vec<(str, Value)> = []
     for o in outcomes {
+        let tl = extract_tlc_locals(o.env.clone())
+        regs = merge_tlc_regs(regs, tl.clone())
         match o.value {
             Value.Bool(true) => {
                 let values: Vec<Value> = []
@@ -1093,14 +1102,18 @@ pub fn successors_with_idx(m: Module, next_idx: u64, cur: State, level: u64, tra
                     }
                 }
                 let st0 = make_state(m, values)?
-                let tl = extract_tlc_locals(o.env.clone())
                 states.push(State { values: st0.values.clone(), key: st0.key.clone(), tlc: tl })
             },
             Value.Bool(false) => (),
             _ => fail EvalError { message: "Next must be a boolean action" },
         }
     }
-    states
+    SuccRegs { states, regs }
+}
+
+pub fn successors_with_idx(m: Module, next_idx: u64, cur: State, level: u64, trace: Vec<State>) -> Vec<State> fails { EvalError } {
+    let r = successors_with_idx_regs(m, next_idx, cur, level, trace)?
+    r.states
 }
 
 pub fn invariant_holds(m: Module, inv_name: str, state: State) -> bool fails { EvalError } {
@@ -1161,9 +1174,13 @@ priv fn inject_regs(move env: Env, regs: Vec<(str, Value)>) -> Env {
 }
 
 priv fn merge_regs(base: Vec<(str, Value)>, env: Env) -> Vec<(str, Value)> {
+    merge_tlc_regs(base, env.locals.clone())
+}
+
+priv fn merge_tlc_regs(base: Vec<(str, Value)>, tlc: Vec<(str, Value)>) -> Vec<(str, Value)> {
     let out: Vec<(str, Value)> = []
     for r in base { out.push(r.clone()) }
-    for l in env.locals.clone() {
+    for l in tlc {
         if l.0.starts_with("__tlc_") && !reg_is_reserved(l.0.clone()) {
             let found = false
             for i in 0..out.len() {
@@ -1177,6 +1194,12 @@ priv fn merge_regs(base: Vec<(str, Value)>, env: Env) -> Vec<(str, Value)> {
             }
         }
     }
+    out
+}
+
+priv fn state_with_regs(move st: State, regs: Vec<(str, Value)>) -> State {
+    let out = st
+    out.tlc = regs.clone()
     out
 }
 
@@ -1448,6 +1471,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
         },
     }
     for st0 in inits {
+        regs = merge_tlc_regs(regs, st0.tlc.clone())
         let cok = try { constraint_holds(m, constraints.clone(), st0)? } catch {
             EvalError { message } => {
                 if is_assert_failure(message.clone()) { return eval_error_at(message, generated, seen.len(), queue.len() - head, 1, [st0.clone()]) }
@@ -1568,7 +1592,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                     jobs.push(ParJob { st: State { values: [], key: "", tlc: [] }, depth: 0, trace: [], skip: true })
                 } else {
                     let jtr: Vec<State> = if next_trace { build_trace(nodes, nid) } else { [] }
-                    jobs.push(ParJob { st: nodes[nid].state.clone(), depth: nodes[nid].depth, trace: jtr, skip: false })
+                    jobs.push(ParJob { st: state_with_regs(nodes[nid].state.clone(), regs.clone()), depth: nodes[nid].depth, trace: jtr, skip: false })
                 }
             }
             batch_results = eval_batch(jobs)
@@ -1576,14 +1600,21 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
         let succ_res: ParSucc = if workers > 1 {
             batch_results[cur_idx - batch_start].clone()
         } else {
-            par_succ_one(m, next_idx, node.state, node.depth, tr.clone())
+            par_succ_one(m, next_idx, state_with_regs(node.state.clone(), regs.clone()), node.depth, tr.clone())
         }
-        if !succ_res.ok {
+        let succs: Vec<State> = if !succ_res.ok {
             let message = succ_res.msg
             if is_assert_failure(message.clone()) { return eval_error_at(message, generated, seen.len(), queue.len() - head, node.depth, build_trace(nodes, id)) }
-            fail EvalError { message }
+            if cfg.swallow_next_errors {
+                let none: Vec<State> = []
+                none
+            } else {
+                fail EvalError { message }
+            }
+        } else {
+            succ_res.states.clone()
         }
-        let succs = succ_res.states
+        regs = merge_tlc_regs(regs, succ_res.regs.clone())
         if succs.len() == 0 && cfg.check_deadlock {
             return CheckResult {
                 status: Status.Deadlock,
@@ -1865,7 +1896,17 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
         head += 1
         let cur = states[id].clone()
         let trace: Vec<State> = if graph_trace { graph_path(states, parents, id) } else { [] }
-        let succs = successors_with_idx(m, next_idx, cur, depths[id], trace)?
+        let succs: Vec<State> = if cfg.swallow_next_errors {
+            try { successors_with_idx(m, next_idx, cur.clone(), depths[id], trace.clone())? } catch {
+                EvalError { message } => {
+                    if is_assert_failure(message.clone()) { fail EvalError { message } }
+                    let none: Vec<State> = []
+                    none
+                },
+            }
+        } else {
+            successors_with_idx(m, next_idx, cur.clone(), depths[id], trace.clone())?
+        }
         for s0 in succs {
             if state_requests_exit(s0.clone()) {
                 stop_exit = true
@@ -2058,6 +2099,7 @@ priv struct ParSucc {
     ok: bool
     msg: str
     states: Vec<State>
+    regs: Vec<(str, Value)> = []
 }
 
 priv struct ParJob {
@@ -2069,7 +2111,8 @@ priv struct ParJob {
 
 priv fn par_succ_one(m: Module, next_idx: u64, st: State, depth: u64, tr: Vec<State>) -> ParSucc {
     try {
-        ParSucc { ok: true, msg: "", states: successors_with_idx(m, next_idx, st, depth, tr)? }
+        let r = successors_with_idx_regs(m, next_idx, st, depth, tr)?
+        ParSucc { ok: true, msg: "", states: r.states, regs: r.regs }
     } catch {
         EvalError { message } => ParSucc { ok: false, msg: message, states: [] },
     }

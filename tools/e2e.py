@@ -1572,6 +1572,26 @@ def main_seam_instance_and_invariant_regressions():
         assert r.returncode == 0, (name, r.returncode, d)
 
 
+@case
+def final_four_issue_regressions():
+    r, d = check_counts(SPEC_DIR / 'TlcRegistersGlobal.tla',
+                        {'status': 'ok', 'generated': 18, 'distinct': 12},
+                        ['--cfg', str(SPEC_DIR / 'TlcRegistersGlobal.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'CsvWriteRecords.tla',
+                        {'status': 'ok', 'generated': 4, 'distinct': 4},
+                        ['--cfg', str(SPEC_DIR / 'CsvWriteRecords.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'TemporalNextError.tla',
+                        {'status': 'liveness', 'name': 'Prop', 'generated': 3, 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'TemporalNextError.cfg')])
+    assert r.returncode == 13, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'SetSizeOrder.tla',
+                        {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'SetSizeOrder.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
 if __name__ == '__main__':
     sys.exit(main())
 
