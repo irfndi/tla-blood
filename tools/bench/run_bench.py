@@ -317,6 +317,7 @@ def main():
                     cf.write(json.dumps({"key": list(key), "es": es}) + "\n")
     print(f"{len(cases)} cases, everystate={'on' if use_es else 'off'}, oracle cache {len(oracle_cache or {})} entries", file=sys.stderr)
     t0 = time.time()
+    Path(args.out).parent.mkdir(parents=True, exist_ok=True)
     partial = Path(args.out).with_suffix(".partial.jsonl")
     done = {}
     if args.resume and partial.exists():
