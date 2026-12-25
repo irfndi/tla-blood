@@ -19,11 +19,12 @@ BENCH = Path(__file__).resolve().parent
 CORPUS = BENCH / "corpus"
 
 
-def pair_spec(cfg: Path):
+def pair_spec(cfg: Path, tl=None):
     d = cfg.parent
     stems = cfg.stem.split(".")
     stem = cfg.stem
-    tl = {p.stem: p for p in d.glob("*.tla")}
+    if tl is None:
+        tl = {p.stem: p for p in d.glob("*.tla")}
     # exact base before first dot, then longest prefix
     for cand in [".".join(stems[:i]) for i in range(len(stems), 0, -1)]:
         if cand in tl:
@@ -41,10 +42,13 @@ def pair_spec(cfg: Path):
 
 def discover():
     cases = []
+    tl_by_dir = {}
+    for p in CORPUS.rglob("*.tla"):
+        tl_by_dir.setdefault(p.parent, {})[p.stem] = p
     for cfg in sorted(CORPUS.rglob("*.cfg")):
         rel = cfg.relative_to(CORPUS)
         source = rel.parts[0]
-        spec = pair_spec(cfg)
+        spec = pair_spec(cfg, tl_by_dir.get(cfg.parent, {}))
         if spec is None:
             cases.append({"source": source, "cfg": str(cfg.relative_to(BENCH)),
                           "spec": None})
