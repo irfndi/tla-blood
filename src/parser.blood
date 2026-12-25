@@ -325,7 +325,7 @@ priv fn parse_postfix(mut p: Parser) -> Expr fails { SyntaxError } {
         } else if t.kind is .Symbol && t.text == "!" {
             p.advance()
             let f = p.peek()
-            if f.kind is .Ident || f.kind is .Int {
+            if f.kind is .Ident || f.kind is .Int || (f.kind is .Symbol && (f.text.starts_with("$") || is_infix_sym(f.text.clone()))) {
                 p.advance()
                 base = Expr.OpCall("!", [base, Expr.Str(f.text)])
             } else {
@@ -529,18 +529,26 @@ priv fn skip_op_arity(mut p: Parser) -> bool fails { SyntaxError } {
     true
 }
 
+priv fn strip_sym_param(name: str) -> str {
+    if name.len() > 2 && name.starts_with("_") && name.ends_with("_") {
+        name[1..name.len() - 1].clone()
+    } else {
+        name.clone()
+    }
+}
+
 priv fn parse_def_params(mut p: Parser) -> Vec<str> fails { SyntaxError } {
     let params: Vec<str> = []
     if is_sym(p, "(") {
         p.advance()
         if !is_sym(p, ")") {
             let first_param = expect_ident(mut p)?
-            params.push(first_param.text.clone())
+            params.push(strip_sym_param(first_param.text.clone()))
             skip_op_arity(mut p)?
             while is_sym(p, ",") {
                 p.advance()
                 let next_param = expect_ident(mut p)?
-                params.push(next_param.text.clone())
+                params.push(strip_sym_param(next_param.text.clone()))
                 skip_op_arity(mut p)?
             }
         }
@@ -1007,6 +1015,14 @@ priv fn parse_primary(mut p: Parser) -> Expr fails { SyntaxError } {
             p.advance()
             let fname = t.text.clone()
             let nxt = p.peek()
+            if (fname == "WF_" || fname == "SF_") && nxt.kind is .Symbol && nxt.text == "(" {
+                p.advance()
+                let sub = parse_expr(mut p, 0)?
+                expect_sym(mut p, ")")?
+                if is_sym(p, "(") {
+                    fname = match sub { Expr.Var(v) => "${fname}${v}", _ => "${fname}x" }
+                }
+            }
             if nxt.kind is .Symbol && nxt.text == "<<" {
                 p.advance()
                 let sub: str = ""
@@ -1049,6 +1065,10 @@ priv fn parse_primary(mut p: Parser) -> Expr fails { SyntaxError } {
                 return Expr.Var(t.text)
             }
             let args = parse_args(mut p)?
+            if is_sym(p, "::") {
+                p.advance()
+                return parse_expr(mut p, 0)?
+            }
             return Expr.OpCall(t.text, args)
         }
         return Expr.Var(t.text)

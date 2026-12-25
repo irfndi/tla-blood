@@ -497,6 +497,18 @@ priv fn name_in_list(names: Vec<str>, name: str) -> bool {
     false
 }
 
+priv fn format_qual(m: Module, head: Expr, field: str) -> str {
+    match head {
+        Expr.Var(base) => "${base}!${field}",
+        Expr.OpCall(an, _) => "${an}!${field}",
+        Expr.Apply(f, _) => match f {
+            Expr.Var(base) => "${base}!${field}",
+            _ => "",
+        },
+        _ => "",
+    }
+}
+
 priv fn expr_is_temporal_through(m: Module, e: Expr, depth: u64) -> bool {
     expr_is_temporal_bound(m, e, depth, [])
 }
@@ -510,6 +522,20 @@ priv fn expr_is_temporal_bound(m: Module, e: Expr, depth: u64, bound: Vec<str>) 
     }
     match e.clone() {
         Expr.OpCall(name, args) => {
+            if name == "!" && args.len() == 2 {
+                match args[1].clone() {
+                    Expr.Str(field) => {
+                        let joined = format_qual(m, args[0].clone(), field.clone())
+                        if joined.len() > 0 {
+                            match m.find(joined.clone()) {
+                                .Some(d) => if expr_is_temporal_bound(m, d.body.clone(), depth + 1, bound.clone()) { return true },
+                                .None => (),
+                            }
+                        }
+                    },
+                    _ => (),
+                }
+            }
             if !name_in_list(bound.clone(), name.clone()) {
                 match m.find(name) {
                     .Some(d) => if expr_is_temporal_bound(m, d.body.clone(), depth + 1, bound.clone()) { return true },
@@ -662,6 +688,36 @@ pub fn resolve_spec_parts(m: Module, spec_name: str) -> Option<SpecActions> {
                         match args[1].clone() {
                             Expr.Str(field) => {
                                 if field == "Spec" || field == "Specification" {
+                                    let alias = match args[0].clone() {
+                                        Expr.Var(b) => b.clone(),
+                                        Expr.OpCall(an, _) => an.clone(),
+                                        _ => "",
+                                    }
+                                    let actual: Vec<Expr> = match args[0].clone() {
+                                        Expr.OpCall(_, iargs) => iargs.clone(),
+                                        _ => [],
+                                    }
+                                    if alias.len() > 0 {
+                                        let joined = "${alias}!${field}"
+                                        match m.find(joined.clone()) {
+                                            .Some(ad) => {
+                                                let body = if ad.params.len() > 0 && ad.params.len() == actual.len() {
+                                                    let subs: Vec<(str, Expr)> = []
+                                                    for i in 0..ad.params.len() {
+                                                        subs.push((ad.params[i].clone(), actual[i].clone()))
+                                                    }
+                                                    subst_expr(ad.body.clone(), subs, [])
+                                                } else {
+                                                    ad.body.clone()
+                                                }
+                                                let r = spec_actions_expr(m, body, 0)
+                                                if !(r.init is .None && r.next is .None) {
+                                                    return .Some(r)
+                                                }
+                                            },
+                                            .None => (),
+                                        }
+                                    }
                                     let init_body = Expr.OpCall("!".clone(), [args[0].clone(), Expr.Str("Init".clone())])
                                     let next_body = Expr.OpCall("!".clone(), [args[0].clone(), Expr.Str("Next".clone())])
                                     return .Some(SpecActions { init: Option.Some(init_body), next: Option.Some(next_body) })
