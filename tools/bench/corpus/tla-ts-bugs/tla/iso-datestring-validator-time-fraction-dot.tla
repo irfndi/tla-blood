@@ -1,0 +1,114 @@
+---- MODULE ProgramCode ----
+EXTENDS ESRuntime, ESCanonical
+CodeBasejclcod4f == 0
+Units8 == StringUnits("isValidTime")
+Units1 == StringUnits("tested")
+Units2 == StringUnits("letterValid")
+Units3 == StringUnits("fractionTested")
+Units4 == StringUnits("fractionValid")
+Units5 == StringUnits("checkTimes")
+Units6 == StringUnits("checkFraction")
+Units7 == StringUnits("rejectsBadSeconds")
+Declarejclcod4f_2(s, ctx) ==
+  LET l1 == ResolveBinding(s, ctx, Units1, TRUE) IN IF IsAbrupt(l1) THEN l1 ELSE
+  LET d1 == InitializeReferencedThen(Val(l1), Ok(l1.s, False)) IN IF IsAbrupt(d1) THEN d1 ELSE
+  Ok(d1.s, Empty)
+Declarejclcod4f_3(s, ctx) ==
+  LET l1 == ResolveBinding(s, ctx, Units2, TRUE) IN IF IsAbrupt(l1) THEN l1 ELSE
+  LET d1 == InitializeReferencedThen(Val(l1), Ok(l1.s, False)) IN IF IsAbrupt(d1) THEN d1 ELSE
+  Ok(d1.s, Empty)
+Declarejclcod4f_4(s, ctx) ==
+  LET l1 == ResolveBinding(s, ctx, Units3, TRUE) IN IF IsAbrupt(l1) THEN l1 ELSE
+  LET d1 == InitializeReferencedThen(Val(l1), Ok(l1.s, False)) IN IF IsAbrupt(d1) THEN d1 ELSE
+  Ok(d1.s, Empty)
+Declarejclcod4f_5(s, ctx) ==
+  LET l1 == ResolveBinding(s, ctx, Units4, TRUE) IN IF IsAbrupt(l1) THEN l1 ELSE
+  LET d1 == InitializeReferencedThen(Val(l1), Ok(l1.s, False)) IN IF IsAbrupt(d1) THEN d1 ELSE
+  Ok(d1.s, Empty)
+Assignjclcod4f_6(s, ctx) ==
+  LET t == ResolveBinding(s, ctx, Units1, TRUE) IN IF IsAbrupt(t) THEN t ELSE IF Val(t).type # "reference" THEN ThrowError(t.s, "ReferenceError") ELSE PutValueThen(Val(t), Ok(t.s, True))
+Units9 == <<4588, 55407, 10, 17>>
+Units10 == StringUnits("13:00:00X123")
+Calljclcod4f_7(s, ctx) ==
+  LET c == IdentifierValue(s, ctx.lex, Units8, TRUE, <<>>) IN IF IsAbrupt(c) THEN c ELSE CallNamedAt(Units9, Val(c), Undefined, Ok(c.s, <<Str(Units10)>>), Units8)
+Assignjclcod4f_8(s, ctx) ==
+  LET t == ResolveBinding(s, ctx, Units2, TRUE) IN IF IsAbrupt(t) THEN t ELSE IF Val(t).type # "reference" THEN ThrowError(t.s, "ReferenceError") ELSE PutValueThen(Val(t), GetValueThen(Calljclcod4f_7(t.s, ctx)))
+Statementsjclcod4f_9(s, ctx) ==
+  LET q1 == StatementResult(Assignjclcod4f_6(s, ctx), Empty) IN IF IsAbrupt(q1) THEN q1 ELSE
+  StatementResult(Assignjclcod4f_8(q1.s, ctx), Val(q1))
+CodeRecordjclcod4f_1 == [id |-> CodeBasejclcod4f + 1, strict |-> TRUE, kind |-> "normal", length |-> 0, sourceText |-> <<300734575, 1, 71>>, naming |-> [naming |-> "static", sfi |-> Units5, inferred |-> Empty], bare |-> FALSE]
+Arrowjclcod4f_10(s, ctx, name) ==
+  LET f == CodeFunctionCreate(s, Intrinsic(s, "FunctionPrototype"), CodeRecordjclcod4f_1, TRUE, ctx.lex, ctx.priv) IN Ok(SetFunctionName(f.s, f.v, name, <<>>), f.v)
+Declarejclcod4f_11(s, ctx) ==
+  LET l1 == ResolveBinding(s, ctx, Units5, TRUE) IN IF IsAbrupt(l1) THEN l1 ELSE
+  LET d1 == InitializeReferencedThen(Val(l1), Arrowjclcod4f_10(l1.s, ctx, Str(Units5))) IN IF IsAbrupt(d1) THEN d1 ELSE
+  Ok(d1.s, Empty)
+Assignjclcod4f_12(s, ctx) ==
+  LET t == ResolveBinding(s, ctx, Units3, TRUE) IN IF IsAbrupt(t) THEN t ELSE IF Val(t).type # "reference" THEN ThrowError(t.s, "ReferenceError") ELSE PutValueThen(Val(t), Ok(t.s, True))
+Units11 == <<4588, 55407, 15, 19>>
+Units12 == StringUnits("13:00:00.123")
+Calljclcod4f_13(s, ctx) ==
+  LET c == IdentifierValue(s, ctx.lex, Units8, TRUE, <<>>) IN IF IsAbrupt(c) THEN c ELSE CallNamedAt(Units11, Val(c), Undefined, Ok(c.s, <<Str(Units12)>>), Units8)
+Assignjclcod4f_14(s, ctx) ==
+  LET t == ResolveBinding(s, ctx, Units4, TRUE) IN IF IsAbrupt(t) THEN t ELSE IF Val(t).type # "reference" THEN ThrowError(t.s, "ReferenceError") ELSE PutValueThen(Val(t), GetValueThen(Calljclcod4f_13(t.s, ctx)))
+Statementsjclcod4f_15(s, ctx) ==
+  LET q1 == StatementResult(Assignjclcod4f_12(s, ctx), Empty) IN IF IsAbrupt(q1) THEN q1 ELSE
+  StatementResult(Assignjclcod4f_14(q1.s, ctx), Val(q1))
+CodeRecordjclcod4f_2 == [id |-> CodeBasejclcod4f + 2, strict |-> TRUE, kind |-> "normal", length |-> 0, sourceText |-> <<300734575, 72, 152>>, naming |-> [naming |-> "static", sfi |-> Units6, inferred |-> Empty], bare |-> FALSE]
+Arrowjclcod4f_16(s, ctx, name) ==
+  LET f == CodeFunctionCreate(s, Intrinsic(s, "FunctionPrototype"), CodeRecordjclcod4f_2, TRUE, ctx.lex, ctx.priv) IN Ok(SetFunctionName(f.s, f.v, name, <<>>), f.v)
+Declarejclcod4f_17(s, ctx) ==
+  LET l1 == ResolveBinding(s, ctx, Units6, TRUE) IN IF IsAbrupt(l1) THEN l1 ELSE
+  LET d1 == InitializeReferencedThen(Val(l1), Arrowjclcod4f_16(l1.s, ctx, Str(Units6))) IN IF IsAbrupt(d1) THEN d1 ELSE
+  Ok(d1.s, Empty)
+Unaryjclcod4f_18(s, ctx) ==
+  UnaryThen("!", IdentifierValue(s, ctx.lex, Units1, TRUE, <<>>))
+Unaryjclcod4f_19(s, ctx) ==
+  UnaryThen("!", IdentifierValue(s, ctx.lex, Units2, TRUE, <<>>))
+Logicaljclcod4f_20(s, ctx) ==
+  LET r == Unaryjclcod4f_18(s, ctx) IN IF IsAbrupt(r) THEN r ELSE IF ToBooleanValue(Val(r)) THEN r ELSE Unaryjclcod4f_19(r.s, ctx)
+Unaryjclcod4f_21(s, ctx) ==
+  UnaryThen("!", IdentifierValue(s, ctx.lex, Units3, TRUE, <<>>))
+Logicaljclcod4f_22(s, ctx) ==
+  LET r == Unaryjclcod4f_21(s, ctx) IN IF IsAbrupt(r) THEN r ELSE IF ToBooleanValue(Val(r)) THEN r ELSE IdentifierValue(r.s, ctx.lex, Units4, TRUE, <<>>)
+Logicaljclcod4f_23(s, ctx) ==
+  LET r == Logicaljclcod4f_20(s, ctx) IN IF IsAbrupt(r) THEN r ELSE IF ~ToBooleanValue(Val(r)) THEN r ELSE Logicaljclcod4f_22(r.s, ctx)
+CodeRecordjclcod4f_3 == [id |-> CodeBasejclcod4f + 3, strict |-> TRUE, kind |-> "normal", length |-> 0, sourceText |-> <<300734575, 153, 221>>, naming |-> [naming |-> "static", sfi |-> Units7, inferred |-> Empty], bare |-> FALSE]
+Arrowjclcod4f_24(s, ctx, name) ==
+  LET f == CodeFunctionCreate(s, Intrinsic(s, "FunctionPrototype"), CodeRecordjclcod4f_3, TRUE, ctx.lex, ctx.priv) IN Ok(SetFunctionName(f.s, f.v, name, <<>>), f.v)
+Declarejclcod4f_25(s, ctx) ==
+  LET l1 == ResolveBinding(s, ctx, Units7, TRUE) IN IF IsAbrupt(l1) THEN l1 ELSE
+  LET d1 == InitializeReferencedThen(Val(l1), Arrowjclcod4f_24(l1.s, ctx, Str(Units7))) IN IF IsAbrupt(d1) THEN d1 ELSE
+  Ok(d1.s, Empty)
+Codejclcod4f_1(s, f, ctx, args) ==
+  LET i == PlainInstantiation(s, ctx, <<>>, args, TRUE) IN
+  Statementsjclcod4f_9(i.s, i.ctx)
+Codejclcod4f_2(s, f, ctx, args) ==
+  LET i == PlainInstantiation(s, ctx, <<>>, args, TRUE) IN
+  Statementsjclcod4f_15(i.s, i.ctx)
+Codejclcod4f_3(s, f, ctx, args) ==
+  LET i == PlainInstantiation(s, ctx, <<>>, args, TRUE) IN
+  LET e == Logicaljclcod4f_23(i.s, i.ctx) IN IF IsAbrupt(e) THEN e ELSE Abrupt(e.s, Completion("return", Val(e), Empty))
+VARIABLE heap
+vars == <<heap>>
+Step1(a) ==
+  LET s == StepStart(a[1])
+      converted == [s |-> s, args |-> <<>>]
+  IN FaultActionOf(s, <<99, 104, 101, 99, 107, 84, 105, 109, 101, 115>>, converted, {})
+checkTimes == heap' \in ApplyTo(Step1, <<heap>>)
+Step2(a) ==
+  LET s == StepStart(a[1])
+      converted == [s |-> s, args |-> <<>>]
+  IN FaultActionOf(s, <<99, 104, 101, 99, 107, 70, 114, 97, 99, 116, 105, 111, 110>>, converted, {})
+checkFraction == heap' \in ApplyTo(Step2, <<heap>>)
+Check3(a) ==
+  LET converted == [s |-> StepStart(a[1]), args |-> <<>>]
+  IN HoldsOf(converted.s, <<114, 101, 106, 101, 99, 116, 115, 66, 97, 100, 83, 101, 99, 111, 110, 100, 115>>, converted.args)
+rejectsBadSeconds == ApplyTo(Check3, <<heap>>)
+InitialSet == ApplyTo(InitialStates, InitialState)
+Init == heap \in InitialSet
+Next == \/ checkTimes
+        \/ checkFraction
+Spec == /\ Init
+        /\ [][Next]_vars
+====

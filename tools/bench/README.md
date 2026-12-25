@@ -80,6 +80,7 @@ that material (tla-blood itself is MIT).
 | community-radix-tree | mitchellh/tlaplus-radix-tree | all specs/configs | 5 |
 | community-mongodb-tla | muratdem/MDBTLA | all specs/configs | 13 |
 | community-paxos-simple | nano-o/PaxosMadeSimple | all specs/configs | 2 |
+| tla-ts-bugs | tla-ts.com/bugs (987 reports) | TS models + shown TLA+ model slices + ES runtime modules | 987 TS model checks |
 
 Total vendored: 5430 `.tla`, 6623 `.cfg` across 37 sources (126 configs have no
 pair and are reported as `no-spec`). The corpus spans PlusCal tutorials,
@@ -112,5 +113,34 @@ pre-existing #31-#40/#51 set.
 `results-v030` (2 s timeout, 8 workers, 190 s) is the newest sweep: 568/2063 configs reach a
 verdict, 421 of the 1212 configs everystate can verdict also get one from tla-blood, and 355
 match everystate exactly on verdict + violated invariant + distinct-state count.
+
+## tla-ts bug corpus (987 formal-verification bug reports)
+
+`fetch_tla_ts_bugs.py` vendors the index at <https://tla-ts.com/bugs> (see
+`corpus/tla-ts-bugs/README.md` for layout and provenance). `run_tla_ts_bugs.py`
+runs it in three modes:
+
+```sh
+python3 tools/bench/fetch_tla_ts_bugs.py            # refresh corpus (network)
+python3 tools/bench/run_tla_ts_bugs.py --bin ./tla-blood --mode ts
+python3 tools/bench/run_tla_ts_bugs.py --bin ./tla-blood --mode snippet
+python3 tools/bench/run_tla_ts_bugs.py --bin ./tla-blood --mode full --full-dir /tmp/tla-ts-bugs-full
+```
+
+- `ts` checks the `.tla.ts` models with `tla-blood check`. Current sweep
+  (`results-tla-ts-bugs-ts.md`): 987/987 rejected. Every model imports the
+  library function under test and calls it, which the single-file TS frontend
+  rejects (`E_IMPORT`, `E_UNSUPPORTED_CALL`, plus `E_SYNTAX`, `E_UNSUPPORTED_EXPR`,
+  `E_FLOAT`). Two small frontend fixes landed from this sweep (arrow exports,
+  UTF-8 tokenizer); the remaining gap is opaque imported calls.
+- `snippet` checks the TLA+ module slice published in each report. Current sweep
+  (`results-tla-ts-bugs-snippet.md`): 987/987 parse cleanly and then stop on
+  missing runtime/imported operators (`ApplyTo`, `Next`).
+- `full` checks modules rebuilt with tla-ts and the npm package source
+  (`results-tla-ts-bugs-full.md`). A sample of 114 studies that need no build
+  step was rebuilt (77 compiled); they parse and load once the tla-ts ES runtime
+  is available, but hit the known evaluation recursion limit (#112) on the first
+  initial-state evaluation. The runtime module is 1,819 definitions, which also
+  exposed and fixed the quadratic `EXTENDS` load (#135).
 
 Regenerate after any core change and diff the failure groups.

@@ -1,0 +1,219 @@
+---- MODULE ProgramCode ----
+EXTENDS ESRuntime, ESCanonical
+CodeBasejclcod4f == 1693
+Units136 == StringUnits("0")
+Units138 == StringUnits("1")
+Units139 == StringUnits("2")
+Units287 == StringUnits("Line3")
+Units306 == StringUnits("join")
+Units361 == StringUnits("m")
+Units416 == StringUnits("l")
+Units433 == StringUnits("type")
+Units434 == StringUnits("point")
+Units435 == StringUnits("segments")
+Units440 == StringUnits("geo")
+Units503 == StringUnits(",")
+Units963 == StringUnits("path3")
+Units1041 == StringUnits("scale")
+Units1918 == StringUnits("expected")
+Units3027 == StringUnits("result")
+Units3397 == StringUnits("uniform")
+Units8203 == StringUnits("tested")
+Units8204 == StringUnits("perAxis")
+Units8205 == StringUnits("movePointDoubled")
+Declarejclcod4f_2(s, ctx) ==
+  LET l1 == ResolveBinding(s, ctx, Units8203, TRUE) IN IF IsAbrupt(l1) THEN l1 ELSE
+  LET d1 == InitializeReferencedThen(Val(l1), Ok(l1.s, False)) IN IF IsAbrupt(d1) THEN d1 ELSE
+  Ok(d1.s, Empty)
+Declarejclcod4f_3(s, ctx) ==
+  LET l1 == ResolveBinding(s, ctx, Units3027, TRUE) IN IF IsAbrupt(l1) THEN l1 ELSE
+  LET d1 == InitializeReferencedThen(Val(l1), Ok(l1.s, Str(<<>>))) IN IF IsAbrupt(d1) THEN d1 ELSE
+  Ok(d1.s, Empty)
+Declarejclcod4f_4(s, ctx) ==
+  LET l1 == ResolveBinding(s, ctx, Units1918, TRUE) IN IF IsAbrupt(l1) THEN l1 ELSE
+  LET d1 == InitializeReferencedThen(Val(l1), Ok(l1.s, Str(<<>>))) IN IF IsAbrupt(d1) THEN d1 ELSE
+  Ok(d1.s, Empty)
+Assignjclcod4f_5(s, ctx) ==
+  LET t == ResolveBinding(s, ctx, Units8203, TRUE) IN IF IsAbrupt(t) THEN t ELSE IF Val(t).type # "reference" THEN ThrowError(t.s, "ReferenceError") ELSE PutValueThen(Val(t), Ok(t.s, True))
+Arrayjclcod4f_6(s, ctx) ==
+  LET a == ArrayCreate(s, 0, Intrinsic(s, "ArrayPrototype")) IN
+  ArrayLiteralThen(Val(a), LET e1 == ArrayElementResult(Val(a), Str(Units136), Ok(a.s, Num([k |-> "int", neg |-> FALSE, i |-> 1, m |-> <<>>, e |-> 0]))) IN IF IsAbrupt(e1) THEN e1 ELSE
+  LET e2 == ArrayElementResult(Val(a), Str(Units138), Ok(e1.s, Num([k |-> "int", neg |-> FALSE, i |-> 2, m |-> <<>>, e |-> 0]))) IN IF IsAbrupt(e2) THEN e2 ELSE
+  LET e3 == ArrayElementResult(Val(a), Str(Units139), Ok(e2.s, Num([k |-> "int", neg |-> FALSE, i |-> 3, m |-> <<>>, e |-> 0]))) IN IF IsAbrupt(e3) THEN e3 ELSE
+  Ok(e3.s, 3))
+Objectjclcod4f_7(s, ctx) ==
+  LET o == OrdinaryObjectCreate(s, Intrinsic(s, "ObjectPrototype")) IN
+  LET p1 == CreateDataThen(Val(o), Str(Units433), Ok(o.s, Str(Units361))) IN IF IsAbrupt(p1) THEN p1 ELSE
+  LET p2 == CreateDataThen(Val(o), Str(Units434), Arrayjclcod4f_6(p1.s, ctx)) IN IF IsAbrupt(p2) THEN p2 ELSE
+  Ok(p2.s, Val(o))
+Arrayjclcod4f_9(s, ctx) ==
+  LET a == ArrayCreate(s, 0, Intrinsic(s, "ArrayPrototype")) IN
+  ArrayLiteralThen(Val(a), LET e1 == ArrayElementResult(Val(a), Str(Units136), Ok(a.s, Num([k |-> "int", neg |-> FALSE, i |-> 4, m |-> <<>>, e |-> 0]))) IN IF IsAbrupt(e1) THEN e1 ELSE
+  LET e2 == ArrayElementResult(Val(a), Str(Units138), Ok(e1.s, Num([k |-> "int", neg |-> FALSE, i |-> 5, m |-> <<>>, e |-> 0]))) IN IF IsAbrupt(e2) THEN e2 ELSE
+  LET e3 == ArrayElementResult(Val(a), Str(Units139), Ok(e2.s, Num([k |-> "int", neg |-> FALSE, i |-> 6, m |-> <<>>, e |-> 0]))) IN IF IsAbrupt(e3) THEN e3 ELSE
+  Ok(e3.s, 3))
+Arrayjclcod4f_10(s, ctx) ==
+  LET a == ArrayCreate(s, 0, Intrinsic(s, "ArrayPrototype")) IN
+  ArrayLiteralThen(Val(a), LET e1 == ArrayElementResult(Val(a), Str(Units136), Arrayjclcod4f_6(a.s, ctx)) IN IF IsAbrupt(e1) THEN e1 ELSE
+  LET e2 == ArrayElementResult(Val(a), Str(Units138), Arrayjclcod4f_9(e1.s, ctx)) IN IF IsAbrupt(e2) THEN e2 ELSE
+  Ok(e2.s, 2))
+Argumentsjclcod4f_11(s, ctx) ==
+  LET a1 == Arrayjclcod4f_10(s, ctx) IN IF IsAbrupt(a1) THEN a1 ELSE
+  Ok(a1.s, <<Val(a1)>>)
+Units8206 == <<4588, 55407, 9, 71>>
+Newjclcod4f_12(s, ctx) ==
+  LET r == IdentifierValue(s, ctx.lex, Units287, TRUE, <<>>) IN IF IsAbrupt(r) THEN r ELSE NewNamedAt(Units8206, Val(r), Argumentsjclcod4f_11(r.s, ctx), Units287)
+Objectjclcod4f_13(s, ctx) ==
+  LET o == OrdinaryObjectCreate(s, Intrinsic(s, "ObjectPrototype")) IN
+  LET p1 == CreateDataThen(Val(o), Str(Units433), Ok(o.s, Str(Units416))) IN IF IsAbrupt(p1) THEN p1 ELSE
+  LET p2 == CreateDataThen(Val(o), Str(Units440), Newjclcod4f_12(p1.s, ctx)) IN IF IsAbrupt(p2) THEN p2 ELSE
+  Ok(p2.s, Val(o))
+Arrayjclcod4f_14(s, ctx) ==
+  LET a == ArrayCreate(s, 0, Intrinsic(s, "ArrayPrototype")) IN
+  ArrayLiteralThen(Val(a), LET e1 == ArrayElementResult(Val(a), Str(Units136), Objectjclcod4f_7(a.s, ctx)) IN IF IsAbrupt(e1) THEN e1 ELSE
+  LET e2 == ArrayElementResult(Val(a), Str(Units138), Objectjclcod4f_13(e1.s, ctx)) IN IF IsAbrupt(e2) THEN e2 ELSE
+  Ok(e2.s, 2))
+Argumentsjclcod4f_15(s, ctx) ==
+  LET a1 == Arrayjclcod4f_14(s, ctx) IN IF IsAbrupt(a1) THEN a1 ELSE
+  Ok(a1.s, <<Val(a1)>>)
+Units8207 == <<4588, 55407, 9, 18>>
+Calljclcod4f_16(s, ctx) ==
+  LET c == IdentifierValue(s, ctx.lex, Units963, TRUE, <<>>) IN IF IsAbrupt(c) THEN c ELSE CallNamedAt(Units8207, Val(c), Undefined, Argumentsjclcod4f_15(c.s, ctx), Units963)
+Argumentsjclcod4f_17(s, ctx) ==
+  LET a1 == GetValueThen(Calljclcod4f_16(s, ctx)) IN IF IsAbrupt(a1) THEN a1 ELSE
+  Ok(a1.s, <<Val(a1), Num([k |-> "int", neg |-> FALSE, i |-> 2, m |-> <<>>, e |-> 0])>>)
+Units8208 == <<4588, 55407, 9, 12>>
+Calljclcod4f_18(s, ctx) ==
+  LET c == IdentifierValue(s, ctx.lex, Units1041, TRUE, <<>>) IN IF IsAbrupt(c) THEN c ELSE CallNamedAt(Units8208, Val(c), Undefined, Argumentsjclcod4f_17(c.s, ctx), Units1041)
+MemberValuejclcod4f_19(s, ctx, pos) ==
+  LET r == GetValueThen(Calljclcod4f_18(s, ctx)) IN IF IsAbrupt(r) THEN r ELSE PropertyValue(r.s, Val(r), Str(Units435), pos)
+Units8209 == <<4588, 55407, 9, 107>>
+Memberjclcod4f_20(s, ctx) ==
+  LET r == MemberValuejclcod4f_19(s, ctx, Units8209) IN IF IsAbrupt(r) THEN r ELSE MemberKeyThen(Val(r), TRUE, Ok(r.s, Num([k |-> "int", neg |-> FALSE, i |-> 0, m |-> <<>>, e |-> 0])))
+MemberValuejclcod4f_21(s, ctx, pos) ==
+  LET r == GetValueThen(Memberjclcod4f_20(s, ctx)) IN IF IsAbrupt(r) THEN r ELSE PropertyValue(r.s, Val(r), Str(Units434), pos)
+Units8210 == <<4588, 55407, 9, 119>>
+Memberjclcod4f_22(s, ctx) ==
+  LET r == MemberValuejclcod4f_21(s, ctx, Units8210) IN IF IsAbrupt(r) THEN r ELSE Ok(r.s, Reference(Val(r), Str(Units306), TRUE, Empty))
+Units8211 == <<4588, 55407, 9, 125>>
+Calljclcod4f_23(s, ctx) ==
+  LET c == CalleeThen(Memberjclcod4f_22(s, ctx)) IN IF IsAbrupt(c) THEN c ELSE CallArgumentsAt(Units8211, Val(c).f, Val(c).this, Ok(c.s, <<Str(Units503)>>))
+Assignjclcod4f_24(s, ctx) ==
+  LET t == ResolveBinding(s, ctx, Units3027, TRUE) IN IF IsAbrupt(t) THEN t ELSE IF Val(t).type # "reference" THEN ThrowError(t.s, "ReferenceError") ELSE PutValueThen(Val(t), GetValueThen(Calljclcod4f_23(t.s, ctx)))
+Units8212 == StringUnits("2,4,6")
+Assignjclcod4f_25(s, ctx) ==
+  LET t == ResolveBinding(s, ctx, Units1918, TRUE) IN IF IsAbrupt(t) THEN t ELSE IF Val(t).type # "reference" THEN ThrowError(t.s, "ReferenceError") ELSE PutValueThen(Val(t), Ok(t.s, Str(Units8212)))
+Statementsjclcod4f_26(s, ctx) ==
+  LET q1 == StatementResult(Assignjclcod4f_5(s, ctx), Empty) IN IF IsAbrupt(q1) THEN q1 ELSE
+  LET q2 == StatementResult(Assignjclcod4f_24(q1.s, ctx), Val(q1)) IN IF IsAbrupt(q2) THEN q2 ELSE
+  StatementResult(Assignjclcod4f_25(q2.s, ctx), Val(q2))
+CodeRecordjclcod4f_1 == [id |-> CodeBasejclcod4f + 1, strict |-> TRUE, kind |-> "normal", length |-> 0, sourceText |-> <<300734575, 1, 183>>, naming |-> [naming |-> "static", sfi |-> Units3397, inferred |-> Empty], bare |-> FALSE]
+Arrowjclcod4f_27(s, ctx, name) ==
+  LET f == CodeFunctionCreate(s, Intrinsic(s, "FunctionPrototype"), CodeRecordjclcod4f_1, TRUE, ctx.lex, ctx.priv) IN Ok(SetFunctionName(f.s, f.v, name, <<>>), f.v)
+Declarejclcod4f_28(s, ctx) ==
+  LET l1 == ResolveBinding(s, ctx, Units3397, TRUE) IN IF IsAbrupt(l1) THEN l1 ELSE
+  LET d1 == InitializeReferencedThen(Val(l1), Arrowjclcod4f_27(l1.s, ctx, Str(Units3397))) IN IF IsAbrupt(d1) THEN d1 ELSE
+  Ok(d1.s, Empty)
+Units8213 == <<4588, 55407, 15, 71>>
+Newjclcod4f_36(s, ctx) ==
+  LET r == IdentifierValue(s, ctx.lex, Units287, TRUE, <<>>) IN IF IsAbrupt(r) THEN r ELSE NewNamedAt(Units8213, Val(r), Argumentsjclcod4f_11(r.s, ctx), Units287)
+Objectjclcod4f_37(s, ctx) ==
+  LET o == OrdinaryObjectCreate(s, Intrinsic(s, "ObjectPrototype")) IN
+  LET p1 == CreateDataThen(Val(o), Str(Units433), Ok(o.s, Str(Units416))) IN IF IsAbrupt(p1) THEN p1 ELSE
+  LET p2 == CreateDataThen(Val(o), Str(Units440), Newjclcod4f_36(p1.s, ctx)) IN IF IsAbrupt(p2) THEN p2 ELSE
+  Ok(p2.s, Val(o))
+Arrayjclcod4f_38(s, ctx) ==
+  LET a == ArrayCreate(s, 0, Intrinsic(s, "ArrayPrototype")) IN
+  ArrayLiteralThen(Val(a), LET e1 == ArrayElementResult(Val(a), Str(Units136), Objectjclcod4f_7(a.s, ctx)) IN IF IsAbrupt(e1) THEN e1 ELSE
+  LET e2 == ArrayElementResult(Val(a), Str(Units138), Objectjclcod4f_37(e1.s, ctx)) IN IF IsAbrupt(e2) THEN e2 ELSE
+  Ok(e2.s, 2))
+Argumentsjclcod4f_39(s, ctx) ==
+  LET a1 == Arrayjclcod4f_38(s, ctx) IN IF IsAbrupt(a1) THEN a1 ELSE
+  Ok(a1.s, <<Val(a1)>>)
+Units8214 == <<4588, 55407, 15, 18>>
+Calljclcod4f_40(s, ctx) ==
+  LET c == IdentifierValue(s, ctx.lex, Units963, TRUE, <<>>) IN IF IsAbrupt(c) THEN c ELSE CallNamedAt(Units8214, Val(c), Undefined, Argumentsjclcod4f_39(c.s, ctx), Units963)
+Arrayjclcod4f_41(s, ctx) ==
+  LET a == ArrayCreate(s, 0, Intrinsic(s, "ArrayPrototype")) IN
+  ArrayLiteralThen(Val(a), LET e1 == ArrayElementResult(Val(a), Str(Units136), Ok(a.s, Num([k |-> "int", neg |-> FALSE, i |-> 2, m |-> <<>>, e |-> 0]))) IN IF IsAbrupt(e1) THEN e1 ELSE
+  LET e2 == ArrayElementResult(Val(a), Str(Units138), Ok(e1.s, Num([k |-> "int", neg |-> FALSE, i |-> 2, m |-> <<>>, e |-> 0]))) IN IF IsAbrupt(e2) THEN e2 ELSE
+  LET e3 == ArrayElementResult(Val(a), Str(Units139), Ok(e2.s, Num([k |-> "int", neg |-> FALSE, i |-> 2, m |-> <<>>, e |-> 0]))) IN IF IsAbrupt(e3) THEN e3 ELSE
+  Ok(e3.s, 3))
+Argumentsjclcod4f_42(s, ctx) ==
+  LET a1 == GetValueThen(Calljclcod4f_40(s, ctx)) IN IF IsAbrupt(a1) THEN a1 ELSE
+  LET a2 == Arrayjclcod4f_41(a1.s, ctx) IN IF IsAbrupt(a2) THEN a2 ELSE
+  Ok(a2.s, <<Val(a1), Val(a2)>>)
+Units8215 == <<4588, 55407, 15, 12>>
+Calljclcod4f_43(s, ctx) ==
+  LET c == IdentifierValue(s, ctx.lex, Units1041, TRUE, <<>>) IN IF IsAbrupt(c) THEN c ELSE CallNamedAt(Units8215, Val(c), Undefined, Argumentsjclcod4f_42(c.s, ctx), Units1041)
+MemberValuejclcod4f_44(s, ctx, pos) ==
+  LET r == GetValueThen(Calljclcod4f_43(s, ctx)) IN IF IsAbrupt(r) THEN r ELSE PropertyValue(r.s, Val(r), Str(Units435), pos)
+Units8216 == <<4588, 55407, 15, 113>>
+Memberjclcod4f_45(s, ctx) ==
+  LET r == MemberValuejclcod4f_44(s, ctx, Units8216) IN IF IsAbrupt(r) THEN r ELSE MemberKeyThen(Val(r), TRUE, Ok(r.s, Num([k |-> "int", neg |-> FALSE, i |-> 0, m |-> <<>>, e |-> 0])))
+MemberValuejclcod4f_46(s, ctx, pos) ==
+  LET r == GetValueThen(Memberjclcod4f_45(s, ctx)) IN IF IsAbrupt(r) THEN r ELSE PropertyValue(r.s, Val(r), Str(Units434), pos)
+Units8217 == <<4588, 55407, 15, 125>>
+Memberjclcod4f_47(s, ctx) ==
+  LET r == MemberValuejclcod4f_46(s, ctx, Units8217) IN IF IsAbrupt(r) THEN r ELSE Ok(r.s, Reference(Val(r), Str(Units306), TRUE, Empty))
+Units8218 == <<4588, 55407, 15, 131>>
+Calljclcod4f_48(s, ctx) ==
+  LET c == CalleeThen(Memberjclcod4f_47(s, ctx)) IN IF IsAbrupt(c) THEN c ELSE CallArgumentsAt(Units8218, Val(c).f, Val(c).this, Ok(c.s, <<Str(Units503)>>))
+Assignjclcod4f_49(s, ctx) ==
+  LET t == ResolveBinding(s, ctx, Units3027, TRUE) IN IF IsAbrupt(t) THEN t ELSE IF Val(t).type # "reference" THEN ThrowError(t.s, "ReferenceError") ELSE PutValueThen(Val(t), GetValueThen(Calljclcod4f_48(t.s, ctx)))
+Statementsjclcod4f_51(s, ctx) ==
+  LET q1 == StatementResult(Assignjclcod4f_5(s, ctx), Empty) IN IF IsAbrupt(q1) THEN q1 ELSE
+  LET q2 == StatementResult(Assignjclcod4f_49(q1.s, ctx), Val(q1)) IN IF IsAbrupt(q2) THEN q2 ELSE
+  StatementResult(Assignjclcod4f_25(q2.s, ctx), Val(q2))
+CodeRecordjclcod4f_2 == [id |-> CodeBasejclcod4f + 2, strict |-> TRUE, kind |-> "normal", length |-> 0, sourceText |-> <<300734575, 184, 372>>, naming |-> [naming |-> "static", sfi |-> Units8204, inferred |-> Empty], bare |-> FALSE]
+Arrowjclcod4f_52(s, ctx, name) ==
+  LET f == CodeFunctionCreate(s, Intrinsic(s, "FunctionPrototype"), CodeRecordjclcod4f_2, TRUE, ctx.lex, ctx.priv) IN Ok(SetFunctionName(f.s, f.v, name, <<>>), f.v)
+Declarejclcod4f_53(s, ctx) ==
+  LET l1 == ResolveBinding(s, ctx, Units8204, TRUE) IN IF IsAbrupt(l1) THEN l1 ELSE
+  LET d1 == InitializeReferencedThen(Val(l1), Arrowjclcod4f_52(l1.s, ctx, Str(Units8204))) IN IF IsAbrupt(d1) THEN d1 ELSE
+  Ok(d1.s, Empty)
+Unaryjclcod4f_54(s, ctx) ==
+  UnaryThen("!", IdentifierValue(s, ctx.lex, Units8203, TRUE, <<>>))
+Binaryjclcod4f_55(s, ctx) ==
+  LET r == IdentifierValue(s, ctx.lex, Units3027, TRUE, <<>>) IN IF IsAbrupt(r) THEN r ELSE EqualityRightThen(Val(r), "===", IdentifierValue(r.s, ctx.lex, Units1918, TRUE, <<>>))
+Logicaljclcod4f_56(s, ctx) ==
+  LET r == Unaryjclcod4f_54(s, ctx) IN IF IsAbrupt(r) THEN r ELSE IF ToBooleanValue(Val(r)) THEN r ELSE Binaryjclcod4f_55(r.s, ctx)
+CodeRecordjclcod4f_3 == [id |-> CodeBasejclcod4f + 3, strict |-> TRUE, kind |-> "normal", length |-> 0, sourceText |-> <<300734575, 373, 408>>, naming |-> [naming |-> "static", sfi |-> Units8205, inferred |-> Empty], bare |-> FALSE]
+Arrowjclcod4f_57(s, ctx, name) ==
+  LET f == CodeFunctionCreate(s, Intrinsic(s, "FunctionPrototype"), CodeRecordjclcod4f_3, TRUE, ctx.lex, ctx.priv) IN Ok(SetFunctionName(f.s, f.v, name, <<>>), f.v)
+Declarejclcod4f_58(s, ctx) ==
+  LET l1 == ResolveBinding(s, ctx, Units8205, TRUE) IN IF IsAbrupt(l1) THEN l1 ELSE
+  LET d1 == InitializeReferencedThen(Val(l1), Arrowjclcod4f_57(l1.s, ctx, Str(Units8205))) IN IF IsAbrupt(d1) THEN d1 ELSE
+  Ok(d1.s, Empty)
+Codejclcod4f_1(s, f, ctx, args) ==
+  LET i == PlainInstantiation(s, ctx, <<>>, args, TRUE) IN
+  Statementsjclcod4f_26(i.s, i.ctx)
+Codejclcod4f_2(s, f, ctx, args) ==
+  LET i == PlainInstantiation(s, ctx, <<>>, args, TRUE) IN
+  Statementsjclcod4f_51(i.s, i.ctx)
+Codejclcod4f_3(s, f, ctx, args) ==
+  LET i == PlainInstantiation(s, ctx, <<>>, args, TRUE) IN
+  LET e == Logicaljclcod4f_56(i.s, i.ctx) IN IF IsAbrupt(e) THEN e ELSE Abrupt(e.s, Completion("return", Val(e), Empty))
+VARIABLE heap
+vars == <<heap>>
+Step1(a) ==
+  LET s == StepStart(a[1])
+      converted == [s |-> s, args |-> <<>>]
+  IN FaultActionOf(s, <<117, 110, 105, 102, 111, 114, 109>>, converted, {})
+uniform == heap' \in ApplyTo(Step1, <<heap>>)
+Step2(a) ==
+  LET s == StepStart(a[1])
+      converted == [s |-> s, args |-> <<>>]
+  IN FaultActionOf(s, <<112, 101, 114, 65, 120, 105, 115>>, converted, {})
+perAxis == heap' \in ApplyTo(Step2, <<heap>>)
+Check3(a) ==
+  LET converted == [s |-> StepStart(a[1]), args |-> <<>>]
+  IN HoldsOf(converted.s, <<109, 111, 118, 101, 80, 111, 105, 110, 116, 68, 111, 117, 98, 108, 101, 100>>, converted.args)
+movePointDoubled == ApplyTo(Check3, <<heap>>)
+InitialSet == ApplyTo(InitialStates, InitialState)
+Init == heap \in InitialSet
+Next == \/ uniform
+        \/ perAxis
+Spec == /\ Init
+        /\ [][Next]_vars
+====
