@@ -26,6 +26,11 @@ python3 tools/bench/run_bench.py --bin ./tla-blood --timeout 2 --workers 1
 
 # fast tla-blood-only pass over one source directory
 python3 tools/bench/run_bench.py --bin ./tla-blood --source everystate --no-everystate
+
+# focused slice: only the configs listed in a file (one cfg path per line,
+# e.g. the timeouts pulled from a previous results.json), ~84 configs in seconds
+python3 tools/bench/run_bench.py --bin ./tla-blood --timeout 2 --workers 4 \
+  --cases-file /tmp/timeouts.txt --out tools/bench/results-slice
 ```
 
 `run_bench.py` pairs each `.cfg` with the sibling `.tla` whose stem matches the
