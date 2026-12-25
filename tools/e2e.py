@@ -468,8 +468,8 @@ def extended_operators_and_cfg_model_values():
 @case
 def tlc_cli_flags_are_accepted():
     spec = SPEC_DIR / 'Counter.tla'
-    for flags in (['-workers', '2'], ['-workers', 'auto'], ['-simulate'],
-                  ['-generate'], ['-depth', '10'], ['-seed', '7'], ['-tool'],
+    for flags in (['-workers', '2'], ['-workers', 'auto'], ['-simulate', 'num=5'],
+                  ['-generate', 'num=5'], ['-depth', '10'], ['-seed', '7'], ['-tool'],
                   ['-continue'], ['-Xmx512m'], ['-deadlock'],
                   ['-config', str(SPEC_DIR / 'Counter.cfg')]):
         r = run(spec, flags + ['-json'])
