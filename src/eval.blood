@@ -1531,6 +1531,126 @@ priv fn member_in_expr_depth(m: Module, needle: Value, right: Expr, env: Env, de
                 _ => .None,
             }
         },
+        Expr.SetEnum(items) => {
+            let vals: Vec<Value> = []
+            for item in items {
+                let o = eval_single(m, item.clone(), env.clone())?
+                vals.push(o.value)
+            }
+            .Some(Value.Bool(set_member(m, needle, make_set(vals))?))
+        },
+        Expr.Binary(BinOp.Range, lo_e, hi_e) => {
+            let lo = eval_single(m, lo_e, env.clone())?
+            let hi = eval_single(m, hi_e, lo.env.clone())?
+            match (lo.value, hi.value) {
+                (Value.Int(a), Value.Int(b)) => match needle {
+                    Value.Int(x) => .Some(Value.Bool(x >= a && x <= b)),
+                    _ => .Some(Value.Bool(false)),
+                },
+                _ => .None,
+            }
+        },
+        Expr.RecordSet(fields) => match needle {
+            Value.Rec(fs) => {
+                if fs.len() != fields.len() {
+                    return .Some(Value.Bool(false))
+                }
+                let ok = true
+                for f in fields {
+                    let fv = match rec_lookup(fs.clone(), f.0.clone()) {
+                        .Some(v) => v,
+                        .None => return .Some(Value.Bool(false)),
+                    }
+                    let fvf = match fv.clone() {
+                        Value.LazyFunc(_, _, _, _, _, _) | Value.Thunk(_) => force_value(m, fv)?,
+                        _ => fv.clone(),
+                    }
+                    match member_in_expr_depth(m, fvf, f.1.clone(), env.clone(), depth + 1)? {
+                        .Some(Value.Bool(inside)) => if !inside { ok = false },
+                        _ => return .None,
+                    }
+                }
+                .Some(Value.Bool(ok))
+            },
+            _ => .Some(Value.Bool(false)),
+        },
+        Expr.OpCall(nm, args) => {
+            if nm == "SUBSET" && args.len() == 1 {
+                match needle {
+                    Value.Set(items) => {
+                        for x in items {
+                            match member_in_expr_depth(m, x.clone(), args[0].clone(), env.clone(), depth + 1)? {
+                                .Some(Value.Bool(inside)) => if !inside { return .Some(Value.Bool(false)) },
+                                _ => return .None,
+                            }
+                        }
+                        .Some(Value.Bool(true))
+                    },
+                    _ => .Some(Value.Bool(false)),
+                }
+            } else {
+                .None
+            }
+        },
+        Expr.Binary(BinOp.Union, l, r) => {
+            let a = match member_in_expr_depth(m, needle.clone(), l.clone(), env.clone(), depth + 1)? {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let b = match member_in_expr_depth(m, needle, r, env, depth + 1)? {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            match (a, b) {
+                (Value.Bool(x), Value.Bool(y)) => .Some(Value.Bool(x || y)),
+                _ => .None,
+            }
+        },
+        Expr.Binary(BinOp.Inter, l, r) => {
+            let a = match member_in_expr_depth(m, needle.clone(), l.clone(), env.clone(), depth + 1)? {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let b = match member_in_expr_depth(m, needle, r, env, depth + 1)? {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            match (a, b) {
+                (Value.Bool(x), Value.Bool(y)) => .Some(Value.Bool(x && y)),
+                _ => .None,
+            }
+        },
+        Expr.Binary(BinOp.Diff, l, r) => {
+            let a = match member_in_expr_depth(m, needle.clone(), l.clone(), env.clone(), depth + 1)? {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let b = match member_in_expr_depth(m, needle, r, env, depth + 1)? {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            match (a, b) {
+                (Value.Bool(x), Value.Bool(y)) => .Some(Value.Bool(x && !y)),
+                _ => .None,
+            }
+        },
+        Expr.Binary(BinOp.Cartesian, l, r) => match needle {
+            Value.Tuple(parts) if parts.len() == 2 => {
+                let a = match member_in_expr_depth(m, parts[0].clone(), l.clone(), env.clone(), depth + 1)? {
+                    .Some(v) => v,
+                    .None => return .None,
+                }
+                let b = match member_in_expr_depth(m, parts[1].clone(), r, env, depth + 1)? {
+                    .Some(v) => v,
+                    .None => return .None,
+                }
+                match (a, b) {
+                    (Value.Bool(x), Value.Bool(y)) => .Some(Value.Bool(x && y)),
+                    _ => .None,
+                }
+            },
+            _ => .None,
+        },
         _ => .None,
     }
 }
@@ -5936,7 +6056,9 @@ priv fn eval_in(m: Module, left: Expr, right: Expr, move env: Env, negated: bool
                 }
             }
         },
-        Expr.FuncSet(_, _) | Expr.SetFilter(_, _) => {
+        Expr.FuncSet(_, _) | Expr.SetFilter(_, _) | Expr.RecordSet(_) | Expr.OpCall(_, _)
+        | Expr.Binary(BinOp.Cartesian, _, _) | Expr.Binary(BinOp.Union, _, _)
+        | Expr.Binary(BinOp.Inter, _, _) | Expr.Binary(BinOp.Diff, _, _) => {
             let bind_left = match left {
                 Expr.Prime(pn) => {
                     let real = canonical_name(env, pn)
