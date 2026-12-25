@@ -253,7 +253,17 @@ def main():
     ap.add_argument("--source", default="")
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--shard", default="", help="k/n: run only cases where index modulo n equals k")
+    ap.add_argument("--lock", default="", help="wait for an exclusive flock on this file before running (serializes benches across threads)")
     args = ap.parse_args()
+    lock_fh = None
+    if args.lock:
+        import fcntl
+        lock_fh = open(args.lock, "a+")
+        try:
+            fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(f"bench lock {args.lock} is held; waiting for the running bench to finish", file=sys.stderr)
+            fcntl.flock(lock_fh, fcntl.LOCK_EX)
     bin_path = str(Path(args.bin).resolve())
     cases = discover()
     if args.source:
