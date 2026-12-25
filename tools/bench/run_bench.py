@@ -65,17 +65,20 @@ VERDICT_MAP = {
 }
 
 
-def mem_limiter(mb):
-    def lim():
-        b = int(mb) * 1024 * 1024
-        resource.setrlimit(resource.RLIMIT_AS, (b, b))
-    return lim
+def spawn_limited(cmd, mem_mb, **kwargs):
+    p = subprocess.Popen(cmd, **kwargs)
+    try:
+        b = int(mem_mb) * 1024 * 1024
+        resource.prlimit(p.pid, resource.RLIMIT_AS, (b, b))
+    except (AttributeError, OSError, ValueError):
+        pass
+    return p
 
 
 def run_checker(cmd, timeout, mem_mb=1200):
     t0 = time.monotonic()
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                         start_new_session=True, preexec_fn=mem_limiter(mem_mb))
+    p = spawn_limited(cmd, mem_mb, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                      start_new_session=True)
     try:
         so, se = p.communicate(timeout=timeout)
         ms = int((time.monotonic() - t0) * 1000)
@@ -168,9 +171,8 @@ def run_oracle(spec, cfg, timeout):
     # everystate resolves modules in the spec's directory
     cmd = ["everystate", "-workers", "1", "-json", str(spec), "-config", str(cfg)]
     t0 = time.monotonic()
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                         cwd=str(spec.parent), start_new_session=True,
-                         preexec_fn=mem_limiter(2200))
+    p = spawn_limited(cmd, 2200, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                      cwd=str(spec.parent), start_new_session=True)
     try:
         eso, ese = p.communicate(timeout=timeout)
         erc = p.returncode
@@ -286,7 +288,18 @@ def main():
     ap.add_argument("--shard", default="", help="k/n: run only cases where index modulo n equals k")
     ap.add_argument("--oracle-cache", default=str(BENCH / ".oracle-cache.jsonl"),
                     help="jsonl cache of everystate oracle results reused across runs ('' disables)")
+    ap.add_argument("--lock", default="", help="wait for an exclusive flock on this file before running (serializes benches across threads)")
+    ap.add_argument("--cases-file", default="", help="run only the configs listed in this file, one cfg path per line (from a results.json 'cfg' value or a corpus-relative path)")
     args = ap.parse_args()
+    lock_fh = None
+    if args.lock:
+        import fcntl
+        lock_fh = open(args.lock, "a+")
+        try:
+            fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print(f"bench lock {args.lock} is held; waiting for the running bench to finish", file=sys.stderr)
+            fcntl.flock(lock_fh, fcntl.LOCK_EX)
     bin_path = str(Path(args.bin).resolve())
     cases = discover()
     if args.source:
@@ -294,6 +307,16 @@ def main():
     if args.shard:
         k, n = args.shard.split("/")
         cases = [c for i, c in enumerate(cases) if i % int(n) == int(k)]
+    if args.cases_file:
+        wanted = set()
+        for line in Path(args.cases_file).read_text().splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            wanted.add(line)
+            wanted.add("tools/bench/" + line.lstrip("./"))
+            wanted.add("corpus/" + line)
+        cases = [c for c in cases if c["cfg"] in wanted]
     use_es = not args.no_everystate and subprocess.run(["which", "everystate"], capture_output=True).returncode == 0
     oracle_tag = None
     oracle_cache = None
@@ -327,11 +350,14 @@ def main():
                 done[(rec.get("spec"), rec.get("cfg"))] = rec
             except Exception:
                 pass
+    case_keys = {(c.get("spec"), c.get("cfg")) for c in cases}
+    done = {k: v for k, v in done.items() if k in case_keys}
     todo = [c for c in cases if (c.get("spec"), c.get("cfg")) not in done]
     print(f"{len(done)} resumed, {len(todo)} to run", file=sys.stderr)
     results = list(done.values())
     if not args.resume and partial.exists():
         partial.unlink()
+    write_lock = threading.Lock()
     with open(partial, "a") as pf:
         def work(c):
             if oracle_cache is not None and c["spec"]:
@@ -345,8 +371,9 @@ def main():
                          oracle_cache, oracle_sink, oracle_tag)
             if use_es:
                 r["_cmp"] = compare(r)
-            pf.write(json.dumps(r) + "\n")
-            pf.flush()
+            with write_lock:
+                pf.write(json.dumps(r) + "\n")
+                pf.flush()
             return r
         workers = args.workers or min(4, os.cpu_count() or 1)
         if workers <= 1:

@@ -26,6 +26,11 @@ python3 tools/bench/run_bench.py --bin ./tla-blood --timeout 2 --workers 1
 
 # fast tla-blood-only pass over one source directory
 python3 tools/bench/run_bench.py --bin ./tla-blood --source everystate --no-everystate
+
+# focused slice: only the configs listed in a file (one cfg path per line,
+# e.g. the timeouts pulled from a previous results.json), ~84 configs in seconds
+python3 tools/bench/run_bench.py --bin ./tla-blood --timeout 2 --workers 4 \
+  --cases-file /tmp/timeouts.txt --out tools/bench/results-slice
 ```
 
 Everystate oracle verdicts are deterministic, so they are cached in
@@ -43,6 +48,28 @@ normalised message with one minimal repro. Differentials are listed separately
 
 Limits applied per case: `--timeout 2` seconds, `--max-states 20000`, and a
 per-process address-space cap so one runaway spec cannot OOM the machine.
+
+## Compute budget and bench protocol
+
+The device is shared by every crew thread (12 cores / 23 GB). A full
+6,623-config bench with the oracle costs ~1,500 s wall at 4 workers (~6,000
+CPU-s); the tla-blood side alone is ~4,300 CPU-s, and 1,605 configs time out at
+2 s each (= 3,210 CPU-s, 75% of that side). The oracle is deterministic and
+cached (see above), so a repeat bench only pays for tla-blood.
+
+- **Iterate on a slice, bench fully at merge gates.** `--source <dir>` or
+  `--shard k/n` gives a ~84-config check in ~100–200 CPU-s instead of ~5,500.
+  TLAB-54's timeout slice was 84 configs; TLAB-53's full bench took 1,502 s.
+- **One full bench at a time, at most 4 workers crew-wide.** Overlapping
+  benches drove load average to 28–40 and produced 63 false "timeout
+  regressions" in TLAB-53 that had to be re-verified. Pass
+  `--lock ~/.capy/work/bench.lock` to serialize benches across worktrees.
+- **Reuse the binary for a commit.** `blood build` costs 4–50 s (one clang
+  invocation) and is still the biggest fixed cost per edit loop.
+- **Wait on the operation, do not sleep-poll.** Long benches should be started
+  in the background and awaited; sleep loops burned ~200 s per bench in TLAB-30.
+- **Use the oracle cache.** First run populates `tools/bench/.oracle-cache.jsonl`;
+  reruns skip everystate unless `--oracle-cache ''` is passed.
 
 ## Corpus layout
 
