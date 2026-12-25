@@ -247,7 +247,8 @@ def main():
     ap.add_argument("--bin", default="./tla-blood")
     ap.add_argument("--no-everystate", action="store_true")
     ap.add_argument("--timeout", type=float, default=3)
-    ap.add_argument("--workers", type=int, default=1)
+    ap.add_argument("--workers", type=int, default=0,
+                    help="parallel workers (0 = auto: min(4, cpus))")
     ap.add_argument("--max-states", type=int, default=20000)
     ap.add_argument("--out", default=str(BENCH / "results"))
     ap.add_argument("--source", default="")
@@ -286,11 +287,12 @@ def main():
             pf.write(json.dumps(r) + "\n")
             pf.flush()
             return r
-        if args.workers <= 1:
+        workers = args.workers or min(4, os.cpu_count() or 1)
+        if workers <= 1:
             for c in todo:
                 results.append(work(c))
         else:
-            with ThreadPoolExecutor(max_workers=args.workers) as ex:
+            with ThreadPoolExecutor(max_workers=workers) as ex:
                 for r in ex.map(work, todo):
                     results.append(r)
     for r in results:
