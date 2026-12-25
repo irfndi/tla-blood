@@ -893,6 +893,30 @@ def wave3_soundness_regressions():
 
 
 @case
+def temporal_checker_regressions():
+    r, d = check_counts(SPEC_DIR / 'TemporalInstanceParam.tla',
+                        {'status': 'liveness', 'name': 'Prop', 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'TemporalInstanceParam.cfg')])
+    assert r.returncode == 13
+    r, d = check_counts(SPEC_DIR / 'UndefinedNextBranch.tla',
+                        {'status': 'invariant', 'name': 'Inv', 'generated': 2, 'distinct': 2},
+                        ['--cfg', str(SPEC_DIR / 'UndefinedNextBranch.cfg')])
+    assert r.returncode == 12
+    r, d = check_counts(SPEC_DIR / 'SymmetryLiveness.tla',
+                        {'status': 'liveness', 'name': 'Live', 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'SymmetryLiveness.cfg')])
+    assert r.returncode == 13
+    r, d = check_counts(SPEC_DIR / 'InvariantRegisterPost.tla',
+                        {'status': 'ok', 'distinct': 4},
+                        ['--cfg', str(SPEC_DIR / 'InvariantRegisterPost.cfg')])
+    assert r.returncode == 0
+    r, d = check_counts(SPEC_DIR / 'TraceInNext.tla',
+                        {'status': 'ok'},
+                        ['--cfg', str(SPEC_DIR / 'TraceInNext.cfg')])
+    assert r.returncode == 0
+
+
+@case
 def constant_operator_cache_and_property_constraint_deep():
     r, d = check_counts(SPEC_DIR / 'ConstTable.tla',
                         {'status': 'ok', 'generated': 5, 'distinct': 4, 'depth': 4},
