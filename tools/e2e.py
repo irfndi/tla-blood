@@ -747,27 +747,39 @@ def liveness_property_from_block_cfg_and_action_expression_spec():
     assert 'Temporal property Prop is violated' in t.stdout
 
 
+def run_case(fn):
+    try:
+        fn()
+        return f'PASS {fn.__name__}'
+    except AssertionError as e:
+        return f'FAIL {fn.__name__}: {e}'
+    except Exception as e:
+        return f'ERROR {fn.__name__}: {type(e).__name__}: {e}'
+
+
 def main():
     global BINARY
     ap = argparse.ArgumentParser()
     ap.add_argument('--binary', default=str(BINARY))
     ap.add_argument('--build', action='store_true')
+    ap.add_argument('--jobs', type=int, default=min(4, os.cpu_count() or 1),
+                    help='cases to run concurrently (default: min(4, cpus))')
     args = ap.parse_args()
     BINARY = Path(args.binary).resolve()
     if args.build or not BINARY.exists():
         build()
 
+    if args.jobs <= 1:
+        lines = [run_case(fn) for fn in CASES]
+    else:
+        from concurrent.futures import ThreadPoolExecutor
+        with ThreadPoolExecutor(max_workers=args.jobs) as ex:
+            lines = list(ex.map(run_case, CASES))
     failed = 0
-    for fn in CASES:
-        try:
-            fn()
-            print(f'PASS {fn.__name__}')
-        except AssertionError as e:
+    for line in lines:
+        if not line.startswith('PASS '):
             failed += 1
-            print(f'FAIL {fn.__name__}: {e}')
-        except Exception as e:
-            failed += 1
-            print(f'ERROR {fn.__name__}: {type(e).__name__}: {e}')
+        print(line)
     print(f'\n{len(CASES) - failed}/{len(CASES)} e2e cases passed')
     return 1 if failed else 0
 
