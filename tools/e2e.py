@@ -747,6 +747,16 @@ def liveness_property_from_block_cfg_and_action_expression_spec():
     assert 'Temporal property Prop is violated' in t.stdout
 
 
+@case
+def extends_closure_cache():
+    spec = SPEC_DIR / 'ExtendsClosure.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'generated': 3, 'distinct': 2})
+    assert r.returncode == 0, (r.returncode, r.stdout, r.stderr)
+    t = run(spec)
+    assert t.returncode == 0
+    assert '3 states generated, 2 distinct states found' in t.stdout
+
+
 def run_case(fn):
     try:
         fn()
