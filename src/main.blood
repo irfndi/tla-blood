@@ -61,6 +61,7 @@ pub struct CliOptions {
     pub warnings: Vec<str>
     pub fatal: str = ""
     pub fatal_code: u8 = 0
+    pub libraries: Vec<str> = []
 }
 
 pub struct UsageError {
@@ -262,8 +263,23 @@ priv fn parse_cli(args: Vec<str>) -> CliOptions fails { UsageError } {
         } else if a == "-lncheck" || a == "-fp" || a == "-metadir" || a == "-DTLA-Library" {
             i += 1
             if i < args.len() && !args[i].starts_with("-") {
+                if a == "-DTLA-Library" {
+                    for part in args[i].clone().split(":") {
+                        if part.len() > 0 {
+                            opts.libraries.push(part.clone())
+                        }
+                    }
+                }
                 i += 1
             }
+        } else if a.starts_with("-DTLA-Library=") {
+            let spec = a[14..a.len()].clone()
+            for part in spec.split(":") {
+                if part.len() > 0 {
+                    opts.libraries.push(part.clone())
+                }
+            }
+            i += 1
         } else if a.starts_with("-Xmx") {
             let size = a[4..a.len()].clone()
             if !heap_size_valid(size.clone()) {
@@ -271,7 +287,7 @@ priv fn parse_cli(args: Vec<str>) -> CliOptions fails { UsageError } {
             }
             opts.warnings.push("the option $a is not supported by tla-blood: the memory limit is not enforced.".clone())
             i += 1
-        } else if a.starts_with("-DTLA-Library=") || a == "-restore" || a == "-recover" || a == "-coverage" || a == "-cleanup" || a == "-nocoverage" || a == "-gzip" || a == "-notrace" || a == "-nowarning" || a == "-noProgress" || a == "-noDeadlockCheck" || a == "-debugger" {
+        } else if a == "-restore" || a == "-recover" || a == "-coverage" || a == "-cleanup" || a == "-nocoverage" || a == "-gzip" || a == "-notrace" || a == "-nowarning" || a == "-noProgress" || a == "-noDeadlockCheck" || a == "-debugger" {
             i += 1
         } else if a == "--report" {
             if i + 1 >= args.len() {
@@ -686,7 +702,7 @@ priv fn instance_filename(name: str) -> str {
     "${name}.tla"
 }
 
-priv fn find_module_text(dir: str, name: str) -> Option<str> needs { std.sys.Fs } {
+priv fn find_module_text(dir: str, name: str, libs: Vec<str>) -> Option<str> needs { std.sys.Fs } {
     let cands: Vec<str> = []
     cands.push(std.path.join(dir.clone(), "${name}.tla"))
     cands.push(std.path.join(dir.clone(), "lib/${name}.tla"))
@@ -698,6 +714,9 @@ priv fn find_module_text(dir: str, name: str) -> Option<str> needs { std.sys.Fs 
     cands.push(std.path.join(dir.clone(), "../modules/${name}.tla"))
     cands.push(std.path.join(dir.clone(), "../modules/stdlib/${name}.tla"))
     cands.push(std.path.join(dir.clone(), "../../modules/stdlib/${name}.tla"))
+    for lib in libs {
+        cands.push(std.path.join(lib.clone(), "${name}.tla"))
+    }
     let found: Option<str> = .None
     for p in cands {
         if found is .None {
@@ -723,9 +742,9 @@ priv fn parse_module_lenient(text: str) -> Module {
     child
 }
 
-priv fn module_for(dir: str, name: str) -> Module needs { std.sys.Fs } {
+priv fn module_for(dir: str, name: str, libs: Vec<str>) -> Module needs { std.sys.Fs } {
     let child = empty_module()
-    match find_module_text(dir.clone(), name.clone()) {
+    match find_module_text(dir.clone(), name.clone(), libs.clone()) {
         .Some(text) => {
             child = parse_module_lenient(text)
         },
@@ -805,12 +824,12 @@ priv fn parse_file_module(path: str) -> Option<Module> needs { std.sys.Fs } {
     }
 }
 
-priv fn resolve_module_ast(name: str, dir: str, reg: Vec<Module>) -> Option<Module> needs { std.sys.Fs } {
+priv fn resolve_module_ast(name: str, dir: str, reg: Vec<Module>, libs: Vec<str>) -> Option<Module> needs { std.sys.Fs } {
     match find_nested_module(reg.clone(), name.clone()) {
         .Some(hit) => return .Some(hit),
         .None => (),
     }
-    match find_module_text(dir.clone(), name.clone()) {
+    match find_module_text(dir.clone(), name.clone(), libs.clone()) {
         .Some(text) => {
             let m = parse_module_lenient(text)
             if m.name.len() > 0 { return .Some(m) }
@@ -1203,7 +1222,7 @@ priv fn expr_has_let_instance(e: Expr) -> bool {
     }
 }
 
-priv fn resolve_lets_expr(e: Expr, dir: str, depth: u64, reg: Vec<Module>) -> (Expr, Vec<Def>) needs { std.sys.Fs } {
+priv fn resolve_lets_expr(e: Expr, dir: str, depth: u64, reg: Vec<Module>, libs: Vec<str>) -> (Expr, Vec<Def>) needs { std.sys.Fs } {
     let extra: Vec<Def> = []
     match e.clone() {
         Expr.Let(defs, body) => {
@@ -1233,11 +1252,11 @@ priv fn resolve_lets_expr(e: Expr, dir: str, depth: u64, reg: Vec<Module>) -> (E
                                         _ => (),
                                     }
                                 }
-                                let ast = resolve_module_ast(mn.clone(), dir.clone(), reg.clone())
+                                let ast = resolve_module_ast(mn.clone(), dir.clone(), reg.clone(), libs.clone())
                                 match ast {
                                     .Some(child) => {
                                         let reg3 = add_registry(reg.clone(), child.clone())
-                                        let loaded = load_extends(child.clone(), dir.clone(), depth + 1, reg3)
+                                        let loaded = load_extends(child.clone(), dir.clone(), depth + 1, reg3, libs.clone())
                                         let child_aliases: Vec<str> = []
                                         for li in loaded.instances.clone() {
                                             if li.alias.len() > 0 { child_aliases.push(li.alias.clone()) }
@@ -1275,7 +1294,7 @@ priv fn resolve_lets_expr(e: Expr, dir: str, depth: u64, reg: Vec<Module>) -> (E
                         _ => false,
                     };
                     if !is_alias_marker {
-                        let (nb, ex) = resolve_lets_expr(b0.clone(), dir.clone(), depth, reg.clone())
+                        let (nb, ex) = resolve_lets_expr(b0.clone(), dir.clone(), depth, reg.clone(), libs.clone())
                         nd.push((d.0.clone(), d.1.clone(), nb))
                         for x in ex { extra.push(x.clone()) }
                     }
@@ -1313,35 +1332,35 @@ priv fn resolve_lets_expr(e: Expr, dir: str, depth: u64, reg: Vec<Module>) -> (E
                 }
                 out_defs = od2
             }
-            let (nb2, ex2) = resolve_lets_expr(body2, dir.clone(), depth, reg.clone())
+            let (nb2, ex2) = resolve_lets_expr(body2, dir.clone(), depth, reg.clone(), libs.clone())
             for x in ex2 { extra.push(x.clone()) }
             (Expr.Let(out_defs, nb2), extra)
         },
         Expr.OpCall(name, args) => {
             let out: Vec<Expr> = []
             for a in args {
-                let (na, ex) = resolve_lets_expr(a.clone(), dir.clone(), depth, reg.clone())
+                let (na, ex) = resolve_lets_expr(a.clone(), dir.clone(), depth, reg.clone(), libs.clone())
                 out.push(na)
                 for x in ex { extra.push(x.clone()) }
             }
             (Expr.OpCall(name, out), extra)
         },
         Expr.Binary(op, l, r) => {
-            let (nl, exl) = resolve_lets_expr(l.clone(), dir.clone(), depth, reg.clone())
-            let (nr, exr) = resolve_lets_expr(r.clone(), dir.clone(), depth, reg.clone())
+            let (nl, exl) = resolve_lets_expr(l.clone(), dir.clone(), depth, reg.clone(), libs.clone())
+            let (nr, exr) = resolve_lets_expr(r.clone(), dir.clone(), depth, reg.clone(), libs.clone())
             for x in exl { extra.push(x.clone()) }
             for x in exr { extra.push(x.clone()) }
             (Expr.Binary(op, nl, nr), extra)
         },
         Expr.Unary(op, inner) => {
-            let (ni, ex) = resolve_lets_expr(inner.clone(), dir.clone(), depth, reg.clone())
+            let (ni, ex) = resolve_lets_expr(inner.clone(), dir.clone(), depth, reg.clone(), libs.clone())
             for x in ex { extra.push(x.clone()) }
             (Expr.Unary(op, ni), extra)
         },
         Expr.If(c, a, b) => {
-            let (nc, exc) = resolve_lets_expr(c.clone(), dir.clone(), depth, reg.clone())
-            let (na, exa) = resolve_lets_expr(a.clone(), dir.clone(), depth, reg.clone())
-            let (nb, exb) = resolve_lets_expr(b.clone(), dir.clone(), depth, reg.clone())
+            let (nc, exc) = resolve_lets_expr(c.clone(), dir.clone(), depth, reg.clone(), libs.clone())
+            let (na, exa) = resolve_lets_expr(a.clone(), dir.clone(), depth, reg.clone(), libs.clone())
+            let (nb, exb) = resolve_lets_expr(b.clone(), dir.clone(), depth, reg.clone(), libs.clone())
             for x in exc { extra.push(x.clone()) }
             for x in exa { extra.push(x.clone()) }
             for x in exb { extra.push(x.clone()) }
@@ -1350,7 +1369,7 @@ priv fn resolve_lets_expr(e: Expr, dir: str, depth: u64, reg: Vec<Module>) -> (E
         Expr.SetEnum(items) => {
             let out: Vec<Expr> = []
             for it in items {
-                let (ni, ex) = resolve_lets_expr(it.clone(), dir.clone(), depth, reg.clone())
+                let (ni, ex) = resolve_lets_expr(it.clone(), dir.clone(), depth, reg.clone(), libs.clone())
                 out.push(ni)
                 for x in ex { extra.push(x.clone()) }
             }
@@ -1359,72 +1378,72 @@ priv fn resolve_lets_expr(e: Expr, dir: str, depth: u64, reg: Vec<Module>) -> (E
         Expr.SetFilter(binders, body) => {
             let out: Vec<Binder> = []
             for b in binders {
-                let (ndom, ex) = resolve_lets_expr(b.domain.clone(), dir.clone(), depth, reg.clone())
+                let (ndom, ex) = resolve_lets_expr(b.domain.clone(), dir.clone(), depth, reg.clone(), libs.clone())
                 for x in ex { extra.push(x.clone()) }
                 out.push(Binder { name: b.name.clone(), domain: ndom })
             }
-            let (nb, exb) = resolve_lets_expr(body.clone(), dir.clone(), depth, reg.clone())
+            let (nb, exb) = resolve_lets_expr(body.clone(), dir.clone(), depth, reg.clone(), libs.clone())
             for x in exb { extra.push(x.clone()) }
             (Expr.SetFilter(out, nb), extra)
         },
         Expr.SetMap(body, binders) => {
             let out: Vec<Binder> = []
             for b in binders {
-                let (ndom, ex) = resolve_lets_expr(b.domain.clone(), dir.clone(), depth, reg.clone())
+                let (ndom, ex) = resolve_lets_expr(b.domain.clone(), dir.clone(), depth, reg.clone(), libs.clone())
                 for x in ex { extra.push(x.clone()) }
                 out.push(Binder { name: b.name.clone(), domain: ndom })
             }
-            let (nb, exb) = resolve_lets_expr(body.clone(), dir.clone(), depth, reg.clone())
+            let (nb, exb) = resolve_lets_expr(body.clone(), dir.clone(), depth, reg.clone(), libs.clone())
             for x in exb { extra.push(x.clone()) }
             (Expr.SetMap(nb, out), extra)
         },
         Expr.FuncCtor(binders, body) => {
             let out: Vec<Binder> = []
             for b in binders {
-                let (ndom, ex) = resolve_lets_expr(b.domain.clone(), dir.clone(), depth, reg.clone())
+                let (ndom, ex) = resolve_lets_expr(b.domain.clone(), dir.clone(), depth, reg.clone(), libs.clone())
                 for x in ex { extra.push(x.clone()) }
                 out.push(Binder { name: b.name.clone(), domain: ndom })
             }
-            let (nb, exb) = resolve_lets_expr(body.clone(), dir.clone(), depth, reg.clone())
+            let (nb, exb) = resolve_lets_expr(body.clone(), dir.clone(), depth, reg.clone(), libs.clone())
             for x in exb { extra.push(x.clone()) }
             (Expr.FuncCtor(out, nb), extra)
         },
         Expr.Quant(kind, binders, body) => {
             let out: Vec<Binder> = []
             for b in binders {
-                let (ndom, ex) = resolve_lets_expr(b.domain.clone(), dir.clone(), depth, reg.clone())
+                let (ndom, ex) = resolve_lets_expr(b.domain.clone(), dir.clone(), depth, reg.clone(), libs.clone())
                 for x in ex { extra.push(x.clone()) }
                 out.push(Binder { name: b.name.clone(), domain: ndom })
             }
-            let (nb, exb) = resolve_lets_expr(body.clone(), dir.clone(), depth, reg.clone())
+            let (nb, exb) = resolve_lets_expr(body.clone(), dir.clone(), depth, reg.clone(), libs.clone())
             for x in exb { extra.push(x.clone()) }
             (Expr.Quant(kind, out, nb), extra)
         },
         Expr.Choose(binders, body) => {
             let out: Vec<Binder> = []
             for b in binders {
-                let (ndom, ex) = resolve_lets_expr(b.domain.clone(), dir.clone(), depth, reg.clone())
+                let (ndom, ex) = resolve_lets_expr(b.domain.clone(), dir.clone(), depth, reg.clone(), libs.clone())
                 for x in ex { extra.push(x.clone()) }
                 out.push(Binder { name: b.name.clone(), domain: ndom })
             }
-            let (nb, exb) = resolve_lets_expr(body.clone(), dir.clone(), depth, reg.clone())
+            let (nb, exb) = resolve_lets_expr(body.clone(), dir.clone(), depth, reg.clone(), libs.clone())
             for x in exb { extra.push(x.clone()) }
             (Expr.Choose(out, nb), extra)
         },
         Expr.ChooseAny(name, body) => {
-            let (nb, ex) = resolve_lets_expr(body.clone(), dir.clone(), depth, reg.clone())
+            let (nb, ex) = resolve_lets_expr(body.clone(), dir.clone(), depth, reg.clone(), libs.clone())
             for x in ex { extra.push(x.clone()) }
             (Expr.ChooseAny(name, nb), extra)
         },
         Expr.Lambda(params, body) => {
-            let (nb, ex) = resolve_lets_expr(body.clone(), dir.clone(), depth, reg.clone())
+            let (nb, ex) = resolve_lets_expr(body.clone(), dir.clone(), depth, reg.clone(), libs.clone())
             for x in ex { extra.push(x.clone()) }
             (Expr.Lambda(params, nb), extra)
         },
         Expr.Tuple(items) => {
             let out: Vec<Expr> = []
             for it in items {
-                let (ni, ex) = resolve_lets_expr(it.clone(), dir.clone(), depth, reg.clone())
+                let (ni, ex) = resolve_lets_expr(it.clone(), dir.clone(), depth, reg.clone(), libs.clone())
                 out.push(ni)
                 for x in ex { extra.push(x.clone()) }
             }
@@ -1433,7 +1452,7 @@ priv fn resolve_lets_expr(e: Expr, dir: str, depth: u64, reg: Vec<Module>) -> (E
         Expr.Record(fields) => {
             let out: Vec<(str, Expr)> = []
             for f in fields {
-                let (nv, ex) = resolve_lets_expr(f.1.clone(), dir.clone(), depth, reg.clone())
+                let (nv, ex) = resolve_lets_expr(f.1.clone(), dir.clone(), depth, reg.clone(), libs.clone())
                 out.push((f.0.clone(), nv))
                 for x in ex { extra.push(x.clone()) }
             }
@@ -1442,14 +1461,14 @@ priv fn resolve_lets_expr(e: Expr, dir: str, depth: u64, reg: Vec<Module>) -> (E
         Expr.RecordSet(fields) => {
             let out: Vec<(str, Expr)> = []
             for f in fields {
-                let (nv, ex) = resolve_lets_expr(f.1.clone(), dir.clone(), depth, reg.clone())
+                let (nv, ex) = resolve_lets_expr(f.1.clone(), dir.clone(), depth, reg.clone(), libs.clone())
                 out.push((f.0.clone(), nv))
                 for x in ex { extra.push(x.clone()) }
             }
             (Expr.RecordSet(out), extra)
         },
         Expr.Except(base, updates) => {
-            let (nb, exb) = resolve_lets_expr(base.clone(), dir.clone(), depth, reg.clone())
+            let (nb, exb) = resolve_lets_expr(base.clone(), dir.clone(), depth, reg.clone(), libs.clone())
             for x in exb { extra.push(x.clone()) }
             let nu: Vec<ExceptUpdate> = []
             for u in updates.clone() {
@@ -1457,64 +1476,64 @@ priv fn resolve_lets_expr(e: Expr, dir: str, depth: u64, reg: Vec<Module>) -> (E
                 for step in u.path.clone() {
                     match step.clone() {
                         ExceptPath.Index(ix) => {
-                            let (nix, ex) = resolve_lets_expr(ix.clone(), dir.clone(), depth, reg.clone())
+                            let (nix, ex) = resolve_lets_expr(ix.clone(), dir.clone(), depth, reg.clone(), libs.clone())
                             for x in ex { extra.push(x.clone()) }
                             path.push(ExceptPath.Index(nix))
                         },
                         ExceptPath.Field(f) => path.push(ExceptPath.Field(f.clone())),
                     }
                 }
-                let (nv, exv) = resolve_lets_expr(u.value.clone(), dir.clone(), depth, reg.clone())
+                let (nv, exv) = resolve_lets_expr(u.value.clone(), dir.clone(), depth, reg.clone(), libs.clone())
                 for x in exv { extra.push(x.clone()) }
                 nu.push(ExceptUpdate { path, value: nv })
             }
             (Expr.Except(nb, nu), extra)
         },
         Expr.Unchanged(inner) => {
-            let (ni, ex) = resolve_lets_expr(inner.clone(), dir.clone(), depth, reg.clone())
+            let (ni, ex) = resolve_lets_expr(inner.clone(), dir.clone(), depth, reg.clone(), libs.clone())
             for x in ex { extra.push(x.clone()) }
             (Expr.Unchanged(ni), extra)
         },
         Expr.ActionOp(inner, names) => {
-            let (ni, ex) = resolve_lets_expr(inner.clone(), dir.clone(), depth, reg.clone())
+            let (ni, ex) = resolve_lets_expr(inner.clone(), dir.clone(), depth, reg.clone(), libs.clone())
             for x in ex { extra.push(x.clone()) }
             (Expr.ActionOp(ni, names), extra)
         },
         Expr.FuncSet(d, c) => {
-            let (nd, exd) = resolve_lets_expr(d.clone(), dir.clone(), depth, reg.clone())
-            let (nc, exc) = resolve_lets_expr(c.clone(), dir.clone(), depth, reg.clone())
+            let (nd, exd) = resolve_lets_expr(d.clone(), dir.clone(), depth, reg.clone(), libs.clone())
+            let (nc, exc) = resolve_lets_expr(c.clone(), dir.clone(), depth, reg.clone(), libs.clone())
             for x in exd { extra.push(x.clone()) }
             for x in exc { extra.push(x.clone()) }
             (Expr.FuncSet(nd, nc), extra)
         },
         Expr.Apply(f, args) => {
-            let (nf, exf) = resolve_lets_expr(f.clone(), dir.clone(), depth, reg.clone())
+            let (nf, exf) = resolve_lets_expr(f.clone(), dir.clone(), depth, reg.clone(), libs.clone())
             for x in exf { extra.push(x.clone()) }
             let out: Vec<Expr> = []
             for a in args {
-                let (na, ex) = resolve_lets_expr(a.clone(), dir.clone(), depth, reg.clone())
+                let (na, ex) = resolve_lets_expr(a.clone(), dir.clone(), depth, reg.clone(), libs.clone())
                 out.push(na)
                 for x in ex { extra.push(x.clone()) }
             }
             (Expr.Apply(nf, out), extra)
         },
         Expr.Field(base, name) => {
-            let (nb, ex) = resolve_lets_expr(base.clone(), dir.clone(), depth, reg.clone())
+            let (nb, ex) = resolve_lets_expr(base.clone(), dir.clone(), depth, reg.clone(), libs.clone())
             for x in ex { extra.push(x.clone()) }
             (Expr.Field(nb, name), extra)
         },
         Expr.Case(arms, default) => {
             let na: Vec<(Expr, Expr)> = []
             for (c, v) in arms {
-                let (nc, exc) = resolve_lets_expr(c.clone(), dir.clone(), depth, reg.clone())
-                let (nv, exv) = resolve_lets_expr(v.clone(), dir.clone(), depth, reg.clone())
+                let (nc, exc) = resolve_lets_expr(c.clone(), dir.clone(), depth, reg.clone(), libs.clone())
+                let (nv, exv) = resolve_lets_expr(v.clone(), dir.clone(), depth, reg.clone(), libs.clone())
                 for x in exc { extra.push(x.clone()) }
                 for x in exv { extra.push(x.clone()) }
                 na.push((nc, nv))
             }
             let nd: Option<Expr> = match default {
                 .Some(d) => {
-                    let (n, ex) = resolve_lets_expr(d.clone(), dir.clone(), depth, reg.clone())
+                    let (n, ex) = resolve_lets_expr(d.clone(), dir.clone(), depth, reg.clone(), libs.clone())
                     for x in ex { extra.push(x.clone()) }
                     .Some(n)
                 },
@@ -1523,12 +1542,12 @@ priv fn resolve_lets_expr(e: Expr, dir: str, depth: u64, reg: Vec<Module>) -> (E
             (Expr.Case(na, nd), extra)
         },
         Expr.Always(inner) => {
-            let (ni, ex) = resolve_lets_expr(inner.clone(), dir.clone(), depth, reg.clone())
+            let (ni, ex) = resolve_lets_expr(inner.clone(), dir.clone(), depth, reg.clone(), libs.clone())
             for x in ex { extra.push(x.clone()) }
             (Expr.Always(ni), extra)
         },
         Expr.Eventually(inner) => {
-            let (ni, ex) = resolve_lets_expr(inner.clone(), dir.clone(), depth, reg.clone())
+            let (ni, ex) = resolve_lets_expr(inner.clone(), dir.clone(), depth, reg.clone(), libs.clone())
             for x in ex { extra.push(x.clone()) }
             (Expr.Eventually(ni), extra)
         },
@@ -1582,7 +1601,42 @@ priv fn qualified_spec_pair(m: Module, spec_name: str) -> Option<(Expr, Expr)> {
     }
 }
 
-priv fn load_extends(m: Module, dir: str, depth: u64, reg: Vec<Module>) -> Module needs { std.sys.Fs } {
+priv fn missing_module(m: Module, dir: str, reg: Vec<Module>, libs: Vec<str>) -> str needs { std.sys.Fs } {
+    let reg2 = add_registry(reg, m.clone())
+    for ext in m.extends.clone() {
+        match resolve_module_ast(ext.clone(), dir.clone(), reg2.clone(), libs.clone()) {
+            .Some(child) => {
+                if child.name.len() > 0 && child.name != m.name {
+                    let deeper = missing_module(child.clone(), dir.clone(), add_registry(reg2.clone(), child.clone()), libs.clone())
+                    if deeper.len() > 0 {
+                        return deeper
+                    }
+                }
+            },
+            .None => {
+                return "Cannot find source file for module ${ext} imported in module ${m.name}."
+            },
+        }
+    }
+    for inst in m.instances.clone() {
+        match resolve_module_ast(inst.module.clone(), dir.clone(), reg2.clone(), libs.clone()) {
+            .Some(child) => {
+                let deeper = missing_module(child.clone(), dir.clone(), add_registry(reg2.clone(), child.clone()), libs.clone())
+                if deeper.len() > 0 {
+                    return deeper
+                }
+            },
+            .None => {
+                if !is_standard_module(inst.module.clone()) {
+                    return "Cannot find source file for module ${inst.module} imported in module ${m.name}."
+                }
+            },
+        }
+    }
+    ""
+}
+
+priv fn load_extends(m: Module, dir: str, depth: u64, reg: Vec<Module>, libs: Vec<str>) -> Module needs { std.sys.Fs } {
     if depth > 8 {
         return m.clone()
     }
@@ -1594,11 +1648,11 @@ priv fn load_extends(m: Module, dir: str, depth: u64, reg: Vec<Module>) -> Modul
     }
     let reg2 = add_registry(reg.clone(), m.clone())
     for ext in m.extends {
-        match resolve_module_ast(ext.clone(), dir.clone(), reg2.clone()) {
+        match resolve_module_ast(ext.clone(), dir.clone(), reg2.clone(), libs.clone()) {
             .Some(child) => {
                 if child.name.len() > 0 && child.name != m.name {
                     let reg3 = add_registry(reg2.clone(), child.clone())
-                    let loaded = load_extends(child.clone(), dir.clone(), depth + 1, reg3)
+                    let loaded = load_extends(child.clone(), dir.clone(), depth + 1, reg3, libs.clone())
                     for d in loaded.defs {
                         let key = "${d.name}#${d.params.len()}"
                         if !seen_defs.contains(key.clone()) {
@@ -1615,10 +1669,10 @@ priv fn load_extends(m: Module, dir: str, depth: u64, reg: Vec<Module>) -> Modul
         }
     }
     for inst in m.instances.clone() {
-        match resolve_module_ast(inst.module.clone(), dir.clone(), reg2.clone()) {
+        match resolve_module_ast(inst.module.clone(), dir.clone(), reg2.clone(), libs.clone()) {
             .Some(child) => {
                 let reg3 = add_registry(reg2.clone(), child.clone())
-                let loaded = load_extends(child.clone(), dir.clone(), depth + 1, reg3)
+                let loaded = load_extends(child.clone(), dir.clone(), depth + 1, reg3, libs.clone())
                 let child_aliases: Vec<str> = []
                 for li in loaded.instances.clone() {
                     if li.alias.len() > 0 { child_aliases.push(li.alias.clone()) }
@@ -1674,7 +1728,7 @@ priv fn load_extends(m: Module, dir: str, depth: u64, reg: Vec<Module>) -> Modul
     let i: u64 = 0
     while i < init_len {
         if expr_has_let_instance(defs[i].body.clone()) {
-            let (nb, ex) = resolve_lets_expr(defs[i].body.clone(), dir.clone(), depth, reg2.clone())
+            let (nb, ex) = resolve_lets_expr(defs[i].body.clone(), dir.clone(), depth, reg2.clone(), libs.clone())
             defs[i].body = nb
             for x in ex { defs.push(x.clone()) }
         }
@@ -2807,7 +2861,17 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall,
         },
     }
     let root_nested = module.nested.clone()
-    module = load_extends(module, dir_name(opts.spec_path.clone()), 0, root_nested)
+    let missing_mod = missing_module(module.clone(), dir_name(opts.spec_path.clone()), root_nested.clone(), opts.libraries.clone())
+    if missing_mod.len() > 0 {
+        if opts.json {
+            let j = setup_error_json("semantic", missing_mod.clone(), opts.warnings.clone())
+            std.sys.Stdio.write_out("${j}\n") ?? ()
+        }
+        std.sys.Stdio.eprintln(missing_mod.clone())
+        std.sys.Stdio.eprintln("Error: Parsing or semantic analysis failed.")
+        return 150u8
+    }
+    module = load_extends(module, dir_name(opts.spec_path.clone()), 0, root_nested, opts.libraries.clone())
     let file_stem = base_stem(opts.spec_path.clone())
     if module.name != file_stem {
         let msg = "File name '${file_stem}' does not match the name '${module.name}' of the top level module it contains."

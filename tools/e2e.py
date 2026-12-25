@@ -1184,6 +1184,28 @@ def ts_allow_import_flag():
     assert 'No error has been found' in a.stdout
 
 
+@case
+def missing_extends_and_tla_library_dirs():
+    with tempfile.TemporaryDirectory() as tmp:
+        t = Path(tmp)
+        (t / 'MissMod.tla').write_text('---- MODULE MissMod ----\nEXTENDS NoSuchModule\nVARIABLE x\nInit == x = 0\nNext == x\' = 1\n====\n')
+        (t / 'MissMod.cfg').write_text('INIT Init\nNEXT Next\n')
+        r, d = json_case(t / 'MissMod.tla')
+        assert r.returncode == 150, r
+        assert d['status'] == 'setup-error' and d['kind'] == 'semantic', d
+        assert d['message'] == 'Cannot find source file for module NoSuchModule imported in module MissMod.', d
+
+        lib = t / 'libdir'
+        lib.mkdir()
+        (lib / 'Helper.tla').write_text('---- MODULE Helper ----\nOne == 0\n====\n')
+        (t / 'UseLib.tla').write_text('---- MODULE UseLib ----\nEXTENDS Helper\nVARIABLE x\nInit == x = One\nNext == x\' = x\n====\n')
+        (t / 'UseLib.cfg').write_text('INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n')
+        r, d = json_case(t / 'UseLib.tla')
+        assert r.returncode == 150 and 'Cannot find source file for module Helper' in d['message'], d
+        r, d = json_case(t / 'UseLib.tla', ['-DTLA-Library=' + str(lib)])
+        assert r.returncode == 0 and d['status'] == 'ok', d
+
+
 if __name__ == '__main__':
     sys.exit(main())
 
