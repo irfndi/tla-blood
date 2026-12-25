@@ -1125,6 +1125,13 @@ priv fn value_as_pairs(v: Value) -> Option<Vec<(Value, Value)>> {
     }
 }
 
+priv fn forced_pairs(m: Module, v: Value) -> Option<Vec<(Value, Value)>> fails { EvalError } {
+    match v.clone() {
+        Value.LazyFunc(_, _, _, _, _, _) | Value.Thunk(_) => value_as_pairs(force_value(m, v)?),
+        _ => value_as_pairs(v),
+    }
+}
+
 priv fn seq_items(v: Value) -> Option<Vec<Value>> {
     match v {
         Value.Tuple(xs) => .Some(xs.clone()),
@@ -1477,6 +1484,16 @@ priv fn member_in_expr_fast(m: Module, needle: Value, right: view Expr, env: Env
     member_in_expr_depth(m, needle, right, env, 0)?
 }
 
+priv fn cartesian_operands(e: Expr, mut out: Vec<Expr>) {
+    match e.clone() {
+        Expr.Binary(BinOp.Cartesian, l, r) => {
+            cartesian_operands(l, mut out)
+            out.push(r.clone())
+        },
+        _ => out.push(e.clone()),
+    }
+}
+
 priv fn member_in_expr_depth(m: Module, needle: Value, right: view Expr, env: Env, depth: u64) -> Option<Value> fails { EvalError } {
     if depth > 8 {
         return .None
@@ -1634,22 +1651,23 @@ priv fn member_in_expr_depth(m: Module, needle: Value, right: view Expr, env: En
                 _ => .None,
             }
         },
-        Expr.Binary(BinOp.Cartesian, l, r) => match needle {
-            Value.Tuple(parts) if parts.len() == 2 => {
-                let a = match member_in_expr_depth(m, parts[0].clone(), l.clone(), env.clone(), depth + 1)? {
-                    .Some(v) => v,
-                    .None => return .None,
-                }
-                let b = match member_in_expr_depth(m, parts[1].clone(), r, env, depth + 1)? {
-                    .Some(v) => v,
-                    .None => return .None,
-                }
-                match (a, b) {
-                    (Value.Bool(x), Value.Bool(y)) => .Some(Value.Bool(x && y)),
-                    _ => .None,
-                }
-            },
-            _ => .None,
+        Expr.Binary(BinOp.Cartesian, l, r) => {
+            let ops: Vec<Expr> = []
+            cartesian_operands(l.clone(), mut ops)
+            ops.push(r.clone())
+            match needle {
+                Value.Tuple(parts) if parts.len() == ops.len() && ops.len() >= 2 => {
+                    let ok = true
+                    for i in 0..parts.len() {
+                        match member_in_expr_depth(m, parts[i].clone(), ops[i].clone(), env.clone(), depth + 1)? {
+                            .Some(Value.Bool(b)) => if !b { ok = false },
+                            _ => return .None,
+                        }
+                    }
+                    .Some(Value.Bool(ok))
+                },
+                _ => .None,
+            }
         },
         _ => .None,
     }
@@ -1768,9 +1786,9 @@ priv fn eval_var(m: Module, name: str, move env: Env) -> Vec<Outcome> fails { Ev
     }
 }
 
-priv fn bag_combine(a: Value, b: Value, union_mode: bool) -> Value fails { EvalError } {
-    let pa = match value_as_pairs(a.clone()) { .Some(pairs) => pairs, .None => fail EvalError { message: "bag operation requires a bag" } }
-    let pb = match value_as_pairs(b.clone()) { .Some(pairs) => pairs, .None => fail EvalError { message: "bag operation requires a bag" } }
+priv fn bag_combine(m: Module, a: Value, b: Value, union_mode: bool) -> Value fails { EvalError } {
+    let pa = match forced_pairs(m, a.clone())? { .Some(pairs) => pairs, .None => fail EvalError { message: "bag operation requires a bag" } }
+    let pb = match forced_pairs(m, b.clone())? { .Some(pairs) => pairs, .None => fail EvalError { message: "bag operation requires a bag" } }
     let keys: Vec<Value> = []
     for p in pa.clone() { keys.push(p.0.clone()) }
     for p in pb.clone() { if !set_contains(keys.clone(), p.0.clone()) { keys.push(p.0.clone()) } }
@@ -2258,6 +2276,38 @@ priv fn set_member(m: Module, elem: Value, setv: Value) -> bool fails { EvalErro
                     }
                 }
                 ok
+            },
+            Value.Func(pairs) => match func_seq_values(pairs) {
+                .Some(xs) => {
+                    let ok = true
+                    for x in xs {
+                        if !set_member(m, x.clone(), base.clone())? {
+                            ok = false
+                        }
+                    }
+                    ok
+                },
+                .None => false,
+            },
+            Value.ConstFunc(dom, v) => match dom {
+                Value.Set(keys) => {
+                    let is_prefix = true
+                    for i in 0..keys.len() {
+                        match keys[i].clone() {
+                            Value.Int(k) => if k != (i + 1).to_i64() { is_prefix = false },
+                            _ => { is_prefix = false },
+                        }
+                    }
+                    is_prefix && (keys.len() == 0 || set_member(m, v, base)?)
+                },
+                _ => false,
+            },
+            Value.LazyFunc(_, _, _, _, _, _) | Value.Thunk(_) => {
+                let fv = force_value(m, elem.clone())?
+                match fv {
+                    Value.LazyFunc(_, _, _, _, _, _) => false,
+                    _ => set_member(m, fv, Value.SeqSet(base.clone()))?,
+                }
             },
             _ => false,
         },
@@ -2785,7 +2835,14 @@ priv fn eval_op_call(m: Module, name: str, args: view Vec<Expr>, move env: Env) 
         let o = eval_single(m, args[0], env.clone())?
         match o.value {
             Value.Bool(true) => return outcome(Value.Bool(true), o.env),
-            _ => fail EvalError { message: "Assertion failed" },
+            _ => {
+                let msg = "Assertion failed"
+                if args.len() >= 2 {
+                    let mo = eval_single(m, args[1], o.env.clone())?
+                    msg = "Assertion failed: ${value_show(mo.value.clone())}"
+                }
+                fail EvalError { message: msg }
+            },
         }
     }
     if name == "Cardinality" && args.len() == 1 {
@@ -2944,13 +3001,13 @@ priv fn eval_op_call(m: Module, name: str, args: view Vec<Expr>, move env: Env) 
         let fp = match value_as_pairs(fv.clone()) { .Some(p) => p, .None => fail EvalError { message: "@@ requires functions" } }
         let gp = match value_as_pairs(gv.clone()) { .Some(p) => p, .None => fail EvalError { message: "@@ requires functions" } }
         let merged: Vec<(Value, Value)> = []
-        for p in fp {
-            match func_lookup(gp.clone(), p.0.clone()) {
+        for p in gp {
+            match func_lookup(fp.clone(), p.0.clone()) {
                 .Some(_) => (),
                 .None => merged.push((p.0.clone(), p.1.clone())),
             }
         }
-        for p in gp {
+        for p in fp {
             merged.push((p.0.clone(), p.1.clone()))
         }
         if fv is Value.Rec(_) || gv is Value.Rec(_) {
@@ -3030,7 +3087,7 @@ priv fn eval_op_call(m: Module, name: str, args: view Vec<Expr>, move env: Env) 
     if name == "BagToSet" && args.len() == 1 {
         let o = eval_single(m, args[0], env)?
         let keys: Vec<Value> = []
-        match value_as_pairs(o.value.clone()) {
+        match forced_pairs(m, o.value.clone())? {
             .Some(pairs) => { for p in pairs { keys.push(p.0.clone()) } },
             .None => fail EvalError { message: "BagToSet requires a bag" },
         }
@@ -3039,7 +3096,7 @@ priv fn eval_op_call(m: Module, name: str, args: view Vec<Expr>, move env: Env) 
     if name == "BagIn" && args.len() == 2 {
         let xo = eval_single(m, args[0], env)?
         let bo = eval_single(m, args[1], xo.env.clone())?
-        let inside = match value_as_pairs(bo.value.clone()) {
+        let inside = match forced_pairs(m, bo.value.clone())? {
             .Some(pairs) => match func_lookup(pairs, xo.value.clone()) {
                 .Some(c) => match c { Value.Int(n) => n > 0, _ => true },
                 .None => false,
@@ -3051,13 +3108,13 @@ priv fn eval_op_call(m: Module, name: str, args: view Vec<Expr>, move env: Env) 
     if (name == "\\oplus" || name == "(+)") && args.len() == 2 {
         let ao = eval_single(m, args[0], env)?
         let bo = eval_single(m, args[1], ao.env.clone())?
-        let merged = bag_combine(ao.value.clone(), bo.value.clone(), true)?
+        let merged = bag_combine(m, ao.value.clone(), bo.value.clone(), true)?
         return outcome(merged, bo.env)
     }
     if (name == "\\ominus" || name == "(-)") && args.len() == 2 {
         let ao = eval_single(m, args[0], env)?
         let bo = eval_single(m, args[1], ao.env.clone())?
-        let merged = bag_combine(ao.value.clone(), bo.value.clone(), false)?
+        let merged = bag_combine(m, ao.value.clone(), bo.value.clone(), false)?
         return outcome(merged, bo.env)
     }
     if name == "\\circ" && args.len() == 2 {
@@ -3655,33 +3712,35 @@ priv fn eval_op_call(m: Module, name: str, args: view Vec<Expr>, move env: Env) 
     }
     if name == "BagOfAll" && args.len() == 2 {
         let bo = eval_single(m, args[1], env)?
-        let pairs = match value_as_pairs(bo.value.clone()) { .Some(p) => p, .None => fail EvalError { message: "BagOfAll requires a bag" } }
+        let pairs = match forced_pairs(m, bo.value.clone())? { .Some(p) => p, .None => fail EvalError { message: "BagOfAll requires a bag" } }
         let keys: Vec<Value> = []
-        let counts: Vec<i64> = []
+        let counts: Vec<Value> = []
         for pair in pairs {
             let y = apply_operator(m, args[0].clone(), [pair.0.clone()], bo.env.clone())?
-            let count = match pair.1 { Value.Int(n) => n, _ => 1 }
+            let count = match pair.1.clone() { Value.Int(n) => n, _ => 1 }
             let pos = -1i64
             for j in 0..keys.len() {
                 if pos < 0 && value_eq(keys[j].clone(), y.clone()) { pos = j.to_i64() }
             }
             if pos >= 0 {
-                counts[pos.to_u64()] = counts[pos.to_u64()] + count
+                let idx = pos.to_u64()
+                let prev = match counts[idx].clone() { Value.Int(k) => k, _ => 1 }
+                counts[idx] = Value.Int(prev + count)
             } else {
                 keys.push(y.clone())
-                counts.push(count)
+                counts.push(pair.1.clone())
             }
         }
         let out: Vec<(Value, Value)> = []
         for j in 0..keys.len() {
-            out.push((keys[j].clone(), Value.Int(counts[j])))
+            out.push((keys[j].clone(), counts[j].clone()))
         }
         return outcome(make_func(out), bo.env)
     }
     if name == "FoldBag" && args.len() == 3 {
         let bo = eval_single(m, args[1], env)?
         let bag = eval_single(m, args[2], bo.env.clone())?
-        let pairs = match value_as_pairs(bag.value.clone()) { .Some(p) => p, .None => fail EvalError { message: "FoldBag requires a bag" } }
+        let pairs = match forced_pairs(m, bag.value.clone())? { .Some(p) => p, .None => fail EvalError { message: "FoldBag requires a bag" } }
         let acc = bo.value.clone()
         for pair in pairs {
             let count = match pair.1 { Value.Int(n) => n, _ => 1 }
@@ -3695,7 +3754,7 @@ priv fn eval_op_call(m: Module, name: str, args: view Vec<Expr>, move env: Env) 
     }
     if name == "SumBag" && args.len() == 1 {
         let bo = eval_single(m, args[0], env)?
-        let pairs = match value_as_pairs(bo.value.clone()) { .Some(p) => p, .None => fail EvalError { message: "SumBag requires a bag" } }
+        let pairs = match forced_pairs(m, bo.value.clone())? { .Some(p) => p, .None => fail EvalError { message: "SumBag requires a bag" } }
         let total: i64 = 0
         for pair in pairs {
             match (pair.0.clone(), pair.1.clone()) {
@@ -5238,11 +5297,19 @@ pub fn eval_value(m: Module, e: view Expr, env: Env) -> Value fails { EvalError,
                         (Value.Set(xs), _) if xs.len() == 0 => make_set([]),
                         (_, Value.Set(ys)) if ys.len() == 0 => make_set([]),
                         (Value.Set(xs), Value.Set(ys)) => {
+                            let flatten_left = match left.clone() { Expr.Binary(BinOp.Cartesian, _, _) => true, _ => false }
                             let items: Vec<Value> = []
                             for x in xs {
                                 for y in ys.clone() {
                                     let pair: Vec<Value> = []
-                                    pair.push(x.clone())
+                                    if flatten_left {
+                                        match x.clone() {
+                                            Value.Tuple(parts) => { for p in parts { pair.push(p.clone()) } },
+                                            _ => pair.push(x.clone()),
+                                        }
+                                    } else {
+                                        pair.push(x.clone())
+                                    }
                                     pair.push(y.clone())
                                     items.push(Value.Tuple(pair))
                                 }
@@ -5994,7 +6061,11 @@ priv fn eval_in(m: Module, left: view Expr, right: view Expr, move env: Env, neg
                 }
                 if special_set == "Nat" || special_set == "Int" {
                     let lo = eval_single(m, left, move env)?
-                    let seq = match lo.value {
+                    let lv = match lo.value.clone() {
+                        Value.LazyFunc(_, _, _, _, _, _) | Value.Thunk(_) => force_value(m, lo.value.clone())?,
+                        _ => lo.value.clone(),
+                    }
+                    let seq = match lv {
                         Value.Seq(xs) => xs,
                         Value.Tuple(xs) => xs,
                         Value.Func(pairs) => match func_seq_values(pairs) {
@@ -6758,7 +6829,7 @@ priv fn apply_path(move base: Value, path: Vec<ExceptPath>, value_expr: view Exp
                     let updated: Vec<(Value, Value)> = []
                     let new_v = eval_update_plain(m, value_expr.clone(), env.clone())?
                     updated.push((key.clone(), new_v))
-                    let key2 = "cfunc_ex:${value_key(Value.ConstFunc(dom.clone(), cv.clone()))}:${value_key(key.clone())}"
+                    let key2 = "cfunc_ex_field:${value_key(dom.clone())}:${value_key(key.clone())}"
                     Value.LazyFunc(dom, "__x", Expr.Int(0), env.clone(), updated, key2)
                 },
                 Value.Func(pairs) => {
@@ -6855,6 +6926,45 @@ priv fn apply_path(move base: Value, path: Vec<ExceptPath>, value_expr: view Exp
                 if !found {
                 }
                 make_rec(updated)
+            },
+            Value.Func(pairs) => {
+                let key = Value.Str(name.clone())
+                let updated: Vec<(Value, Value)> = []
+                for p in move pairs {
+                    if value_eq(p.0.clone(), key.clone()) {
+                        let old_v = p.1.clone()
+                        let new_v = apply_path(move old_v, tail.clone(), value_expr.clone(), m, env.clone())?
+                        updated.push((p.0, new_v))
+                    } else {
+                        updated.push(p)
+                    }
+                }
+                make_func(updated)
+            },
+            Value.LazyFunc(dom, bname, body, cap, ovs, lk) => {
+                let key = Value.Str(name.clone())
+                let base_f = Value.LazyFunc(dom.clone(), bname.clone(), body.clone(), cap.clone(), ovs.clone(), lk.clone())
+                if !set_member(m, key.clone(), dom.clone())? {
+                    return base_f
+                }
+                let updated: Vec<(Value, Value)> = []
+                for p in ovs.clone() { updated.push(p.clone()) }
+                let old_v = apply_func_value(m, base_f, key.clone(), env.clone())?
+                let new_v = apply_path(old_v, tail.clone(), value_expr.clone(), m, env.clone())?
+                updated.push((key.clone(), new_v))
+                Value.LazyFunc(dom, bname, body, cap, updated, lk)
+            },
+            Value.ConstFunc(dom, cv) => {
+                let key = Value.Str(name.clone())
+                if !set_member(m, key.clone(), dom.clone())? {
+                    Value.ConstFunc(dom, cv)
+                } else {
+                    let old_v = apply_path(move cv, tail.clone(), value_expr.clone(), m, env.clone())?
+                    let updated: Vec<(Value, Value)> = []
+                    updated.push((key.clone(), old_v))
+                    let key2 = "cfunc_ex_field:${value_key(dom.clone())}:${value_key(key.clone())}"
+                    Value.LazyFunc(dom, "__x", Expr.Int(0), env.clone(), updated, key2)
+                }
             },
             _ => fail EvalError { message: "EXCEPT field update requires a record" },
         },

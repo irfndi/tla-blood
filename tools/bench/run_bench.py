@@ -288,12 +288,21 @@ def main():
     ap.add_argument("--shard", default="", help="k/n: run only cases where index modulo n equals k")
     ap.add_argument("--oracle-cache", default=str(BENCH / ".oracle-cache.jsonl"),
                     help="jsonl cache of everystate oracle results reused across runs ('' disables)")
-    ap.add_argument("--lock", default="", help="wait for an exclusive flock on this file before running (serializes benches across threads)")
+    ap.add_argument("--lock", default=os.path.expanduser("~/.capy/work/bench.lock"),
+                    help="wait for an exclusive flock on this file before running (serializes benches across threads); default ~/.capy/work/bench.lock")
+    ap.add_argument("--no-lock", action="store_true", help="do not take the bench lock")
+    ap.add_argument("--allow-many-workers", action="store_true",
+                    help="allow --workers above 4 (the shared device caps at 4)")
     ap.add_argument("--cases-file", default="", help="run only the configs listed in this file, one cfg path per line (from a results.json 'cfg' value or a corpus-relative path)")
     args = ap.parse_args()
+    if args.workers > 4 and not args.allow_many_workers:
+        print(f"warning: --workers {args.workers} exceeds the shared-device cap of 4; using 4 "
+              f"(pass --allow-many-workers to override)", file=sys.stderr)
+        args.workers = 4
     lock_fh = None
-    if args.lock:
+    if args.lock and not args.no_lock:
         import fcntl
+        Path(args.lock).parent.mkdir(parents=True, exist_ok=True)
         lock_fh = open(args.lock, "a+")
         try:
             fcntl.flock(lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -317,7 +326,16 @@ def main():
             wanted.add("tools/bench/" + line.lstrip("./"))
             wanted.add("corpus/" + line)
         cases = [c for c in cases if c["cfg"] in wanted]
-    use_es = not args.no_everystate and subprocess.run(["which", "everystate"], capture_output=True).returncode == 0
+    if not cases:
+        print("error: no configs found under tools/bench/corpus. In a fresh checkout symlink the "
+              "shared corpus: ln -sfn ~/capy/irfndi/tla-blood/tools/bench/corpus tools/bench/corpus",
+              file=sys.stderr)
+        sys.exit(2)
+    es_path = shutil.which("everystate")
+    use_es = not args.no_everystate and es_path is not None
+    if not args.no_everystate and es_path is None:
+        print("warning: everystate is not on PATH; running without the oracle. Find it "
+              "(ls ~/.capy/work/bin) and put its directory on PATH first.", file=sys.stderr)
     oracle_tag = None
     oracle_cache = None
     oracle_sink = None
