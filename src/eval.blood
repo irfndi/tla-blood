@@ -267,11 +267,21 @@ priv fn prime_paths(m: Module, bound: Vec<str>, path: Vec<ExceptPath>) -> Vec<Ex
     out.clone()
 }
 
-priv fn prime_subst(m: Module, bound: Vec<str>, e: view Expr) -> Expr {
+priv fn prime_subst_depth(m: Module, bound: Vec<str>, e: view Expr, depth: u64) -> Expr {
     match e.clone() {
         Expr.Var(n) => {
             if !name_in(bound, n.clone()) && is_module_var(m, n.clone()) {
                 Expr.Prime(n.clone())
+            } else if !name_in(bound, n.clone()) && depth < 12 {
+                match m.find(n.clone()) {
+                    .Some(d) => {
+                        if d.params.len() == 0 && expr_mentions_state(m, d.body.clone(), 0) && expr_calls_name(d.body.clone(), n.clone(), 0) == false {
+                            return prime_subst_depth(m, bound.clone(), d.body.clone(), depth + 1)
+                        }
+                        Expr.Var(n.clone())
+                    },
+                    .None => Expr.Var(n.clone()),
+                }
             } else {
                 Expr.Var(n.clone())
             }
@@ -286,82 +296,104 @@ priv fn prime_subst(m: Module, bound: Vec<str>, e: view Expr) -> Expr {
                 return Expr.OpCall(n.clone(), args.clone())
             }
             let a2: Vec<Expr> = []
-            for a in args { a2.push(prime_subst(m, bound.clone(), a)) }
+            for a in args { a2.push(prime_subst_depth(m, bound.clone(), a, depth + 1)) }
+            if depth < 12 {
+                let def_opt: Option<Def> = match m.find(n.clone()) {
+                    .Some(d) => .Some(d),
+                    .None => match m.find("infix:${n}") {
+                        .Some(d) => .Some(d),
+                        .None => m.find("infix:(${n})"),
+                    },
+                }
+                match def_opt {
+                    .Some(d) => {
+                        if d.params.len() == a2.len() && expr_mentions_state(m, d.body.clone(), 0) && expr_calls_name(d.body.clone(), n.clone(), 0) == false {
+                            let subs: Vec<(str, Expr)> = []
+                            for i in 0..d.params.len() {
+                                subs.push((d.params[i].clone(), a2[i].clone()))
+                            }
+                            let expanded = subst_expr(d.body.clone(), subs, [])
+                            return prime_subst_depth(m, bound.clone(), expanded, depth + 1)
+                        }
+                    },
+                    .None => (),
+                }
+            }
             Expr.OpCall(n.clone(), a2)
         },
         Expr.Apply(f, args) => {
             let a2: Vec<Expr> = []
-            for a in args { a2.push(prime_subst(m, bound.clone(), a)) }
-            Expr.Apply(prime_subst(m, bound.clone(), f), a2)
+            for a in args { a2.push(prime_subst_depth(m, bound.clone(), a, depth + 1)) }
+            Expr.Apply(prime_subst_depth(m, bound.clone(), f, depth + 1), a2)
         },
-        Expr.Field(b, n) => Expr.Field(prime_subst(m, bound.clone(), b), n.clone()),
-        Expr.Unary(op, x) => Expr.Unary(op, prime_subst(m, bound.clone(), x)),
-        Expr.Binary(op, l, r) => Expr.Binary(op, prime_subst(m, bound.clone(), l), prime_subst(m, bound, r)),
+        Expr.Field(b, n) => Expr.Field(prime_subst_depth(m, bound.clone(), b, depth + 1), n.clone()),
+        Expr.Unary(op, x) => Expr.Unary(op, prime_subst_depth(m, bound.clone(), x, depth + 1)),
+        Expr.Binary(op, l, r) => Expr.Binary(op, prime_subst_depth(m, bound.clone(), l, depth + 1), prime_subst_depth(m, bound, r, depth + 1)),
         Expr.Quant(kind, binders, body) => {
             let nb: Vec<str> = bound.clone()
             let b2: Vec<Binder> = []
             for b in binders {
-                let dom = prime_subst(m, nb.clone(), b.domain)
+                let dom = prime_subst_depth(m, nb.clone(), b.domain, depth + 1)
                 nb = add_bound(nb, b.name.clone())
                 b2.push(Binder { name: b.name.clone(), domain: dom })
             }
-            Expr.Quant(kind, b2, prime_subst(m, nb, body))
+            Expr.Quant(kind, b2, prime_subst_depth(m, nb, body, depth + 1))
         },
-        Expr.If(c, t, f) => Expr.If(prime_subst(m, bound.clone(), c), prime_subst(m, bound.clone(), t), prime_subst(m, bound, f)),
+        Expr.If(c, t, f) => Expr.If(prime_subst_depth(m, bound.clone(), c, depth + 1), prime_subst_depth(m, bound.clone(), t, depth + 1), prime_subst_depth(m, bound, f, depth + 1)),
         Expr.SetEnum(items) => {
             let it2: Vec<Expr> = []
-            for i in items { it2.push(prime_subst(m, bound.clone(), i)) }
+            for i in items { it2.push(prime_subst_depth(m, bound.clone(), i, depth + 1)) }
             Expr.SetEnum(it2)
         },
         Expr.SetFilter(binders, body) => {
             let nb: Vec<str> = bound.clone()
             let b2: Vec<Binder> = []
             for b in binders {
-                let dom = prime_subst(m, nb.clone(), b.domain)
+                let dom = prime_subst_depth(m, nb.clone(), b.domain, depth + 1)
                 nb = add_bound(nb, b.name.clone())
                 b2.push(Binder { name: b.name.clone(), domain: dom })
             }
-            Expr.SetFilter(b2, prime_subst(m, nb, body))
+            Expr.SetFilter(b2, prime_subst_depth(m, nb, body, depth + 1))
         },
         Expr.SetMap(body, binders) => {
             let nb: Vec<str> = bound.clone()
             let b2: Vec<Binder> = []
             for b in binders {
-                let dom = prime_subst(m, nb.clone(), b.domain)
+                let dom = prime_subst_depth(m, nb.clone(), b.domain, depth + 1)
                 nb = add_bound(nb, b.name.clone())
                 b2.push(Binder { name: b.name.clone(), domain: dom })
             }
-            Expr.SetMap(prime_subst(m, nb, body), b2)
+            Expr.SetMap(prime_subst_depth(m, nb, body, depth + 1), b2)
         },
         Expr.Tuple(items) => {
             let it2: Vec<Expr> = []
-            for i in items { it2.push(prime_subst(m, bound.clone(), i)) }
+            for i in items { it2.push(prime_subst_depth(m, bound.clone(), i, depth + 1)) }
             Expr.Tuple(it2)
         },
         Expr.Record(fields) => {
             let f2: Vec<(str, Expr)> = []
-            for f in fields { f2.push((f.0.clone(), prime_subst(m, bound.clone(), f.1))) }
+            for f in fields { f2.push((f.0.clone(), prime_subst_depth(m, bound.clone(), f.1, depth + 1))) }
             Expr.Record(f2)
         },
         Expr.FuncCtor(binders, body) => {
             let nb: Vec<str> = bound.clone()
             let b2: Vec<Binder> = []
             for b in binders {
-                let dom = prime_subst(m, nb.clone(), b.domain)
+                let dom = prime_subst_depth(m, nb.clone(), b.domain, depth + 1)
                 nb = add_bound(nb, b.name.clone())
                 b2.push(Binder { name: b.name.clone(), domain: dom })
             }
-            Expr.FuncCtor(b2, prime_subst(m, nb, body))
+            Expr.FuncCtor(b2, prime_subst_depth(m, nb, body, depth + 1))
         },
         Expr.Except(base, updates) => {
             let u2: Vec<ExceptUpdate> = []
             for u in updates {
-                u2.push(ExceptUpdate { path: prime_paths(m, bound.clone(), u.path), value: prime_subst(m, bound.clone(), u.value) })
+                u2.push(ExceptUpdate { path: prime_paths(m, bound.clone(), u.path), value: prime_subst_depth(m, bound.clone(), u.value, depth + 1) })
             }
-            Expr.Except(prime_subst(m, bound, base), u2)
+            Expr.Except(prime_subst_depth(m, bound, base, depth + 1), u2)
         },
-        Expr.Unchanged(inner) => Expr.Unchanged(prime_subst(m, bound, inner)),
-        Expr.ActionOp(inner, sub) => Expr.ActionOp(prime_subst(m, bound, inner), sub.clone()),
+        Expr.Unchanged(inner) => Expr.Unchanged(prime_subst_depth(m, bound, inner, depth + 1)),
+        Expr.ActionOp(inner, sub) => Expr.ActionOp(prime_subst_depth(m, bound, inner, depth + 1), sub.clone()),
         Expr.Let(defs, body) => {
             let nb: Vec<str> = bound.clone()
             for d in defs.clone() { nb = add_bound(nb, d.0.clone()) }
@@ -369,44 +401,161 @@ priv fn prime_subst(m: Module, bound: Vec<str>, e: view Expr) -> Expr {
             for d in defs {
                 let db = nb.clone()
                 for pn in d.1.clone() { db = add_bound(db, pn.clone()) }
-                d2.push((d.0.clone(), d.1.clone(), prime_subst(m, db, d.2.clone())))
+                d2.push((d.0.clone(), d.1.clone(), prime_subst_depth(m, db, d.2.clone(), depth + 1)))
             }
-            Expr.Let(d2, prime_subst(m, nb, body))
+            Expr.Let(d2, prime_subst_depth(m, nb, body, depth + 1))
         },
         Expr.Case(arms, default) => {
             let a2: Vec<(Expr, Expr)> = []
-            for a in arms { a2.push((prime_subst(m, bound.clone(), a.0), prime_subst(m, bound.clone(), a.1))) }
+            for a in arms { a2.push((prime_subst_depth(m, bound.clone(), a.0, depth + 1), prime_subst_depth(m, bound.clone(), a.1, depth + 1))) }
             let d2: Option<Expr> = match default {
-                .Some(d) => .Some(prime_subst(m, bound, d)),
+                .Some(d) => .Some(prime_subst_depth(m, bound, d, depth + 1)),
                 .None => .None,
             }
             Expr.Case(a2, d2)
         },
-        Expr.FuncSet(d, c) => Expr.FuncSet(prime_subst(m, bound.clone(), d), prime_subst(m, bound, c)),
-        Expr.Always(x) => Expr.Always(prime_subst(m, bound, x)),
-        Expr.Eventually(x) => Expr.Eventually(prime_subst(m, bound, x)),
+        Expr.FuncSet(d, c) => Expr.FuncSet(prime_subst_depth(m, bound.clone(), d, depth + 1), prime_subst_depth(m, bound, c, depth + 1)),
+        Expr.Always(x) => Expr.Always(prime_subst_depth(m, bound, x, depth + 1)),
+        Expr.Eventually(x) => Expr.Eventually(prime_subst_depth(m, bound, x, depth + 1)),
         Expr.Lambda(params, body) => {
             let nb: Vec<str> = bound.clone()
             for pn in params.clone() { nb = add_bound(nb, pn.clone()) }
-            Expr.Lambda(params.clone(), prime_subst(m, nb, body))
+            Expr.Lambda(params.clone(), prime_subst_depth(m, nb, body, depth + 1))
         },
-        Expr.PrimeExpr(inner) => Expr.PrimeExpr(prime_subst(m, bound, inner)),
+        Expr.PrimeExpr(inner) => Expr.PrimeExpr(prime_subst_depth(m, bound, inner, depth + 1)),
         Expr.Choose(binders, body) => {
             let nb: Vec<str> = bound.clone()
             let b2: Vec<Binder> = []
             for b in binders {
-                let dom = prime_subst(m, nb.clone(), b.domain)
+                let dom = prime_subst_depth(m, nb.clone(), b.domain, depth + 1)
                 nb = add_bound(nb, b.name.clone())
                 b2.push(Binder { name: b.name.clone(), domain: dom })
             }
-            Expr.Choose(b2, prime_subst(m, nb, body))
+            Expr.Choose(b2, prime_subst_depth(m, nb, body, depth + 1))
         },
-        Expr.ChooseAny(name, body) => Expr.ChooseAny(name.clone(), prime_subst(m, add_bound(bound, name.clone()), body)),
+        Expr.ChooseAny(name, body) => Expr.ChooseAny(name.clone(), prime_subst_depth(m, add_bound(bound, name.clone()), body, depth + 1)),
         Expr.RecordSet(fields) => {
             let f2: Vec<(str, Expr)> = []
-            for f in fields { f2.push((f.0.clone(), prime_subst(m, bound.clone(), f.1))) }
+            for f in fields { f2.push((f.0.clone(), prime_subst_depth(m, bound.clone(), f.1, depth + 1))) }
             Expr.RecordSet(f2)
         },
+    }
+}
+
+priv fn prime_subst(m: Module, bound: Vec<str>, e: view Expr) -> Expr {
+    prime_subst_depth(m, bound, e, 0)
+}
+
+priv fn expr_calls_name(e: Expr, name: str, depth: u64) -> bool {
+    if depth > 8 { return false }
+    match e {
+        Expr.Var(n) => n == name,
+        Expr.Prime(n) => n == name,
+        Expr.OpCall(n, args) => {
+            if n == name { return true }
+            for a in args { if expr_calls_name(a, name, depth + 1) { return true } }
+            false
+        },
+        Expr.Apply(f, args) => {
+            if expr_calls_name(f, name, depth + 1) { return true }
+            for a in args { if expr_calls_name(a, name, depth + 1) { return true } }
+            false
+        },
+        Expr.Field(b, _) => expr_calls_name(b, name, depth + 1),
+        Expr.Unary(_, x) => expr_calls_name(x, name, depth + 1),
+        Expr.Binary(_, l, r) => expr_calls_name(l, name, depth + 1) || expr_calls_name(r, name, depth + 1),
+        Expr.If(c, t, f) => expr_calls_name(c, name, depth + 1) || expr_calls_name(t, name, depth + 1) || expr_calls_name(f, name, depth + 1),
+        Expr.SetEnum(items) => {
+            for x in items { if expr_calls_name(x, name, depth + 1) { return true } }
+            false
+        },
+        Expr.Tuple(items) => {
+            for x in items { if expr_calls_name(x, name, depth + 1) { return true } }
+            false
+        },
+        Expr.Record(fs) => {
+            for f in fs { if expr_calls_name(f.1, name, depth + 1) { return true } }
+            false
+        },
+        Expr.Except(b, us) => {
+            if expr_calls_name(b, name, depth + 1) { return true }
+            for u in us { if expr_calls_name(u.value, name, depth + 1) { return true } }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn expr_mentions_state(m: Module, e: Expr, depth: u64) -> bool {
+    if depth > 12 { return true }
+    match e {
+        Expr.Var(n) => {
+            if is_module_var(m, n.clone()) { return true }
+            match m.find(n) {
+                .Some(d) => if d.params.len() == 0 { return expr_mentions_state(m, d.body.clone(), depth + 1) },
+                .None => (),
+            }
+            false
+        },
+        Expr.Prime(_) => true,
+        Expr.OpCall(n, args) => {
+            for a in args { if expr_mentions_state(m, a, depth + 1) { return true } }
+            match m.find(n) {
+                .Some(d) => expr_mentions_state(m, d.body.clone(), depth + 1),
+                .None => false,
+            }
+        },
+        Expr.Apply(f, args) => {
+            if expr_mentions_state(m, f, depth + 1) { return true }
+            for a in args { if expr_mentions_state(m, a, depth + 1) { return true } }
+            false
+        },
+        Expr.Field(b, _) => expr_mentions_state(m, b, depth + 1),
+        Expr.Unary(_, x) => expr_mentions_state(m, x, depth + 1),
+        Expr.Binary(_, l, r) => expr_mentions_state(m, l, depth + 1) || expr_mentions_state(m, r, depth + 1),
+        Expr.If(c, t, f) => expr_mentions_state(m, c, depth + 1) || expr_mentions_state(m, t, depth + 1) || expr_mentions_state(m, f, depth + 1),
+        Expr.SetEnum(items) => {
+            for x in items { if expr_mentions_state(m, x, depth + 1) { return true } }
+            false
+        },
+        Expr.SetFilter(_, b) => expr_mentions_state(m, b, depth + 1),
+        Expr.SetMap(b, _) => expr_mentions_state(m, b, depth + 1),
+        Expr.Tuple(items) => {
+            for x in items { if expr_mentions_state(m, x, depth + 1) { return true } }
+            false
+        },
+        Expr.Record(fs) => {
+            for f in fs { if expr_mentions_state(m, f.1, depth + 1) { return true } }
+            false
+        },
+        Expr.FuncCtor(_, b) => expr_mentions_state(m, b, depth + 1),
+        Expr.Except(b, us) => {
+            if expr_mentions_state(m, b, depth + 1) { return true }
+            for u in us { if expr_mentions_state(m, u.value, depth + 1) { return true } }
+            false
+        },
+        Expr.Unchanged(x) => expr_mentions_state(m, x, depth + 1),
+        Expr.ActionOp(x, _) => expr_mentions_state(m, x, depth + 1),
+        Expr.Quant(_, _, b) => expr_mentions_state(m, b, depth + 1),
+        Expr.Choose(_, b) => expr_mentions_state(m, b, depth + 1),
+        Expr.ChooseAny(_, b) => expr_mentions_state(m, b, depth + 1),
+        Expr.Case(arms, d) => {
+            for a in arms { if expr_mentions_state(m, a.0, depth + 1) || expr_mentions_state(m, a.1, depth + 1) { return true } }
+            match d {
+                .Some(x) => expr_mentions_state(m, x, depth + 1),
+                .None => false,
+            }
+        },
+        Expr.FuncSet(a, b) => expr_mentions_state(m, a, depth + 1) || expr_mentions_state(m, b, depth + 1),
+        Expr.Always(x) => expr_mentions_state(m, x, depth + 1),
+        Expr.Eventually(x) => expr_mentions_state(m, x, depth + 1),
+        Expr.Lambda(_, b) => expr_mentions_state(m, b, depth + 1),
+        Expr.PrimeExpr(x) => expr_mentions_state(m, x, depth + 1),
+        Expr.RecordSet(fs) => {
+            for f in fs { if expr_mentions_state(m, f.1, depth + 1) { return true } }
+            false
+        },
+        _ => false,
     }
 }
 
@@ -2715,7 +2864,10 @@ priv fn op_arg_expr(m: Module, env: Env, a: view Expr) -> Option<Expr> {
 priv fn expr_arg_is_unbound(m: Module, env: Env, e: view Expr) -> bool {
     match e {
         Expr.Var(n) => is_unbound_var(m, env, n) && find_with_arity_idx(m, n, 0) is .None,
-        Expr.Prime(_) => true,
+        Expr.Prime(n) => {
+            let real = canonical_name(env, resolve_prime_env(m, env, n.clone()));
+            !env.next.contains(real)
+        },
         Expr.Field(b, _) => expr_arg_is_unbound(m, env, b),
         Expr.Binary(_, l, r) => expr_arg_is_unbound(m, env, l) || expr_arg_is_unbound(m, env, r),
         Expr.Unary(_, x) => expr_arg_is_unbound(m, env, x),
@@ -4736,8 +4888,49 @@ priv fn eval_apply(m: Module, f: view Expr, args: view Vec<Expr>, move env: Env)
         cur = o.env
     }
     let key = if keys.len() == 1 { keys[0].clone() } else { Value.Tuple(keys.clone()) }
-    let res = apply_func_value(m, fval, key, cur.clone())?
-    outcome(res, cur)
+    match apply_func_action(m, fval.clone(), key.clone(), cur.clone())? {
+        .Some(outs) => outs,
+        .None => {
+            let res = apply_func_value(m, fval, key, cur.clone())?
+            outcome(res, cur)
+        },
+    }
+}
+
+priv fn apply_func_action(m: Module, fval: Value, key: Value, move env: Env) -> Option<Vec<Outcome>> fails { EvalError } {
+    match fval.clone() {
+        Value.LazyFunc(dom, name, body, cap, ovs, lk) => {
+            let body_owned = body.clone();
+            let name_owned = name.clone();
+            if !contains_prime(body_owned.clone()) {
+                return .None
+            }
+            for p in ovs.clone() {
+                if value_eq(p.0.clone(), key.clone()) {
+                    let out: Vec<Outcome> = []
+                    out.push(Outcome { value: p.1.clone(), env: env.clone() })
+                    return .Some(out)
+                }
+            }
+            if !set_member(m, key.clone(), dom.clone())? {
+                fail EvalError { message: "function application: key not in domain" }
+            }
+            let e2 = bind_binder(cap.clone(), name_owned, key.clone())
+            let outs = eval_expr(m, body_owned, e2)?
+            let out: Vec<Outcome> = []
+            for o in move outs {
+                let e3 = env.clone()
+                for v in m.vars.clone() {
+                    if o.env.next.lookup(v.clone()) is .Some(nv) {
+                        e3.next.insert(v.clone(), nv.clone())
+                    }
+                }
+                out.push(Outcome { value: o.value, env: e3 })
+            }
+            .Some(out)
+        },
+        _ => .None,
+    }
 }
 
 priv fn eval_field(m: Module, base: view Expr, name: str, move env: Env) -> Vec<Outcome> fails { EvalError } {
@@ -7012,35 +7205,85 @@ fn eval_action_op(m: Module, inner: view Expr, subscript: Vec<str>, move env: En
         _ => inner.to_owned(),
     }
     let angle = inner is Expr.Tuple
-    let same = true
-    if subscript.len() > 0 {
-        let names: Vec<Expr> = []
-        for n in subscript {
-            names.push(Expr.Var(n.clone()))
-        }
-        let sub_expr = if names.len() == 1 { names[0].clone() } else { Expr.Tuple(names) }
-        let uo = eval_unchanged(m, sub_expr, env.clone())?
-        same = false
-        for o in uo {
-            match o.value {
-                Value.Bool(true) => { same = true },
-                _ => (),
-            }
-        }
+    let names: Vec<Expr> = []
+    for n in subscript.clone() {
+        names.push(Expr.Var(n.clone()))
     }
+    let sub_expr = if names.len() == 1 { names[0].clone() } else { Expr.Tuple(names) }
+    let uo: Vec<Outcome> = if subscript.len() > 0 {
+        eval_unchanged(m, sub_expr, env.clone())?
+    } else {
+        outcome(Value.Bool(true), env.clone())
+    }
+    let same = subscript_explicitly_unchanged(m, env.clone(), subscript.clone())
     if same {
         return outcome(Value.Bool(!angle), move env)
     }
     let outs = eval_expr(m, act, env.clone())?
-    let holds = false
+    let result: Vec<Outcome> = []
     for o in outs {
-        match o.value {
-            Value.Bool(true) => { holds = true },
+        let ov = o.value.clone()
+        match ov {
+            Value.Bool(true) => {
+                if angle {
+                    if subscript_changed(m, env.clone(), subscript.clone(), o.env.clone()) {
+                        result.push(o.clone())
+                    }
+                } else {
+                    result.push(o.clone())
+                }
+            },
             _ => (),
         }
     }
-    let res = if angle { holds && !same } else { holds || same }
-    outcome(Value.Bool(res), move env)
+    if !angle {
+        for u in uo {
+            match u.value {
+                Value.Bool(true) => {
+                    result.push(Outcome { value: Value.Bool(true), env: u.env.clone() })
+                },
+                _ => (),
+            }
+        }
+    }
+    if result.len() == 0 {
+        outcome(Value.Bool(false), move env)
+    } else {
+        result
+    }
+}
+
+priv fn subscript_explicitly_unchanged(m: Module, env: Env, subscript: Vec<str>) -> bool {
+    if subscript.len() == 0 { return false }
+    for n in subscript {
+        let real = canonical_name(env, n.clone())
+        match env.next.lookup(real.clone()) {
+            .Some(nv) => {
+                match env.vars.lookup(real) {
+                    .Some(cv) => if !value_eq(nv, cv) { return false },
+                    .None => return false,
+                }
+            },
+            .None => return false,
+        }
+    }
+    true
+}
+
+priv fn subscript_changed(m: Module, env: Env, subscript: Vec<str>, out_env: Env) -> bool {
+    for n in subscript {
+        let real = canonical_name(env, n.clone())
+        match out_env.next.lookup(real.clone()) {
+            .Some(nv) => {
+                match env.vars.lookup(real) {
+                    .Some(cv) => if !value_eq(nv, cv) { return true },
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+    }
+    false
 }
 
 priv fn eval_unchanged(m: Module, inner: view Expr, env: Env) -> Vec<Outcome> fails { EvalError } {
