@@ -2645,7 +2645,112 @@ fn strip_old_translation(src: str) -> (str, u64) {
     }
 }
 
+fn line_start_at(src: str, pos: u64) -> u64 {
+    let p = pos
+    while p > 0 && src.byte(p - 1) != 10 { p -= 1 }
+    p
+}
+
+fn line_end_at(src: str, pos: u64) -> u64 {
+    let p = pos
+    let n = src.len()
+    while p < n && src.byte(p) != 10 { p += 1 }
+    if p < n { p + 1 } else { p }
+}
+
+/// Removes the PlusCal algorithm block (including an enclosing `(* ... *)`
+/// comment) so the remaining file is pure TLA+.
+fn strip_algorithm_block(src: str) -> str {
+    let algo: Option<u64> = match find_word(src.clone(), 0, "--algorithm".clone()) {
+        .Some(p) => .Some(p),
+        .None => match find_word(src.clone(), 0, "--fair algorithm".clone()) {
+            .Some(p) => .Some(p),
+            .None => .None,
+        },
+    }
+    let ap = match algo {
+        .Some(p) => p,
+        .None => return src.clone(),
+    }
+    let cstart = line_start_at(src.clone(), ap)
+    let in_comment = false
+    // Walk back to a comment opener that is not closed before the algorithm.
+    let i: u64 = 0
+    let n: u64 = ap
+    while i + 1 < n {
+        if src.byte(i) == 40 && src.byte(i + 1) == 42 {
+            let between = src[i..ap].clone()
+            if !between.contains("*)") {
+                cstart = line_start_at(src.clone(), i)
+                in_comment = true
+                break
+            }
+        }
+        i += 1
+    }
+    // End of the algorithm block: `end algorithm` or a balanced brace block.
+    let after = ap
+    match find_word(src.clone(), ap, "end algorithm".clone()) {
+        .Some(e) => { after = e + 13 },
+        .None => {
+            let depth: u64 = 0
+            let started = false
+            let j = ap
+            while j < src.len() {
+                let b = src.byte(j)
+                if b == 123 {
+                    depth += 1
+                    started = true
+                } else if b == 125 && started {
+                    depth -= 1
+                    if depth == 0 {
+                        after = j + 1
+                        break
+                    }
+                }
+                j += 1
+            }
+        },
+    }
+    let dend = line_end_at(src.clone(), after)
+    if in_comment {
+        match find_substr(src.clone(), after, "*)".clone()) {
+            .Some(cp) => { dend = line_end_at(src.clone(), cp + 2) },
+            .None => (),
+        }
+    }
+    let prefix = src[0..cstart].clone()
+    let suffix = src[dend..src.len()].clone()
+    "${prefix}${suffix}".clone()
+}
+
+fn existing_translation(src: str) -> Option<str> {
+    let begin_pat = "\\* BEGIN TRANSLATION"
+    let end_pat = "\\* END TRANSLATION"
+    match find_substr(src.clone(), 0, begin_pat.clone()) {
+        .Some(b) => {
+            let after_b = b + begin_pat.len()
+            match find_substr(src.clone(), after_b, end_pat.clone()) {
+                .Some(e) => {
+                    let body = src[after_b..e].clone()
+                    if body.contains("==") {
+                        .Some(strip_algorithm_block(src.clone()))
+                    } else {
+                        .None
+                    }
+                },
+                .None => .None,
+            }
+        },
+        .None => .None,
+    }
+}
+
 pub fn translate_pluscal(src: str) -> Option<str> fails { PcalError } {
+    match existing_translation(src.clone()) {
+        .Some(out) => return .Some(out),
+        .None => (),
+    }
     let loc = match find_algorithm(src.clone())? {
         .Some(l) => l,
         .None => return .None,
@@ -2658,7 +2763,8 @@ pub fn translate_pluscal(src: str) -> Option<str> fails { PcalError } {
     } else { false }
     let alg = pcal_parse_top(mut p, loc.name.clone(), fair_alg, loc.c_syntax)?
     let translation = translate_alg(alg)?
-    let (stripped, insert_at) = strip_old_translation(src.clone())
+    let cleaned = strip_algorithm_block(src.clone())
+    let (stripped, insert_at) = strip_old_translation(cleaned)
     let prefix = stripped[0..insert_at].clone()
     let suffix = stripped[insert_at..stripped.len()].clone()
     let result = "${prefix}\\* BEGIN TRANSLATION (tla-blood pluscal)\n${translation}\\* END TRANSLATION\n${suffix}"

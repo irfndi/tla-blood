@@ -843,6 +843,20 @@ def soundness_regressions_bullets_let_except_mod_and_value_equality():
 
 
 @case
+def seam_tail_lazy_semantics_and_pluscal_translation():
+    r, d = check_counts(SPEC_DIR / 'SeamTail.tla',
+                        {'status': 'ok', 'generated': 5, 'distinct': 4, 'depth': 4},
+                        ['--cfg', str(SPEC_DIR / 'SeamTail.cfg')])
+    assert r.returncode == 0
+    assert d['vars'] == ['x']
+    r, d = check_counts(SPEC_DIR / 'PcalStale.tla',
+                        {'status': 'ok', 'generated': 6, 'distinct': 5, 'depth': 5},
+                        ['--cfg', str(SPEC_DIR / 'PcalStale.cfg')])
+    assert r.returncode == 0
+    assert d['vars'] == ['pc', 'x']
+
+
+@case
 def wave3_soundness_regressions():
     r, d = check_counts(SPEC_DIR / 'StutterLiveness.tla',
                         {'status': 'liveness', 'distinct': 4},
