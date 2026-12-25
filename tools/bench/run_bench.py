@@ -10,7 +10,7 @@ stem match. Both checkers are invoked with JSON output; verdicts, invariant
 names, distinct-state counts and timings are recorded, then grouped by root
 cause (normalised tla-blood error) in results.md.
 """
-import argparse, json, os, re, resource, signal, subprocess, sys, time
+import argparse, json, os, re, resource, shutil, signal, subprocess, sys, threading, time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -113,7 +113,8 @@ def norm_err(text):
     return line[:180]
 
 
-def run_case(bin_path, case, timeout, everystate, max_states=20000):
+def run_case(bin_path, case, timeout, everystate, max_states=20000,
+             oracle_cache=None, oracle_sink=None, oracle_tag=None):
     out = dict(case)
     if not case["spec"]:
         out["tb"] = {"verdict": "no-spec"}
@@ -148,41 +149,68 @@ def run_case(bin_path, case, timeout, everystate, max_states=20000):
     out["tb"] = tb
 
     if everystate:
-        espec = spec
-        # everystate resolves modules in the spec's directory
-        cmd = ["everystate", "-workers", "1", "-json", str(espec), "-config", str(cfg)]
-        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                             cwd=str(spec.parent), start_new_session=True,
-                             preexec_fn=mem_limiter(2200))
+        key = (case["spec"], case["cfg"], timeout, max_states, oracle_tag) if oracle_cache is not None else None
+        if key is not None and key in oracle_cache:
+            out["es"] = dict(oracle_cache[key])
+        else:
+            es = run_oracle(spec, cfg, timeout)
+            if key is not None:
+                oracle_cache[key] = es
+                if oracle_sink is not None:
+                    oracle_sink(key, es)
+            out["es"] = es
+    return out
+
+
+def run_oracle(spec, cfg, timeout):
+    # everystate resolves modules in the spec's directory
+    cmd = ["everystate", "-workers", "1", "-json", str(spec), "-config", str(cfg)]
+    t0 = time.monotonic()
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                         cwd=str(spec.parent), start_new_session=True,
+                         preexec_fn=mem_limiter(2200))
+    try:
+        eso, ese = p.communicate(timeout=timeout)
+        erc = p.returncode
+    except subprocess.TimeoutExpired:
         try:
-            eso, ese = p.communicate(timeout=timeout)
-            erc, ems = p.returncode, 0
-        except subprocess.TimeoutExpired:
+            os.killpg(os.getpgid(p.pid), signal.SIGKILL)
+        except Exception:
+            p.kill()
+        try:
+            p.communicate(timeout=2)
+        except Exception:
+            pass
+        erc, eso, ese = None, "", ""
+    es = {"rc": erc, "ms": int((time.monotonic() - t0) * 1000)}
+    if erc is None:
+        es["verdict"] = "timeout"
+    else:
+        j = first_json(eso)
+        if j and isinstance(j, dict):
+            es["verdict"] = VERDICT_MAP.get(j.get("status", ""), j.get("status", "unknown"))
+            es["name"] = j.get("name") or ""
+            es["distinct"] = j.get("distinct")
+        elif erc == 0:
+            es["verdict"] = "ok"
+        else:
+            es["verdict"] = "error"
+            es["error"] = (ese.strip() or eso.strip() or "").splitlines()[0][:200] if (ese.strip() or eso.strip()) else ""
+    return es
+
+
+def load_oracle_cache(path, tag):
+    cache = {}
+    if tag is not None and path and Path(path).exists():
+        for line in Path(path).read_text().splitlines():
             try:
-                os.killpg(os.getpgid(p.pid), signal.SIGKILL)
-            except Exception:
-                p.kill()
-            try:
-                p.communicate(timeout=2)
+                rec = json.loads(line)
+                spec, cfg, timeout, max_states, ctag = rec["key"]
+                if ctag == tag:
+                    cache[(spec, cfg, timeout, max_states, ctag)] = rec["es"]
             except Exception:
                 pass
-            erc, eso, ese, ems = None, "", "", int(timeout * 1000)
-        es = {"rc": erc}
-        if erc is None:
-            es["verdict"] = "timeout"
-        else:
-            j = first_json(eso)
-            if j and isinstance(j, dict):
-                es["verdict"] = VERDICT_MAP.get(j.get("status", ""), j.get("status", "unknown"))
-                es["name"] = j.get("name") or ""
-                es["distinct"] = j.get("distinct")
-            elif erc == 0:
-                es["verdict"] = "ok"
-            else:
-                es["verdict"] = "error"
-                es["error"] = (ese.strip() or eso.strip() or "").splitlines()[0][:200] if (ese.strip() or eso.strip()) else ""
-        out["es"] = es
-    return out
+    return cache
 
 
 def compare(r):
@@ -253,6 +281,8 @@ def main():
     ap.add_argument("--source", default="")
     ap.add_argument("--resume", action="store_true")
     ap.add_argument("--shard", default="", help="k/n: run only cases where index modulo n equals k")
+    ap.add_argument("--oracle-cache", default=str(BENCH / ".oracle-cache.jsonl"),
+                    help="jsonl cache of everystate oracle results reused across runs ('' disables)")
     args = ap.parse_args()
     bin_path = str(Path(args.bin).resolve())
     cases = discover()
@@ -262,7 +292,27 @@ def main():
         k, n = args.shard.split("/")
         cases = [c for i, c in enumerate(cases) if i % int(n) == int(k)]
     use_es = not args.no_everystate and subprocess.run(["which", "everystate"], capture_output=True).returncode == 0
-    print(f"{len(cases)} cases, everystate={'on' if use_es else 'off'}", file=sys.stderr)
+    oracle_tag = None
+    oracle_cache = None
+    oracle_sink = None
+    cache_lock = threading.Lock()
+    cache_stats = {"hit": 0, "miss": 0}
+    if use_es and args.oracle_cache:
+        esbin = shutil.which("everystate") or "everystate"
+        try:
+            st = os.stat(os.path.realpath(esbin))
+            oracle_tag = f"{st.st_size}:{st.st_mtime_ns}"
+        except OSError:
+            oracle_tag = esbin
+        oracle_cache = load_oracle_cache(args.oracle_cache, oracle_tag)
+        cache_file = Path(args.oracle_cache)
+        cache_file.parent.mkdir(parents=True, exist_ok=True)
+
+        def oracle_sink(key, es):
+            with cache_lock:
+                with open(cache_file, "a") as cf:
+                    cf.write(json.dumps({"key": list(key), "es": es}) + "\n")
+    print(f"{len(cases)} cases, everystate={'on' if use_es else 'off'}, oracle cache {len(oracle_cache or {})} entries", file=sys.stderr)
     t0 = time.time()
     partial = Path(args.out).with_suffix(".partial.jsonl")
     done = {}
@@ -280,7 +330,15 @@ def main():
         partial.unlink()
     with open(partial, "a") as pf:
         def work(c):
-            r = run_case(bin_path, c, args.timeout, use_es, args.max_states)
+            if oracle_cache is not None and c["spec"]:
+                k = (c["spec"], c["cfg"], args.timeout, args.max_states, oracle_tag)
+                with cache_lock:
+                    if k in oracle_cache:
+                        cache_stats["hit"] += 1
+                    else:
+                        cache_stats["miss"] += 1
+            r = run_case(bin_path, c, args.timeout, use_es, args.max_states,
+                         oracle_cache, oracle_sink, oracle_tag)
             if use_es:
                 r["_cmp"] = compare(r)
             pf.write(json.dumps(r) + "\n")
@@ -293,6 +351,8 @@ def main():
             with ThreadPoolExecutor(max_workers=args.workers) as ex:
                 for r in ex.map(work, todo):
                     results.append(r)
+    if oracle_cache is not None:
+        print(f"oracle cache: {cache_stats['hit']} hits, {cache_stats['miss']} fresh runs ({args.oracle_cache})", file=sys.stderr)
     for r in results:
         if use_es:
             r["_cmp"] = compare(r)
