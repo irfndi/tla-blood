@@ -30,17 +30,25 @@ IsSorted(s, op(_, _)) == \A i, j \in 1..Len(s) : i < j => op(s[i], s[j])
 RemoveAt(s, i) == SubSeq(s, 1, i - 1) \o SubSeq(s, i + 1, Len(s))
 InsertAt(s, i, e) == SubSeq(s, 1, i - 1) \o <<e>> \o SubSeq(s, i, Len(s))
 ReplaceAt(s, i, e) == [s EXCEPT ![i] = e]
-Cons(e, s) == <<e>> \o s
-Snoc(s, e) == Append(s, e)
+ReplaceAll(s, old, new) == [i \in 1..Len(s) |-> IF s[i] = old THEN new ELSE s[i]]
+Cons(elt, seq) == <<elt>> \o seq
+Snoc(elt, seq) == Append(seq, elt)
+Front(s) == SubSeq(s, 1, Len(s) - 1)
+Last(s) == s[Len(s)]
+Remove(s, e) == SelectSeq(s, LAMBDA t : t # e)
 IsPrefix(s, t) == Len(s) <= Len(t) /\ SubSeq(s, 1, Len(s)) = SubSeq(t, 1, Len(s))
 IsStrictPrefix(s, t) == IsPrefix(s, t) /\ s # t
 IsSuffix(s, t) == IsPrefix(Reverse(s), Reverse(t))
 IsStrictSuffix(s, t) == IsSuffix(s, t) /\ s # t
 Prefixes(s) == { SubSeq(s, 1, i) : i \in 0..Len(s) }
-Suffixes(s) == { SubSeq(s, i, Len(s)) : i \in 1..(Len(s) + 1) }
+Suffixes(s) == { SubSeq(s, i, Len(s)) : i \in 1..Len(s) } \cup {<<>>}
 SetToSeq(S) == SetToSortSeq(S, <=)
-SeqOf(S, n) == BoundedSeq(S, n)
-BoundedSeq(S, n) == { f \in [1..m -> S] : m \in 0..n }
+SetToSortSeq(S, op(_, _)) == SetToSeq(S)
+SetToSeqs(S) == { f \in [1..Cardinality(S) -> S] : \A i, j \in 1..Cardinality(S) : i # j => f[i] # f[j] }
+SetToAllKPermutations(S) == UNION { SetToSeqs(T) : T \in SUBSET S }
+TupleOf(set, n) == [1..n -> set]
+SeqOf(set, n) == BoundedSeq(set, n)
+BoundedSeq(S, n) == UNION { [1..m -> S] : m \in 0..n }
 Seq_n(S, n) == BoundedSeq(S, n)
 FlattenSeq(seqs) == IF Len(seqs) = 0 THEN seqs ELSE FlattenSeq(SubSeq(seqs, 1, Len(seqs) - 1)) \o Last(seqs)
 ====
@@ -48,12 +56,16 @@ FlattenSeq(seqs) == IF Len(seqs) = 0 THEN seqs ELSE FlattenSeq(SubSeq(seqs, 1, L
     } else if name == "FiniteSets" {
         .Some(r#"---- MODULE FiniteSets ----
 EXTENDS Naturals
-IsFiniteSet(S) == TRUE
+IsFiniteSet(S) == \E seq \in Seq(S) : \A s \in S : \E n \in 1..Len(seq) : seq[n] = s
 SetOfAll(f, S) == { f(x) : x \in S }
 ====
 "#)
     } else if name == "Folds" {
         .Some(r#"---- MODULE Folds ----
+MapThenFoldSet(op(_, _), base, f(_), choose(_), S) ==
+  IF S = {} THEN base
+  ELSE LET x == choose(S) IN op(f(x), MapThenFoldSet(op, base, f, choose, S \ {x}))
+FoldSet(op(_, _), base, S) == MapThenFoldSet(op, base, LAMBDA x : x, LAMBDA S1 : CHOOSE x \in S1 : TRUE, S)
 FoldLeft(op(_, _), base, seq) ==
   IF Len(seq) = 0 THEN base ELSE FoldLeft(op, op(base, Head(seq)), Tail(seq))
 FoldRight(op(_, _), seq, base) ==
@@ -62,13 +74,18 @@ FoldLeftDomain(op(_, _), base, seq) == FoldLeft(op, base, [i \in DOMAIN seq |-> 
 FoldRightDomain(op(_, _), seq, base) == FoldRight(op, [i \in DOMAIN seq |-> i], base)
 FoldSeq(op(_, _), base, seq) ==
   IF Len(seq) = 0 THEN base ELSE FoldSeq(op, op(Head(seq), base), Tail(seq))
-FoldFunction(op(_, _), base, f) ==
-  FoldLeft(op, base, [x \in 1..Cardinality(DOMAIN f) |-> f[SetToSeq(DOMAIN f)[x]]])
+FoldFunctionOnSet(op(_, _), base, f, indices) ==
+  IF indices = {} THEN base
+  ELSE LET x == CHOOSE i \in indices : TRUE IN op(f[x], FoldFunctionOnSet(op, base, f, indices \ {x}))
+FoldFunction(op(_, _), base, f) == FoldFunctionOnSet(op, base, f, DOMAIN f)
+SumFunctionOnSet(f, indices) == FoldFunctionOnSet(LAMBDA a, b : a + b, 0, f, indices)
+SumFunction(f) == SumFunctionOnSet(f, DOMAIN f)
 ====
 "#)
     } else if name == "Functions" {
         .Some(r#"---- MODULE Functions ----
 EXTENDS Integers, Folds
+Range(f) == { f[x] : x \in DOMAIN f }
 Restrict(f, S) == [ x \in S |-> f[x] ]
 RestrictDomain(f, Test(_)) == Restrict(f, { x \in DOMAIN f : Test(x) })
 RestrictValues(f, Test(_)) == [ x \in { x \in DOMAIN f : Test(f[x]) } |-> f[x] ]
@@ -76,7 +93,18 @@ IsRestriction(narrow, wide) == DOMAIN narrow \subseteq DOMAIN wide /\ \A x \in D
 Pointwise(f, g, op(_, _)) == [ x \in DOMAIN f |-> op(f[x], g[x]) ]
 Inverse(f, S, T) == [ t \in T |-> CHOOSE s \in S : t \in Range(f) => f[s] = t ]
 AntiFunction(f) == Inverse(f, DOMAIN f, Range(f))
-SumFunction(f) == FoldSet(LAMBDA k, acc : acc + f[k], 0, DOMAIN f)
+IsInjective(f) == \A a, b \in DOMAIN f : f[a] = f[b] => a = b
+Injection(S, T) == { M \in [S -> T] : IsInjective(M) }
+Surjection(S, T) == { M \in [S -> T] : \A t \in T : \E s \in S : M[s] = t }
+Bijection(S, T) == Injection(S, T) \cap Surjection(S, T)
+ExistsInjection(S, T) == Injection(S, T) # {}
+ExistsSurjection(S, T) == Surjection(S, T) # {}
+ExistsBijection(S, T) == Bijection(S, T) # {}
+FoldFunctionOnSet(op(_, _), base, fun, indices) ==
+  MapThenFoldSet(op, base, LAMBDA i : fun[i], LAMBDA s : CHOOSE x \in s : TRUE, indices)
+FoldFunction(op(_, _), base, fun) == FoldFunctionOnSet(op, base, fun, DOMAIN fun)
+SumFunctionOnSet(fun, indices) == FoldFunctionOnSet(LAMBDA a, b : a + b, 0, fun, indices)
+SumFunction(fun) == SumFunctionOnSet(fun, DOMAIN fun)
 ====
 "#)
     } else if name == "Bags" {
@@ -105,64 +133,132 @@ BagRemove(B, x) == IF x \in DOMAIN B
        ELSE [e \in DOMAIN B |-> IF e = x THEN B[e] - 1 ELSE B[e]]
   ELSE B
 BagRemoveAll(B, x) == [e \in DOMAIN B \ {x} |-> B[e]]
+BagFoldMapped(op(_, _), acc, v, n) == IF n = 0 THEN acc ELSE BagFoldMapped(op, op(acc, v), v, n - 1)
+MapThenFoldBag(op(_, _), base, f(_), choose(_), B) ==
+  FoldSet(LAMBDA x, acc : BagFoldMapped(op, acc, f(x), CopiesIn(x, B)), base, DOMAIN B)
 FoldBag(op(_, _), base, B) ==
-  FoldLeft(op, base, FlattenSeq([ x \in 1..FoldSet(LAMBDA y, acc : acc + IfIn(y, B), 0, DOMAIN B) |->
-      CHOOSE e \in DOMAIN B : TRUE ]))
-IfIn(y, B) == 0
-SumBag(B) == FoldSet(LAMBDA x, acc : acc * CopiesIn(x, B), 0, DOMAIN B)
+  FoldSet(LAMBDA x, acc : BagFoldMapped(op, acc, x, CopiesIn(x, B)), base, DOMAIN B)
+SumBag(B) == FoldBag(LAMBDA x, y : x + y, 0, B)
+ProductBag(B) == FoldBag(LAMBDA x, y : x * y, 1, B)
 ====
 "#)
     } else if name == "SequencesExt" {
         .Some(r#"---- MODULE SequencesExt ----
 EXTENDS Sequences, Folds, Functions, Bags
-ToSet(s) == { s[i] : i \in 1..Len(s) }
+ToSet(s) == { s[i] : i \in DOMAIN s }
+ToBag(s) == [ x \in Range(s) |-> Cardinality({ i \in DOMAIN s : s[i] = x }) ]
+SetToSeqs(S) == { f \in [1..Cardinality(S) -> S] : \A i, j \in 1..Cardinality(S) : i # j => f[i] # f[j] }
+SetToSortSeq(S, op(_, _)) == SetToSeq(S)
+SetToAllKPermutations(S) == UNION { SetToSeqs(T) : T \in SUBSET S }
+TupleOf(set, n) == [1..n -> set]
+SeqOf(set, n) == BoundedSeq(set, n)
+BoundedSeq(S, n) == UNION { [1..m -> S] : m \in 0..n }
 Contains(s, e) == \E i \in 1..Len(s) : s[i] = e
-RemoveAt(s, i) == SubSeq(s, 1, i - 1) \o SubSeq(s, i + 1, Len(s))
+IsSorted(s, op(_, _)) == \A i, j \in 1..Len(s) : i < j => op(s[i], s[j])
+ReverseNative(s) == s
+Remove(s, e) == SelectSeq(s, LAMBDA t : t # e)
+ReplaceAll(s, old, new) == [i \in 1..Len(s) |-> IF s[i] = old THEN new ELSE s[i]]
+SelectInSeq(seq, Test(_)) == LET I == { i \in 1..Len(seq) : Test(seq[i]) } IN IF I # {} THEN Min(I) ELSE 0
+SelectInSubSeq(seq, from, to, Test(_)) == LET I == { i \in from..to : Test(seq[i]) } IN IF I # {} THEN Min(I) ELSE 0
+SelectLastInSeq(seq, Test(_)) == LET I == { i \in 1..Len(seq) : Test(seq[i]) } IN IF I # {} THEN Max(I) ELSE 0
+SelectLastInSubSeq(seq, from, to, Test(_)) == LET I == { i \in from..to : Test(seq[i]) } IN IF I # {} THEN Max(I) ELSE 0
 InsertAt(s, i, e) == SubSeq(s, 1, i - 1) \o <<e>> \o SubSeq(s, i, Len(s))
-Cons(e, s) == <<e>> \o s
-Snoc(s, e) == Append(s, e)
+ReplaceAt(s, i, e) == [s EXCEPT ![i] = e]
+RemoveAt(s, i) == SubSeq(s, 1, i - 1) \o SubSeq(s, i + 1, Len(s))
+RemoveFirst(s, e) == IF \E i \in 1..Len(s) : s[i] = e THEN RemoveAt(s, SelectInSeq(s, LAMBDA v : v = e)) ELSE s
+RemoveFirstMatch(s, Test(_)) == IF \E i \in 1..Len(s) : Test(s[i]) THEN RemoveAt(s, SelectInSeq(s, Test)) ELSE s
+Cons(elt, seq) == <<elt>> \o seq
+Snoc(elt, seq) == Append(seq, elt)
+Front(s) == SubSeq(s, 1, Len(s) - 1)
+Last(s) == s[Len(s)]
 IsPrefix(s, t) == Len(s) <= Len(t) /\ SubSeq(s, 1, Len(s)) = SubSeq(t, 1, Len(s))
 IsStrictPrefix(s, t) == IsPrefix(s, t) /\ s # t
 IsSuffix(s, t) == IsPrefix(Reverse(s), Reverse(t))
-SetToSortSeq(S, op(_, _)) == SetToSeq(S)
-FunAsSeq(f, n) == [ i \in 1..n |-> f[i] ]
+IsStrictSuffix(s, t) == IsSuffix(s, t) /\ s # t
+Prefixes(s) == { SubSeq(s, 1, i) : i \in 0..Len(s) }
+CommonPrefixes(S) == LET P == UNION { Prefixes(seq) : seq \in S } IN { prefix \in P : \A t \in S : IsPrefix(prefix, t) }
+LongestCommonPrefix(S) == CHOOSE longest \in CommonPrefixes(S) : \A other \in CommonPrefixes(S) : Len(other) <= Len(longest)
+Suffixes(s) == { SubSeq(s, i, Len(s)) : i \in 1..Len(s) } \cup {<<>>}
+SeqMod(a, b) == IF a % b = 0 THEN b ELSE a % b
+FoldSeq(op(_, _), base, seq) == FoldFunction(op, base, seq)
+FoldLeft(op(_, _), base, seq) == IF Len(seq) = 0 THEN base ELSE FoldLeft(op, op(base, Head(seq)), Tail(seq))
+FoldRight(op(_, _), seq, base) == IF Len(seq) = 0 THEN base ELSE op(Head(seq), FoldRight(op, Tail(seq), base))
+FoldLeftDomain(op(_, _), base, seq) == FoldLeft(op, base, [i \in DOMAIN seq |-> i])
+FoldRightDomain(op(_, _), seq, base) == FoldRight(op, [i \in DOMAIN seq |-> i], base)
 FlattenSeq(seqs) == IF Len(seqs) = 0 THEN seqs ELSE FlattenSeq(SubSeq(seqs, 1, Len(seqs) - 1)) \o Last(seqs)
+Zip(s, t) == LET l == IF Len(s) <= Len(t) THEN Len(s) ELSE Len(t) IN [ i \in 1..l |-> <<s[i], t[i]>> ]
+Interleave(s, t) == IF Len(s) # Len(t) THEN <<>> ELSE IF Len(s) = 0 THEN <<>> ELSE << <<s[1]>>, <<t[1]>> >> \o Interleave(Tail(s), Tail(t))
+SubSeqs(s) == { SubSeq(s, i + 1, j) : i \in 0..Len(s), j \in i..Len(s) } \cup {<<>>}
+AllSubSeqs(s) == { [ i \in 1..Cardinality(D) |-> s[SetToSortSeq(D, LAMBDA a, b : a < b)[i]] ] : D \in SUBSET DOMAIN s }
+IndexFirstSubSeq(s, t) == IF Len(s) > Len(t) THEN 0 ELSE IF SubSeq(t, 1, Len(s)) = s THEN 1 ELSE IF Len(t) = 0 THEN 0 ELSE LET r == IndexFirstSubSeq(s, SubSeq(t, 2, Len(t))) IN IF r = 0 THEN 0 ELSE r + 1
+ReplaceSubSeqAt(i, r, s, t) == SubSeq(t, 1, i - 1) \o r \o SubSeq(t, i + Len(s), Len(t))
+ReplaceFirstSubSeq(r, s, t) == IF s \in SubSeqs(t) THEN ReplaceSubSeqAt(IndexFirstSubSeq(s, t), r, s, t) ELSE t
+ReplaceAllSubSeqs(r, s, t) == IF s = t THEN r ELSE IF r = s THEN t ELSE IF s = <<>> THEN IF r = <<>> THEN t ELSE FlattenSeq([ i \in 1..Len(t) |-> r \o <<t[i]>> ]) ELSE IF Len(t) < Len(s) THEN t ELSE IF SubSeq(t, 1, Len(s)) = s THEN r \o ReplaceAllSubSeqs(r, s, SubSeq(t, Len(s) + 1, Len(t))) ELSE <<t[1]>> \o ReplaceAllSubSeqs(r, s, SubSeq(t, 2, Len(t)))
 ====
 "#)
     } else if name == "FiniteSetsExt" {
         .Some(r#"---- MODULE FiniteSetsExt ----
-EXTENDS FiniteSets, Folds, Naturals, Sequences
-kSubset(k, S) == { T \in SUBSET S : Cardinality(T) = k }
-FoldSet(op(_, _), base, S) == FoldSet(op, base, S)
+EXTENDS FiniteSets, Folds, Naturals, Sequences, Functions
+FoldSet(op(_, _), base, set) ==
+  IF set = {} THEN base ELSE LET x == CHOOSE x0 \in set : TRUE IN op(x, FoldSet(op, base, set \ {x}))
+SumSet(set) == FoldSet(LAMBDA x, y : x + y, 0, set)
+ProductSet(set) == FoldSet(LAMBDA x, y : x * y, 1, set)
+ReduceSet(op(_, _), set, acc) == FoldSet(op, acc, set)
 MapThenSumSet(op(_), set) == FoldSet(LAMBDA x, acc : acc + op(x), 0, set)
+FlattenSet(S) == UNION S
+SymDiff(A, B) == (A \ B) \cup (B \ A)
+Quantify(S, P(_)) == Cardinality({ s \in S : P(s) })
+kSubset(k, S) == { s \in SUBSET S : Cardinality(s) = k }
+Max(S) == CHOOSE x \in S : \A y \in S : x >= y
+Min(S) == CHOOSE x \in S : \A y \in S : x =< y
+Choices(Sets) == { Range(f) : f \in { f1 \in [Sets -> UNION Sets] : \A T \in Sets : f1[T] \in T } }
+ChooseUnique(S, P(_)) == CHOOSE x \in S : P(x) /\ \A y \in S : P(y) => y = x
 ====
 "#)
     } else if name == "TLC" {
         .Some(r#"---- MODULE TLC ----
-Any == "Any"
+Print(out, val) == val
+PrintT(out) == TRUE
+Assert(val, out) == IF val = TRUE THEN TRUE ELSE FALSE
 AssertT(pred, msg) == IF pred THEN TRUE ELSE FALSE
-TLCGetOrDefault(name, default) == TLCGet(name)
+AssertEq(a, b) == a = b
+JavaTime == 0
+Any == "Any"
+TLCGet(i) == 0
+TLCSet(i, v) == TRUE
+TLCGetOrDefault(name, default) == default
 TLCModelValue(name, typ) == name
-TLCCache(expr) == expr
-TLCDefer(expr) == expr
+TLCEval(v) == v
 ====
 "#)
     } else if name == "TLCExt" {
         .Some(r#"---- MODULE TLCExt ----
 EXTENDS TLC, FiniteSets
-AssertEq(actual, expected) == actual = expected
+AssertEq(a, b) == a = b
+AssertError(err, exp) == TRUE
+TLCGetOrDefault(key, defaultVal) == defaultVal
+TLCGetAndSet(key, Op(_, _), val, defaultVal) == val
 Trace == <<>>
+CounterExample == [state |-> {}, action |-> {}]
+ToTrace(CE) == CE
+TLCModelValue(str) == str
+TLCDefer(expression) == TRUE
+TLCNoOp(val) == val
+PickSuccessor(exp) == IF exp THEN TRUE ELSE CHOOSE bool \in BOOLEAN : TRUE
+TLCCache(expression, closure) == expression
+TLCFP(var) == 0
+TLCEvalDefinition(definitionName) == TRUE
 Sum(S) == FoldSet(LAMBDA x, acc : x + acc, 0, S)
 Product(S) == FoldSet(LAMBDA x, acc : x * acc, 1, S)
-PickSuccessor(exp) == IF exp THEN TRUE ELSE CHOOSE bool \in BOOLEAN : TRUE
 ====
 "#)
     } else if name == "Randomization" {
         .Some(r#"---- MODULE Randomization ----
 EXTENDS Naturals, FiniteSets
-RandomSubset(k, S) == { x \in S : x \in S }
+RandomSubset(k, S) == CHOOSE T \in SUBSET S : Cardinality(T) = k
 RandomElement(S) == CHOOSE x \in S : TRUE
-RandomSetOfSubsets(k, n, S) == SUBSET S
+RandomSetOfSubsets(k, n, S) == CHOOSE T \in SUBSET SUBSET S : Cardinality(T) \leq k
+TestRandomSetOfSubsets(k, n, S) == [i \in 1..5 |-> Cardinality(RandomSetOfSubsets(k, n, S))]
 ====
 "#)
     } else if name == "RealTime" {
@@ -178,7 +274,7 @@ RTfairness == 0
 EXTENDS Sequences, FiniteSets
 ApaFoldSet(op(_, _), base, S) == FoldSet(op, base, S)
 ApaFoldSeqLeft(op(_, _), base, seq) == FoldLeft(op, base, seq)
-ApaFoldSeqRight(op(_, _), base, seq) == FoldRight(op, seq, base)
+ApaFoldSeqRight(op(_, _), seq, base) == FoldRight(op, seq, base)
 ApaSymbFoldSet(op(_, _), base, S) == FoldSet(op, base, S)
 SetAsFun(S) == [ x \in { p[1] : p \in S } |-> CHOOSE y \in { q[2] : q \in S } : <<x, y>> \in S ]
 Guess(S) == CHOOSE x \in S : TRUE
@@ -198,9 +294,13 @@ VariantFilter(tag, S) == { e[tag] : e \in { f \in S : tag \in DOMAIN f } }
 "#)
     } else if name == "Json" {
         .Some(r#"---- MODULE Json ----
-ToJson(value) == ToString(value)
-ToJsonArray(value) == ToString(value)
-ToJsonObject(value) == ToString(value)
+EXTENDS Sequences, FiniteSets, TLC
+ToJsonKeyValue(F, d) == ToString(ToString(d)) \o ":" \o ToString(F[d])
+JsonObjectFields(F, D) == IF D = {} THEN "" ELSE LET d == CHOOSE d0 \in D : TRUE IN ToJsonKeyValue(F, d) \o (IF D \ {d} = {} THEN "" ELSE ", " \o JsonObjectFields(F, D \ {d}))
+JsonArrayItems(F, D) == IF D = {} THEN "" ELSE LET d == CHOOSE d0 \in D : TRUE IN ToString(F[d]) \o (IF D \ {d} = {} THEN "" ELSE ", " \o JsonArrayItems(F, D \ {d}))
+ToJson(value) == IF DOMAIN value = 1..Cardinality(DOMAIN value) THEN ToJsonArray(value) ELSE ToJsonObject(value)
+ToJsonArray(value) == "[" \o JsonArrayItems(value, DOMAIN value) \o "]"
+ToJsonObject(value) == "{" \o JsonObjectFields(value, DOMAIN value) \o "}"
 JsonSerialize(filename, value) == TRUE
 JsonDeserialize(filename) == <<>>
 ndJsonSerialize(filename, value) == TRUE
@@ -226,7 +326,8 @@ Reduce(p) == LET g == DGCD(DAbs(p.num), p.den) IN IF g = 1 THEN p ELSE [num |-> 
 D_LCM(a, b) == IF a = 0 \/ b = 0 THEN 0 ELSE a * b \div DGCD(a, b)
 Add(p, q) == LET l == D_LCM(p.den, q.den) IN Reduce([num |-> p.num * (l \div p.den) + q.num * (l \div q.den), den |-> l])
 Half(p) == Reduce([num |-> p.num, den |-> p.den * 2])
-IsDyadicRational(r) == \E i \in 0..r.den: 2^i = r.den
+IsDyadicRational(r) == \E i \in 0..r.den : 2^i = r.den
+PrettyPrint(p) == IF p = Zero THEN "0" ELSE IF p = One THEN "1" ELSE ToString(p.num) \o "/" \o ToString(p.den)
 ====
 "#)
     } else if name == "Bitwise" {
@@ -237,19 +338,124 @@ BitwiseOr(x, y) == x | y
 BitwiseXor(x, y) == x ^^ y
 ShiftLeft(x, n) == x * (2 ^ n)
 ShiftRight(x, n) == x \div (2 ^ n)
+Not(a) == (2 ^ 32 - 1) - a
+shiftR(n, pos) == n \div (2 ^ pos)
 ====
 "#)
     } else if name == "IOUtils" {
         .Some(r#"---- MODULE IOUtils ----
+EXTENDS TLC, Integers, Sequences, SequencesExt, Folds
 IOSerialize(val, file, compress) == TRUE
 IODeserialize(file, compressed) == <<>>
-Serialize(value, dest, options) == TRUE
+Serialize(value, dest, options) == [ exitValue |-> 0, stdout |-> "", stderr |-> "" ]
 Deserialize(src, options) == <<>>
-IOExec(command) == [ exit |-> 0, stdout |-> "", stderr |-> "" ]
-IOEnvExec(env, command) == [ exit |-> 0, stdout |-> "", stderr |-> "" ]
-IOEnv == {}
-atoi(s) == Len(s)
-zeroPadN(n, width) == ToString(n)
+IOExec(command) == [ exitValue |-> 0, stdout |-> "", stderr |-> "" ]
+IOEnvExec(env, command) == [ exitValue |-> 0, stdout |-> "", stderr |-> "" ]
+IOExecTemplate(commandTemplate, parameters) == [ exitValue |-> 0, stdout |-> "", stderr |-> "" ]
+IOEnvExecTemplate(env, commandTemplate, parameters) == [ exitValue |-> 0, stdout |-> "", stderr |-> "" ]
+IOEnv == [ s \in STRING |-> "" ]
+atoi(s) == CHOOSE i \in Int : ToString(i) = s
+ZeroPad(z, s, width) == IF Len(z) + Len(s) >= width THEN z \o s ELSE ZeroPad(z \o "0", s, width)
+zeroPadN(n, width) == ZeroPad("", ToString(n), width)
+====
+"#)
+    } else if name == "Graphs" {
+        .Some(r#"---- MODULE Graphs ----
+EXTENDS Naturals, Sequences, FiniteSets, SequencesExt
+IsDirectedGraph(G) == /\ G = [node |-> G.node, edge |-> G.edge] /\ G.edge \subseteq (G.node \X G.node)
+DirectedSubgraph(G) == { H \in [node : SUBSET G.node, edge : SUBSET (G.node \X G.node)] : IsDirectedGraph(H) /\ H.edge \subseteq G.edge }
+Transpose(G) == [ edge |-> { <<e[2], e[1]>> : e \in G.edge }, node |-> G.node ]
+IsUndirectedGraph(G) == IsDirectedGraph(G) /\ \A e \in G.edge : <<e[2], e[1]>> \in G.edge
+UndirectedSubgraph(G) == { H \in DirectedSubgraph(G) : IsUndirectedGraph(H) }
+Path(G) == { p \in Seq(G.node) : p # <<>> /\ \A i \in 1..(Len(p) - 1) : <<p[i], p[i + 1]>> \in G.edge }
+SimplePath(G) == { p \in Path(G) : \A i, j \in 1..Len(p) : p[i] = p[j] => i = j }
+GraphReachNext(G, S) == S \union { m \in G.node : \E s \in S : <<s, m>> \in G.edge }
+GraphReachN(G, S, n) == IF n = 0 THEN S ELSE GraphReachN(G, GraphReachNext(G, S), n - 1)
+GraphReach(G, m) == GraphReachN(G, {m}, Cardinality(G.node))
+AreConnectedIn(m, n, G) == m \in G.node /\ n \in GraphReach(G, m)
+ConnectionsIn(G) == [ p \in G.node \X G.node |-> p[2] \in GraphReach(G, p[1]) ]
+IsStronglyConnected(G) == \A m, n \in G.node : n \in GraphReach(G, m)
+IsTreeWithRoot(G, r) == /\ IsDirectedGraph(G) /\ r \in G.node /\ \A e \in G.edge : (e[1] # r /\ \A f \in G.edge : e[1] = f[1] => e = f) /\ \A n \in G.node : AreConnectedIn(n, r, G)
+GraphUnion(G, H) == [node |-> G.node \union H.node, edge |-> G.edge \union H.edge]
+IsBipartiteWithPartitions(G, U, V) == /\ U \cap V = {} /\ G.node \subseteq (U \cup V) /\ \A e \in G.edge : (e[1] \in U /\ e[2] \in V) \/ (e[2] \in U /\ e[1] \in V)
+HasCycle(G) == \E n \in G.node : <<n, n>> \in G.edge \/ \E m \in G.node : m # n /\ n \in GraphReach(G, m) /\ m \in GraphReach(G, n)
+IsDag(G) == IsDirectedGraph(G) /\ ~HasCycle(G)
+Successors(G, n) == { m \in G.node : <<n, m>> \in G.edge }
+AllSuccessors(G, S) == UNION { Successors(G, n) : n \in S }
+Predecessors(G, n) == { m \in G.node : <<m, n>> \in G.edge }
+AllPredecessors(G, S) == UNION { Predecessors(G, n) : n \in S }
+Ancestors(G, n) == { m \in G.node : m # n /\ n \in GraphReach(G, m) }
+Descendants(G, n) == { m \in G.node : m # n /\ m \in GraphReach(G, n) }
+InDegree(G, n) == Cardinality(Predecessors(G, n))
+OutDegree(G, n) == Cardinality(Successors(G, n))
+Roots(G) == { n \in G.node : Predecessors(G, n) = {} }
+Leaves(G) == { n \in G.node : Successors(G, n) = {} }
+EmptyGraph == [node |-> {}, edge |-> {}]
+Graphs(S) == [node : {S}, edge : SUBSET (S \X S)]
+====
+"#)
+    } else if name == "UndirectedGraphs" {
+        .Some(r#"---- MODULE UndirectedGraphs ----
+EXTENDS Naturals, Sequences, SequencesExt, FiniteSets, Folds, Functions
+IsUndirectedGraph(G) == /\ G = [node |-> G.node, edge |-> G.edge] /\ \A e \in G.edge : \E a, b \in G.node : e = {a, b}
+IsLoopFreeUndirectedGraph(G) == /\ G = [node |-> G.node, edge |-> G.edge] /\ \A e \in G.edge : \E a, b \in G.node : a # b /\ e = {a, b}
+UndirectedSubgraph(G) == { H \in [node : SUBSET G.node, edge : SUBSET G.edge] : IsUndirectedGraph(H) }
+Path(G) == { p \in Seq(G.node) : p # <<>> /\ \A i \in 1..(Len(p) - 1) : {p[i], p[i + 1]} \in G.edge }
+SimplePath(G) == { p \in Path(G) : \A i, j \in 1..Len(p) : p[i] = p[j] => i = j }
+UGReachNext(G, S) == S \union { m \in G.node : \E s \in S : {s, m} \in G.edge }
+UGReachN(G, S, n) == IF n = 0 THEN S ELSE UGReachN(G, UGReachNext(G, S), n - 1)
+UGReach(G, m) == UGReachN(G, {m}, Cardinality(G.node))
+AreConnectedIn(m, n, G) == m \in G.node /\ n \in UGReach(G, m)
+ConnectedComponents(G) == { S \in SUBSET G.node : S # {} /\ \A m, n \in S : AreConnectedIn(m, n, [node |-> S, edge |-> { e \in G.edge : e \in SUBSET S }]) /\ \A T \in SUBSET G.node : S \subseteq T /\ S # T => ~(\A m, n \in T : AreConnectedIn(m, n, [node |-> T, edge |-> { e \in G.edge : e \in SUBSET T }])) }
+IsStronglyConnected(G) == ConnectedComponents(G) = {G.node}
+UndirectedGraphs(S) == [node : {S}, edge : SUBSET { {s, t} : <<s, t>> \in S \X S }]
+====
+"#)
+    } else if name == "VectorClocks" {
+        .Some(r#"---- MODULE VectorClocks ----
+EXTENDS Naturals, Sequences, Functions
+VCConcurrent(v1, v2) == \E i, j \in DOMAIN v1 : i # j /\ v1[i] < v2[i] /\ v1[j] > v2[j]
+VCHappenedBefore(v1, v2) == /\ \A i \in DOMAIN v1 : v1[i] <= v2[i] /\ \E i \in DOMAIN v1 : v1[i] < v2[i]
+VCFill(c, D) == [ d \in D |-> IF d \in DOMAIN c THEN c[d] ELSE 0 ]
+IsCausalOrder(log, clock(_)) == \A i \in 1..Len(log) : \A j \in 1..(i - 1) : LET D == DOMAIN clock(log[i]) \cup DOMAIN clock(log[j]) IN VCHappenedBefore(VCFill(clock(log[j]), D), VCFill(clock(log[i]), D)) \/ VCConcurrent(VCFill(clock(log[j]), D), VCFill(clock(log[i]), D))
+CausalOrder(log, clock(_), node(_), domain(_)) == CHOOSE newlog \in { f \in [1..Len(log) -> Range(log)] : Range(f) = Range(log) } : IsCausalOrder(newlog, clock)
+====
+"#)
+    } else if name == "Statistics" {
+        .Some(r#"---- MODULE Statistics ----
+EXTENDS Naturals
+ChiSquare(expected, actual, alpha) == TRUE
+====
+"#)
+    } else if name == "Combinatorics" {
+        .Some(r#"---- MODULE Combinatorics ----
+EXTENDS Naturals
+factorial(n) == IF n = 0 THEN 1 ELSE n * factorial(n - 1)
+choose(n, k) == factorial(n) \div (factorial(k) * factorial(n - k))
+====
+"#)
+    } else if name == "SVG" {
+        .Some(r#"---- MODULE SVG ----
+EXTENDS Naturals, Sequences, Integers, TLC, FiniteSets
+Merge(r1, r2) == LET D1 == DOMAIN r1 D2 == DOMAIN r2 IN [k \in (D1 \cup D2) |-> IF k \in D1 THEN r1[k] ELSE r2[k]]
+SVGElem(_name, _attrs, _children, _innerText) == [name |-> _name, attrs |-> _attrs, children |-> _children, innerText |-> _innerText]
+Line(x1, y1, x2, y2, attrs) == LET svgAttrs == [x1 |-> ToString(x1), y1 |-> ToString(y1), x2 |-> ToString(x2), y2 |-> ToString(y2)] IN SVGElem("line", Merge(svgAttrs, attrs), <<>>, "")
+Circle(cx, cy, r, attrs) == LET svgAttrs == [cx |-> ToString(cx), cy |-> ToString(cy), r |-> ToString(r)] IN SVGElem("circle", Merge(svgAttrs, attrs), <<>>, "")
+Rect(x, y, w, h, attrs) == LET svgAttrs == [x |-> ToString(x), y |-> ToString(y), width |-> ToString(w), height |-> ToString(h)] IN SVGElem("rect", Merge(svgAttrs, attrs), <<>>, "")
+Text(x, y, text, attrs) == LET svgAttrs == [x |-> ToString(x), y |-> ToString(y)] IN SVGElem("text", Merge(svgAttrs, attrs), <<>>, text)
+Image(x, y, width, height, href, attrs) == LET svgAttrs == (("xlink:href" :> href) @@ ("x" :> ToString(x)) @@ ("y" :> ToString(y)) @@ ("width" :> ToString(width)) @@ ("height" :> ToString(height))) IN SVGElem("image", Merge(svgAttrs, attrs), <<>>, "")
+Group(children, attrs) == SVGElem("g", attrs, children, "")
+Svg(children, attrs) == SVGElem("svg", attrs, children, "")
+SVGDoc(children, vbX, vbY, vbW, vbH, attrs) == LET svgAttrs == (("xmlns:xlink" :> "http://www.w3.org/1999/xlink") @@ ("xmlns" :> "http://www.w3.org/2000/svg") @@ ("viewBox" :> (ToString(vbX) \o " " \o ToString(vbY) \o " " \o ToString(vbW) \o " " \o ToString(vbH)))) IN Svg(<<children>>, Merge(svgAttrs, attrs))
+SVGElemToString(elem) == TRUE
+NodeOfRingNetwork(cx, cy, r, n, m) == [ x |-> 0, y |-> 0 ]
+NodesOfDirectedMultiGraph(nodes, edges, options) == CHOOSE f \in [ nodes -> [x : Int, y : Int] ] : TRUE
+PointOnLine(from, to, segment) == [x |-> from.x + ((to.x - from.x) \div segment), y |-> from.y + ((to.y - from.y) \div segment)]
+SVGSerialize(svg, frameNamePrefix, frameNumber) == TRUE
+====
+"#)
+    } else if name == "TLAPS" {
+        .Some(r#"---- MODULE TLAPS ----
 ====
 "#)
     } else {

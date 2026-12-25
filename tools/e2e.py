@@ -578,6 +578,22 @@ def standard_modules_evaluate_and_load_text():
 
 
 @case
+def stdlib_drop_in_modules_cover_real_operator_families():
+    r, d = check_counts(SPEC_DIR / 'StdLibDropIn.tla', {'status': 'ok', 'distinct': 1})
+    assert r.returncode == 0
+    r, d = check_counts(SPEC_DIR / 'StdLibGraphs.tla', {'status': 'ok', 'distinct': 1})
+    assert r.returncode == 0
+    r, d = check_counts(SPEC_DIR / 'StdLibUndirectedGraphs.tla', {'status': 'ok', 'distinct': 1})
+    assert r.returncode == 0
+
+
+@case
+def is_finite_set_reports_infinite_sets_false():
+    r, d = check_counts(SPEC_DIR / 'IsFiniteSetInfinite.tla', {'status': 'ok', 'distinct': 1})
+    assert r.returncode == 0
+
+
+@case
 def liveness_lasso_counterexample():
     spec = SPEC_DIR / 'LivenessLasso.tla'
     r, d = check_counts(spec, {'status': 'liveness', 'name': 'Live', 'distinct': 3, 'generated': 4})
