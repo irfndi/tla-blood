@@ -1539,6 +1539,19 @@ def residual_main_wave_regressions():
     assert d.get('vars') == ['n', 'p'], d
 
 
+@case
+def main_seam_instance_and_invariant_regressions():
+    cases = [
+        ('Gh1134MC', 9, 4),
+        ('LocalInstanceMain', 3, 3),
+        ('LX7InvariantExit', 4, 4),
+    ]
+    for name, generated, distinct in cases:
+        r, d = check_counts(SPEC_DIR / f'{name}.tla', {'status': 'ok', 'generated': generated, 'distinct': distinct},
+                            ['--cfg', str(SPEC_DIR / f'{name}.cfg')])
+        assert r.returncode == 0, (name, r.returncode, d)
+
+
 if __name__ == '__main__':
     sys.exit(main())
 

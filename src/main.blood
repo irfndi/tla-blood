@@ -1036,6 +1036,25 @@ priv fn rewrite_qualified(e: Expr, prefix: str, aliases: Vec<str>, alias_params:
         Expr.ActionOp(inner, names) => Expr.ActionOp(rewrite_qualified(inner.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone()), names),
         Expr.FuncSet(d, c) => Expr.FuncSet(rewrite_qualified(d.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone()), rewrite_qualified(c.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone())),
         Expr.Apply(f, args) => {
+            match f.clone() {
+                Expr.Var(fn_name) => {
+                    if def_names.contains(fn_name.clone()) {
+                        let nargs: Vec<Expr> = []
+                        for p in alias_params.clone() { nargs.push(Expr.Var(p.clone())) }
+                        for a in args.clone() { nargs.push(rewrite_qualified(a.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone())) }
+                        return Expr.OpCall("${prefix}!${fn_name}", nargs)
+                    }
+                },
+                Expr.OpCall(fn_name, fargs) => {
+                    if def_names.contains(fn_name.clone()) && fargs.len() == 0 {
+                        let nargs: Vec<Expr> = []
+                        for p in alias_params.clone() { nargs.push(Expr.Var(p.clone())) }
+                        for a in args.clone() { nargs.push(rewrite_qualified(a.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone())) }
+                        return Expr.OpCall("${prefix}!${fn_name}", nargs)
+                    }
+                },
+                _ => (),
+            }
             let out: Vec<Expr> = []
             for a in args { out.push(rewrite_qualified(a.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone())) }
             Expr.Apply(rewrite_qualified(f.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone()), out)
@@ -1702,12 +1721,32 @@ priv fn missing_module(m: Module, dir: str, reg: Vec<Module>, libs: Vec<str>, mu
     ""
 }
 
+priv fn inst_key(inst: Instance) -> str {
+    if inst.alias.len() > 0 {
+        "a:${inst.alias}"
+    } else {
+        "u:${inst.module}#${inst.subs.len()}"
+    }
+}
+
 priv fn load_extends(m: Module, dir: str, depth: u64, reg: Vec<Module>, libs: Vec<str>, mut cache: Map<str, Module>) -> Module needs { std.sys.Fs } {
     if depth > 8 {
         return m.clone()
     }
     let defs = m.defs.clone()
+    let own_def_count = m.defs.len()
     let vars = m.vars.clone()
+    let instances: Vec<Instance> = []
+    let seen_inst: Map<str, bool> = Map.new()
+    for inst0 in m.instances.clone() {
+        if !inst0.local {
+            let k0 = inst_key(inst0.clone())
+            if !seen_inst.contains(k0.clone()) {
+                seen_inst.insert(k0, true)
+                instances.push(inst0.clone())
+            }
+        }
+    }
     let seen_defs: Map<str, bool> = Map.new()
     for ex in defs.clone() {
         seen_defs.insert("${ex.name}#${ex.params.len()}", true)
@@ -1729,12 +1768,30 @@ priv fn load_extends(m: Module, dir: str, depth: u64, reg: Vec<Module>, libs: Ve
                     for v in loaded.vars {
                         if !vars.contains(v.clone()) { vars.push(v.clone()) }
                     }
+                    for li in loaded.instances.clone() {
+                        let ik = inst_key(li.clone())
+                        if !seen_inst.contains(ik.clone()) {
+                            seen_inst.insert(ik, true)
+                            instances.push(li.clone())
+                        }
+                    }
                 }
             },
             .None => (),
         }
     }
-    for inst in m.instances.clone() {
+    let orig_instances = m.instances.clone()
+    for ii in 0..orig_instances.len() {
+        let inst = orig_instances[ii].clone()
+        let effective_alias = if inst.local { "__local_${m.name}_${ii}" } else { inst.alias.clone() }
+        if inst.local {
+            let efi = Instance { alias: effective_alias.clone(), module: inst.module.clone(), subs: inst.subs.clone(), params: inst.params.clone(), op_params: inst.op_params.clone(), local: true }
+            let ik = inst_key(efi.clone())
+            if !seen_inst.contains(ik.clone()) {
+                seen_inst.insert(ik, true)
+                instances.push(efi)
+            }
+        }
         match resolve_module_ast(inst.module.clone(), dir.clone(), reg2.clone(), libs.clone(), mut cache) {
             .Some(child) => {
                 let reg3 = add_registry(reg2.clone(), child.clone())
@@ -1747,7 +1804,7 @@ priv fn load_extends(m: Module, dir: str, depth: u64, reg: Vec<Module>, libs: Ve
                 let loaded_names: Vec<str> = []
                 for ldn in loaded.defs.clone() { loaded_names.push(ldn.name.clone()) }
                 for d in loaded.defs {
-                    if inst.alias.len() == 0 {
+                    if effective_alias.len() == 0 {
                         let body1 = subst_expr(d.body.clone(), subs.clone(), d.params.clone())
                         let key = "${d.name}#${d.params.len()}"
                         if !seen_defs.contains(key.clone()) {
@@ -1758,11 +1815,24 @@ priv fn load_extends(m: Module, dir: str, depth: u64, reg: Vec<Module>, libs: Ve
                         let (rparams, ren) = freshen_def_params(d.params.clone(), inst.params.clone())
                         let b0 = subst_expr(d.body.clone(), ren, [])
                         let b1 = subst_expr(b0, subs.clone(), rparams.clone())
-                        let body = rewrite_qualified(b1, inst.alias.clone(), child_aliases.clone(), inst.params.clone(), loaded_names.clone())
+                        let body = rewrite_qualified(b1, effective_alias.clone(), child_aliases.clone(), inst.params.clone(), loaded_names.clone())
                         let parms = inst.params.clone()
                         for p in rparams.clone() { parms.push(p.clone()) }
                         let dname = if d.name.starts_with("infix:") { d.name[6..].clone() } else { d.name.clone() }
-                        defs.push(Def { name: "${inst.alias}!${dname}", params: parms, body })
+                        defs.push(Def { name: "${effective_alias}!${dname}", params: parms, body })
+                    }
+                }
+                if inst.local && inst.alias.len() > 0 {
+                    for j in 0..own_def_count {
+                        defs[j].body = rewrite_alias_qual(defs[j].body.clone(), inst.alias.clone(), effective_alias.clone())
+                    }
+                } else if inst.local {
+                    for j in 0..own_def_count {
+                        let names: Vec<str> = []
+                        for nm in loaded_names.clone() {
+                            if nm != defs[j].name { names.push(nm.clone()) }
+                        }
+                        defs[j].body = rewrite_qualified(defs[j].body.clone(), effective_alias.clone(), [], [], names)
                     }
                 }
                 if inst.alias.len() == 0 {
@@ -1784,7 +1854,11 @@ priv fn load_extends(m: Module, dir: str, depth: u64, reg: Vec<Module>, libs: Ve
                 }
             },
             .None => {
-                if inst.alias.len() > 0 && is_standard_module(inst.module.clone()) {
+                if inst.local && inst.alias.len() > 0 && is_standard_module(inst.module.clone()) {
+                    for i in 0..own_def_count {
+                        defs[i].body = rewrite_alias_qual(defs[i].body.clone(), inst.alias.clone(), effective_alias.clone())
+                    }
+                } else if inst.alias.len() > 0 && is_standard_module(inst.module.clone()) {
                     for i in 0..defs.len() {
                         defs[i].body = rewrite_alias_qual(defs[i].body.clone(), inst.alias.clone(), inst.module.clone())
                     }
@@ -1802,7 +1876,7 @@ priv fn load_extends(m: Module, dir: str, depth: u64, reg: Vec<Module>, libs: Ve
         }
         i += 1
     }
-    Module { name: m.name.clone(), vars: vars.clone(), defs: defs.clone(), extends: m.extends.clone(), instances: m.instances.clone(), nested: m.nested.clone(), constants: m.constants.clone(), index: def_index(defs.clone()), assumes: m.assumes.clone() }
+    Module { name: m.name.clone(), vars: vars.clone(), defs: defs.clone(), extends: m.extends.clone(), instances: instances.clone(), nested: m.nested.clone(), constants: m.constants.clone(), index: def_index(defs.clone()), assumes: m.assumes.clone() }
 }
 
 priv fn add_spec_action_def(m: Module, name: str, body: Expr) -> Module {
@@ -4563,6 +4637,7 @@ priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs
                         max_depth: 0,
                         continue_on_violation: opts.continue_flag,
                         workers: opts.workers,
+                        invariants: invariants.clone(),
                     }
                     let basecfg = CheckCfg {
                         check_deadlock: deadlock_check,
