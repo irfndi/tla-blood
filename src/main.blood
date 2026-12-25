@@ -154,7 +154,7 @@ priv fn parse_cli(args: Vec<str>) -> CliOptions fails { UsageError } {
                 fail UsageError { message: "missing value for $a" }
             }
             let text = args[i + 1].clone()
-            let n: u64 = if text == "auto" { 1u64 } else { std.num.parse_u64(text) ?? 1u64 }
+            let n: u64 = if text == "auto" { 0u64 } else { std.num.parse_u64(text) ?? 1u64 }
             opts.workers = n
             i += 2
         } else if a == "-deadlock" {
@@ -3305,7 +3305,7 @@ priv fn run_pcal(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
 }
 
-priv fn run_test_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall, std.mem.Arena } {
+priv fn run_test_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall, std.mem.Arena, std.tasks.Tasks } {
     let expect = "ok"
     let paths: Vec<str> = []
     let extra: Vec<str> = []
@@ -3955,17 +3955,17 @@ priv fn write_sim_files(m: Module, traces: Vec<Vec<State>>, prefix: str, aril: u
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     provide { Rlimit } { raise_stack_limit() }
     provide { SysCall } {
-        provide { std.mem.Arena } {
+        provide { std.mem.Arena, std.tasks.PoolTasks } {
             run_cli()
         }
     }
 }
 
-priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall, std.mem.Arena } {
+priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall, std.mem.Arena, std.tasks.Tasks } {
     run_cli_args(std.os.args())
 }
 
-priv fn run_cli_args(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall, std.mem.Arena } {
+priv fn run_cli_args(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall, std.mem.Arena, std.tasks.Tasks } {
     if args.len() > 0 && args[0] == "pcal" {
         let rest: Vec<str> = []
         for k in 1..args.len() {
@@ -4092,7 +4092,7 @@ priv fn run_cli_args(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, st
     run_check_one(opts, args)
 }
 
-priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall, std.mem.Arena } {
+priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall, std.mem.Arena, std.tasks.Tasks } {
     if !opts.json {
         for w in opts.warnings.clone() {
             std.sys.Stdio.eprintln("Warning: $w")
@@ -4558,6 +4558,7 @@ priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs
                         symmetry: if cfg.symmetry.len() > 0 { cfg.symmetry[0].clone() } else { "" },
                         max_depth: 0,
                         continue_on_violation: opts.continue_flag,
+                        workers: opts.workers,
                     }
                     let basecfg = CheckCfg {
                         check_deadlock: deadlock_check,
@@ -4569,8 +4570,9 @@ priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs
                         symmetry: if cfg.symmetry.len() > 0 { cfg.symmetry[0].clone() } else { "" },
                         max_depth: 0,
                         continue_on_violation: opts.continue_flag,
+                        workers: opts.workers,
                     }
-                    let base = check_with_config(module.clone(), invariants.clone(), opts.max_states, init_name.clone(), next_name.clone(), basecfg)?
+                    let base = check_with_config_parallel(module.clone(), invariants.clone(), opts.max_states, init_name.clone(), next_name.clone(), basecfg)?
                     if base.status is .Ok {
                         let props: Vec<(str, Expr)> = []
                         for pname in cfg.properties.clone() {
@@ -4605,8 +4607,9 @@ priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs
                         symmetry: if cfg.symmetry.len() > 0 { cfg.symmetry[0].clone() } else { "" },
                         max_depth: 0,
                         continue_on_violation: opts.continue_flag,
+                        workers: opts.workers,
                     }
-                    check_with_config(module.clone(), invariants, opts.max_states, init_name, next_name, ccfg)?
+                    check_with_config_parallel(module.clone(), invariants, opts.max_states, init_name, next_name, ccfg)?
                 } catch {
                     EvalError { message } => eval_error_result(message),
                 }
@@ -4625,6 +4628,7 @@ priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs
                         symmetry: if cfg.symmetry.len() > 0 { cfg.symmetry[0].clone() } else { "" },
                         max_depth: 0,
                         continue_on_violation: false,
+                        workers: opts.workers,
                     }
                     let g = build_graph(module.clone(), opts.max_states, init_name.clone(), next_name.clone(), dcfg)?
                     graph_opt = .Some(g.clone())

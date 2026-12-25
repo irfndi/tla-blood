@@ -163,6 +163,7 @@ pub struct CheckCfg {
     pub symmetry: str
     pub max_depth: u64 = 0
     pub continue_on_violation: bool = false
+    pub workers: u64 = 1
 }
 
 priv fn default_check_cfg(check_deadlock: bool) -> CheckCfg {
@@ -1257,6 +1258,20 @@ pub fn check_with_options(m: Module, invariants: Vec<str>, max_states: Option<u6
 }
 
 pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64>, init_name: str, next_name: str, cfg: CheckCfg) -> CheckResult fails { EvalError } {
+    check_impl(m, invariants, max_states, init_name, next_name, cfg, 1, { jobs => eval_jobs_seq(m, next_name, jobs) })?
+}
+
+pub fn check_with_config_parallel(m: Module, invariants: Vec<str>, max_states: Option<u64>, init_name: str, next_name: str, cfg: CheckCfg) -> CheckResult needs { std.tasks.Tasks } fails { EvalError } {
+    let w0 = if cfg.workers == 0 { std.tasks.Tasks.width() } else { cfg.workers }
+    let workers = if w0 < 1 { 1 } else { w0 }
+    if workers <= 1 {
+        check_impl(m, invariants, max_states, init_name, next_name, cfg, 1, { jobs => eval_jobs_seq(m, next_name, jobs) })?
+    } else {
+        check_impl(m, invariants, max_states, init_name, next_name, cfg, workers, { jobs => eval_jobs_par(m, next_name, jobs, workers) })?
+    }
+}
+
+priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, init_name: str, next_name: str, cfg: CheckCfg, workers_in: u64, eval_batch: Vec<ParJob> -> Vec<ParSucc>) -> CheckResult fails { EvalError } {
     let view = cfg.view.clone()
     let constraints = cfg.constraints.clone()
     let action_constraints = cfg.action_constraints.clone()
@@ -1399,18 +1414,45 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
         }
     }
 
+    let workers = if workers_in < 1 { 1 } else { workers_in }
+    let batch_max = if workers > 1 { workers * 32 } else { 1 }
+    let batch_start: u64 = 0
+    let batch_end: u64 = 0
+    let batch_results: Vec<ParSucc> = []
     while head < queue.len() && !limit_hit && !stop_loop {
+        let cur_idx = head
         let id = queue[head]
         head += 1
         let node = nodes[id].clone()
         if !(max_depth > 0 && node.depth >= max_depth) {
         let tr: Vec<State> = if next_trace { build_trace(nodes, id) } else { [] }
-        let succs = try { successors_with(m, next_name, node.state, node.depth, tr)? } catch {
-            EvalError { message } => {
-                if is_assert_failure(message.clone()) { return eval_error_at(message, generated, seen.len(), queue.len() - head, node.depth, build_trace(nodes, id)) }
-                fail EvalError { message }
-            },
+        if workers > 1 && cur_idx >= batch_end {
+            batch_start = cur_idx
+            let end = if cur_idx + batch_max < queue.len() { cur_idx + batch_max } else { queue.len() }
+            batch_end = end
+            let jobs: Vec<ParJob> = []
+            for j in cur_idx..end {
+                let nid = queue[j]
+                if max_depth > 0 && nodes[nid].depth >= max_depth {
+                    jobs.push(ParJob { st: State { values: [], key: "", tlc: [] }, depth: 0, trace: [], skip: true })
+                } else {
+                    let jtr: Vec<State> = if next_trace { build_trace(nodes, nid) } else { [] }
+                    jobs.push(ParJob { st: nodes[nid].state.clone(), depth: nodes[nid].depth, trace: jtr, skip: false })
+                }
+            }
+            batch_results = eval_batch(jobs)
         }
+        let succ_res: ParSucc = if workers > 1 {
+            batch_results[cur_idx - batch_start].clone()
+        } else {
+            par_succ_one(m, next_name.clone(), node.state, node.depth, tr.clone())
+        }
+        if !succ_res.ok {
+            let message = succ_res.msg
+            if is_assert_failure(message.clone()) { return eval_error_at(message, generated, seen.len(), queue.len() - head, node.depth, build_trace(nodes, id)) }
+            fail EvalError { message }
+        }
+        let succs = succ_res.states
         if succs.len() == 0 && cfg.check_deadlock {
             return CheckResult {
                 status: Status.Deadlock,
@@ -1842,4 +1884,56 @@ pub fn simulate(m: Module, invariants: Vec<str>, init_name: str, next_name: str,
         traces: t,
         seed: seed,
     }
+}
+
+priv struct ParSucc {
+    ok: bool
+    msg: str
+    states: Vec<State>
+}
+
+priv struct ParJob {
+    st: State
+    depth: u64
+    trace: Vec<State>
+    skip: bool
+}
+
+priv fn par_succ_one(m: Module, next_name: str, st: State, depth: u64, tr: Vec<State>) -> ParSucc {
+    try {
+        ParSucc { ok: true, msg: "", states: successors_with(m, next_name, st, depth, tr)? }
+    } catch {
+        EvalError { message } => ParSucc { ok: false, msg: message, states: [] },
+    }
+}
+
+priv fn eval_jobs_seq(m: Module, next_name: str, jobs: Vec<ParJob>) -> Vec<ParSucc> {
+    let out: Vec<ParSucc> = []
+    for j in jobs {
+        if j.skip { out.push(ParSucc { ok: true, msg: "", states: [] }) }
+        else { out.push(par_succ_one(m, next_name.clone(), j.st.clone(), j.depth, j.trace.clone())) }
+    }
+    out
+}
+
+priv fn eval_jobs_par(m: Module, next_name: str, jobs: Vec<ParJob>, workers: u64) -> Vec<ParSucc> needs { std.tasks.Tasks } {
+    let n = jobs.len()
+    if n == 0 { return [] }
+    let w = if workers < n { workers } else { n }
+    let chunk = (n + w - 1) / w
+    let parts = std.tasks.for_n_bounded(w, w, { k =>
+        let out: Vec<ParSucc> = []
+        let start = k * chunk
+        let end = if start + chunk < n { start + chunk } else { n }
+        for j in start..end {
+            if jobs[j].skip { out.push(ParSucc { ok: true, msg: "", states: [] }) }
+            else { out.push(par_succ_one(m, next_name, jobs[j].st.clone(), jobs[j].depth, jobs[j].trace.clone())) }
+        }
+        out
+    })
+    let out: Vec<ParSucc> = []
+    for p in parts {
+        for r in p { out.push(r.clone()) }
+    }
+    out
 }
