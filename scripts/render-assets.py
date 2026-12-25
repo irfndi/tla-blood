@@ -37,6 +37,10 @@ def run(binary: Path, args: list[str]) -> tuple[int, list[str]]:
         text=True,
     )
     lines = proc.stdout.splitlines()
+    lines = [
+        re.sub(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}", "2000-01-01 00:00:00", line)
+        for line in lines
+    ]
     return proc.returncode, lines
 
 
