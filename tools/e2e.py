@@ -1463,6 +1463,20 @@ def cli_round2_ts_conventions_and_subcommands():
         assert r.returncode == 0 and '"type":"summary"' in r.stdout and '"failed":0' in r.stdout, (r.returncode, r.stdout, r.stderr)
 
 
+@case
+def temporal_soundness_regressions():
+    r, d = check_counts(SPEC_DIR / 'TemporalFairnessInstance.tla', {'status': 'ok', 'generated': 5, 'distinct': 4})
+    assert r.returncode == 0, d
+    r, d = check_counts(SPEC_DIR / 'TemporalRefinement.tla', {'status': 'ok', 'generated': 3, 'distinct': 2})
+    assert r.returncode == 0, d
+    r, d = check_counts(SPEC_DIR / 'TemporalQuantifier.tla', {'status': 'liveness', 'name': 'Prop', 'generated': 3, 'distinct': 2})
+    assert r.returncode == 13, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'TemporalSpecConjunct.tla', {'status': 'ok', 'generated': 3, 'distinct': 2})
+    assert r.returncode == 0, d
+    r, d = check_counts(SPEC_DIR / 'TemporalUnchangedProp.tla', {'status': 'ok', 'generated': 3, 'distinct': 3})
+    assert r.returncode == 0, d
+
+
 if __name__ == '__main__':
     sys.exit(main())
 

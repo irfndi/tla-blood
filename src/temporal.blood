@@ -21,6 +21,7 @@ pub enum LFormula {
     Or(LFormula, LFormula)
     U(LFormula, LFormula)
     R(LFormula, LFormula)
+    GF(LFormula)
 }
 
 pub struct Ctx {
@@ -328,6 +329,7 @@ pub fn ltl_key(f: LFormula) -> str {
         LFormula.Or(a, b) => "|(${ltl_key(a)},${ltl_key(b)})",
         LFormula.U(a, b) => "U(${ltl_key(a)},${ltl_key(b)})",
         LFormula.R(a, b) => "R(${ltl_key(a)},${ltl_key(b)})",
+        LFormula.GF(a) => "G(${ltl_key(a)})",
     }
 }
 
@@ -410,6 +412,43 @@ pub fn expr_has_action(e: Expr) -> bool {
         },
         Expr.Choose(_, body) => expr_has_action(body.clone()),
         Expr.ChooseAny(_, body) => expr_has_action(body.clone()),
+        Expr.FuncCtor(binders, body) => {
+            let found = expr_has_action(body.clone())
+            for b in binders {
+                if expr_has_action(b.domain.clone()) { found = true }
+            }
+            found
+        },
+        Expr.Record(fields) => {
+            let found = false
+            for f in fields {
+                if expr_has_action(f.1.clone()) { found = true }
+            }
+            found
+        },
+        Expr.RecordSet(fields) => {
+            let found = false
+            for f in fields {
+                if expr_has_action(f.1.clone()) { found = true }
+            }
+            found
+        },
+        Expr.Lambda(_, body) => expr_has_action(body.clone()),
+        Expr.Tuple(items) => {
+            let found = false
+            for x in items {
+                if expr_has_action(x.clone()) { found = true }
+            }
+            found
+        },
+        Expr.SetEnum(items) => {
+            let found = false
+            for x in items {
+                if expr_has_action(x.clone()) { found = true }
+            }
+            found
+        },
+        Expr.FuncSet(a, b) => expr_has_action(a.clone()) || expr_has_action(b.clone()),
         _ => false,
     }
 }
@@ -637,6 +676,75 @@ fn prime_vars(m: Module, e: Expr, bound: Vec<str>, depth: u64) -> Expr {
             }
             Expr.Let(nd, prime_vars(m, body, nb, depth + 1))
         },
+        Expr.Record(fields) => {
+            let out: Vec<(str, Expr)> = []
+            for f in fields {
+                out.push((f.0.clone(), prime_vars(m, f.1.clone(), bound.clone(), depth + 1)))
+            }
+            Expr.Record(out)
+        },
+        Expr.FuncCtor(binders, body) => {
+            let nb: Vec<str> = []
+            for b in bound.clone() { nb.push(b.clone()) }
+            let b2: Vec<Binder> = []
+            for b in binders {
+                b2.push(Binder { name: b.name.clone(), domain: prime_vars(m, b.domain.clone(), nb.clone(), depth + 1) })
+                if !nb.contains(b.name.clone()) { nb.push(b.name.clone()) }
+            }
+            Expr.FuncCtor(b2, prime_vars(m, body, nb, depth + 1))
+        },
+        Expr.Except(base, updates) => {
+            let nu: Vec<ExceptUpdate> = []
+            for u in updates {
+                let path: Vec<ExceptPath> = []
+                for p in u.path.clone() {
+                    match p {
+                        ExceptPath.Index(ix) => path.push(ExceptPath.Index(prime_vars(m, ix.clone(), bound.clone(), depth + 1))),
+                        ExceptPath.Field(f) => path.push(ExceptPath.Field(f.clone())),
+                    }
+                }
+                nu.push(ExceptUpdate { path, value: prime_vars(m, u.value.clone(), bound.clone(), depth + 1) })
+            }
+            Expr.Except(prime_vars(m, base.clone(), bound.clone(), depth + 1), nu)
+        },
+        Expr.SetFilter(binders, body) => {
+            let nb: Vec<str> = []
+            for b in bound.clone() { nb.push(b.clone()) }
+            let b2: Vec<Binder> = []
+            for b in binders {
+                b2.push(Binder { name: b.name.clone(), domain: prime_vars(m, b.domain.clone(), nb.clone(), depth + 1) })
+                if !nb.contains(b.name.clone()) { nb.push(b.name.clone()) }
+            }
+            Expr.SetFilter(b2, prime_vars(m, body, nb, depth + 1))
+        },
+        Expr.SetMap(body, binders) => {
+            let nb: Vec<str> = []
+            for b in bound.clone() { nb.push(b.clone()) }
+            let b2: Vec<Binder> = []
+            for b in binders {
+                b2.push(Binder { name: b.name.clone(), domain: prime_vars(m, b.domain.clone(), nb.clone(), depth + 1) })
+                if !nb.contains(b.name.clone()) { nb.push(b.name.clone()) }
+            }
+            Expr.SetMap(prime_vars(m, body, nb, depth + 1), b2)
+        },
+        Expr.RecordSet(fields) => {
+            let out: Vec<(str, Expr)> = []
+            for f in fields {
+                out.push((f.0.clone(), prime_vars(m, f.1.clone(), bound.clone(), depth + 1)))
+            }
+            Expr.RecordSet(out)
+        },
+        Expr.Case(arms, def) => {
+            let na: Vec<(Expr, Expr)> = []
+            for a in arms {
+                na.push((prime_vars(m, a.0.clone(), bound.clone(), depth + 1), prime_vars(m, a.1.clone(), bound.clone(), depth + 1)))
+            }
+            let nd: Option<Expr> = match def {
+                .Some(d) => .Some(prime_vars(m, d, bound, depth + 1)),
+                .None => .None,
+            }
+            Expr.Case(na, nd)
+        },
         Expr.Prime(_) => e.clone(),
         _ => e.clone(),
     }
@@ -668,13 +776,11 @@ fn resolve_instance_refs(m: Module, prefix: str, alias_args: Vec<Expr>, e: Expr,
     match e.clone() {
         Expr.Prime(n) => {
             if !n.contains("!") {
-                let joined = "${prefix}!${n}"
-                match m.find(joined.clone()) {
-                    .Some(d) => {
-                        let aa = take_args(alias_args.clone(), d.params.len())
-                        let body = apply_params(d.clone(), aa)
-                        let q = resolve_instance_refs(m, prefix.clone(), alias_args.clone(), body, depth + 1)
-                        return resolve_instance_refs(m, prefix.clone(), alias_args.clone(), prime_vars(m, q, [], 0), depth + 1)
+                match map_instance_var(m, prefix.clone(), alias_args.clone(), n.clone()) {
+                    .Some(mapped) => {
+                        let q = resolve_instance_refs(m, prefix.clone(), alias_args.clone(), mapped, depth + 1)
+                        let q2 = expand_atom_defs(m, q, [], [], 0)
+                        return resolve_instance_refs(m, prefix.clone(), alias_args.clone(), prime_vars(m, q2, [], 0), depth + 1)
                     },
                     .None => (),
                 }
@@ -687,6 +793,7 @@ fn resolve_instance_refs(m: Module, prefix: str, alias_args: Vec<Expr>, e: Expr,
                 match m.find(joined.clone()) {
                     .Some(d) => {
                         let aa = take_args(alias_args.clone(), d.params.len())
+                        if d.body is Expr.Bool(true) { return Expr.Var(n) }
                         let body = apply_params(d.clone(), aa)
                         return resolve_instance_refs(m, prefix.clone(), alias_args.clone(), body, depth + 1)
                     },
@@ -696,8 +803,20 @@ fn resolve_instance_refs(m: Module, prefix: str, alias_args: Vec<Expr>, e: Expr,
             Expr.Var(n)
         },
         Expr.OpCall(n, args) => {
+            if n == "!" {
+                match resolve_expr_call(m, e.clone()) {
+                    .Some((d, cargs)) => {
+                        let body = apply_call_def(m, d, cargs)
+                        return resolve_instance_refs(m, prefix.clone(), alias_args.clone(), body, depth + 1)
+                    },
+                    .None => (),
+                }
+            }
             let out: Vec<Expr> = []
             for a in args.clone() { out.push(resolve_instance_refs(m, prefix.clone(), alias_args.clone(), a, depth + 1)) }
+            if n.starts_with("WF_") || n.starts_with("SF_") {
+                return resolve_fairness_ref(m, prefix.clone(), alias_args.clone(), n.clone(), out.clone())
+            }
             if n != "!" && !n.contains("!") {
                 let joined = "${prefix}!${n}"
                 match m.find(joined.clone()) {
@@ -717,12 +836,43 @@ fn resolve_instance_refs(m: Module, prefix: str, alias_args: Vec<Expr>, e: Expr,
         Expr.Binary(op, l, r) => Expr.Binary(op, resolve_instance_refs(m, prefix.clone(), alias_args.clone(), l, depth + 1), resolve_instance_refs(m, prefix, alias_args, r, depth + 1)),
         Expr.Unary(op, x) => Expr.Unary(op, resolve_instance_refs(m, prefix, alias_args, x, depth + 1)),
         Expr.If(c, a, b) => Expr.If(resolve_instance_refs(m, prefix.clone(), alias_args.clone(), c, depth + 1), resolve_instance_refs(m, prefix.clone(), alias_args.clone(), a, depth + 1), resolve_instance_refs(m, prefix, alias_args, b, depth + 1)),
-        Expr.ActionOp(inner, names) => Expr.ActionOp(resolve_instance_refs(m, prefix, alias_args, inner, depth + 1), names),
+        Expr.ActionOp(inner, names) => {
+            let rinner = resolve_instance_refs(m, prefix.clone(), alias_args.clone(), inner.clone(), depth + 1)
+            if names.len() == 0 {
+                return Expr.ActionOp(rinner, names)
+            }
+            let angle = inner is Expr.Tuple
+            let mapped: Vec<Expr> = []
+            let all_vars = true
+            for nm in names.clone() {
+                match map_instance_var(m, prefix.clone(), alias_args.clone(), nm.clone()) {
+                    .Some(e) => {
+                        if !is_plain_var(m, e.clone()) { all_vars = false }
+                        mapped.push(e)
+                    },
+                    .None => mapped.push(Expr.Var(nm.clone())),
+                }
+            }
+            let sub = mapped_sub_expr(mapped)
+            let changed = Expr.Unchanged(sub)
+            if angle {
+                Expr.Binary(BinOp.And, rinner, Expr.Unary(UnOp.Not, changed))
+            } else {
+                Expr.Binary(BinOp.Or, rinner, changed)
+            }
+        },
         Expr.Unchanged(inner) => Expr.Unchanged(resolve_instance_refs(m, prefix, alias_args, inner, depth + 1)),
         Expr.Always(inner) => Expr.Always(resolve_instance_refs(m, prefix, alias_args, inner, depth + 1)),
         Expr.Eventually(inner) => Expr.Eventually(resolve_instance_refs(m, prefix, alias_args, inner, depth + 1)),
         Expr.PrimeExpr(inner) => Expr.PrimeExpr(resolve_instance_refs(m, prefix, alias_args, inner, depth + 1)),
         Expr.Apply(f, args) => {
+            match resolve_expr_call(m, e.clone()) {
+                .Some((d, cargs)) => {
+                    let body = apply_call_def(m, d, cargs)
+                    return resolve_instance_refs(m, prefix.clone(), alias_args.clone(), body, depth + 1)
+                },
+                .None => (),
+            }
             let out: Vec<Expr> = []
             for a in args { out.push(resolve_instance_refs(m, prefix.clone(), alias_args.clone(), a, depth + 1)) }
             Expr.Apply(resolve_instance_refs(m, prefix, alias_args, f, depth + 1), out)
@@ -764,6 +914,131 @@ fn apply_call_def(m: Module, d: Def, cargs: Vec<Expr>) -> Expr {
     } else {
         body0
     }
+}
+
+fn map_instance_var(m: Module, prefix: str, alias_args: Vec<Expr>, name: str) -> Option<Expr> {
+    if name.contains("!") {
+        match find_def_exact(m, name.clone(), 0) {
+            .Some(d) => return .Some(d.body.clone()),
+            .None => (),
+        }
+    }
+    for inst in m.instances.clone() {
+        if inst.alias == prefix {
+            for pair in inst.subs.clone() {
+                if pair.0 == name {
+                    let subs: Vec<(str, Expr)> = []
+                    for i in 0..inst.params.len() {
+                        if i < alias_args.len() {
+                            subs.push((inst.params[i].clone(), alias_args[i].clone()))
+                        }
+                    }
+                    return .Some(subst_expr(pair.1.clone(), subs, []))
+                }
+            }
+        }
+    }
+    match find_def_exact(m, "${prefix}!${name}", 0) {
+        .Some(d) => .Some(d.body.clone()),
+        .None => .None,
+    }
+}
+
+fn is_plain_var(m: Module, e: Expr) -> bool {
+    match e {
+        Expr.Var(v) => m.vars.contains(v.clone()) && find_def_exact(m, v, 0) is .None,
+        _ => false,
+    }
+}
+
+fn wf_subscript_names(name: str) -> Vec<str> {
+    let names: Vec<str> = []
+    let rest = name[3..name.len()].clone()
+    if rest.starts_with("<<") && rest.ends_with(">>") && rest.len() > 4 {
+        let inner = rest[2..rest.len() - 2].clone()
+        for part in inner.split(",") {
+            let t = part.trim()
+            if t.len() > 0 {
+                names.push(t.clone())
+            }
+        }
+    } else if rest.len() > 0 {
+        names.push(rest.clone())
+    }
+    names
+}
+
+fn mapped_sub_expr(items: Vec<Expr>) -> Expr {
+    if items.len() == 1 {
+        items[0].clone()
+    } else {
+        Expr.Tuple(items.clone())
+    }
+}
+
+fn encoded_subscript(items: Vec<str>) -> str {
+    if items.len() == 1 {
+        items[0].clone()
+    } else {
+        let out = "<<"
+        for i in 0..items.len() {
+            if i > 0 {
+                out.push(",")
+            }
+            out.push(items[i].clone())
+        }
+        "${out}>>"
+    }
+}
+
+fn fairness_formula_expr(kind: str, sub: Expr, act: Expr) -> Expr {
+    let changed = Expr.Unary(UnOp.Not, Expr.Unchanged(sub.clone()))
+    let act_changed = Expr.Binary(BinOp.And, act.clone(), changed)
+    let enabled = Expr.OpCall("ENABLED", [act_changed.clone()])
+    let not_enabled = Expr.Unary(UnOp.Not, enabled)
+    if kind == "WF_" {
+        Expr.Binary(BinOp.Or,
+            Expr.Always(Expr.Eventually(not_enabled)),
+            Expr.Always(Expr.Eventually(act_changed)))
+    } else {
+        Expr.Binary(BinOp.Or,
+            Expr.Eventually(Expr.Always(not_enabled)),
+            Expr.Always(Expr.Eventually(act_changed)))
+    }
+}
+
+fn resolve_fairness_ref(m: Module, prefix: str, alias_args: Vec<Expr>, name: str, args: Vec<Expr>) -> Expr {
+    let kind = if name.starts_with("WF_") { "WF_" } else { "SF_" }
+    let names = wf_subscript_names(name.clone())
+    let mapped: Vec<Expr> = []
+    let all_vars = true
+    for nm in names.clone() {
+        match map_instance_var(m, prefix.clone(), alias_args.clone(), nm.clone()) {
+            .Some(e) => {
+                if !is_plain_var(m, e.clone()) { all_vars = false }
+                mapped.push(e)
+            },
+            .None => mapped.push(Expr.Var(nm.clone())),
+        }
+    }
+    if mapped.len() == 0 {
+        return Expr.OpCall(name.clone(), args.clone())
+    }
+    if all_vars {
+        let vs: Vec<str> = []
+        for ex in mapped {
+            match ex {
+                Expr.Var(v) => vs.push(v.clone()),
+                _ => (),
+            }
+        }
+        return Expr.OpCall("${kind}${encoded_subscript(vs)}", args.clone())
+    }
+    let sub = mapped_sub_expr(mapped)
+    if args.len() != 1 {
+        return Expr.OpCall(name.clone(), args.clone())
+    }
+    fairness_formula_expr(kind, sub, args[0].clone())
 }
 
 fn expand_primed_defs(m: Module, e: Expr, lets: Vec<(str, Vec<str>, Expr)>, depth: u64) -> Expr {
@@ -835,8 +1110,192 @@ fn expand_primed_defs(m: Module, e: Expr, lets: Vec<(str, Vec<str>, Expr)>, dept
     }
 }
 
+fn expand_atom_defs(m: Module, e: Expr, bound: Vec<str>, visiting: Vec<str>, depth: u64) -> Expr {
+    if depth > 20 {
+        return e.clone()
+    }
+    match e.clone() {
+        Expr.Var(n) => {
+            if n.contains("!") || bound.contains(n.clone()) || m.vars.contains(n.clone()) || visiting.contains(n.clone()) {
+                Expr.Var(n)
+            } else {
+                match find_def_exact(m, n.clone(), 0) {
+                    .Some(d) => {
+                        let v2: Vec<str> = []
+                        for x in visiting.clone() { v2.push(x.clone()) }
+                        v2.push(n.clone())
+                        expand_atom_defs(m, d.body, bound, v2, depth + 1)
+                    },
+                    .None => Expr.Var(n),
+                }
+            }
+        },
+        Expr.Binary(op, l, r) => Expr.Binary(op,
+            expand_atom_defs(m, l.clone(), bound.clone(), visiting.clone(), depth + 1),
+            expand_atom_defs(m, r.clone(), bound, visiting, depth + 1)),
+        Expr.Unary(op, x) => Expr.Unary(op, expand_atom_defs(m, x.clone(), bound, visiting, depth + 1)),
+        Expr.OpCall(n, args) => {
+            if n == "!" {
+                match resolve_expr_call(m, e.clone()) {
+                    .Some((d, cargs)) => {
+                        let body = apply_call_def(m, d, cargs)
+                        let v2: Vec<str> = []
+                        for x in visiting.clone() { v2.push(x.clone()) }
+                        v2.push(n.clone())
+                        return expand_atom_defs(m, body, bound, v2, depth + 1)
+                    },
+                    .None => return e.clone(),
+                }
+            }
+            let out: Vec<Expr> = []
+            for a in args.clone() {
+                out.push(expand_atom_defs(m, a.clone(), bound.clone(), visiting.clone(), depth + 1))
+            }
+            if !n.starts_with("WF_") && !n.starts_with("SF_") && n != "ENABLED" && !visiting.contains(n.clone()) {
+                match find_def_exact(m, n.clone(), out.len()) {
+                    .Some(d) => {
+                        let body = apply_call_def(m, d, out.clone())
+                        let v2: Vec<str> = []
+                        for x in visiting.clone() { v2.push(x.clone()) }
+                        v2.push(n.clone())
+                        return expand_atom_defs(m, body, bound, v2, depth + 1)
+                    },
+                    .None => (),
+                }
+            }
+            Expr.OpCall(n, out)
+        },
+        Expr.Apply(f, args) => {
+            let out: Vec<Expr> = []
+            for a in args.clone() {
+                out.push(expand_atom_defs(m, a.clone(), bound.clone(), visiting.clone(), depth + 1))
+            }
+            Expr.Apply(expand_atom_defs(m, f.clone(), bound, visiting, depth + 1), out)
+        },
+        Expr.Field(b, n) => Expr.Field(expand_atom_defs(m, b.clone(), bound, visiting, depth + 1), n),
+        Expr.If(c, a, b) => Expr.If(
+            expand_atom_defs(m, c.clone(), bound.clone(), visiting.clone(), depth + 1),
+            expand_atom_defs(m, a.clone(), bound.clone(), visiting.clone(), depth + 1),
+            expand_atom_defs(m, b.clone(), bound, visiting, depth + 1)),
+        Expr.ActionOp(inner, names) => Expr.ActionOp(expand_atom_defs(m, inner.clone(), bound, visiting, depth + 1), names),
+        Expr.Unchanged(inner) => Expr.Unchanged(expand_atom_defs(m, inner.clone(), bound, visiting, depth + 1)),
+        Expr.Always(inner) => Expr.Always(expand_atom_defs(m, inner.clone(), bound, visiting, depth + 1)),
+        Expr.Eventually(inner) => Expr.Eventually(expand_atom_defs(m, inner.clone(), bound, visiting, depth + 1)),
+        Expr.PrimeExpr(inner) => Expr.PrimeExpr(expand_atom_defs(m, inner.clone(), bound, visiting, depth + 1)),
+        Expr.Tuple(items) => {
+            let out: Vec<Expr> = []
+            for x in items.clone() { out.push(expand_atom_defs(m, x.clone(), bound.clone(), visiting.clone(), depth + 1)) }
+            Expr.Tuple(out)
+        },
+        Expr.SetEnum(items) => {
+            let out: Vec<Expr> = []
+            for x in items.clone() { out.push(expand_atom_defs(m, x.clone(), bound.clone(), visiting.clone(), depth + 1)) }
+            Expr.SetEnum(out)
+        },
+        Expr.Quant(kind, binders, body) => {
+            let nb: Vec<str> = []
+            for b in bound.clone() { nb.push(b.clone()) }
+            let b2: Vec<Binder> = []
+            for b in binders.clone() {
+                b2.push(Binder { name: b.name.clone(), domain: expand_atom_defs(m, b.domain.clone(), nb.clone(), visiting.clone(), depth + 1) })
+                if !nb.contains(b.name.clone()) { nb.push(b.name.clone()) }
+            }
+            Expr.Quant(kind, b2, expand_atom_defs(m, body.clone(), nb, visiting, depth + 1))
+        },
+        Expr.Let(defs, body) => {
+            let nb: Vec<str> = []
+            for b in bound.clone() { nb.push(b.clone()) }
+            for d in defs.clone() {
+                if !nb.contains(d.0.clone()) { nb.push(d.0.clone()) }
+            }
+            let nd: Vec<(str, Vec<str>, Expr)> = []
+            for d in defs.clone() {
+                let mut2: Vec<str> = []
+                for b in bound.clone() { mut2.push(b.clone()) }
+                for p in d.1.clone() { if !mut2.contains(p.clone()) { mut2.push(p.clone()) } }
+                nd.push((d.0.clone(), d.1.clone(), expand_atom_defs(m, d.2.clone(), mut2, visiting.clone(), depth + 1)))
+            }
+            Expr.Let(nd, expand_atom_defs(m, body.clone(), nb, visiting, depth + 1))
+        },
+        _ => e.clone(),
+    }
+}
+
+fn rewrite_unchanged(m: Module, e: Expr, bound: Vec<str>, depth: u64) -> Expr {
+    if depth > 30 {
+        return e.clone()
+    }
+    match e.clone() {
+        Expr.Unchanged(inner) => {
+            let primed = prime_vars(m, inner.clone(), bound, 0)
+            Expr.Binary(BinOp.Eq, inner, primed)
+        },
+        Expr.Binary(op, l, r) => Expr.Binary(op,
+            rewrite_unchanged(m, l.clone(), bound.clone(), depth + 1),
+            rewrite_unchanged(m, r.clone(), bound, depth + 1)),
+        Expr.Unary(op, x) => Expr.Unary(op, rewrite_unchanged(m, x.clone(), bound, depth + 1)),
+        Expr.OpCall(n, args) => {
+            if n == "ENABLED" || n.starts_with("WF_") || n.starts_with("SF_") {
+                return e.clone()
+            }
+            let out: Vec<Expr> = []
+            for a in args.clone() {
+                out.push(rewrite_unchanged(m, a.clone(), bound.clone(), depth + 1))
+            }
+            Expr.OpCall(n, out)
+        },
+        Expr.Apply(f, args) => {
+            let out: Vec<Expr> = []
+            for a in args.clone() { out.push(rewrite_unchanged(m, a.clone(), bound.clone(), depth + 1)) }
+            Expr.Apply(rewrite_unchanged(m, f.clone(), bound, depth + 1), out)
+        },
+        Expr.Field(b, n) => Expr.Field(rewrite_unchanged(m, b.clone(), bound, depth + 1), n),
+        Expr.If(c, a, b) => Expr.If(
+            rewrite_unchanged(m, c.clone(), bound.clone(), depth + 1),
+            rewrite_unchanged(m, a.clone(), bound.clone(), depth + 1),
+            rewrite_unchanged(m, b.clone(), bound, depth + 1)),
+        Expr.ActionOp(inner, names) => Expr.ActionOp(rewrite_unchanged(m, inner.clone(), bound, depth + 1), names),
+        Expr.Always(inner) => Expr.Always(rewrite_unchanged(m, inner.clone(), bound, depth + 1)),
+        Expr.Eventually(inner) => Expr.Eventually(rewrite_unchanged(m, inner.clone(), bound, depth + 1)),
+        Expr.PrimeExpr(inner) => Expr.PrimeExpr(rewrite_unchanged(m, inner.clone(), bound, depth + 1)),
+        Expr.Tuple(items) => {
+            let out: Vec<Expr> = []
+            for x in items.clone() { out.push(rewrite_unchanged(m, x.clone(), bound.clone(), depth + 1)) }
+            Expr.Tuple(out)
+        },
+        Expr.SetEnum(items) => {
+            let out: Vec<Expr> = []
+            for x in items.clone() { out.push(rewrite_unchanged(m, x.clone(), bound.clone(), depth + 1)) }
+            Expr.SetEnum(out)
+        },
+        Expr.Quant(kind, binders, body) => {
+            let nb: Vec<str> = []
+            for b in bound.clone() { nb.push(b.clone()) }
+            let b2: Vec<Binder> = []
+            for b in binders.clone() {
+                b2.push(Binder { name: b.name.clone(), domain: rewrite_unchanged(m, b.domain.clone(), nb.clone(), depth + 1) })
+                if !nb.contains(b.name.clone()) { nb.push(b.name.clone()) }
+            }
+            Expr.Quant(kind, b2, rewrite_unchanged(m, body.clone(), nb, depth + 1))
+        },
+        Expr.Let(defs, body) => {
+            let nb: Vec<str> = []
+            for b in bound.clone() { nb.push(b.clone()) }
+            for d in defs.clone() { if !nb.contains(d.0.clone()) { nb.push(d.0.clone()) } }
+            let nd: Vec<(str, Vec<str>, Expr)> = []
+            for d in defs.clone() {
+                nd.push((d.0.clone(), d.1.clone(), rewrite_unchanged(m, d.2.clone(), nb.clone(), depth + 1)))
+            }
+            Expr.Let(nd, rewrite_unchanged(m, body.clone(), nb, depth + 1))
+        },
+        _ => e.clone(),
+    }
+}
+
 fn make_ltl_leaf(m: Module, e: Expr, neg: bool, ctx: Ctx) -> LFormula {
-    let clean = expand_primed_defs(m, e, ctx.lets.clone(), 0)
+    let expanded = expand_atom_defs(m, e, [], [], 0)
+    let clean = expand_primed_defs(m, expanded, ctx.lets.clone(), 0)
+    let clean = rewrite_unchanged(m, clean, [], 0)
     let action = expr_has_action(clean.clone())
     LFormula.At(make_atom(clean, neg, action, ctx.locals.clone(), ctx.lets.clone()))
 }
@@ -1161,6 +1620,13 @@ fn to_ltl(m: Module, e: Expr, neg: bool, ctx: Ctx, depth: u64) -> LFormula fails
         },
         Expr.Eventually(inner) => {
             if neg {
+                match inner.clone() {
+                    Expr.Always(a) => {
+                        let g = to_ltl(m, a, true, ctx, depth + 1)?
+                        return LFormula.GF(g)
+                    },
+                    _ => (),
+                }
                 LFormula.R(LFormula.F, to_ltl(m, inner, true, ctx, depth + 1)?)
             } else {
                 LFormula.U(LFormula.T, to_ltl(m, inner, false, ctx, depth + 1)?)
@@ -1213,10 +1679,7 @@ fn to_ltl(m: Module, e: Expr, neg: bool, ctx: Ctx, depth: u64) -> LFormula fails
         Expr.Quant(kind, binders, body) => {
             let combos = expand_bindings(m, binders.clone(), 0, ctx.env.clone(), ctx.locals.clone(), [])?
             let items: Vec<LFormula> = []
-            let body_neg = match kind {
-                QuantKind.Forall => neg,
-                QuantKind.Exists => !neg,
-            }
+            let body_neg = neg
             let want_and = match kind {
                 QuantKind.Forall => !neg,
                 QuantKind.Exists => neg,
@@ -1301,6 +1764,7 @@ pub struct FairnessObligation {
     pub action: Atom
     pub enabled: Atom
     pub raw: Expr
+    pub extra: bool
 }
 
 fn collect_fairness_exprs(m: Module, e: Expr, out: Vec<(Expr, Vec<(str, Value)>)>, locals: Vec<(str, Value)>, env: Env, depth: u64) -> Vec<(Expr, Vec<(str, Value)>)> fails { EvalError } {
@@ -1320,19 +1784,11 @@ fn collect_fairness_exprs(m: Module, e: Expr, out: Vec<(Expr, Vec<(str, Value)>)
             if name.starts_with("WF_") || name.starts_with("SF_") {
                 res.push((Expr.OpCall(name.clone(), args.clone()), locals.clone()))
                 res
-            } else if name != "!" {
-                match find_def_exact(m, name.clone(), args.len()) {
-                    .Some(d) => {
-                        let body = apply_call_def(m, d, args.clone())
-                        collect_fairness_exprs(m, body, res, locals, env, depth + 1)?
-                    },
-                    .None => res,
-                }
             } else {
-                match def_name_of_call(args.clone()) {
-                    .Some(n) => match find_def_exact(m, n, 0) {
-                        .Some(d) => collect_fairness_exprs(m, d.body, res, locals, env, depth + 1)?,
-                        .None => res,
+                match resolve_expr_call(m, Expr.OpCall(name.clone(), args.clone())) {
+                    .Some((d, cargs)) => {
+                        let body = apply_call_def(m, d, cargs)
+                        collect_fairness_exprs(m, body, res, locals, env, depth + 1)?
                     },
                     .None => res,
                 }
@@ -1340,7 +1796,10 @@ fn collect_fairness_exprs(m: Module, e: Expr, out: Vec<(Expr, Vec<(str, Value)>)
         },
         Expr.Var(name) => {
             match find_def_exact(m, name.clone(), 0) {
-                .Some(d) => collect_fairness_exprs(m, d.body, res, locals, env, depth + 1)?,
+                .Some(d) => {
+                    let body = apply_call_def(m, d, [])
+                    collect_fairness_exprs(m, body, res, locals, env, depth + 1)?
+                },
                 .None => res,
             }
         },
@@ -1393,12 +1852,108 @@ pub fn extract_fairness(m: Module, spec_name: str, graph: StateGraph) -> Vec<Fai
                 let strong = name.starts_with("SF_")
                 let action_atom = make_atom(act_changed, false, true, locals.clone(), [])
                 let enabled_atom = make_atom(enabled, false, false, locals.clone(), [])
-                out.push(FairnessObligation { strong, action: action_atom, enabled: enabled_atom, raw: Expr.OpCall(name.clone(), args.clone()) })
+                out.push(FairnessObligation { strong, action: action_atom, enabled: enabled_atom, raw: Expr.OpCall(name.clone(), args.clone()), extra: false })
             },
             _ => (),
         }
     }
+    for ex in collect_spec_temporal_conjuncts(m, def.body, [], 0) {
+        let dummy = make_atom(Expr.Bool(true), false, false, [], [])
+        out.push(FairnessObligation { strong: false, action: dummy.clone(), enabled: dummy.clone(), raw: ex.clone(), extra: true })
+    }
     out
+}
+
+fn expr_has_fairness(m: Module, e: Expr, depth: u64) -> bool {
+    if depth > 16 {
+        return false
+    }
+    match e.clone() {
+        Expr.OpCall(name, args) => {
+            if name.starts_with("WF_") || name.starts_with("SF_") {
+                return true
+            }
+            match resolve_expr_call(m, e.clone()) {
+                .Some((d, cargs)) => {
+                    if expr_has_fairness(m, apply_call_def(m, d, cargs), depth + 1) {
+                        return true
+                    }
+                },
+                .None => (),
+            }
+            for a in args {
+                if expr_has_fairness(m, a.clone(), depth + 1) {
+                    return true
+                }
+            }
+            false
+        },
+        Expr.Apply(_, _) => match resolve_expr_call(m, e.clone()) {
+            .Some((d, cargs)) => expr_has_fairness(m, apply_call_def(m, d, cargs), depth + 1),
+            .None => false,
+        },
+        Expr.Var(name) => match find_def_exact(m, name.clone(), 0) {
+            .Some(d) => expr_has_fairness(m, apply_call_def(m, d, []), depth + 1),
+            .None => false,
+        },
+        Expr.Binary(_, l, r) => expr_has_fairness(m, l.clone(), depth + 1) || expr_has_fairness(m, r.clone(), depth + 1),
+        Expr.Unary(_, x) => expr_has_fairness(m, x.clone(), depth + 1),
+        Expr.Quant(_, _, body) => expr_has_fairness(m, body.clone(), depth + 1),
+        Expr.Always(x) => expr_has_fairness(m, x.clone(), depth + 1),
+        Expr.Eventually(x) => expr_has_fairness(m, x.clone(), depth + 1),
+        Expr.ActionOp(x, _) => expr_has_fairness(m, x.clone(), depth + 1),
+        Expr.Unchanged(x) => expr_has_fairness(m, x.clone(), depth + 1),
+        Expr.If(c, a, b) => expr_has_fairness(m, c.clone(), depth + 1) || expr_has_fairness(m, a.clone(), depth + 1) || expr_has_fairness(m, b.clone(), depth + 1),
+        Expr.Let(_, body) => expr_has_fairness(m, body.clone(), depth + 1),
+        _ => false,
+    }
+}
+
+fn is_next_constraint(m: Module, e: Expr, depth: u64) -> bool {
+    if depth > 16 {
+        return false
+    }
+    match e.clone() {
+        Expr.Always(inner) => {
+            let expanded = expand_atom_defs(m, inner.clone(), [], [], 0)
+            if expr_has_action(inner.clone()) || expr_has_action(expanded.clone()) {
+                return !expr_is_temporal(m, expanded, 0)
+            }
+            match expanded {
+                Expr.ActionOp(_, _) => true,
+                _ => false,
+            }
+        },
+        Expr.Var(name) => match find_def_exact(m, name.clone(), 0) {
+            .Some(d) => is_next_constraint(m, d.body, depth + 1),
+            .None => false,
+        },
+        _ => false,
+    }
+}
+
+fn collect_spec_temporal_conjuncts(m: Module, body: Expr, out: Vec<Expr>, depth: u64) -> Vec<Expr> {
+    let res: Vec<Expr> = []
+    for x in out {
+        res.push(x.clone())
+    }
+    if depth > 16 {
+        return res
+    }
+    let conjs = split_conjuncts(m, body, [], 0)
+    for c in conjs {
+        if expr_has_fairness(m, c.clone(), 0) {
+            continue
+        }
+        if !expr_is_temporal(m, c.clone(), 0) {
+            continue
+        }
+        if is_next_constraint(m, c.clone(), 0) {
+            continue
+        }
+        res.push(c.clone())
+    }
+    res
 }
 
 // ---------- literal evaluation ----------
@@ -1579,6 +2134,9 @@ fn expand_part(work: Vec<LFormula>, part: Part, depth: u64) -> Vec<Part> {
             let p2 = Part { lits: part.lits.clone(), next: next2, pending: part.pending.clone() }
             let r2 = expand_part(append_work(rest.clone(), [b.clone()]), p2.clone(), depth + 1)
             cross_append(r1, r2)
+        },
+        LFormula.GF(inner) => {
+            expand_part(append_work(rest.clone(), [gf_as_ltl(inner.clone())]), part, depth + 1)
         },
     }
 }
@@ -2444,7 +3002,7 @@ fn strong_fair_cycle(m: Module, graph: StateGraph, cid: i64, members: Vec<u64>, 
     []
 }
 
-fn check_ltl(m: Module, graph: StateGraph, phi: LFormula, until_keys: Vec<str>, fairness: Vec<FairnessObligation>, product_limit: u64) -> PropertyResult fails { EvalError } {
+fn check_ltl(m: Module, graph: StateGraph, phi: LFormula, until_keys: Vec<str>, fairness: Vec<FairnessObligation>, gf: Vec<LFormula>, product_limit: u64) -> PropertyResult fails { EvalError } {
     let auto_nodes: Vec<AutoNode> = []
     let auto_index: Map<str, u64> = Map.new()
     let auto_succs: Vec<Vec<u64>> = []
@@ -2475,9 +3033,10 @@ fn check_ltl(m: Module, graph: StateGraph, phi: LFormula, until_keys: Vec<str>, 
     let cap = if product_limit > 0 { product_limit } else { 200000u64 }
 
     for s0 in graph.inits.clone() {
+        let s0_state = if s0 < graph.reps.len() { graph.reps[s0].clone() } else { graph.states[s0].clone() }
         for aid in 0..auto_nodes.len() {
             let node = auto_nodes[aid].clone()
-            if node_state_ok(m, node, graph.states[s0].clone(), s0, mut s_cache)? {
+            if node_state_ok(m, node, s0_state.clone(), s0, mut s_cache)? {
                 let pkey = "${s0}:${aid}"
                 if !p_seen.contains(pkey.clone()) {
                     let pid = p_states.len()
@@ -2504,12 +3063,16 @@ fn check_ltl(m: Module, graph: StateGraph, phi: LFormula, until_keys: Vec<str>, 
         let s_estates: Vec<State> = if s < graph.edge_states.len() { graph.edge_states[s].clone() } else { [] }
         for ek in 0..s_edges.len() {
             let t = s_edges[ek]
+            if t == s && s_edges.len() > 1 {
+                let rs = if s < graph.real_self.len() { graph.real_self[s] } else { false }
+                if !rs { continue }
+            }
             let t_state = graph.states[t].clone()
             let act_target = if ek < s_estates.len() { s_estates[ek].clone() } else { t_state.clone() }
             if node_action_ok(m, node.clone(), s_state.clone(), act_target, s, t * 1000000u64 + ek, mut a_cache)? {
                 for bid in asucc.clone() {
                     let bnode = auto_nodes[bid].clone()
-                    if node_state_ok(m, bnode, t_state.clone(), t, mut s_cache)? {
+                    if node_state_ok(m, bnode, act_target.clone(), t, mut s_cache)? {
                         let pkey = "${t}:${bid}"
                         match p_seen.lookup(pkey.clone()) {
                             .Some(pid2) => {
@@ -2634,6 +3197,25 @@ fn check_ltl(m: Module, graph: StateGraph, phi: LFormula, until_keys: Vec<str>, 
                     accepting = false
                 }
             }
+            if accepting {
+                for g in gf.clone() {
+                    let witness = false
+                    match g.clone() {
+                        LFormula.At(a0) => {
+                            for v in members.clone() {
+                                let sv = p_states[v]
+                                if lit_state_holds(m, a0.clone(), graph.states[sv].clone(), sv, mut s_cache)? {
+                                    witness = true
+                                }
+                            }
+                        },
+                        _ => (),
+                    }
+                    if !witness {
+                        accepting = false
+                    }
+                }
+            }
             let has_strong = false
             for f in fairness.clone() {
                 if f.strong {
@@ -2715,7 +3297,10 @@ fn split_conjuncts(m: Module, e: Expr, out: Vec<Expr>, depth: u64) -> Vec<Expr> 
         },
         Expr.Var(name) => {
             match find_def_exact(m, name.clone(), 0) {
-                .Some(d) => split_conjuncts(m, d.body, res, depth + 1),
+                .Some(d) => {
+                    let body = apply_call_def(m, d, [])
+                    split_conjuncts(m, body, res, depth + 1)
+                },
                 .None => {
                     res.push(e.clone())
                     res
@@ -2723,14 +3308,11 @@ fn split_conjuncts(m: Module, e: Expr, out: Vec<Expr>, depth: u64) -> Vec<Expr> 
             }
         },
         Expr.OpCall(name, args) => {
-            if name == "!" {
-                match def_name_of_call(args.clone()) {
-                    .Some(n) => match find_def_exact(m, n, 0) {
-                        .Some(d) => split_conjuncts(m, d.body, res, depth + 1),
-                        .None => {
-                            res.push(e.clone())
-                            res
-                        },
+            if name == "!" || name.contains("!") {
+                match resolve_expr_call(m, e.clone()) {
+                    .Some((d, cargs)) => {
+                        let body = apply_call_def(m, d, cargs)
+                        split_conjuncts(m, body, res, depth + 1)
                     },
                     .None => {
                         res.push(e.clone())
@@ -2746,6 +3328,52 @@ fn split_conjuncts(m: Module, e: Expr, out: Vec<Expr>, depth: u64) -> Vec<Expr> 
             res.push(e.clone())
             res
         },
+    }
+}
+
+fn gf_as_ltl(inner: LFormula) -> LFormula {
+    LFormula.R(LFormula.F, LFormula.U(LFormula.T, inner.clone()))
+}
+
+fn gf_is_state_atom(f: LFormula) -> bool {
+    match f {
+        LFormula.At(a) => !a.action,
+        _ => false,
+    }
+}
+
+fn replace_gf_under(f: LFormula) -> LFormula {
+    match f {
+        LFormula.GF(inner) => gf_as_ltl(replace_gf_under(inner)),
+        LFormula.And(a, b) => LFormula.And(replace_gf_under(a), replace_gf_under(b)),
+        LFormula.Or(a, b) => LFormula.Or(replace_gf_under(a), replace_gf_under(b)),
+        LFormula.U(a, b) => LFormula.U(replace_gf_under(a), replace_gf_under(b)),
+        LFormula.R(a, b) => LFormula.R(replace_gf_under(a), replace_gf_under(b)),
+        _ => f,
+    }
+}
+
+fn pull_gf(f: LFormula, out: Vec<LFormula>) -> (LFormula, Vec<LFormula>) {
+    match f {
+        LFormula.And(a, b) => {
+            let (x, o1) = pull_gf(a, out.clone())
+            let (y, o2) = pull_gf(b, o1.clone())
+            (LFormula.And(x, y), o2)
+        },
+        LFormula.GF(inner) => {
+            if gf_is_state_atom(inner.clone()) {
+                let o2: Vec<LFormula> = []
+                for g in out.clone() { o2.push(g.clone()) }
+                o2.push(inner.clone())
+                (LFormula.T, o2)
+            } else {
+                (gf_as_ltl(replace_gf_under(inner.clone())), out.clone())
+            }
+        },
+        LFormula.Or(a, b) => (LFormula.Or(replace_gf_under(a), replace_gf_under(b)), out.clone()),
+        LFormula.U(a, b) => (LFormula.U(replace_gf_under(a), replace_gf_under(b)), out.clone()),
+        LFormula.R(a, b) => (LFormula.R(replace_gf_under(a), replace_gf_under(b)), out.clone()),
+        _ => (f.clone(), out.clone()),
     }
 }
 
@@ -2768,15 +3396,69 @@ pub fn check_temporal_properties(m: Module, graph: StateGraph, properties: Vec<(
     } else {
         Env.new()
     }
+    let fair: Vec<FairnessObligation> = []
+    let extras: Vec<Expr> = []
+    for f in fairness {
+        if f.extra {
+            extras.push(f.raw.clone())
+        } else {
+            fair.push(f.clone())
+        }
+    }
     for pair in properties {
         let pname = pair.0.clone()
         let pexpr = pair.1.clone()
         let conjs = split_conjuncts(m, pexpr, [], 0)
-        for conj in conjs {
+        let temporal_conjs: Vec<Expr> = []
+        let state_conjs: Vec<Expr> = []
+        for c in conjs.clone() {
+            if expr_is_temporal(m, c.clone(), 0) {
+                temporal_conjs.push(c.clone())
+            } else {
+                state_conjs.push(c.clone())
+            }
+        }
+        let active_conjs = if temporal_conjs.len() > 0 && state_conjs.len() > 0 {
+            for sc in state_conjs.clone() {
+                for s0 in graph.inits.clone() {
+                    let env0 = state_env(m, graph.states[s0].clone(), [])
+                    let expanded = expand_atom_defs(m, sc.clone(), [], [], 0)
+                    let holds = try {
+                        eval_truth(m, expanded, env0)?
+                    } catch {
+                        EvalError { .. } => true,
+                    }
+                    if !holds {
+                        let trace: Vec<State> = [graph.states[s0].clone()]
+                        return CheckResult {
+                            status: Status.Liveness,
+                            invariant: pname.clone(),
+                            message: "Temporal property violated",
+                            generated: graph.generated,
+                            distinct: graph.states.len(),
+                            queue: 0,
+                            depth: 1,
+                            trace,
+                            loop_to: .Some(0u64),
+                        }
+                    }
+                }
+            }
+            temporal_conjs
+        } else {
+            conjs
+        }
+        for conj in active_conjs {
             let ctx = Ctx { locals: [], lets: [], env: rep_env.clone() }
-            let phi = to_ltl(m, conj, true, ctx, 0)?
-            let untils = collect_untils(phi.clone(), [])
-            let res = check_ltl(m, graph.clone(), phi, untils, fairness.clone(), product_limit)?
+            let acc = to_ltl(m, conj, true, ctx.clone(), 0)?
+            for ex in extras.clone() {
+                let ef = to_ltl(m, ex, false, ctx.clone(), 0)?
+                acc = LFormula.And(ef, acc)
+            }
+            let phi = acc
+            let (phi2, gfs) = pull_gf(phi.clone(), [])
+            let untils = collect_untils(phi2.clone(), [])
+            let res = check_ltl(m, graph.clone(), phi2, untils, fair.clone(), gfs, product_limit)?
             if res.incomplete {
                 return CheckResult {
                     status: Status.Incomplete,
