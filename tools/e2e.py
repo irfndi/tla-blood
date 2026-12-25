@@ -1064,6 +1064,7 @@ def eval_core_seam_regressions():
         ('Binders', {'generated': 4, 'distinct': 3}),
         ('EnabledInstance', {'generated': 3, 'distinct': 2}),
         ('FunSetSymbolic', {'generated': 2, 'distinct': 1}),
+        ('RecordSetMembership', {'generated': 3, 'distinct': 2}),
         ('EvalStdlibHooks', {'generated': 2, 'distinct': 1}),
     ]
     for name, counts in ok_cases:
@@ -1072,6 +1073,11 @@ def eval_core_seam_regressions():
         r, d = check_counts(SPEC_DIR / f'{name}.tla', expected,
                             ['--cfg', str(SPEC_DIR / f'{name}.cfg')])
         assert r.returncode == 0, (name, r.returncode, d)
+
+    r, d = check_counts(SPEC_DIR / 'RecordSetMembership.tla',
+                        {'status': 'invariant', 'name': 'BadInv', 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'RecordSetMembership.cfg'), '--invariant', 'BadInv'])
+    assert r.returncode == 12, (r.returncode, d)
 
     spec = SPEC_DIR / 'SubsetSymbolic.tla'
     r, d = check_counts(spec, {'status': 'invariant', 'name': 'Inv', 'distinct': 4},
