@@ -288,6 +288,7 @@ def main():
     ap.add_argument("--oracle-cache", default=str(BENCH / ".oracle-cache.jsonl"),
                     help="jsonl cache of everystate oracle results reused across runs ('' disables)")
     ap.add_argument("--lock", default="", help="wait for an exclusive flock on this file before running (serializes benches across threads)")
+    ap.add_argument("--cases-file", default="", help="run only the configs listed in this file, one cfg path per line (from a results.json 'cfg' value or a corpus-relative path)")
     args = ap.parse_args()
     lock_fh = None
     if args.lock:
@@ -305,6 +306,16 @@ def main():
     if args.shard:
         k, n = args.shard.split("/")
         cases = [c for i, c in enumerate(cases) if i % int(n) == int(k)]
+    if args.cases_file:
+        wanted = set()
+        for line in Path(args.cases_file).read_text().splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+            wanted.add(line)
+            wanted.add("tools/bench/" + line.lstrip("./"))
+            wanted.add("corpus/" + line)
+        cases = [c for c in cases if c["cfg"] in wanted]
     use_es = not args.no_everystate and subprocess.run(["which", "everystate"], capture_output=True).returncode == 0
     oracle_tag = None
     oracle_cache = None
