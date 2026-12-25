@@ -192,6 +192,7 @@ pub struct CheckCfg {
     pub max_depth: u64 = 0
     pub continue_on_violation: bool = false
     pub workers: u64 = 1
+    pub invariants: Vec<str> = []
 }
 
 priv fn default_check_cfg(check_deadlock: bool) -> CheckCfg {
@@ -1762,6 +1763,7 @@ pub struct StateGraph {
     pub edge_states: Vec<Vec<State>> = []
     pub reps: Vec<State> = []
     pub real_self: Vec<bool> = []
+    pub view_merged: bool = false
 }
 
 fn graph_path(states: Vec<State>, parents: Vec<Option<u64>>, id: u64) -> Vec<State> {
@@ -1792,6 +1794,7 @@ fn graph_path(states: Vec<State>, parents: Vec<Option<u64>>, id: u64) -> Vec<Sta
 pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name: str, cfg: CheckCfg) -> StateGraph fails { EvalError } {
     let gr: Vec<str> = [init_name.clone(), next_name.clone()]
     for c in cfg.constraints.clone() { gr.push(c.clone()) }
+    for c in cfg.invariants.clone() { gr.push(c.clone()) }
     if cfg.view.len() > 0 { gr.push(cfg.view.clone()) }
     let m = with_const_cache_roots(m.clone(), gr)
     let states: Vec<State> = []
@@ -1809,6 +1812,9 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
     let limit_hit = false
     let view = cfg.view.clone()
     let constraints = cfg.constraints.clone()
+    let invs = cfg.invariants.clone()
+    let regs: Vec<(str, Value)> = []
+    let stop_exit = false
     let graph_trace = module_uses_trace(m)
     let sym = symmetry_cfg(m, cfg.symmetry.clone())?
 
@@ -1834,6 +1840,14 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
                     inits.push(id)
                     seen.insert(st.key.clone(), id)
                     queue.push(id)
+                    for inv in invs.clone() {
+                        let (inv_ok, regs2) = invariant_eval_regs(m, inv, state_env_at(m, st.clone(), 1u64), regs)?
+                        let _iv = inv_ok
+                        regs = regs2
+                        if tlc_regs_request_exit(regs.clone()) {
+                            stop_exit = true
+                        }
+                    }
                 }
             }
         }
@@ -1842,7 +1856,6 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
     for id in queue.clone() {
         states[id] = set_state_stat(states[id].clone(), "__tlc_queue", Value.Int(init_q.to_i64()))
     }
-    let stop_exit = false
     let next_idx = match find_with_arity_idx(m, next_name.clone(), 0) {
         .Some(i) => i,
         .None => fail EvalError { message: "unknown operator '$next_name' for Next" },
@@ -1884,6 +1897,14 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
                             queue.push(sid)
                             edges[id].push(sid)
                             edge_states[id].push(s0.clone())
+                            for inv in invs.clone() {
+                                let (inv_ok, regs2) = invariant_eval_regs(m, inv, state_env_at(m, s.clone(), depths[id] + 1), regs)?
+                                let _iv = inv_ok
+                                regs = regs2
+                                if tlc_regs_request_exit(regs.clone()) {
+                                    stop_exit = true
+                                }
+                            }
                         }
                     },
                 }
@@ -1911,7 +1932,7 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
     while edge_states.len() < edges.len() {
         edge_states.push([])
     }
-    StateGraph { states, edges, inits, limit_hit, generated, edge_states, reps, real_self }
+    StateGraph { states, edges, inits, limit_hit, generated, edge_states, reps, real_self, view_merged: view.len() > 0 }
 }
 
 priv fn next_random(seed: u64) -> u64 {

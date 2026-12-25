@@ -1497,6 +1497,26 @@ def temporal_soundness_regressions():
 
 
 @case
+def temporal_view_and_if_residual_regressions():
+    r, d = check_counts(SPEC_DIR / 'ViewTemporalLive.tla',
+                        {'status': 'ok', 'generated': 3, 'distinct': 2},
+                        ['--cfg', str(SPEC_DIR / 'ViewTemporalLive.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'ViewTemporalLasso.tla',
+                        {'status': 'liveness', 'name': 'Prop', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'ViewTemporalLasso.cfg')])
+    assert r.returncode == 13, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'TemporalIfDivZero.tla',
+                        {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'TemporalIfDivZero.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'TemporalIfDivZeroLive.tla',
+                        {'status': 'liveness', 'name': 'Prop', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'TemporalIfDivZeroLive.cfg')])
+    assert r.returncode == 13, (r.returncode, d)
+
+
+@case
 def eval_soundness_wave_regressions():
     cases = [
         ('CartesianChain', {'generated': 2, 'distinct': 1}),

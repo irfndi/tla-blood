@@ -11,6 +11,7 @@ pub struct Atom {
     pub locals: Vec<(str, Value)>
     pub lets: Vec<(str, Vec<str>, Expr)>
     pub key: str
+    pub lax: bool = false
 }
 
 pub enum LFormula {
@@ -1686,8 +1687,8 @@ fn to_ltl(m: Module, e: Expr, neg: bool, ctx: Ctx, depth: u64) -> LFormula fails
             }
         },
         Expr.If(c, a, b) => {
-            let cond_pos = to_ltl(m, c.clone(), false, ctx.clone(), depth + 1)?
-            let cond_neg = to_ltl(m, c, true, ctx.clone(), depth + 1)?
+            let cond_pos = mark_lax_formula(to_ltl(m, c.clone(), false, ctx.clone(), depth + 1)?)
+            let cond_neg = mark_lax_formula(to_ltl(m, c, true, ctx.clone(), depth + 1)?)
             if neg {
                 LFormula.Or(
                     LFormula.And(cond_pos, to_ltl(m, a, true, ctx.clone(), depth + 1)?),
@@ -1993,6 +1994,25 @@ fn eval_truth(m: Module, e: Expr, env: Env) -> bool fails { EvalError } {
     any
 }
 
+fn mark_lax_formula(f: LFormula) -> LFormula {
+    match f {
+        LFormula.At(a) => {
+            let a2 = a.clone()
+            a2.lax = true
+            if !a2.key.starts_with("L:") {
+                a2.key = "L:${a2.key}"
+            }
+            LFormula.At(a2)
+        },
+        LFormula.And(x, y) => LFormula.And(mark_lax_formula(x), mark_lax_formula(y)),
+        LFormula.Or(x, y) => LFormula.Or(mark_lax_formula(x), mark_lax_formula(y)),
+        LFormula.U(x, y) => LFormula.U(mark_lax_formula(x), mark_lax_formula(y)),
+        LFormula.R(x, y) => LFormula.R(mark_lax_formula(x), mark_lax_formula(y)),
+        LFormula.GF(x) => LFormula.GF(mark_lax_formula(x)),
+        _ => f,
+    }
+}
+
 fn atom_holds(m: Module, a: Atom, s: State, t: State) -> bool fails { EvalError } {
     let env = if a.action {
         step_env(m, s.clone(), t.clone(), a.locals.clone())
@@ -2004,7 +2024,16 @@ fn atom_holds(m: Module, a: Atom, s: State, t: State) -> bool fails { EvalError 
     } else {
         a.expr.clone()
     }
-    let v = eval_truth(m, e, env)?
+    let v = if a.lax {
+        let r = try {
+            eval_truth(m, e, env)?
+        } catch {
+            EvalError { .. } => false,
+        }
+        r
+    } else {
+        eval_truth(m, e, env)?
+    }
     if a.neg { !v } else { v }
 }
 
@@ -2205,7 +2234,7 @@ fn eval_bool_atom(m: Module, a: Atom, s: State, t: State) -> Option<bool> {
 }
 
 fn lit_state_holds(m: Module, a: Atom, st: State, sid: u64, mut cache: Map<str, bool>) -> bool fails { EvalError } {
-    let key = "S:${a.key}#${sid}"
+    let key = "S:${a.key}#${sid}:${st.key}"
     match cache.lookup(key.clone()) {
         .Some(v) => v,
         .None => {
@@ -2240,6 +2269,22 @@ fn class_action_holds(m: Module, graph: StateGraph, a: Atom, su: u64, sv: u64, m
         }
     }
     false
+}
+
+fn with_rep_stats(target: State, rep: State) -> State {
+    let out = State { values: target.values.clone(), key: target.key.clone(), tlc: target.tlc.clone() }
+    for r in rep.tlc.clone() {
+        let has = false
+        for x in out.tlc.clone() {
+            if x.0 == r.0 {
+                has = true
+            }
+        }
+        if !has {
+            out.tlc.push(r.clone())
+        }
+    }
+    out
 }
 
 fn node_state_ok(m: Module, node: AutoNode, st: State, sid: u64, mut cache: Map<str, bool>) -> bool fails { EvalError } {
@@ -2636,7 +2681,7 @@ fn build_witness_cycle(m: Module, graph: StateGraph, cid: i64, members: Vec<u64>
 
 fn atom_negated(a: Atom, neg: bool) -> Atom {
     let key = if neg { "!${a.key}" } else { "!${a.key}" }
-    Atom { expr: a.expr.clone(), neg, action: a.action, locals: a.locals.clone(), lets: a.lets.clone(), key }
+    Atom { expr: a.expr.clone(), neg, action: a.action, locals: a.locals.clone(), lets: a.lets.clone(), key, lax: a.lax }
 }
 
 fn strong_fairness_ltl(f: FairnessObligation) -> LFormula {
@@ -3055,10 +3100,11 @@ fn check_ltl(m: Module, graph: StateGraph, phi: LFormula, until_keys: Vec<str>, 
             let t = s_edges[ek]
             let t_state = graph.states[t].clone()
             let act_target = if ek < s_estates.len() { s_estates[ek].clone() } else { t_state.clone() }
+            let check_state = if graph.view_merged { with_rep_stats(act_target.clone(), t_state.clone()) } else { t_state.clone() }
             if node_action_ok(m, node.clone(), s_state.clone(), act_target, s, t * 1000000u64 + ek, mut a_cache)? {
                 for bid in asucc.clone() {
                     let bnode = auto_nodes[bid].clone()
-                    if node_state_ok(m, bnode, t_state.clone(), t, mut s_cache)? {
+                    if node_state_ok(m, bnode, check_state.clone(), t, mut s_cache)? {
                         let pkey = "${t}:${bid}"
                         match p_seen.lookup(pkey.clone()) {
                             .Some(pid2) => {
