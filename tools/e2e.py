@@ -1531,6 +1531,14 @@ def eval_soundness_wave_regressions():
         assert r.returncode == 0, (name, r.returncode, d)
 
 
+@case
+def residual_main_wave_regressions():
+    r, d = check_counts(SPEC_DIR / 'AliasedInstanceVars.tla', {'status': 'ok', 'generated': 3, 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'AliasedInstanceVars.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    assert d.get('vars') == ['n', 'p'], d
+
+
 if __name__ == '__main__':
     sys.exit(main())
 
