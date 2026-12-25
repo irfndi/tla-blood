@@ -1325,8 +1325,14 @@ priv fn parse_one_module(mut p: Parser) -> Module fails { SyntaxError } {
     let nested: Vec<Module> = []
     let constants: Vec<(str, Vec<str>)> = []
     let assumes: Vec<(u64, u64, u64, u64, Expr)> = []
+    let local_next = false
     while !(p.peek().kind is .Eof) {
         let t = p.peek()
+        if t.kind is .Ident && t.text == "LOCAL" {
+            p.advance()
+            local_next = true
+            continue
+        }
         if t.kind is .ModuleStart {
             let sub = parse_one_module(mut p)?
             nested.push(sub)
@@ -1339,8 +1345,6 @@ priv fn parse_one_module(mut p: Parser) -> Module fails { SyntaxError } {
             skip_proof(mut p)
         } else if t.kind is .Ident && (t.text == "THEOREM" || t.text == "LEMMA" || t.text == "PROPOSITION" || t.text == "COROLLARY" || t.text == "ASSUMPTION" || t.text == "AXIOM") {
             skip_proof(mut p)
-        } else if t.kind is .Ident && t.text == "LOCAL" {
-            p.advance()
         } else if t.kind is .Ident && t.text == "EXTENDS" {
             p.advance()
             let nt = p.peek()
@@ -1386,7 +1390,7 @@ priv fn parse_one_module(mut p: Parser) -> Module fails { SyntaxError } {
             p.advance()
             let mn = expect_ident(mut p)?
             let subs = parse_instance_with(mut p)?
-            instances.push(Instance { alias: "", module: mn.text, subs })
+            instances.push(Instance { alias: "", module: mn.text, subs, local: local_next })
         } else if t.kind is .Ident && t.text == "ASSUME" {
             p.advance()
             let t1 = peek_at(p, 1)
@@ -1426,7 +1430,7 @@ priv fn parse_one_module(mut p: Parser) -> Module fails { SyntaxError } {
                     p.advance()
                     let mn = expect_ident(mut p)?
                     let subs = parse_instance_with(mut p)?
-                    instances.push(Instance { alias: def_name.text.clone(), module: mn.text.clone(), subs, params: params.clone() })
+                    instances.push(Instance { alias: def_name.text.clone(), module: mn.text.clone(), subs, params: params.clone(), local: local_next })
                     defs.push(Def { name: def_name.text, params, body: Expr.Bool(true) })
                 } else {
                     let body = parse_expr(mut p, 0)?
@@ -1474,6 +1478,7 @@ priv fn parse_one_module(mut p: Parser) -> Module fails { SyntaxError } {
         } else {
             fail SyntaxError { line: t.line, message: "unexpected token '${t.text}' at top level" }
         }
+        local_next = false
     }
     if name == "" {
         fail SyntaxError { line: 1, message: "no MODULE header found" }
