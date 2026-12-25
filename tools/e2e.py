@@ -890,7 +890,6 @@ def constant_operator_cache_and_property_constraint_deep():
     assert r.returncode == 0
 
 
-
 @case
 def ts_frontend_arrow_and_utf8():
     spec = SPEC_DIR / 'TsArrowUtf8.ts'
@@ -930,6 +929,33 @@ def extends_many_definitions_loads_quickly():
         elapsed = time.monotonic() - start
         assert elapsed < 10, f'extends load took {elapsed:.1f}s for 1500 definitions'
         assert d['vars'] == ['x']
+
+
+@case
+def recursion_depth_nested_let_and_instance_resolution_tail():
+    r, d = check_counts(SPEC_DIR / 'RecursionDepth.tla',
+                        {'status': 'ok', 'generated': 5, 'distinct': 4, 'depth': 4},
+                        ['--cfg', str(SPEC_DIR / 'RecursionDepth.cfg')])
+    assert r.returncode == 0
+    assert d['vars'] == ['n']
+
+    r, d = check_counts(SPEC_DIR / 'ResolutionTail.tla',
+                        {'status': 'ok', 'generated': 4, 'distinct': 3, 'depth': 3},
+                        ['--cfg', str(SPEC_DIR / 'ResolutionTail.cfg')])
+    assert r.returncode == 0
+    assert d['vars'] == ['y']
+    t = run(SPEC_DIR / 'ResolutionTail.tla', ['--cfg', str(SPEC_DIR / 'ResolutionTail.cfg')])
+    assert t.returncode == 0
+    assert 'Model checking completed. No error has been found.' in t.stdout
+
+    r, d = check_counts(SPEC_DIR / 'FairnessInstance.tla',
+                        {'status': 'ok', 'generated': 5, 'distinct': 4, 'depth': 4},
+                        ['--cfg', str(SPEC_DIR / 'FairnessInstance.cfg')])
+    assert r.returncode == 0
+    t = run(SPEC_DIR / 'FairnessInstance.tla', ['--cfg', str(SPEC_DIR / 'FairnessInstance.cfg')])
+    assert t.returncode == 0
+    assert 'unknown operator' not in t.stderr
+
 
 if __name__ == '__main__':
     sys.exit(main())
