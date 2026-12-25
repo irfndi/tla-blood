@@ -768,7 +768,7 @@ priv fn eval_let_eager(m: Module, defs: Vec<(str, Vec<str>, Expr)>, body: Expr, 
             for d in m.defs {
                 local_defs.push(d.clone())
             }
-            let extended = Module { name: m.name.clone(), vars: m.vars.clone(), defs: local_defs.clone(), extends: [], instances: [], constants: m.constants.clone(), index: def_index(local_defs) }
+            let extended = Module { name: m.name.clone(), vars: m.vars.clone(), defs: local_defs.clone(), extends: [], instances: [], constants: m.constants.clone(), index: def_index(local_defs), assumes: m.assumes.clone() }
             eval_expr(extended, body, saved)?
         },
     }
@@ -899,7 +899,7 @@ pub fn eval_expr(m: Module, e: Expr, move env: Env) -> Vec<Outcome> fails { Eval
                 for d in m.defs {
                     local_defs.push(d.clone())
                 }
-                let extended = Module { name: m.name.clone(), vars: m.vars.clone(), defs: local_defs.clone(), extends: [], instances: [], constants: m.constants.clone(), index: def_index(local_defs) }
+                let extended = Module { name: m.name.clone(), vars: m.vars.clone(), defs: local_defs.clone(), extends: [], instances: [], constants: m.constants.clone(), index: def_index(local_defs), assumes: m.assumes.clone() }
                 eval_expr(extended, body, env)?
             }
         },
@@ -1657,6 +1657,18 @@ priv fn parse_int_text(text: str) -> Option<u64> {
         }
     }
     if ok { .Some(n) } else { .None }
+}
+
+priv fn parse_signed_int_text(text: str) -> Option<i64> {
+    if text.len() == 0 {
+        return .None
+    }
+    let neg = text.starts_with("-")
+    let body = if neg || text.starts_with("+") { text[1..text.len()].clone() } else { text.clone() }
+    match parse_int_text(body) {
+        .Some(v) => if neg { .Some(0i64 - v.to_i64()) } else { .Some(v.to_i64()) },
+        .None => .None,
+    }
 }
 
 priv fn collect_conjuncts(e: Expr, mut out: Vec<Expr>) {
@@ -2862,7 +2874,7 @@ priv fn eval_op_call(m: Module, name: str, args: Vec<Expr>, move env: Env) -> Ve
     }
     if name == "IOExec" && args.len() >= 1 {
         let rec: Vec<(str, Value)> = []
-        rec.push(("exit", Value.Int(0)))
+        rec.push(("exitValue", Value.Int(0)))
         rec.push(("stdout", Value.Str("")))
         rec.push(("stderr", Value.Str("")))
         return outcome(make_rec(rec), env)
@@ -3532,9 +3544,9 @@ priv fn eval_op_call(m: Module, name: str, args: Vec<Expr>, move env: Env) -> Ve
     }
     if name == "atoi" && args.len() == 1 {
         let o = eval_single(m, args[0].clone(), env)?
-        let n: Option<u64> = match o.value { Value.Str(text) => parse_int_text(text), _ => .None }
+        let n: Option<i64> = match o.value { Value.Str(text) => parse_signed_int_text(text), _ => .None }
         match n {
-            .Some(v) => return outcome(Value.Int(v.to_i64()), o.env),
+            .Some(v) => return outcome(Value.Int(v), o.env),
             .None => return outcome(Value.Int(0), o.env),
         }
     }
@@ -4975,6 +4987,8 @@ pub fn eval_value(m: Module, e: Expr, env: Env) -> Value fails { EvalError, NotP
                     let a = eval_value(m, left, env.clone())?
                     let b = eval_value(m, right, env)?
                     match (a.clone(), b.clone()) {
+                        (Value.Set(xs), _) if xs.len() == 0 => make_set([]),
+                        (_, Value.Set(ys)) if ys.len() == 0 => make_set([]),
                         (Value.Set(xs), Value.Set(ys)) => {
                             let items: Vec<Value> = []
                             for x in xs {
@@ -5434,6 +5448,8 @@ priv fn eval_binary(m: Module, op: BinOp, left: Expr, right: Expr, move env: Env
             let lo = eval_single(m, left, env.clone())?
             let ro = eval_single(m, right, lo.env.clone())?
             match (lo.value.clone(), ro.value.clone()) {
+                (Value.Set(a), _) if a.len() == 0 => outcome(make_set([]), ro.env),
+                (_, Value.Set(b)) if b.len() == 0 => outcome(make_set([]), ro.env),
                 (Value.Set(a), Value.Set(b)) => {
                     let flatten_left = match left.clone() { Expr.Binary(BinOp.Cartesian, _, _) => true, _ => false }
                     let items: Vec<Value> = []
@@ -5942,6 +5958,40 @@ priv fn enumerable_set(m: Module, v: Value) -> Option<Vec<Value>> fails { EvalEr
             },
             .None => .None,
         },
+        Value.SeqSet(base) => match enumerable_set(m, base)? {
+            .Some(items) => {
+                let out: Vec<Value> = []
+                out.push(Value.Seq([]))
+                let level: Vec<Vec<Value>> = []
+                for x0 in items.clone() {
+                    let one: Vec<Value> = []
+                    one.push(x0.clone())
+                    level.push(one)
+                }
+                let depth: u64 = 1
+                while level.len() > 0 && depth < 8 && out.len() + level.len() <= 128u64 {
+                    for p in level.clone() {
+                        out.push(Value.Seq(p.clone()))
+                    }
+                    let next: Vec<Vec<Value>> = []
+                    for p in level {
+                        for x0 in items.clone() {
+                            let q = p.clone()
+                            q.push(x0.clone())
+                            next.push(q)
+                        }
+                    }
+                    if next.len() + out.len() > 128 {
+                        level.clear()
+                    } else {
+                        level = next
+                    }
+                    depth += 1
+                }
+                .Some(out)
+            },
+            .None => .None,
+        },
         Value.LazySet(dom, name, body, cap, _) => match enumerable_set(m, dom)? {
             .Some(items) => {
                 let out: Vec<Value> = []
@@ -6094,6 +6144,24 @@ priv fn expr_uses_name(e: Expr, name: str) -> bool {
     }
 }
 
+priv fn powerset_witnesses(base: Value) -> Vec<Value> {
+    let out: Vec<Value> = []
+    out.push(make_set([]))
+    match base.clone() {
+        Value.Set(xs) => {
+            out.push(make_set(xs.clone()))
+            let n = if xs.len() <= 64 { xs.len() } else { 64u64 }
+            for i in 0..n {
+                out.push(make_set([xs[i].clone()]))
+            }
+        },
+        _ => {
+            out.push(base.clone())
+        },
+    }
+    out
+}
+
 priv fn eval_quant(m: Module, kind: QuantKind, binders: Vec<Binder>, body: Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     for bi in binders.clone() {
         let dv = try { eval_single(m, bi.domain.clone(), env.clone())? } catch { EvalError { .. } => Outcome { value: Value.Int(0), env: env.clone() } }
@@ -6111,19 +6179,29 @@ priv fn eval_quant(m: Module, kind: QuantKind, binders: Vec<Binder>, body: Expr,
         let b = binders[0].clone()
         let dom = eval_single(m, b.domain.clone(), env.clone())?
         if dom.value is Value.Powerset(_) && enumerable_set(m, dom.value.clone())? is .None {
+            let base_val = match dom.value.clone() { Value.Powerset(x) => x, _ => Value.Set([]) }
             if kind is .Exists {
-                let e2 = bind_binder(dom.env.clone(), b.name.clone(), Value.Set([]))
-                let bos = eval_expr(m, body.clone(), e2)?
+                let candidates: Vec<Value> = []
+                if expr_uses_name(body.clone(), b.name.clone()) {
+                    for w in powerset_witnesses(base_val.clone()) { candidates.push(w.clone()) }
+                } else {
+                    candidates.push(Value.Set([]))
+                }
                 let hits: Vec<Outcome> = []
-                for o in bos {
-                    match o.value {
-                        Value.Bool(true) => { hits.push(o.clone()) },
-                        _ => (),
+                for cand in candidates {
+                    let e2 = bind_binder(dom.env.clone(), b.name.clone(), cand)
+                    let bos = eval_expr(m, body.clone(), e2)?
+                    for o in bos {
+                        match o.value {
+                            Value.Bool(true) => { hits.push(o.clone()) },
+                            _ => (),
+                        }
                     }
                 }
                 if hits.len() > 0 {
                     return hits
                 }
+                return outcome(Value.Bool(false), dom.env)
             } else {
                 if !expr_uses_name(body.clone(), b.name.clone()) {
                     let e2 = bind_binder(dom.env.clone(), b.name.clone(), Value.Set([]))
@@ -6137,6 +6215,19 @@ priv fn eval_quant(m: Module, kind: QuantKind, binders: Vec<Binder>, body: Expr,
                         }
                     }
                     return outcome(Value.Bool(all), env)
+                } else {
+                    for cand in powerset_witnesses(base_val.clone()) {
+                        let e2 = bind_binder(dom.env.clone(), b.name.clone(), cand)
+                        let bos = eval_expr(m, body.clone(), e2)?
+                        for o in bos {
+                            match o.value {
+                                Value.Bool(true) => (),
+                                Value.Bool(false) => return outcome(Value.Bool(false), dom.env),
+                                _ => fail EvalError { message: "\\A body must be a boolean" },
+                            }
+                        }
+                    }
+                    return outcome(Value.Bool(true), env)
                 }
             }
         }
@@ -6901,6 +6992,27 @@ priv fn refs_from_roots(m: Module, roots: Vec<str>) -> Vec<str> {
     names
 }
 
+/// Evaluate the module's top-level ASSUME clauses in an empty state. Returns the
+/// TLC-style message for the first assumption that evaluates to FALSE, or None.
+pub fn check_assumptions(m: Module) -> Option<str> {
+    for a in m.assumes.clone() {
+        let outs = try { eval_expr(m, a.4.clone(), Env.new())? } catch {
+            EvalError { message } => {
+                return .Some("Assumption line ${a.0}, col ${a.1} to line ${a.2}, col ${a.3} of module ${m.name} could not be evaluated: $message.")
+            },
+        }
+        for o in outs {
+            match o.value {
+                Value.Bool(false) => {
+                    return .Some("Assumption line ${a.0}, col ${a.1} to line ${a.2}, col ${a.3} of module ${m.name} is false.")
+                },
+                _ => (),
+            }
+        }
+    }
+    .None
+}
+
 pub fn with_const_cache_roots(move m: Module, roots: Vec<str>) -> Module {
     if m.cached.len() > 0 || m.defs.len() == 0 {
         return m
@@ -6919,6 +7031,7 @@ pub fn with_const_cache_roots(move m: Module, roots: Vec<str>) -> Module {
         constants: m.constants.clone(),
         index: m.index.clone(),
         cached: m.cached.clone(),
+        assumes: m.assumes.clone(),
     }
     for idx in 0..m.defs.len() {
         let name = m.defs[idx].name.clone()

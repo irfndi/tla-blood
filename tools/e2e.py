@@ -987,6 +987,32 @@ def recursion_depth_nested_let_and_instance_resolution_tail():
     assert 'unknown operator' not in t.stderr
 
 
+@case
+def eval_core_seam_regressions():
+    ok_cases = [
+        ('LetPrime', {'generated': 2, 'distinct': 1}),
+        ('RecursiveOpEnv', {'generated': 3, 'distinct': 2}),
+        ('CfgMultiConst', {'generated': 10, 'distinct': 3}),
+        ('NestedInstanceParam', {'generated': 14, 'distinct': 7}),
+        ('Override', {'generated': 145, 'distinct': 64, 'depth': 10}),
+        ('Binders', {'generated': 4, 'distinct': 3}),
+        ('EnabledInstance', {'generated': 3, 'distinct': 2}),
+        ('FunSetSymbolic', {'generated': 2, 'distinct': 1}),
+        ('EvalStdlibHooks', {'generated': 2, 'distinct': 1}),
+    ]
+    for name, counts in ok_cases:
+        expected = dict(counts)
+        expected['status'] = 'ok'
+        r, d = check_counts(SPEC_DIR / f'{name}.tla', expected,
+                            ['--cfg', str(SPEC_DIR / f'{name}.cfg')])
+        assert r.returncode == 0, (name, r.returncode, d)
+
+    spec = SPEC_DIR / 'SubsetSymbolic.tla'
+    r, d = check_counts(spec, {'status': 'invariant', 'name': 'Inv', 'distinct': 4},
+                        ['--cfg', str(SPEC_DIR / 'SubsetSymbolic.cfg')])
+    assert r.returncode == 12, (r.returncode, d)
+
+
 if __name__ == '__main__':
     sys.exit(main())
 
