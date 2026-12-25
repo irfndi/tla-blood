@@ -21,8 +21,9 @@ npm install -g everystate   # optional differential oracle
 ## Run
 
 ```sh
-# full corpus (2063 configs), writes tools/bench/results.md + results.json
-python3 tools/bench/run_bench.py --bin ./tla-blood --timeout 2 --workers 1
+# full corpus (6,623 configs), writes tools/bench/results.md + results.json
+python3 tools/bench/run_bench.py --bin ./tla-blood --timeout 2 --workers 4 \
+  --lock ~/.capy/work/bench.lock
 
 # fast tla-blood-only pass over one source directory
 python3 tools/bench/run_bench.py --bin ./tla-blood --source everystate --no-everystate
