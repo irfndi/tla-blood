@@ -1482,6 +1482,21 @@ def cli_round2_ts_conventions_and_subcommands():
         assert r.returncode == 0 and '"type":"summary"' in r.stdout and '"failed":0' in r.stdout, (r.returncode, r.stdout, r.stderr)
 
 
+@case
+def eval_soundness_wave_regressions():
+    cases = [
+        ('CartesianChain', {'generated': 2, 'distinct': 1}),
+        ('SeqIntervalFunc', {'generated': 2, 'distinct': 1}),
+        ('BagsPrecedence', {'generated': 2, 'distinct': 1}),
+    ]
+    for name, counts in cases:
+        expected = dict(counts)
+        expected['status'] = 'ok'
+        r, d = check_counts(SPEC_DIR / f'{name}.tla', expected,
+                            ['--cfg', str(SPEC_DIR / f'{name}.cfg')])
+        assert r.returncode == 0, (name, r.returncode, d)
+
+
 if __name__ == '__main__':
     sys.exit(main())
 
