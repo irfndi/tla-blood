@@ -1206,6 +1206,142 @@ def missing_extends_and_tla_library_dirs():
         assert r.returncode == 0 and d['status'] == 'ok', d
 
 
+
+@case
+def cli_round2_tool_coverage_and_dump_parity():
+    spec = SPEC_DIR / 'Counter.tla'
+    r = run(spec, ['-tool'])
+    assert r.returncode == 0, r
+    out = r.stdout
+    for code in ('2262', '2187', '2220', '2219', '2185', '2189', '2190', '2193', '2199', '2194', '2186'):
+        assert f'@!@!@STARTMSG {code}:0 @!@!@' in out, (code, out)
+        assert f'@!@!@ENDMSG {code} @!@!@' in out, (code, out)
+    assert 'Parsing file ' in out and 'SANY finished.' in out
+    assert out.find('STARTMSG 2193') < out.find('STARTMSG 2199')
+
+    with tempfile.TemporaryDirectory() as tmp:
+        inv = Path(tmp) / 'inv.cfg'
+        inv.write_text('INIT Init\nNEXT Next\nINVARIANT NeverFour\nCHECK_DEADLOCK FALSE\n')
+        t = run(spec, ['-tool', '-config', str(inv)])
+        assert t.returncode == 12, t.returncode
+        for code in ('2110:1', '2121:1', '2217:4', '2199:0', '2194:0', '2186:0'):
+            assert f'STARTMSG {code}' in t.stdout, (code, t.stdout)
+        assert '2: <Inc line ' in t.stdout and 'ENDMSG 2217' in t.stdout
+
+    dl = run(SPEC_DIR / 'Deadlock.tla', ['-tool'])
+    assert dl.returncode == 11 and 'STARTMSG 2114:1' in dl.stdout and 'STARTMSG 2121:1' in dl.stdout, dl.stdout
+    lv = run(SPEC_DIR / 'LivenessLeadsTo.tla', ['-tool', '-config', str(SPEC_DIR / 'LivenessBadLeads.cfg')])
+    assert lv.returncode == 13 and 'STARTMSG 2116:1' in lv.stdout and 'STARTMSG 2264:1' in lv.stdout, lv.stdout
+    with tempfile.TemporaryDirectory() as tmp:
+        bad = Path(tmp) / 'BadT.tla'
+        bad.write_text('---- MODULE BadT ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = \n====\n')
+        (Path(tmp) / 'BadT.cfg').write_text('INIT Init\nNEXT Next\n')
+        pe = run(bad, ['-tool'])
+        assert pe.returncode == 150 and 'STARTMSG 3002:1' in pe.stdout and 'ENDMSG 2262' in pe.stdout, (pe.returncode, pe.stdout, pe.stderr)
+
+    c = run(spec, ['-coverage', '1'])
+    assert c.returncode == 0, c.returncode
+    assert '<Init line 5, col 1 to line 5, col 4 of module Counter>: 1:1' in c.stdout, c.stdout
+    assert '<Inc line 7, col 1 to line 7, col 3 of module Counter>: 12:12' in c.stdout, c.stdout
+    assert '<Reset line 11, col 1 to line 11, col 5 of module Counter>: 2:3' in c.stdout, c.stdout
+    assert 'End of statistics.' in c.stdout
+    cj, cd = json_case(spec, ['-coverage', '1'])
+    assert len(cd['coverage']) == 3, cd
+    assert cd['coverage'][0]['init'] is True and cd['coverage'][0]['distinct'] == 1 and cd['coverage'][0]['generated'] == 1
+    assert cd['coverage'][1]['distinct'] == 12 and cd['coverage'][1]['generated'] == 12
+    assert 'init' not in cd['coverage'][1]
+    assert cd['coverage'][2]['distinct'] == 2 and cd['coverage'][2]['generated'] == 3
+
+    with tempfile.TemporaryDirectory() as tmp:
+        dot = Path(tmp) / 'g.dot'
+        r, d = json_case(spec, ['-dump', 'dot,actionlabels', str(dot)])
+        txt = dot.read_text()
+        assert 'strict digraph DiskGraph' in txt and 'subgraph cluster_graph' in txt, txt
+        assert 'label="Inc"' in txt and 'label="Reset"' in txt and 'style = filled' in txt, txt
+        plain = Path(tmp) / 'plain.dot'
+        json_case(spec, ['-dump', 'dot', str(plain)])
+        assert 'label="Inc"' not in plain.read_text()
+        proj = Path(tmp) / 'p'
+        json_case(spec, ['-dump', 'projected:n', str(proj)])
+        pd = json.loads(Path(str(proj) + '.json').read_text())
+        assert pd['variable'] == 'n' and pd['initial'] == ['0'], pd
+        acts = {e['from'] + '->' + e['to']: e['actions'] for e in pd['edges']}
+        assert acts['4->0'] == ['Reset'] and acts['0->1'] == ['Inc'], acts
+        bad = run(spec, ['-dump', 'projected:zz', str(Path(tmp) / 'q')])
+        assert bad.returncode == 1 and 'no variable zz' in bad.stderr, (bad.returncode, bad.stderr)
+
+
+@case
+def cli_round2_simulation_parity():
+    spec = SPEC_DIR / 'Counter.tla'
+    r, d = json_case(spec, ['-simulate', 'num=3', '-seed', '1', '-depth', '2'])
+    assert r.returncode == 0, r.returncode
+    assert d['status'] == 'ok' and d['mode'] == 'simulate' and d['generated'] == 7, d
+    assert d['distinct'] == -1 and d['queue'] == -1 and d['depth'] == 3, d
+    assert d['traces'] == 3 and d['seed'] == 1 and d['aril'] == 0, d
+    assert 'vars' not in d, d
+    r, g = json_case(spec, ['-generate', 'num=3', '-seed', '1', '-depth', '2'])
+    assert g['mode'] == 'generate' and g['generated'] == 7, g
+    r, a = json_case(spec, ['-simulate', 'num=2', '-seed', '1', '-aril', '5', '-depth', '2'])
+    assert a['aril'] == 5 and a['generated'] == 5, a
+    r, e = json_case(spec, ['-simulate', '-seed', '1', '-depth', '1'])
+    assert e['traces'] == 1000 and e['generated'] == 1001 and e['seed'] == 1, e
+    t = run(spec, ['-simulate', 'num=2', '-seed', '1', '-depth', '2'])
+    assert t.returncode == 0 and 'Running Random Simulation with seed 1' in t.stdout, t.stdout
+    assert 'Simulation using seed 1 and aril 0' in t.stdout and 'The number of states generated: 5' in t.stdout, t.stdout
+    with tempfile.TemporaryDirectory() as tmp:
+        prefix = Path(tmp) / 'gen'
+        r, f = json_case(spec, ['-generate', 'num=2,file=' + str(prefix), '-seed', '1', '-depth', '1'])
+        assert r.returncode == 0 and Path(str(prefix) + '_0_0').exists() and Path(str(prefix) + '_0_1').exists(), f
+        body = Path(str(prefix) + '_0_0').read_text()
+        assert 'STATE_1 ==' in body and 'STATE_2 ==' in body, body
+        inv = Path(tmp) / 'inv.cfg'
+        inv.write_text('INIT Init\nNEXT Next\nINVARIANT NeverFour\nCHECK_DEADLOCK FALSE\n')
+        rv, dv = json_case(spec, ['-simulate', 'num=5', '-seed', '3', '-depth', '20', '-config', str(inv)])
+        assert rv.returncode == 12 and dv['status'] == 'invariant' and dv['name'] == 'NeverFour', dv
+
+
+@case
+def cli_round2_ts_conventions_and_subcommands():
+    spec = SPEC_DIR / 'Counter.tla'
+    r = subprocess.run([str(BINARY), '-json', str(spec)[:-4]], capture_output=True, text=True)
+    assert r.returncode == 0 and '"status":"ok"' in r.stdout, (r.returncode, r.stdout, r.stderr)
+    r = subprocess.run([str(BINARY), '-json', str(SPEC_DIR / 'Counter.cfg')], capture_output=True, text=True)
+    assert r.returncode == 0 and '"status":"ok"' in r.stdout, (r.returncode, r.stdout, r.stderr)
+    r = subprocess.run([str(BINARY), '-json', '-checkDeadlock', '-frame', '-strictThrows', '-calls', str(spec)],
+                       capture_output=True, text=True)
+    assert r.returncode == 0 and '"status":"ok"' in r.stdout, (r.returncode, r.stdout, r.stderr)
+    with tempfile.TemporaryDirectory() as tmp:
+        t = Path(tmp)
+        (t / 'Emb.tla').write_text('---- MODULE Emb ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x\' = (x + 1) % 3\n====\n---- CONFIG Emb ----\nINIT Init\nNEXT Next\n====\n')
+        r, d = json_case(t / 'Emb.tla', ['-config', str(t / 'Emb.tla')])
+        assert d['status'] == 'ok' and d['generated'] == 4 and d['distinct'] == 3, d
+        (t / 'Empty.tla').write_text('---- MODULE Empty ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x\' = (x + 1) % 3\n====\n---- CONFIG Empty ----\n====\n')
+        r, d = json_case(t / 'Empty.tla', ['-config', str(t / 'Empty.tla')])
+        assert r.returncode == 151 and d['status'] == 'setup-error' and d['kind'] == 'config', d
+        (t / 'Counter.tla').write_text(spec.read_text())
+        (t / 'Counter.cfg').write_text((SPEC_DIR / 'Counter.cfg').read_text())
+        d = t / 'dir'
+        d.mkdir()
+        (d / 'Counter.tla').write_text(spec.read_text())
+        (d / 'Counter.cfg').write_text((SPEC_DIR / 'Counter.cfg').read_text())
+        r = subprocess.run([str(BINARY), '-json', str(d)], capture_output=True, text=True)
+        assert r.returncode == 0 and '"status":"ok"' in r.stdout, (r.returncode, r.stdout, r.stderr)
+        r = subprocess.run([str(BINARY), '-json', str(spec), str(SPEC_DIR / 'Queue.tla')], capture_output=True, text=True)
+        assert r.returncode == 0 and r.stdout.count('"status":"ok"') == 2, (r.returncode, r.stdout, r.stderr)
+        pc = t / 'PCal2.tla'
+        pc.write_text('---- MODULE PCal2 ----\nEXTENDS Naturals\n(*--algorithm Counter\nvariables x = 0;\nbegin\n  while x < 2 do\n    x := x + 1;\n  end while;\nend algorithm;*)\n====\n')
+        r = subprocess.run([str(BINARY), 'pcal', str(pc)], capture_output=True, text=True)
+        assert r.returncode == 0 and 'BEGIN TRANSLATION' in pc.read_text(), (r.returncode, r.stdout, r.stderr)
+        assert (t / 'PCal2.cfg').exists() and 'SPECIFICATION Spec' in (t / 'PCal2.cfg').read_text()
+        r = subprocess.run([str(BINARY), 'pcal', '--check', str(pc)], capture_output=True, text=True)
+        assert r.returncode == 0, (r.returncode, r.stdout, r.stderr)
+        r = subprocess.run([str(BINARY), 'java', '-Xmx1g', 'tlc2.TLC', '-json', str(spec)], capture_output=True, text=True)
+        assert r.returncode == 0 and '"status":"ok"' in r.stdout, (r.returncode, r.stdout, r.stderr)
+        r = subprocess.run([str(BINARY), 'test', '-json', str(spec)], capture_output=True, text=True)
+        assert r.returncode == 0 and '"type":"summary"' in r.stdout and '"failed":0' in r.stdout, (r.returncode, r.stdout, r.stderr)
+
+
 if __name__ == '__main__':
     sys.exit(main())
 

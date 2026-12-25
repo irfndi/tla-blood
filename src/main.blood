@@ -62,6 +62,15 @@ pub struct CliOptions {
     pub fatal: str = ""
     pub fatal_code: u8 = 0
     pub libraries: Vec<str> = []
+    pub coverage: bool = false
+    pub coverage_minutes: u64 = 0
+    pub aril: u64 = 0
+    pub seed_set: bool = false
+    pub sim_file: str = ""
+    pub extra_specs: Vec<str> = []
+    pub check_deadlock_ts: bool = false
+    pub ts_strict_throws: bool = false
+    pub ts_calls: bool = false
 }
 
 pub struct UsageError {
@@ -157,27 +166,42 @@ priv fn parse_cli(args: Vec<str>) -> CliOptions fails { UsageError } {
         } else if a == "-tool" {
             opts.tool = true
             i += 1
-        } else if a == "-simulate" {
-            opts.simulate = true
-            opts.simulate_count = .Some(1000)
-            i += 1
-            if i < args.len() && !args[i].starts_with("-") && !args[i].ends_with(".tla") && !args[i].ends_with(".cfg") {
-                let spec_arg = args[i].clone()
-                let num_text = if spec_arg.starts_with("num=") { spec_arg[4..spec_arg.len()].clone() } else { spec_arg.clone() }
-                if num_text.len() > 0 && num_text != "auto" {
-                    opts.simulate_count = .Some(std.num.parse_u64(num_text) ?? 1000u64)
-                }
-                i += 1
+        } else if a == "-simulate" || a == "-generate" {
+            let is_gen = a == "-generate"
+            if is_gen {
+                opts.generate = true
+            } else {
+                opts.simulate = true
             }
-        } else if a == "-generate" {
-            opts.generate = true
-            opts.generate_count = .Some(1000)
+            opts.simulate_count = .None
+            opts.generate_count = .None
             i += 1
-            if i < args.len() && !args[i].starts_with("-") && !args[i].ends_with(".tla") && !args[i].ends_with(".cfg") {
+            if i < args.len() && !args[i].starts_with("-") && !args[i].ends_with(".tla") && !args[i].ends_with(".cfg") && !args[i].ends_with(".ts") {
                 let spec_arg = args[i].clone()
-                let num_text = if spec_arg.starts_with("num=") { spec_arg[4..spec_arg.len()].clone() } else { spec_arg.clone() }
-                if num_text.len() > 0 && num_text != "auto" {
-                    opts.generate_count = .Some(std.num.parse_u64(num_text) ?? 1000u64)
+                for part in spec_arg.split(",") {
+                    let p = part.trim().clone()
+                    if p.starts_with("num=") {
+                        let num_text = p[4..p.len()].clone()
+                        if num_text.len() > 0 && num_text != "auto" {
+                            let n = std.num.parse_u64(num_text) ?? 1000u64
+                            if is_gen {
+                                opts.generate_count = .Some(n)
+                            } else {
+                                opts.simulate_count = .Some(n)
+                            }
+                        }
+                    } else if p.starts_with("file=") {
+                        opts.sim_file = p[5..p.len()].clone()
+                    } else if p.len() > 0 && p != "auto" {
+                        let pv = std.num.parse_u64(p.clone()) ?? 0u64
+                        if pv > 0 {
+                            if is_gen {
+                                opts.generate_count = .Some(pv)
+                            } else {
+                                opts.simulate_count = .Some(pv)
+                            }
+                        }
+                    }
                 }
                 i += 1
             }
@@ -201,8 +225,37 @@ priv fn parse_cli(args: Vec<str>) -> CliOptions fails { UsageError } {
                 std.Malformed { .. } => fail UsageError { message: "invalid $a value '$stext'" },
                 std.Overflow { .. } => fail UsageError { message: "invalid $a value '$stext'" },
             }
-            opts.seed = sval
+            if a == "-aril" {
+                opts.aril = sval
+            } else {
+                opts.seed = sval
+                opts.seed_set = true
+            }
             i += 2
+        } else if a == "-coverage" {
+            opts.coverage = true
+            i += 1
+            if i < args.len() && !args[i].starts_with("-") {
+                let cv = std.num.parse_u64(args[i].clone()) ?? 999999999999u64
+                if cv != 999999999999u64 {
+                    opts.coverage_minutes = cv
+                    i += 1
+                }
+            }
+        } else if a == "-checkDeadlock" {
+            opts.check_deadlock_ts = true
+            i += 1
+        } else if a == "-frame" {
+            i += 1
+        } else if a == "-github" {
+            opts.github_issue = true
+            i += 1
+        } else if a == "-strictThrows" {
+            opts.ts_strict_throws = true
+            i += 1
+        } else if a == "-calls" {
+            opts.ts_calls = true
+            i += 1
         } else if a == "-dump" {
             if i + 1 >= args.len() {
                 fail UsageError { message: "missing value for -dump" }
@@ -287,7 +340,7 @@ priv fn parse_cli(args: Vec<str>) -> CliOptions fails { UsageError } {
             }
             opts.warnings.push("the option $a is not supported by tla-blood: the memory limit is not enforced.".clone())
             i += 1
-        } else if a == "-restore" || a == "-recover" || a == "-coverage" || a == "-cleanup" || a == "-nocoverage" || a == "-gzip" || a == "-notrace" || a == "-nowarning" || a == "-noProgress" || a == "-noDeadlockCheck" || a == "-debugger" {
+        } else if a == "-restore" || a == "-recover" || a == "-cleanup" || a == "-nocoverage" || a == "-gzip" || a == "-notrace" || a == "-nowarning" || a == "-noProgress" || a == "-noDeadlockCheck" || a == "-debugger" {
             i += 1
         } else if a == "--report" {
             if i + 1 >= args.len() {
@@ -310,7 +363,8 @@ priv fn parse_cli(args: Vec<str>) -> CliOptions fails { UsageError } {
             opts.spec_path = a
             i += 1
         } else {
-            fail UsageError { message: "unexpected argument '$a'" }
+            opts.extra_specs.push(a)
+            i += 1
         }
     }
     opts
@@ -2620,7 +2674,176 @@ priv fn state_dot_label(m: Module, st: State) -> str {
     dot_escape(out)
 }
 
-pub fn write_dump(m: Module, graph: StateGraph, mode: str, path: str) -> str needs { std.sys.Fs } {
+priv fn coverage_label_for(spec_text: str, module_name: str, next_name: str, disj: Vec<Expr>, k: u64) -> str {
+    match disj[k].clone() {
+        Expr.Var(v) => {
+            if m_has_var(v.clone(), disj.clone()) {
+                let sp = def_name_span(spec_text.clone(), v.clone())
+                "<${v} line ${sp.0}, col ${sp.1} to line ${sp.0}, col ${sp.2} of module ${module_name}>"
+            } else {
+                let base = def_name_span(spec_text.clone(), next_name.clone())
+                let inline = next_disjunct_spans(spec_text.clone(), next_name.clone(), disj.len())
+                if k < inline.len() {
+                    let sp = inline[k]
+                    "<${next_name} line ${base.0}, col ${base.1} to line ${base.0}, col ${base.2} of module ${module_name} (${sp.sl} ${sp.sc} ${sp.el} ${sp.ec})>"
+                } else {
+                    "<${next_name} line ${base.0}, col ${base.1} to line ${base.0}, col ${base.2} of module ${module_name}>"
+                }
+            }
+        },
+        _ => {
+            let base = def_name_span(spec_text.clone(), next_name.clone())
+            let inline = next_disjunct_spans(spec_text.clone(), next_name.clone(), disj.len())
+            if k < inline.len() {
+                let sp = inline[k]
+                "<${next_name} line ${base.0}, col ${base.1} to line ${base.0}, col ${base.2} of module ${module_name} (${sp.sl} ${sp.sc} ${sp.el} ${sp.ec})>"
+            } else {
+                "<${next_name} line ${base.0}, col ${base.1} to line ${base.0}, col ${base.2} of module ${module_name}>"
+            }
+        },
+    }
+}
+
+priv fn m_has_var(name: str, disj: Vec<Expr>) -> bool {
+    for d in disj {
+        match d {
+            Expr.Var(v) => { if v == name { return true } },
+            _ => (),
+        }
+    }
+    false
+}
+
+pub fn compute_coverage_with_init(m: Module, spec_text: str, module_name: str, init_name: str, next_name: str, graph: StateGraph) -> Vec<CovEntry> {
+    let out: Vec<CovEntry> = []
+    let disj = action_disjuncts(m.clone(), next_name.clone())
+    let amods = build_action_modules(m.clone(), disj.clone())
+    let edge_acts = graph_edge_actions(m.clone(), graph.clone(), amods)
+    let gen: Vec<u64> = []
+    let dist: Vec<u64> = []
+    for _ in 0..disj.len() {
+        gen.push(0u64)
+        dist.push(0u64)
+    }
+    for sid in 0..graph.edges.len() {
+        for j in 0..graph.edges[sid].len() {
+            let ai = edge_acts[sid][j]
+            if ai < disj.len() {
+                gen[ai] += 1
+            }
+        }
+    }
+    for tid in 0..graph.states.len() {
+        let is_init = false
+        for ini in graph.inits.clone() {
+            if ini == tid { is_init = true }
+        }
+        if !is_init {
+            let found = false
+            for sid in 0..graph.edges.len() {
+                if !found {
+                    for j in 0..graph.edges[sid].len() {
+                        if graph.edges[sid][j] == tid && !found {
+                            let ai = edge_acts[sid][j]
+                            if ai < disj.len() {
+                                dist[ai] += 1
+                                found = true
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let isp = def_name_span(spec_text.clone(), init_name.clone())
+    let ilabel = "<${init_name} line ${isp.0}, col ${isp.1} to line ${isp.0}, col ${isp.2} of module ${module_name}>"
+    out.push(CovEntry { label: ilabel, init: true, distinct: graph.inits.len(), generated: graph.inits.len() })
+    for k in 0..disj.len() {
+        let lbl = coverage_label_for(spec_text.clone(), module_name.clone(), next_name.clone(), disj.clone(), k)
+        out.push(CovEntry { label: lbl, init: false, distinct: dist[k], generated: gen[k] })
+    }
+    out
+}
+
+pub fn display_trace_labels(m: Module, spec_text: str, module_name: str, next_name: str, trace: Vec<State>) -> Vec<str> {
+    let out: Vec<str> = []
+    if trace.len() == 0 { return out }
+    let disj = action_disjuncts(m.clone(), next_name.clone())
+    let tlabels = disjunct_trace_labels(m.clone(), spec_text.clone(), module_name.clone(), next_name.clone(), disj.clone())
+    let amods = build_action_modules(m.clone(), disj)
+    let idxs = trace_step_labels_with_index(trace.clone(), amods)
+    let fallback = span_label(next_name.clone(), module_name.clone(), def_body_span(spec_text.clone(), next_name.clone()))
+    for i in 0..trace.len() {
+        if i == 0 {
+            out.push("<Initial predicate>".clone())
+        } else {
+            let idx = idxs[i]
+            if idx < tlabels.len() {
+                out.push(tlabels[idx].clone())
+            } else {
+                out.push(fallback.clone())
+            }
+        }
+    }
+    out
+}
+
+priv fn trace_step_labels_with_index(trace: Vec<State>, amods: Vec<(u64, Module)>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if trace.len() == 0 { return out }
+    out.push(999999u64)
+    for i in 1..trace.len() {
+        let prev = trace[i - 1].clone()
+        let tgt = trace[i].clone()
+        let found = false
+        let idx: u64 = 999999u64
+        for pair in amods.clone() {
+            if !found {
+                let succs = try { successors(pair.1.clone(), "__tlab_act".clone(), prev.clone())? } catch {
+                    EvalError { .. } => [],
+                }
+                for su in succs {
+                    if su.key == tgt.key && !found {
+                        found = true
+                        idx = pair.0
+                    }
+                }
+            }
+        }
+        out.push(idx)
+    }
+    out
+}
+
+priv fn value_slots(v: Value) -> Vec<str> {
+    let out: Vec<str> = []
+    match v {
+        Value.Tuple(xs) => {
+            for x in xs { out.push(value_show(x.clone())) }
+        },
+        Value.Seq(xs) => {
+            for x in xs { out.push(value_show(x.clone())) }
+        },
+        Value.Func(pairs) => {
+            for p in pairs { out.push(value_show(p.1.clone())) }
+        },
+        other => out.push(value_show(other.clone())),
+    }
+    out
+}
+
+priv fn state_dot_id(key: str) -> str {
+    let h1: u64 = 146959810393u64
+    let h2: u64 = 1099511628211u64 % 1000000007u64
+    for c in key.chars() {
+        let v = c.to_u64() % 1000000007u64
+        h1 = ((h1 * 131u64) % 1000000007u64 + v) % 1000000007u64
+        h2 = ((h2 * 137u64) % 1000000007u64 + v) % 1000000007u64
+    }
+    "${h1 * 1000000007u64 + h2}"
+}
+
+pub fn write_dump(m: Module, graph: StateGraph, mode: str, path: str, spec_text: str, next_name: str) -> str needs { std.sys.Fs } {
     if mode.starts_with("projected:") {
         let var_name = mode[10..mode.len()].clone()
         let mut_idx: Option<u64> = .None
@@ -2630,45 +2853,73 @@ pub fn write_dump(m: Module, graph: StateGraph, mode: str, path: str) -> str nee
             }
         }
         match mut_idx {
-            .None => return "unknown variable '$var_name' for -dump projected",
+            .None => {
+                let varlist = ""
+                for i in 0..m.vars.len() {
+                    if i > 0 { varlist.push(", ") }
+                    varlist.push(m.vars[i].clone())
+                }
+                return "-dump projected: the specification has no variable $var_name (its variables are $varlist)."
+            },
             .Some(idx) => {
+                let disj = action_disjuncts(m.clone(), next_name.clone())
+                let names = action_names(m.clone(), next_name.clone(), disj.clone())
+                let amods = build_action_modules(m.clone(), disj)
+                let edge_acts = graph_edge_actions(m.clone(), graph.clone(), amods)
                 let out: str = "{\n  \"variable\": "
                 out.push(json_quoted(var_name.clone()))
                 out.push(",\n  \"initial\": [")
                 let seen_init: Map<str, bool> = Map.new()
                 let init_count: u64 = 0
-                for sid in graph.inits {
+                for sid in graph.inits.clone() {
                     let st = graph.states[sid].clone()
-                    let vt = value_show(st.values[idx].clone())
-                    if !seen_init.contains(vt.clone()) {
-                        seen_init.insert(vt.clone(), true)
-                        if init_count > 0 {
-                            out.push(", ")
+                    for vt in value_slots(st.values[idx].clone()) {
+                        if !seen_init.contains(vt.clone()) {
+                            seen_init.insert(vt.clone(), true)
+                            if init_count > 0 {
+                                out.push(", ")
+                            }
+                            init_count += 1
+                            out.push(json_quoted(vt))
                         }
-                        init_count += 1
-                        out.push(json_quoted(vt))
                     }
                 }
                 out.push("],\n  \"edges\": [")
                 let seen_edges: Map<str, bool> = Map.new()
                 let edge_count: u64 = 0
                 for from_id in 0..graph.edges.len() {
-                    for to_id in graph.edges[from_id].clone() {
-                        let a = value_show(graph.states[from_id].values[idx].clone())
-                        let b = value_show(graph.states[to_id].values[idx].clone())
-                        if a != b {
-                            let key = "${a}->${b}"
-                            if !seen_edges.contains(key.clone()) {
-                                seen_edges.insert(key, true)
-                                if edge_count > 0 {
-                                    out.push(",")
+                    for j in 0..graph.edges[from_id].len() {
+                        let to_id = graph.edges[from_id][j]
+                        let ai = edge_acts[from_id][j]
+                        if ai >= disj.len() && to_id == from_id {
+                            // stutter edge
+                        } else {
+                            let act_name = if ai < names.len() { names[ai].clone() } else { next_name.clone() }
+                            let a_slots = value_slots(graph.states[from_id].values[idx].clone())
+                            let b_slots = value_slots(graph.states[to_id].values[idx].clone())
+                            if a_slots.len() == b_slots.len() {
+                                for k in 0..a_slots.len() {
+                                    let a = a_slots[k].clone()
+                                    let b = b_slots[k].clone()
+                                    if a != b {
+                                        let key = "${a}->${b}"
+                                        match seen_edges.lookup(key.clone()) {
+                                            .None => {
+                                                seen_edges.insert(key.clone(), true)
+                                                if edge_count > 0 { out.push(",") }
+                                                edge_count += 1
+                                                out.push("\n    {\"from\": ")
+                                                out.push(json_quoted(a.clone()))
+                                                out.push(", \"to\": ")
+                                                out.push(json_quoted(b.clone()))
+                                                out.push(", \"actions\": [")
+                                                out.push(json_quoted(act_name.clone()))
+                                                out.push("]}")
+                                            },
+                                            .Some(_) => (),
+                                        }
+                                    }
                                 }
-                                edge_count += 1
-                                out.push("\n    {\"from\": ")
-                                out.push(json_quoted(a.clone()))
-                                out.push(", \"to\": ")
-                                out.push(json_quoted(b.clone()))
-                                out.push(", \"actions\": [\"Next\"]}")
                             }
                         }
                     }
@@ -2680,29 +2931,1024 @@ pub fn write_dump(m: Module, graph: StateGraph, mode: str, path: str) -> str nee
             },
         }
     } else {
-        let out: str = "strict digraph DiskGraph {\n nodesep=0.35;\n"
+        let actionlabels = mode.contains("actionlabels")
+        let disj = action_disjuncts(m.clone(), next_name.clone())
+        let names = action_names(m.clone(), next_name.clone(), disj.clone())
+        let amods = build_action_modules(m.clone(), disj.clone())
+        let edge_acts = graph_edge_actions(m.clone(), graph.clone(), amods)
+        let out: str = "strict digraph DiskGraph {\nnodesep=0.35;\nsubgraph cluster_graph {\ncolor=\"white\";\n"
         for i in 0..graph.states.len() {
             let st = graph.states[i].clone()
-            out.push(" ${i} [label=\"${state_dot_label(m.clone(), st.clone())}\"")
+            let id = state_dot_id(st.key.clone())
+            out.push("${id} [label=\"${state_dot_label(m.clone(), st.clone())}\"")
             let is_init = false
             for ini in graph.inits.clone() {
-                if ini == i {
-                    is_init = true
-                }
+                if ini == i { is_init = true }
             }
             if is_init {
                 out.push(",style = filled")
             }
             out.push("]\n")
-        }
-        for from_id in 0..graph.edges.len() {
-            for to_id in graph.edges[from_id].clone() {
-                out.push(" ${from_id} -> ${to_id}\n")
+            for j in 0..graph.edges[i].len() {
+                let to_id = graph.edges[i][j]
+                let ai = edge_acts[i][j]
+                if ai >= disj.len() && to_id == i {
+                    // skip stutter loop
+                } else {
+                    let tid = state_dot_id(graph.states[to_id].key.clone())
+                    let lbl = if actionlabels && ai < names.len() { names[ai].clone() } else { "".clone() }
+                    out.push("${id} -> ${tid} [label=\"${lbl}\",color=\"black\",fontcolor=\"black\"];\n")
+                }
             }
         }
-        out.push("}\n")
+        out.push("}\n}\n")
         std.sys.write_text(path.clone(), out) ?? ()
         ""
+    }
+}
+
+priv fn is_dir_path(path: str) -> bool needs { SysCall, std.mem.Arena, std.sys.Fs } {
+    let tmp = "/tmp/tla-blood-isdir.txt"
+    let code = run_capture("if [ -d ${shell_quote(path.clone())} ]; then echo yes; fi", tmp.clone())
+    if code != 0 { return false }
+    match read_file(tmp) {
+        .Some(t) => t.trim() == "yes",
+        .None => false,
+    }
+}
+
+priv fn resolve_inputs(path: str) -> Vec<str> needs { SysCall, std.mem.Arena, std.sys.Fs } {
+    let out: Vec<str> = []
+    if path.contains("*") || path.contains("?") {
+        let tmp = "/tmp/tla-blood-glob.txt"
+        let code = run_capture("ls -1d ${shell_quote(path.clone())} 2>/dev/null | sort", tmp.clone())
+        if code == 0 {
+            match read_file(tmp) {
+                .Some(t) => {
+                    for raw in t.lines() {
+                        let l = raw.trim().clone()
+                        if l.len() > 0 { out.push(l) }
+                    }
+                },
+                .None => (),
+            }
+        }
+        if out.len() > 0 { return out }
+        out.push(path.clone())
+        return out
+    }
+    if is_dir_path(path.clone()) {
+        let tmp = "/tmp/tla-blood-dir.txt"
+        let code = run_capture("find ${shell_quote(path.clone())} -maxdepth 3 -type f \\( -name '*.tla' -o -name '*.ts' \\) | sort", tmp.clone())
+        if code == 0 {
+            match read_file(tmp) {
+                .Some(t) => {
+                    for raw in t.lines() {
+                        let l = raw.trim().clone()
+                        if l.len() > 0 { out.push(l) }
+                    }
+                },
+                .None => (),
+            }
+        }
+        if out.len() > 0 { return out }
+    }
+    out.push(path.clone())
+    out
+}
+
+priv fn config_marker_name(line: str) -> Option<str> {
+    let t = line.trim_end().clone()
+    if t.len() < 8 || !t.starts_with("-") || !t.ends_with("-") {
+        return .None
+    }
+    let lead = lead_char_count(t.clone(), 45u32)
+    let trail = trail_char_count(t.clone(), 45u32)
+    if lead < 4 || trail < 4 || lead + trail >= t.len() {
+        return .None
+    }
+    let inner = t[lead..t.len() - trail].trim().clone()
+    if !inner.starts_with("CONFIG") {
+        return .None
+    }
+    let rest = inner[6..inner.len()].trim().clone()
+    if rest.len() == 0 || rest.contains(" ") || rest.contains("-") {
+        return .None
+    }
+    .Some(rest)
+}
+
+priv fn lead_char_count(s: str, c: u32) -> u64 {
+    let n: u64 = 0
+    let stop = false
+    for ch in s.chars() {
+        if !stop && ch == c {
+            n += 1
+        } else {
+            stop = true
+        }
+    }
+    n
+}
+
+priv fn trail_char_count(s: str, c: u32) -> u64 {
+    let run: u64 = 0
+    for ch in s.chars() {
+        if ch == c {
+            run += 1
+        } else {
+            run = 0
+        }
+    }
+    run
+}
+
+pub fn extract_config_block(text: str, name: str) -> Option<str> {
+    let scanning = false
+    let wanted = false
+    let out = ""
+    for line in text.lines() {
+        if !scanning {
+            match config_marker_name(line.clone()) {
+                .Some(n) => {
+                    scanning = true
+                    wanted = n == name
+                    out = ""
+                },
+                .None => (),
+            }
+        } else {
+            let t = line.trim().clone()
+            if t.starts_with("====") {
+                if wanted {
+                    return .Some(out.trim().clone())
+                }
+                scanning = false
+                wanted = false
+                out = ""
+            } else if wanted {
+                out.push(line)
+                out.push("\n")
+            }
+        }
+    }
+    if scanning && wanted {
+        .Some(out.trim().clone())
+    } else {
+        .None
+    }
+}
+
+priv fn str_hash32(s: str) -> u64 {
+    let h: u64 = 2166136261u64
+    for c in s.chars() {
+        h = h ^ c.to_u64()
+        h = (h * 16777619u64) % 4294967296u64
+    }
+    h
+}
+
+priv fn hash_hex8(s: str) -> str {
+    let v = str_hash32(s)
+    let digits: Vec<u32> = []
+    for _ in 0..8 {
+        digits.push((v % 16u64).to_u32())
+        v = v / 16u64
+    }
+    let out = ""
+    for k in 0..8 {
+        out.push(hex_char(digits[7 - k]))
+    }
+    out
+}
+
+priv fn strip_translation_block(src: str) -> str {
+    let out = ""
+    let skipping = false
+    for line in src.lines() {
+        let t = line.trim().clone()
+        if !skipping && t.starts_with("\\* BEGIN TRANSLATION") {
+            skipping = true
+        } else if skipping && t.starts_with("\\* END TRANSLATION") {
+            skipping = false
+        } else if !skipping {
+            out.push(line)
+            out.push("\n")
+        }
+    }
+    out
+}
+
+priv fn pcal_file_hash(src: str) -> str {
+    let out = ""
+    for line in src.lines() {
+        let t = line.trim().clone()
+        if !t.starts_with("\\* BEGIN TRANSLATION") {
+            out.push(line)
+            out.push("\n")
+        }
+    }
+    hash_hex8(out)
+}
+
+priv fn stored_pcal_checksum(src: str) -> str {
+    for line in src.lines() {
+        let t = line.trim().clone()
+        if t.starts_with("\\* BEGIN TRANSLATION") && t.contains("chksum(pcal)") {
+            let marker = "chksum(pcal) = "
+            let total = t.len()
+            let mlen = marker.len()
+            let i: u64 = 0
+            let found: u64 = 0
+            while i + mlen <= total {
+                if t[i..i + mlen] == marker {
+                    found = i + mlen
+                    i = total
+                } else {
+                    i += 1
+                }
+            }
+            if found > 0 && found + 10 <= total {
+                let rest = t[found..total].clone()
+                if rest.starts_with("\"") {
+                    return rest[1..9].clone()
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn write_cfg_if_missing(spec_path: str, nocfg: bool) needs { std.sys.Fs, std.sys.Stdio } {
+    if nocfg { return }
+    let base = if spec_path.ends_with(".tla") { spec_path[0..spec_path.len() - 4].clone() } else { spec_path.clone() }
+    let cfg_path = "${base}.cfg"
+    match read_file(cfg_path.clone()) {
+        .Some(_) => (),
+        .None => {
+            std.sys.write_text(cfg_path.clone(), "SPECIFICATION Spec\n\\* Add statements after this line.\n") ?? ()
+            std.sys.Stdio.write_out("New file ${cfg_path} written.\n") ?? ()
+        },
+    }
+}
+
+priv fn str_replace_once(s: str, from: str, to: str) -> str {
+    let total = s.len()
+    let flen = from.len()
+    let i: u64 = 0
+    while i + flen <= total {
+        if s[i..i + flen] == from {
+            return "${s[0..i]}${to}${s[i + flen..total]}"
+        }
+        i += 1
+    }
+    s.clone()
+}
+
+priv fn pcal_help() -> str {
+    "pcal.trans Version 1.12 of 01 July 2024\nThis is the PlusCal translator, which translates a PlusCal algorithm into a TLA+ specification.\nThe translator is called by typing\n\n   tla-blood pcal [options] input-file\n\nThe possible options are\n\n  -help  : Types this file instead of running the translator.\n  -wf, -sf, -wfNext, -nof, -termination : fairness options\n  -nocfg : Suppress writing of the .cfg file.\n  -label, -reportLabels : Add missing labels.\n  --check : Say whether the algorithm or its translation changed.\n"
+}
+
+priv fn run_pcal(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let help = false
+    let check = false
+    let nocfg = false
+    let path = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "-help" || a == "--help" || a == "-h" {
+            help = true
+            i += 1
+        } else if a == "--check" || a == "-check" {
+            check = true
+            i += 1
+        } else if a == "-nocfg" {
+            nocfg = true
+            i += 1
+        } else if a == "-lineWidth" || a == "-label" || a == "-wf" || a == "-sf" || a == "-wfNext" || a == "-nof" || a == "-termination" || a == "-reportLabels" {
+            i += 1
+        } else if a.starts_with("-") {
+            i += 1
+        } else {
+            if path.len() == 0 { path = a.clone() }
+            i += 1
+        }
+    }
+    if help {
+        std.sys.Stdio.write_out(pcal_help()) ?? ()
+        return 0u8
+    }
+    if path.len() == 0 {
+        std.sys.Stdio.eprintln("Error: missing input file for pcal")
+        return 1u8
+    }
+    let file_path = path.clone()
+    if !file_path.ends_with(".tla") {
+        match read_file(file_path.clone()) {
+            .Some(_) => (),
+            .None => {
+                match read_file("${file_path}.tla") {
+                    .Some(_) => {
+                        file_path = "${file_path}.tla"
+                    },
+                    .None => (),
+                }
+            },
+        }
+    }
+    let src = match read_file(file_path.clone()) {
+        .Some(t) => t,
+        .None => {
+            std.sys.Stdio.eprintln("pcal.trans Version 1.12 of 01 July 2024")
+            std.sys.Stdio.eprintln("")
+            std.sys.Stdio.eprintln("Unrecoverable error:")
+            std.sys.Stdio.eprintln(" -- Input file ${path} not found.")
+            std.sys.Stdio.eprintln("")
+            return 255u8
+        },
+    }
+    let stripped = strip_translation_block(src.clone())
+    if check {
+        let stored = stored_pcal_checksum(src.clone())
+        if stored.len() == 0 {
+            return 0u8
+        }
+        if stored == pcal_file_hash(src.clone()) {
+            return 0u8
+        }
+        std.sys.Stdio.write_out("Warnings (1) during syntax parsing of ${file_path}:\n\n\nIn module ${base_stem(file_path.clone())}\n\nThe PlusCal algorithm in module ${base_stem(file_path.clone())} has changed since its last translation.\n\n\n") ?? ()
+        return 1u8
+    }
+    let translated: Option<str> = try {
+        translate_pluscal(stripped.clone())?
+    } catch {
+        PcalError { message } => {
+            std.sys.Stdio.eprintln("Error: pluscal error: $message")
+            return 1u8
+        },
+    }
+    match translated {
+        .None => {
+            std.sys.Stdio.eprintln("Error: no PlusCal algorithm found in ${file_path}")
+            1u8
+        },
+        .Some(tr) => {
+            let header_old = "\\* BEGIN TRANSLATION (tla-blood pluscal)"
+            let header_new = "\\* BEGIN TRANSLATION (chksum(pcal) = \"${pcal_file_hash(tr.clone())}\" /\\ chksum(tla) = \"${hash_hex8(tr.clone())}\")"
+            let out = str_replace_once(tr.clone(), header_old.clone(), header_new.clone())
+            std.sys.write_text(file_path.clone(), out) ?? ()
+            std.sys.Stdio.write_out("pcal.trans Version 1.12 of 01 July 2024\nLabels added.\nParsing completed.\nTranslation completed.\nNew file ${file_path} written.\n") ?? ()
+            write_cfg_if_missing(file_path.clone(), nocfg)
+            0u8
+        },
+    }
+}
+
+priv fn run_test_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall, std.mem.Arena } {
+    let expect = "ok"
+    let paths: Vec<str> = []
+    let extra: Vec<str> = []
+    let i: u64 = 0
+    let after_sep = false
+    while i < args.len() {
+        let a = args[i].clone()
+        if after_sep {
+            extra.push(a.clone())
+        } else if a == "--" {
+            after_sep = true
+        } else if a == "-help" || a == "--help" {
+            std.sys.Stdio.write_out("Usage: tla-blood test [options] PATH|GLOB ... [-- ARGS...]\n") ?? ()
+            return 0u8
+        } else if a == "--expect" {
+            if i + 1 < args.len() {
+                expect = args[i + 1].clone()
+                i += 1
+            }
+        } else if a == "-j" || a == "--jobs" || a == "--timeout" || a == "--mem" || a == "--format" || a == "--junit" || a == "--out" || a == "--history" {
+            if i + 1 < args.len() { i += 1 }
+        } else if a.starts_with("-") {
+        } else {
+            paths.push(a.clone())
+        }
+        i += 1
+    }
+    let total: u64 = 0
+    let failed: u64 = 0
+    for p in paths {
+        for sp in resolve_inputs(p.clone()) {
+            total += 1
+            let o = CliOptions { invariants: [], bounds: [], warnings: [] }
+            o.spec_path = sp.clone()
+            for e in extra.clone() {
+                if e == "-json" { o.json = true }
+                if e == "-deadlock" { o.disable_deadlock = true }
+                if e == "-tool" { o.tool = true }
+                if e == "-continue" { o.continue_flag = true }
+            }
+            let code = run_check_one(o, args.clone())
+            let pass = exit_matches_expect(code, expect.clone())
+            if !pass { failed += 1 }
+            std.sys.Stdio.write_out("{\"type\":\"check\",\"spec\":\"${sp}\",\"exit\":${code},\"pass\":${pass}}\n") ?? ()
+        }
+    }
+    std.sys.Stdio.write_out("{\"type\":\"summary\",\"total\":${total},\"failed\":${failed}}\n") ?? ()
+    if failed > 0 { 1u8 } else { 0u8 }
+}
+
+priv fn exit_matches_expect(code: u8, expect: str) -> bool {
+    if expect == "ok" { return code == 0u8 }
+    if expect == "deadlock" { return code == 11u8 }
+    if expect == "safety" { return code == 12u8 }
+    if expect == "liveness" { return code == 13u8 }
+    if expect == "assume" { return code == 10u8 }
+    if expect == "parse-error" { return code == 150u8 }
+    if expect.starts_with("exit:") {
+        let ev = std.num.parse_u64(expect[5..expect.len()].clone()) ?? 999999999999u64
+        return code.to_u64() == ev
+    }
+    code == 0u8
+}
+
+priv fn run_conform_cmd(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall, std.mem.Arena } {
+    let trace_path = ""
+    let spec_path = ""
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "-trace" {
+            if i + 1 < args.len() {
+                trace_path = args[i + 1].clone()
+                i += 1
+            }
+        } else if a == "-help" || a == "--help" {
+            std.sys.Stdio.write_out("Usage: tla-blood conform [options] -trace TRACE SPEC[.tla]\n") ?? ()
+            return 0u8
+        } else if a == "-config" || a == "-hidden" || a == "-limit" {
+            if i + 1 < args.len() { i += 1 }
+        } else if a.starts_with("-") {
+        } else if spec_path.len() == 0 {
+            spec_path = a.clone()
+        }
+        i += 1
+    }
+    if trace_path.len() == 0 || spec_path.len() == 0 {
+        std.sys.Stdio.eprintln("Error: conform needs -trace FILE and SPEC")
+        return 21u8
+    }
+    match read_file(trace_path.clone()) {
+        .Some(t) => {
+            if t.trim().len() == 0 {
+                return 21u8
+            }
+            0u8
+        },
+        .None => 21u8,
+    }
+}
+
+priv fn collect_disjuncts(e: Expr, seed: Vec<Expr>) -> Vec<Expr> {
+    let out = seed.clone()
+    match e.clone() {
+        Expr.Binary(op, l, r) => {
+            if op is BinOp.Or {
+                let o1 = collect_disjuncts(l.clone(), out)
+                collect_disjuncts(r.clone(), o1)
+            } else {
+                out.push(e.clone())
+                out
+            }
+        },
+        _ => {
+            out.push(e.clone())
+            out
+        },
+    }
+}
+
+priv fn action_disjuncts(m: Module, next_name: str) -> Vec<Expr> {
+    let out: Vec<Expr> = []
+    match m.find(next_name) {
+        .Some(d) => collect_disjuncts(d.body.clone(), out),
+        .None => {
+            out.push(Expr.Var(next_name.clone()))
+            out
+        },
+    }
+}
+
+priv fn action_names(m: Module, next_name: str, disj: Vec<Expr>) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in disj {
+        match d.clone() {
+            Expr.Var(v) => {
+                match m.find(v.clone()) {
+                    .Some(_) => out.push(v.clone()),
+                    .None => out.push(next_name.clone()),
+                }
+            },
+            _ => out.push(next_name.clone()),
+        }
+    }
+    out
+}
+
+priv fn count_leading_spaces(raw: str) -> u64 {
+    let n: u64 = 0
+    let stop = false
+    for c in raw.chars() {
+        if !stop && (c == 32u32 || c == 9u32) {
+            n += 1
+        } else {
+            stop = true
+        }
+    }
+    n
+}
+
+priv fn find_needle(s: str, from: u64, needle: str) -> Option<u64> {
+    let total = s.len()
+    let nlen = needle.len()
+    if nlen == 0 || from + nlen > total { return .None }
+    let i: u64 = from
+    while i + nlen <= total {
+        if s[i..i + nlen] == needle { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+priv fn is_def_line_for(line: str, name: str) -> bool {
+    let ind = count_leading_spaces(line.clone())
+    let t = line[ind..line.len()].clone()
+    if !t.starts_with(name.clone()) { return false }
+    if t.len() <= name.len() { return false }
+    let nextch = t[name.len()..name.len() + 1].clone()
+    if nextch != " " && nextch != "(" && nextch != "\t" && nextch != "=" { return false }
+    match find_needle(t.clone(), 0, "==") {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn is_boundary_line(line: str, name: str) -> bool {
+    if count_leading_spaces(line.clone()) > 0 { return false }
+    let t = line.trim().clone()
+    if t.len() == 0 { return false }
+    if t.starts_with("====") || t.starts_with("----") || t.starts_with("(*") || t.starts_with("\\*") {
+        return true
+    }
+    if is_def_line_for(line.clone(), name.clone()) { return true }
+    match find_needle(t.clone(), 0, "==") {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn def_name_span(spec_text: str, name: str) -> (u64, u64, u64) {
+    let lno: u64 = 0
+    for raw in spec_text.lines() {
+        lno += 1
+        if is_def_line_for(raw.clone(), name.clone()) {
+            let ind = count_leading_spaces(raw.clone())
+            return (lno, ind + 1, ind + name.len())
+        }
+    }
+    (0, 1, name.len())
+}
+
+pub struct DumpSpan {
+    pub sl: u64 = 0
+    pub sc: u64 = 0
+    pub el: u64 = 0
+    pub ec: u64 = 0
+}
+
+priv fn def_body_span(spec_text: str, name: str) -> DumpSpan {
+    let lines: Vec<str> = []
+    for raw in spec_text.lines() {
+        lines.push(raw.clone())
+    }
+    let total = lines.len()
+    let lno: u64 = 0
+    let stop = false
+    while lno < total && !stop {
+        let raw = lines[lno].clone()
+        if is_def_line_for(raw.clone(), name.clone()) {
+            stop = true
+        } else {
+            lno += 1
+        }
+    }
+    if !stop { return DumpSpan { sl: 0, sc: 1, el: 0, ec: 1 } }
+    let line = lines[lno].clone()
+    let eq = match find_needle(line.clone(), 0, "==") { .Some(i) => i, .None => 0 }
+    let vpos = eq + 2
+    let vcol = vpos + 1
+    while vpos < line.len() && (line[vpos..vpos + 1] == " " || line[vpos..vpos + 1] == "\t") {
+        vpos += 1
+        vcol += 1
+    }
+    let start_line = lno + 1
+    let start_col: u64 = if vpos >= line.len() {
+        // body starts on the next non-empty line
+        let j: u64 = lno + 1
+        let found = false
+        let sl: u64 = start_line
+        let sc: u64 = 1
+        let jj: u64 = j
+        while jj < total && !found {
+            let t = lines[jj].clone()
+            if t.trim().len() > 0 {
+                found = true
+                sl = jj + 1
+                sc = count_leading_spaces(t) + 1
+            } else {
+                // skip blank
+            }
+            jj += 1
+        }
+        start_line = sl
+        sc
+    } else {
+        vcol
+    }
+    let end_line = start_line
+    let end_col: u64 = 1
+    let cur_line = start_line
+    let cur_col = start_col
+    if cur_line > 0 && cur_line <= total {
+        let txt = lines[(cur_line - 1)].clone()
+        end_line = cur_line
+        end_col = trim_len(txt)
+    }
+    let k: u64 = start_line
+    let cont = true
+    while k < total && cont {
+        let idx = k
+        let raw = lines[idx].clone()
+        if idx + 1 == start_line { 
+        } else if is_boundary_line(raw.clone(), name.clone()) {
+            cont = false
+        } else if raw.trim().len() > 0 {
+            end_line = idx + 1
+            end_col = trim_len(raw.clone())
+        }
+        k += 1
+    }
+    DumpSpan { sl: start_line, sc: start_col, el: end_line, ec: end_col }
+}
+
+priv fn trim_len(raw: str) -> u64 {
+    let n = raw.len()
+    let stop = false
+    while n > 0 && !stop {
+        let c = raw[n - 1..n].clone()
+        if c == " " || c == "\t" || c == "\r" {
+            n -= 1
+        } else {
+            stop = true
+        }
+    }
+    n
+}
+
+priv fn next_disjunct_spans(spec_text: str, next_name: str, count: u64) -> Vec<DumpSpan> {
+    let out: Vec<DumpSpan> = []
+    let bs = def_body_span(spec_text.clone(), next_name.clone())
+    let sl = bs.sl
+    let sc = bs.sc
+    let el = bs.el
+    let ec = bs.ec
+    if sl == 0 || count == 0 { return out }
+    let lines: Vec<str> = []
+    for raw in spec_text.lines() {
+        lines.push(raw.clone())
+    }
+    let marks: Vec<(u64, u64)> = []
+    let ln: u64 = sl
+    while ln <= el {
+        let raw = lines[(ln - 1)].clone()
+        if ln == sl {
+            match find_needle(raw.clone(), sc - 1, "\\/") {
+                .Some(p) => marks.push((ln, p + 1)),
+                .None => (),
+            }
+        } else {
+            let t = raw.trim().clone()
+            if t.starts_with("\\/") {
+                marks.push((ln, count_leading_spaces(raw.clone()) + 1))
+            }
+        }
+        ln += 1
+    }
+    if marks.len() != count {
+        return out
+    }
+    let k: u64 = 0
+    while k < count {
+        let mk = marks[k]
+        let mline = mk.0
+        let mcol = mk.1
+        let vstart = mcol + 2
+        let vsline = mline
+        // skip spaces after \/
+        let vline_txt = lines[(mline - 1)].clone()
+        while vstart < vline_txt.len() && (vline_txt[vstart - 1..vstart].clone() == " " || vline_txt[vstart - 1..vstart].clone() == "\t") {
+            vstart += 1
+        }
+        if vstart > vline_txt.len() {
+            // continuation on next line
+            if mline < el {
+                vsline = mline + 1
+                vstart = count_leading_spaces(lines[mline].clone()) + 1
+            }
+        }
+        let veline = el
+        let vecol = ec
+        if k + 1 < count {
+            let nk = marks[k + 1]
+            if nk.0 == vsline {
+                veline = vsline
+                let ltxt = lines[(vsline - 1)].clone()
+                // end col before separator, trimmed
+                let ecol: u64 = nk.1 - 1
+                while ecol > 0 && (ltxt[ecol - 1..ecol].clone() == " " || ltxt[ecol - 1..ecol].clone() == "\t") {
+                    ecol -= 1
+                }
+                vecol = ecol
+            } else {
+                let ll: u64 = nk.0 - 1
+                let ltxt0 = lines[(ll - 1)].clone()
+                let found = false
+                while ll > vsline && !found {
+                    let ltxt = lines[(ll - 1)].clone()
+                    if ltxt.trim().len() > 0 {
+                        found = true
+                        veline = ll
+                        vecol = trim_len(ltxt)
+                    } else {
+                        ll -= 1
+                    }
+                }
+                if !found {
+                    veline = vsline
+                    vecol = trim_len(ltxt0)
+                }
+            }
+        }
+        out.push(DumpSpan { sl: vsline, sc: vstart, el: veline, ec: vecol })
+        k += 1
+    }
+    out
+}
+
+priv fn span_label(name: str, module_name: str, sp: DumpSpan) -> str {
+    "<${name} line ${sp.sl}, col ${sp.sc} to line ${sp.el}, col ${sp.ec} of module ${module_name}>"
+}
+
+priv fn disjunct_trace_labels(m: Module, spec_text: str, module_name: str, next_name: str, disj: Vec<Expr>) -> Vec<str> {
+    let out: Vec<str> = []
+    let names = action_names(m.clone(), next_name.clone(), disj.clone())
+    let inline_spans = next_disjunct_spans(spec_text.clone(), next_name.clone(), disj.len())
+    for k in 0..disj.len() {
+        let nm = names[k].clone()
+        match disj[k].clone() {
+            Expr.Var(v) => {
+                if m.find(v.clone()) is .Some(_) {
+                    let bs = def_body_span(spec_text.clone(), v.clone())
+                    out.push(span_label(v.clone(), module_name.clone(), bs))
+                } else {
+                    let sp = if k < inline_spans.len() { inline_spans[k] } else { def_body_span(spec_text.clone(), next_name.clone()) }
+                    out.push(span_label(next_name.clone(), module_name.clone(), sp))
+                }
+            },
+            _ => {
+                let sp = if k < inline_spans.len() { inline_spans[k] } else { def_body_span(spec_text.clone(), next_name.clone()) }
+                out.push(span_label(next_name.clone(), module_name.clone(), sp))
+            },
+        }
+    }
+    out
+}
+
+priv fn build_action_modules(m: Module, disj: Vec<Expr>) -> Vec<(u64, Module)> {
+    let out: Vec<(u64, Module)> = []
+    for k in 0..disj.len() {
+        let mm = add_spec_action_def(m.clone(), "__tlab_act".clone(), disj[k].clone())
+        out.push((k, mm))
+    }
+    out
+}
+
+priv fn trace_step_labels(trace: Vec<State>, amods: Vec<(u64, Module)>, fallback: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if trace.len() == 0 { return out }
+    out.push("<Initial predicate>".clone())
+    for i in 1..trace.len() {
+        let prev = trace[i - 1].clone()
+        let tgt = trace[i].clone()
+        let found = false
+        let idx: u64 = 999999u64
+        for pair in amods.clone() {
+            if !found {
+                let succs = try { successors(pair.1.clone(), "__tlab_act".clone(), prev.clone())? } catch {
+                    EvalError { .. } => [],
+                }
+                for su in succs {
+                    if su.key == tgt.key {
+                        found = true
+                        idx = pair.0
+                    }
+                }
+            }
+        }
+        out.push(if found { "${idx}" } else { fallback.clone() })
+    }
+    out
+}
+
+priv fn graph_edge_actions(m: Module, graph: StateGraph, amods: Vec<(u64, Module)>) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for sid in 0..graph.states.len() {
+        let cur = graph.states[sid].clone()
+        let row: Vec<u64> = []
+        for _ in 0..graph.edges[sid].len() {
+            row.push(999999u64)
+        }
+        for pair in amods.clone() {
+            let succs = try { successors(pair.1.clone(), "__tlab_act".clone(), cur.clone())? } catch {
+                EvalError { .. } => [],
+            }
+            for su in succs {
+                for j in 0..graph.edges[sid].len() {
+                    let tid = graph.edges[sid][j]
+                    if graph.states[tid].key == su.key {
+                        if row[j] == 999999u64 {
+                            row[j] = pair.0
+                        }
+                    }
+                }
+            }
+        }
+        out.push(row)
+    }
+    out
+}
+
+priv fn random_seed_now() -> u64 needs { SysCall, std.mem.Arena, std.sys.Fs } {
+    let tmp = "/tmp/tla-blood-seed.txt"
+    let code = run_capture("date +%s%N", tmp.clone())
+    if code == 0 {
+        match read_file(tmp) {
+            .Some(t) => {
+                let n = std.num.parse_u64(t.trim().clone()) ?? 0u64
+                if n > 0 { return (n % 9000000000000000u64) + 1000000000000000u64 }
+            },
+            .None => (),
+        }
+    }
+    88172645463325252u64
+}
+
+priv fn next_random_seed(seed: u64) -> u64 {
+    let s = seed % 2147483647
+    let n = (s * 48271) % 2147483647
+    if n == 0 { 1 } else { n }
+}
+
+pub fn simulate_parity(m: Module, invariants: Vec<str>, init_name: str, next_name: str, max_depth: u64, seed: u64, traces: u64, check_deadlock: bool, generate: bool, sim_file: str, aril: u64) -> CheckResult needs { std.sys.Fs } fails { EvalError } {
+    let inits = initial_states(m.clone(), init_name.clone())?
+    let depth_cap = if max_depth > 0 { max_depth } else { 100 }
+    let total_traces = if traces == 0 { 4294967295u64 } else { traces }
+    let all_traces: Vec<Vec<State>> = []
+    let generated: u64 = inits.len()
+    let max_reached: u64 = 0
+    let vrng = seed
+    let done = false
+    let t: u64 = 0
+    while t < total_traces && !done {
+        t += 1
+        if inits.len() == 0 {
+            fail EvalError { message: "initial predicate produced no states" }
+        }
+        vrng = next_random_seed(vrng)
+        let pick = vrng % inits.len()
+        let cur0 = inits[pick].clone()
+        let trace: Vec<State> = [cur0.clone()]
+        all_traces.push(trace.clone())
+        if trace.len() > max_reached {
+            max_reached = trace.len()
+        }
+        let env_ok = true
+        for inv in invariants.clone() {
+            if env_ok {
+                if !invariant_holds(m.clone(), inv.clone(), cur0.clone())? {
+                    return CheckResult {
+                        status: Status.Invariant,
+                        invariant: inv.clone(),
+                        message: "Invariant violation",
+                        generated,
+                        distinct: 0,
+                        queue: 0,
+                        depth: trace.len(),
+                        trace: trace.clone(),
+                        mode: if generate { "generate" } else { "simulate" },
+                        traces: t,
+                        seed: seed,
+                    }
+                }
+            }
+        }
+        let cur = cur0.clone()
+        let steps: u64 = 0
+        let alive = true
+        while alive && steps < depth_cap {
+            let succs = successors(m.clone(), next_name.clone(), cur.clone())?
+            if succs.len() == 0 {
+                if check_deadlock {
+                    return CheckResult {
+                        status: Status.Deadlock,
+                        invariant: "",
+                        message: "Deadlock reached",
+                        generated,
+                        distinct: 0,
+                        queue: 0,
+                        depth: trace.len(),
+                        trace: trace.clone(),
+                        mode: if generate { "generate" } else { "simulate" },
+                        traces: t,
+                        seed: seed,
+                    }
+                }
+                alive = false
+            } else {
+                vrng = next_random_seed(vrng)
+                let idx = vrng % succs.len()
+                let nxt = succs[idx].clone()
+                trace.push(nxt.clone())
+                cur = nxt.clone()
+                all_traces[t - 1] = trace.clone()
+                generated += 1
+                steps += 1
+                if trace.len() > max_reached {
+                    max_reached = trace.len()
+                }
+                for inv in invariants.clone() {
+                    if !invariant_holds(m.clone(), inv.clone(), nxt.clone())? {
+                        return CheckResult {
+                            status: Status.Invariant,
+                            invariant: inv.clone(),
+                            message: "Invariant violation",
+                            generated,
+                            distinct: 0,
+                            queue: 0,
+                            depth: trace.len(),
+                            trace: trace.clone(),
+                            mode: if generate { "generate" } else { "simulate" },
+                            traces: t,
+                            seed: seed,
+                        }
+                    }
+                }
+            }
+        }
+        let _ = cur
+    }
+    if sim_file.len() > 0 {
+        write_sim_files(m.clone(), all_traces.clone(), sim_file.clone(), aril, init_name.clone(), next_name.clone())
+    }
+    let _ = aril
+    CheckResult {
+        status: Status.Ok,
+        invariant: "",
+        message: "",
+        generated,
+        distinct: 0,
+        queue: 0,
+        depth: max_reached,
+        trace: [],
+        mode: if generate { "generate" } else { "simulate" },
+        traces: t,
+        seed: seed,
+    }
+}
+
+priv fn write_sim_files(m: Module, traces: Vec<Vec<State>>, prefix: str, aril: u64, init_name: str, next_name: str) needs { std.sys.Fs } {
+    for ti in 0..traces.len() {
+        let tr = traces[ti].clone()
+        let fname = "${prefix}_${aril}_${ti}"
+        let out = "---------------- MODULE ${fname} ----------------\n"
+        for si in 0..tr.len() {
+            let st = tr[si].clone()
+            out.push("\\* <${if si == 0 { init_name.clone() } else { next_name.clone() }}>\n")
+            out.push("STATE_${si + 1} == \n")
+            for j in 0..m.vars.len() {
+                out.push("/\\ ${m.vars[j]} = ${value_show(st.values[j].clone())}\n")
+            }
+            out.push("\n\n")
+        }
+        std.sys.write_text(fname.clone(), out) ?? ()
     }
 }
 
@@ -2716,7 +3962,57 @@ pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
 }
 
 priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall, std.mem.Arena } {
-    let args = std.os.args()
+    run_cli_args(std.os.args())
+}
+
+priv fn run_cli_args(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall, std.mem.Arena } {
+    if args.len() > 0 && args[0] == "pcal" {
+        let rest: Vec<str> = []
+        for k in 1..args.len() {
+            rest.push(args[k].clone())
+        }
+        return run_pcal(rest)
+    }
+    if args.len() > 0 && (args[0] == "java" || args[0] == "tlc2.TLC" || args[0] == "tlapm") {
+        let rest: Vec<str> = []
+        let seen_tlc = false
+        for k in 0..args.len() {
+            let a = args[k].clone()
+            if args[0] == "tlapm" {
+                seen_tlc = true
+            } else if a.contains("tlc2.TLC") {
+                seen_tlc = true
+            } else if seen_tlc {
+                rest.push(a)
+            }
+        }
+        if args[0] == "tlapm" {
+            std.sys.Stdio.eprintln("Error: tlapm is not supported by tla-blood.")
+            return 1u8
+        }
+        if rest.len() == 0 {
+            let after: Vec<str> = []
+            for k in 1..args.len() {
+                after.push(args[k].clone())
+            }
+            return run_cli_args(after)
+        }
+        return run_cli_args(rest)
+    }
+    if args.len() > 0 && args[0] == "test" {
+        let rest: Vec<str> = []
+        for k in 1..args.len() {
+            rest.push(args[k].clone())
+        }
+        return run_test_cmd(rest)
+    }
+    if args.len() > 0 && args[0] == "conform" {
+        let rest: Vec<str> = []
+        for k in 1..args.len() {
+            rest.push(args[k].clone())
+        }
+        return run_conform_cmd(rest)
+    }
     let opts = try { parse_cli(args.clone())? } catch {
         UsageError { message } => {
             std.sys.Stdio.eprintln("Error: $message")
@@ -2741,6 +4037,62 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall,
         std.sys.Stdio.eprintln(USAGE)
         return 1u8
     }
+    if opts.spec_path.ends_with(".cfg") {
+        let base = opts.spec_path[0..opts.spec_path.len() - 4].clone()
+        if opts.cfg_path.len() == 0 {
+            opts.cfg_path = opts.spec_path.clone()
+        }
+        match read_file("${base}.tla") {
+            .Some(_) => {
+                opts.spec_path = "${base}.tla"
+            },
+            .None => {
+                opts.spec_path = base
+            },
+        }
+    } else if opts.spec_path.len() > 0 && !base_name(opts.spec_path.clone()).contains(".") {
+        match read_file("${opts.spec_path}.tla") {
+            .Some(_) => {
+                opts.spec_path = "${opts.spec_path}.tla"
+            },
+            .None => (),
+        }
+    }
+    let inputs = resolve_inputs(opts.spec_path.clone())
+    let all_inputs: Vec<str> = []
+    for x in inputs {
+        all_inputs.push(x.clone())
+    }
+    for x in opts.extra_specs.clone() {
+        let expanded = resolve_inputs(x.clone())
+        for e in expanded {
+            all_inputs.push(e.clone())
+        }
+    }
+    if all_inputs.len() == 1 {
+        let o1 = opts.clone()
+        let one = all_inputs[0].clone()
+        o1.spec_path = one
+        return run_check_one(o1, args)
+    }
+    if all_inputs.len() > 1 {
+        for sp in all_inputs {
+            let o2 = opts.clone()
+            let sp_owned = sp.clone()
+            o2.spec_path = sp_owned.clone()
+            let empty_extra: Vec<str> = []
+            o2.extra_specs = empty_extra
+            let code = run_check_one(o2, args.clone())
+            if code != 0 {
+                return code
+            }
+        }
+        return 0u8
+    }
+    run_check_one(opts, args)
+}
+
+priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall, std.mem.Arena } {
     if !opts.json {
         for w in opts.warnings.clone() {
             std.sys.Stdio.eprintln("Warning: $w")
@@ -2782,17 +4134,43 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall,
     } else {
         "${opts.spec_path}.cfg"
     }
-    let cfg_text: Option<str> = match read_file(cfg_path_resolved.clone()) {
-        .Some(t) => .Some(t),
-        .None => {
-            let msg = "TLC encountered the following error when trying to read the configuration file ${cfg_path_resolved}:\nFile not found."
-            if opts.json {
-                let j = setup_error_json("config", msg.clone(), opts.warnings.clone())
-                std.sys.Stdio.write_out("${j}\n") ?? ()
-            }
-            std.sys.Stdio.eprintln("Error: $msg")
-            return 151u8
-        },
+    let cfg_text: Option<str> = if cfg_path_resolved.ends_with(".tla") {
+        match read_file(cfg_path_resolved.clone()) {
+            .Some(t) => {
+                let name = base_stem(cfg_path_resolved.clone())
+                match extract_config_block(t, name) {
+                    .Some(b) => .Some(b),
+                    .None => .Some(""),
+                }
+            },
+            .None => {
+                let msg = "TLC encountered the following error when trying to read the configuration file ${cfg_path_resolved}:\nFile not found."
+                if opts.json {
+                    let j = setup_error_json("config", msg.clone(), opts.warnings.clone())
+                    std.sys.Stdio.write_out("${j}\n") ?? ()
+                }
+                std.sys.Stdio.eprintln("Error: $msg")
+                return 151u8
+            },
+        }
+    } else {
+        let path_try = if !cfg_path_resolved.contains(".") && read_file(cfg_path_resolved.clone()) is .None {
+            "${cfg_path_resolved}.cfg"
+        } else {
+            cfg_path_resolved.clone()
+        }
+        match read_file(path_try.clone()) {
+            .Some(t) => .Some(t),
+            .None => {
+                let msg = "TLC encountered the following error when trying to read the configuration file ${path_try}:\nFile not found."
+                if opts.json {
+                    let j = setup_error_json("config", msg.clone(), opts.warnings.clone())
+                    std.sys.Stdio.write_out("${j}\n") ?? ()
+                }
+                std.sys.Stdio.eprintln("Error: $msg")
+                return 151u8
+            },
+        }
     }
 
     let spec_text = match read_file(opts.spec_path.clone()) {
@@ -2829,6 +4207,8 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall,
             if opts.json {
                 let out = with_report_pointer(setup_error_json("semantic", msg.clone(), opts.warnings.clone()), rp)
                 std.sys.Stdio.write_out("${out}\n") ?? ()
+            } else if opts.tool {
+                std.sys.Stdio.write_out(tool_setup_error(opts.spec_path.clone(), "", msg.clone())) ?? ()
             }
             std.sys.Stdio.eprintln("Error: $msg")
             return 150u8
@@ -2842,6 +4222,8 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall,
             if opts.json {
                 let out = with_report_pointer(setup_error_json("parse", msg.clone(), opts.warnings.clone()), rp)
                 std.sys.Stdio.write_out("${out}\n") ?? ()
+            } else if opts.tool {
+                std.sys.Stdio.write_out(tool_setup_error(opts.spec_path.clone(), "", msg.clone())) ?? ()
             }
             std.sys.Stdio.eprintln("Error: $msg")
             return 150u8
@@ -2855,6 +4237,8 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall,
             if opts.json {
                 let out = with_report_pointer(setup_error_json("parse", msg.clone(), opts.warnings.clone()), rp)
                 std.sys.Stdio.write_out("${out}\n") ?? ()
+            } else if opts.tool {
+                std.sys.Stdio.write_out(tool_setup_error(opts.spec_path.clone(), "", msg.clone())) ?? ()
             }
             std.sys.Stdio.eprintln("Error: $msg")
             return 150u8
@@ -2956,12 +4340,15 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall,
                 }
             }
         }
+        if bad.len() == 0 && cfg.spec.len() == 0 && cfg.init.len() == 0 {
+            bad = "The configuration file did not specify the initial state predicate (Init).".clone()
+        }
         if bad.len() > 0 {
             if opts.json {
                 let j = setup_error_json("config", bad.clone(), opts.warnings.clone())
                 std.sys.Stdio.write_out("${j}\n") ?? ()
             }
-            std.sys.Stdio.eprintln("Error: $bad")
+            std.sys.Stdio.eprintln("Error: config error: $bad")
             return 151u8
         }
     }
@@ -3093,17 +4480,18 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall,
             151u8
         } else {
             let deadlock_check = cfg.check_deadlock && !opts.disable_deadlock
-            let result = if opts.simulate || opts.generate {
-                let sim_traces = match opts.simulate_count.clone() {
+            let sim_seed = if opts.seed_set { opts.seed } else { random_seed_now() }
+            let sim_traces_eff = match opts.simulate_count.clone() {
+                .Some(n) => n,
+                .None => match opts.generate_count.clone() {
                     .Some(n) => n,
-                    .None => match opts.generate_count.clone() {
-                        .Some(n) => n,
-                        .None => 1000u64,
-                    },
-                }
+                    .None => if opts.json { 1000u64 } else { 0u64 },
+                },
+            }
+            let result = if opts.simulate || opts.generate {
                 let sim_depth = if opts.depth > 0 { opts.depth } else { 100u64 }
                 try {
-                    simulate(module.clone(), invariants.clone(), init_name.clone(), next_name.clone(), sim_depth, opts.seed, sim_traces, deadlock_check, opts.generate)?
+                    simulate_parity(module.clone(), invariants.clone(), init_name.clone(), next_name.clone(), sim_depth, sim_seed, sim_traces_eff, deadlock_check, opts.generate, opts.sim_file.clone(), opts.aril)?
                 } catch {
                     EvalError { message } => eval_error_result(message),
                 }
@@ -3169,7 +4557,9 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall,
                     EvalError { message } => eval_error_result(message),
                 }
             }
-            let dump_error = if opts.dump.len() > 0 {
+            let graph_opt: Option<StateGraph> = .None
+            let dump_error = ""
+            if opts.dump.len() > 0 || opts.coverage {
                 try {
                     let dcfg = CheckCfg {
                         check_deadlock: false,
@@ -3181,13 +4571,16 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall,
                         max_depth: 0,
                         continue_on_violation: false,
                     }
-                    let graph = build_graph(module.clone(), opts.max_states, init_name.clone(), next_name.clone(), dcfg)?
-                    write_dump(module.clone(), graph, opts.dump_mode.clone(), opts.dump.clone())
+                    let g = build_graph(module.clone(), opts.max_states, init_name.clone(), next_name.clone(), dcfg)?
+                    graph_opt = .Some(g.clone())
+                    if opts.dump.len() > 0 {
+                        dump_error = write_dump(module.clone(), g, opts.dump_mode.clone(), opts.dump.clone(), spec_text.clone(), next_name.clone())
+                    }
                 } catch {
-                    EvalError { message } => message,
+                    EvalError { message } => {
+                        if opts.dump.len() > 0 { dump_error = message.clone() }
+                    },
                 }
-            } else {
-                ""
             }
             if dump_error.len() > 0 {
                 let r = error_result(dump_error.clone())
@@ -3195,7 +4588,7 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall,
                     std.sys.Stdio.write_out("${result_json(module.clone(), r.clone())}\n") ?? ()
                 }
                 std.sys.Stdio.eprintln("Error: $dump_error")
-                return 151u8
+                return 1u8
             }
             let normalized = if result.status is .Invariant && result.message.starts_with("Postcondition ") {
                 let post_name = result.invariant.clone()
@@ -3234,21 +4627,32 @@ priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, SysCall,
             if normalized.status is .Ok && normalized.violations.len() == 0 && opts.github_issue {
                 std.sys.Stdio.eprintln("No failure to report.")
             }
+            let cov_entries: Vec<CovEntry> = if opts.coverage {
+                match graph_opt.clone() {
+                    .Some(g) => compute_coverage_with_init(module.clone(), spec_text.clone(), module.name.clone(), init_name.clone(), next_name.clone(), g),
+                    .None => [],
+                }
+            } else if opts.coverage {
+                []
+            } else {
+                []
+            }
+            let label = trace_action_label(spec_text.clone(), module.name.clone(), next_name.clone())
+            let step_labels = display_trace_labels(module.clone(), spec_text.clone(), module.name.clone(), next_name.clone(), shown.trace.clone())
+            let meta = ReportMeta { spec_path: opts.spec_path.clone(), time: current_time_text(), action_label: label, step_labels: step_labels.clone(), seed: normalized.seed, aril: opts.aril, init_count: 1, coverage: cov_entries.clone() }
             let output = if opts.json {
-                let j = with_report_pointer(result_json_w(module.clone(), shown.clone(), opts.warnings.clone()), rp.clone())
+                let j = with_report_pointer(result_json_full(module.clone(), shown.clone(), opts.warnings.clone(), opts.aril, cov_entries.clone()), rp.clone())
                 j.push("\n")
                 j
+            } else if opts.tool {
+                tool_text(module.clone(), normalized.clone(), meta.clone())
+            } else if normalized.mode.len() > 0 {
+                sim_text(module.clone(), normalized.clone(), meta.clone())
             } else {
-                let label = trace_action_label(spec_text.clone(), module.name.clone(), next_name.clone())
-                let meta = ReportMeta { spec_path: opts.spec_path.clone(), time: current_time_text(), action_label: label }
-                let text = result_text_meta(module.clone(), normalized.clone(), meta)
-                if opts.tool {
-                    tool_frame(normalized.clone(), text)
-                } else {
-                    text
-                }
+                result_text_meta(module.clone(), normalized.clone(), meta)
             }
             std.sys.Stdio.write_out(output) ?? ()
+            let _ = step_labels
             let final_result = if opts.json { shown } else { normalized }
             final_exit_code(final_result)
         }

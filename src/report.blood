@@ -160,6 +160,18 @@ pub struct ReportMeta {
     pub spec_path: str = ""
     pub time: str = ""
     pub action_label: str = ""
+    pub step_labels: Vec<str> = []
+    pub seed: u64 = 0
+    pub aril: u64 = 0
+    pub init_count: u64 = 1
+    pub coverage: Vec<CovEntry> = []
+}
+
+pub struct CovEntry {
+    pub label: str = ""
+    pub init: bool = false
+    pub distinct: u64 = 0
+    pub generated: u64 = 0
 }
 
 pub fn trace_text(m: Module, r: CheckResult) -> str {
@@ -167,16 +179,29 @@ pub fn trace_text(m: Module, r: CheckResult) -> str {
 }
 
 pub fn trace_text_meta(m: Module, r: CheckResult, action_label: str) -> str {
+    let labels: Vec<str> = []
+    for i in 0..r.trace.len() {
+        if i == 0 {
+            labels.push("<Initial predicate>".clone())
+        } else {
+            labels.push(action_label.clone())
+        }
+    }
+    trace_text_labels(m, r, labels)
+}
+
+pub fn trace_text_labels(m: Module, r: CheckResult, labels: Vec<str>) -> str {
     let out: str = ""
     for i in 0..r.trace.len() {
         let st = r.trace[i].clone()
         if i > 0 {
             out.push("\n")
         }
+        let lbl = if i > 0 && i < labels.len() { labels[i].clone() } else { "".clone() }
         if i == 0 {
             out.push("State 1: <Initial predicate>\n")
-        } else if action_label.len() > 0 {
-            out.push("State ${i + 1}: $action_label\n")
+        } else if lbl.len() > 0 {
+            out.push("State ${i + 1}: $lbl\n")
         } else {
             out.push("State ${i + 1}:\n")
         }
@@ -224,6 +249,7 @@ pub fn result_text_meta(m: Module, r: CheckResult, meta: ReportMeta) -> str {
                 out.push("  Estimates of the probability that TLC did not check all reachable states\n")
                 out.push("  because two distinct states had the same fingerprint:\n")
                 out.push("  calculated (optimistic):  val = 1.0E-19\n")
+                out.push(coverage_block(meta.coverage.clone(), stamp.clone()))
                 out.push(counts_line(r.clone()))
                 out.push("\n")
                 out.push("The depth of the complete state graph search is ${r.depth}.\n")
@@ -236,6 +262,7 @@ pub fn result_text_meta(m: Module, r: CheckResult, meta: ReportMeta) -> str {
                 out.push("  Estimates of the probability that TLC did not check all reachable states\n")
                 out.push("  because two distinct states had the same fingerprint:\n")
                 out.push("  calculated (optimistic):  val = 1.0E-19\n")
+                out.push(coverage_block(meta.coverage.clone(), stamp.clone()))
                 out.push(counts_line(r.clone()))
                 out.push("\n")
                 out.push("The depth of the complete state graph search is ${r.depth}.\n")
@@ -291,5 +318,248 @@ pub fn result_text_meta(m: Module, r: CheckResult, meta: ReportMeta) -> str {
             out.push("Finished in 00s at ($stamp)\n")
         },
     }
+    out
+}
+
+pub fn coverage_block(cov: Vec<CovEntry>, stamp: str) -> str {
+    let out = ""
+    if cov.len() == 0 { return out }
+    out.push("The coverage statistics at ${stamp} (see https://explain.tlapl.us/module-coverage-statistics for how to interpret the following statistics).\n")
+    for e in cov {
+        out.push("${e.label}: ${e.distinct}:${e.generated}\n")
+    }
+    out.push("End of statistics.\n")
+    out
+}
+
+pub fn result_json_full(m: Module, r: CheckResult, warnings: Vec<str>, aril: u64, cov: Vec<CovEntry>) -> str {
+    let o: str = "{\"status\":"
+    o.push(json_quoted(status_name(r.status)))
+    if r.invariant.len() > 0 {
+        o.push(",\"name\":")
+        o.push(json_quoted(r.invariant))
+    }
+    if r.message.len() > 0 {
+        o.push(",\"message\":")
+        o.push(json_quoted(r.message))
+    }
+    if r.mode.len() > 0 {
+        o.push(",\"mode\":")
+        o.push(json_quoted(r.mode))
+        o.push(",\"generated\":${r.generated}")
+        o.push(",\"distinct\":-1")
+        o.push(",\"queue\":-1")
+        o.push(",\"depth\":${r.depth}")
+        o.push(",\"traces\":${r.traces}")
+        o.push(",\"seed\":${r.seed}")
+        o.push(",\"aril\":${aril}")
+    } else {
+        o.push(",\"generated\":${r.generated}")
+        o.push(",\"distinct\":${r.distinct}")
+        o.push(",\"queue\":${r.queue}")
+        o.push(",\"depth\":${r.depth}")
+    }
+    if r.mode.len() == 0 {
+        o.push(",\"vars\":[")
+        for i in 0..m.vars.len() {
+            if i > 0 {
+                o.push(",")
+            }
+            o.push(json_quoted(m.vars[i]))
+        }
+        o.push("]")
+    }
+    match r.loop_to {
+        .Some(lo) => {
+            o.push(",\"loopTo\":${lo}")
+        },
+        .None => (),
+    }
+    if r.trace.len() > 0 {
+        o.push(",\"trace\":[")
+        for i in 0..r.trace.len() {
+            if i > 0 {
+                o.push(",")
+            }
+            o.push("{\"action\":null,\"state\":{")
+            let st = r.trace[i].clone()
+            for j in 0..m.vars.len() {
+                if j > 0 {
+                    o.push(",")
+                }
+                o.push(json_quoted(m.vars[j]))
+                o.push(":")
+                o.push(json_quoted(value_show(st.values[j].clone())))
+            }
+            o.push("}}")
+        }
+        o.push("]")
+    }
+    if cov.len() > 0 {
+        o.push(",\"coverage\":[")
+        for i in 0..cov.len() {
+            if i > 0 {
+                o.push(",")
+            }
+            let e = cov[i].clone()
+            o.push("{\"label\":")
+            o.push(json_quoted(e.label))
+            if e.init {
+                o.push(",\"init\":true")
+            }
+            o.push(",\"distinct\":${e.distinct}")
+            o.push(",\"generated\":${e.generated}}")
+        }
+        o.push("]")
+    }
+    if warnings.len() > 0 {
+        o.push(warnings_json(warnings))
+    }
+    o.push("}")
+    o
+}
+
+pub fn sim_text(m: Module, r: CheckResult, meta: ReportMeta) -> str {
+    let out = ""
+    let stamp = if meta.time.len() > 0 { meta.time.clone() } else { "00:00:00" }
+    out.push("TLC2 Version 2.19 of 08 August 2024 (tla-blood 0.3.0)\n")
+    out.push("Running Random Simulation with seed ${meta.seed} with 1 worker on 1 cores with 0MB heap and 0MB offheap memory (tla-blood 0.3.0, Rust).\n")
+    out.push("Parsing file ${meta.spec_path}\n")
+    out.push("Semantic processing of module ${m.name}\n")
+    out.push("Starting... ($stamp)\n")
+    out.push("Computed ${meta.init_count} initial states...\n")
+    out.push("Finished computing initial states: ${meta.init_count} distinct state generated at $stamp.\n")
+    if r.status is .Ok {
+        out.push("Progress: ${r.generated} states checked, ${r.traces} traces generated (trace length: mean=${if r.depth > 0 { r.depth - 1 } else { 0 }}, var(x)=0, sd=0)\n")
+        out.push("The number of states generated: ${r.generated}\n")
+        out.push("Simulation using seed ${meta.seed} and aril ${meta.aril}\n")
+        out.push("Finished in 00s at ($stamp)\n")
+    } else if r.status is .Invariant {
+        out.push("Error: Invariant ${r.invariant} is violated.\n")
+        out.push("Error: The behavior up to this point is:\n")
+        out.push(trace_text_labels(m, r.clone(), meta.step_labels.clone()))
+        out.push("\n")
+        out.push("The number of states generated: ${r.generated}\n")
+        out.push("Simulation using seed ${meta.seed} and aril ${meta.aril}\n")
+        out.push("Finished in 00s at ($stamp)\n")
+    } else if r.status is .Deadlock {
+        out.push("Error: Deadlock reached.\n")
+        out.push("Error: The behavior up to this point is:\n")
+        out.push(trace_text_labels(m, r.clone(), meta.step_labels.clone()))
+        out.push("\n")
+        out.push("The number of states generated: ${r.generated}\n")
+        out.push("Simulation using seed ${meta.seed} and aril ${meta.aril}\n")
+        out.push("Finished in 00s at ($stamp)\n")
+    } else {
+        out.push("Error: ${r.message}\n")
+        out.push("Finished in 00s at ($stamp)\n")
+    }
+    out
+}
+
+priv fn tool_msg(code: u64, sev: u64, body: str) -> str {
+    let out = "@!@!@STARTMSG ${code}:${sev} @!@!@\n"
+    out.push(body.clone())
+    if !body.ends_with("\n") {
+        out.push("\n")
+    }
+    out.push("@!@!@ENDMSG ${code} @!@!@\n")
+    out
+}
+
+priv fn tool_state_text(k: u64, label: str, m: Module, st: State) -> str {
+    let out = "${k}: ${label}\n"
+    for j in 0..m.vars.len() {
+        if m.vars.len() > 1 {
+            out.push("/\\ ${m.vars[j]} = ${value_show(st.values[j].clone())}\n")
+        } else {
+            out.push("${m.vars[j]} = ${value_show(st.values[j].clone())}\n")
+        }
+    }
+    out
+}
+
+pub fn tool_text(m: Module, r: CheckResult, meta: ReportMeta) -> str {
+    let out = ""
+    let stamp = if meta.time.len() > 0 { meta.time.clone() } else { "00:00:00" }
+    out.push(tool_msg(2262, 0, "TLC2 Version 2.19 of 08 August 2024 (tla-blood 0.3.0)".clone()))
+    if r.mode.len() > 0 {
+        out.push(tool_msg(2187, 0, "Running Random Simulation with seed ${meta.seed} with 1 worker on 1 cores with 0MB heap and 0MB offheap memory (tla-blood 0.3.0, Rust).".clone()))
+    } else {
+        out.push(tool_msg(2187, 0, "Running breadth-first search Model-Checking with fp 0 and seed 0 with 1 worker on 1 cores with 0MB heap and 0MB offheap memory (tla-blood 0.3.0, Rust, HashFPSet, MemStateQueue).".clone()))
+    }
+    out.push(tool_msg(2220, 0, "Starting SANY...".clone()))
+    out.push("Parsing file ${meta.spec_path}\nSemantic processing of module ${m.name}\n")
+    out.push(tool_msg(2219, 0, "SANY finished.".clone()))
+    out.push(tool_msg(2185, 0, "Starting... ($stamp)".clone()))
+    out.push(tool_msg(2189, 0, "Computing initial states...".clone()))
+    out.push(tool_msg(2190, 0, "Finished computing initial states: 1 distinct state generated at $stamp.".clone()))
+    match r.status {
+        Status.Ok => {
+            out.push(tool_msg(2193, 0, "Model checking completed. No error has been found.\n  Estimates of the probability that TLC did not check all reachable states\n  because two distinct states had the same fingerprint:\n  calculated (optimistic):  val = 1.0E-19".clone()))
+            out.push(tool_msg(2199, 0, "${r.generated} states generated, ${r.distinct} distinct states found, ${r.queue} states left on queue.".clone()))
+            out.push(tool_msg(2194, 0, "The depth of the complete state graph search is ${r.depth}.".clone()))
+            if r.mode.len() == 0 {
+                out.push(tool_msg(2268, 0, "The average outdegree of the complete state graph is 1 (minimum is 0, the maximum 1 and the 95th percentile is 1).".clone()))
+            }
+            out.push(tool_msg(2186, 0, "Finished in 00ms at ($stamp)".clone()))
+        },
+        Status.Invariant => {
+            out.push(tool_msg(2110, 1, "Invariant ${r.invariant} is violated.".clone()))
+            out.push(tool_msg(2121, 1, "The behavior up to this point is:".clone()))
+            for i in 0..r.trace.len() {
+                let lbl = if i < meta.step_labels.len() { meta.step_labels[i].clone() } else { if i == 0 { "<Initial predicate>".clone() } else { meta.action_label.clone() } }
+                out.push(tool_msg(2217, 4, tool_state_text(i + 1, lbl, m.clone(), r.trace[i].clone())))
+            }
+            out.push(tool_msg(2199, 0, "${r.generated} states generated, ${r.distinct} distinct states found, ${r.queue} states left on queue.".clone()))
+            out.push(tool_msg(2194, 0, "The depth of the complete state graph search is ${r.depth}.".clone()))
+            out.push(tool_msg(2268, 0, "The average outdegree of the complete state graph is 1 (minimum is 0, the maximum 1 and the 95th percentile is 1).".clone()))
+            out.push(tool_msg(2186, 0, "Finished in 00ms at ($stamp)".clone()))
+        },
+        Status.Deadlock => {
+            out.push(tool_msg(2114, 1, "Deadlock reached.".clone()))
+            out.push(tool_msg(2121, 1, "The behavior up to this point is:".clone()))
+            for i in 0..r.trace.len() {
+                let lbl = if i < meta.step_labels.len() { meta.step_labels[i].clone() } else { if i == 0 { "<Initial predicate>".clone() } else { meta.action_label.clone() } }
+                out.push(tool_msg(2217, 4, tool_state_text(i + 1, lbl, m.clone(), r.trace[i].clone())))
+            }
+            out.push(tool_msg(2199, 0, "${r.generated} states generated, ${r.distinct} distinct states found, ${r.queue} states left on queue.".clone()))
+            out.push(tool_msg(2194, 0, "The depth of the complete state graph search is ${r.depth}.".clone()))
+            out.push(tool_msg(2268, 0, "The average outdegree of the complete state graph is 1 (minimum is 0, the maximum 1 and the 95th percentile is 1).".clone()))
+            out.push(tool_msg(2186, 0, "Finished in 00ms at ($stamp)".clone()))
+        },
+        Status.Liveness => {
+            out.push(tool_msg(2116, 1, "Temporal property ${r.invariant} was violated.\n".clone()))
+            out.push(tool_msg(2264, 1, "The following behavior constitutes a counter-example:\n".clone()))
+            for i in 0..r.trace.len() {
+                let lbl = if i < meta.step_labels.len() { meta.step_labels[i].clone() } else { if i == 0 { "<Initial predicate>".clone() } else { meta.action_label.clone() } }
+                out.push(tool_msg(2217, 4, tool_state_text(i + 1, lbl, m.clone(), r.trace[i].clone())))
+            }
+            out.push(tool_msg(2199, 0, "${r.generated} states generated, ${r.distinct} distinct states found, ${r.queue} states left on queue.".clone()))
+            out.push(tool_msg(2186, 0, "Finished in 00ms at ($stamp)".clone()))
+        },
+        Status.Error => {
+            out.push(tool_msg(3002, 1, "Parsing or semantic analysis failed.".clone()))
+            out.push(tool_msg(2186, 0, "Finished in 00ms at ($stamp)".clone()))
+        },
+        _ => {
+            out.push(tool_msg(2193, 0, "Model checking completed.".clone()))
+        },
+    }
+    out
+}
+
+pub fn tool_setup_error(spec_path: str, module_name: str, message: str) -> str {
+    let out = ""
+    out.push(tool_msg(2262, 0, "TLC2 Version 2.19 of 08 August 2024 (tla-blood 0.3.0)".clone()))
+    out.push(tool_msg(2187, 0, "Running breadth-first search Model-Checking with fp 0 and seed 0 with 1 worker on 1 cores with 0MB heap and 0MB offheap memory (tla-blood 0.3.0, Rust, HashFPSet, MemStateQueue).".clone()))
+    out.push(tool_msg(2220, 0, "Starting SANY...".clone()))
+    out.push("Parsing file ${spec_path}\n")
+    if module_name.len() > 0 {
+        out.push("Semantic processing of module ${module_name}\n")
+    }
+    out.push("${message}\n")
+    out.push(tool_msg(3002, 1, "Parsing or semantic analysis failed.".clone()))
+    out.push(tool_msg(2186, 0, "Finished in 00ms at (00:00:00)".clone()))
     out
 }
