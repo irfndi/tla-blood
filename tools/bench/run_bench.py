@@ -45,16 +45,14 @@ def discover():
     tl_by_dir = {}
     for p in CORPUS.rglob("*.tla"):
         tl_by_dir.setdefault(p.parent, {})[p.stem] = p
+    base = str(BENCH) + os.sep
+    corpus = str(CORPUS) + os.sep
     for cfg in sorted(CORPUS.rglob("*.cfg")):
-        rel = cfg.relative_to(CORPUS)
-        source = rel.parts[0]
+        cfg_s = str(cfg)
+        source = cfg_s[len(corpus):].split(os.sep)[0]
         spec = pair_spec(cfg, tl_by_dir.get(cfg.parent, {}))
-        if spec is None:
-            cases.append({"source": source, "cfg": str(cfg.relative_to(BENCH)),
-                          "spec": None})
-        else:
-            cases.append({"source": source, "cfg": str(cfg.relative_to(BENCH)),
-                          "spec": str(spec.relative_to(BENCH))})
+        cases.append({"source": source, "cfg": cfg_s[len(base):],
+                      "spec": None if spec is None else str(spec)[len(base):]})
     return cases
 
 
