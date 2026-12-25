@@ -837,9 +837,9 @@ fn states_trace_value(m: Module, states: Vec<State>) -> Value {
     Value.Seq(recs)
 }
 
-fn eval_expr_try(m: Module, e: Expr, env: Env) -> Option<Vec<Outcome>> fails { EvalError } {
+fn eval_expr_try(m: Module, e: view Expr, env: Env) -> Option<Vec<Outcome>> fails { EvalError } {
     let r: Option<Vec<Outcome>> = try {
-        .Some(eval_expr(m, e.clone(), env.clone())?)
+        .Some(eval_expr(m, e, env.clone())?)
     } catch {
         EvalError { message } => {
             if is_assert_failure(message.clone()) { fail EvalError { message } }
@@ -886,11 +886,11 @@ fn lazy_binder_combos(m: Module, binders: Vec<Binder>, idx: u64, base: Env, acc:
     results
 }
 
-fn lazy_next_outcomes(m: Module, e: Expr, env: Env) -> Vec<Outcome> fails { EvalError } {
+fn lazy_next_outcomes(m: Module, e: view Expr, env: Env) -> Vec<Outcome> fails { EvalError } {
     match e.clone() {
         Expr.Binary(BinOp.Or, l, r) => {
-            let a = eval_expr_try(m, l.clone(), env.clone())?
-            let b = eval_expr_try(m, r.clone(), env.clone())?
+            let a = eval_expr_try(m, l, env.clone())?
+            let b = eval_expr_try(m, r, env.clone())?
             match (a, b) {
                 (Option.Some(x), Option.Some(y)) => append_outcomes(x, y),
                 (Option.Some(x), Option.None) => x,
@@ -907,7 +907,7 @@ fn lazy_next_outcomes(m: Module, e: Expr, env: Env) -> Vec<Outcome> fails { Eval
                     for combo in combos {
                         let env2 = env.clone()
                         for c in combo { env2.locals.push(c.clone()) }
-                        match eval_expr_try(m, body.clone(), env2)? {
+                        match eval_expr_try(m, body, env2)? {
                             .Some(os) => {
                                 any_ok = true
                                 for o in os { out.push(o.clone()) }
@@ -920,19 +920,19 @@ fn lazy_next_outcomes(m: Module, e: Expr, env: Env) -> Vec<Outcome> fails { Eval
                     }
                     out
                 },
-                QuantKind.Forall => eval_expr(m, e.clone(), env.clone())?,
+                QuantKind.Forall => eval_expr(m, e, env.clone())?,
             }
         },
         Expr.If(c, a, b) => {
-            let co = eval_expr(m, c.clone(), env.clone())?
+            let co = eval_expr(m, c, env.clone())?
             let out: Vec<Outcome> = []
             for o in co {
                 match o.value {
                     Value.Bool(true) => {
-                        for x in lazy_next_outcomes(m, a.clone(), o.env.clone())? { out.push(x.clone()) }
+                        for x in lazy_next_outcomes(m, a, o.env.clone())? { out.push(x.clone()) }
                     },
                     Value.Bool(false) => {
-                        for x in lazy_next_outcomes(m, b.clone(), o.env.clone())? { out.push(x.clone()) }
+                        for x in lazy_next_outcomes(m, b, o.env.clone())? { out.push(x.clone()) }
                     },
                     _ => fail EvalError { message: "IF condition must be boolean" },
                 }
@@ -948,10 +948,14 @@ pub fn successors(m: Module, next_name: str, cur: State) -> Vec<State> fails { E
 }
 
 pub fn successors_with(m: Module, next_name: str, cur: State, level: u64, trace: Vec<State>) -> Vec<State> fails { EvalError } {
-    let d = match m.find(next_name) {
-        .Some(d) => d,
+    let idx = match find_with_arity_idx(m, next_name.clone(), 0) {
+        .Some(i) => i,
         .None => fail EvalError { message: "unknown operator '$next_name' for Next" },
     }
+    successors_with_idx(m, idx, cur, level, trace)?
+}
+
+pub fn successors_with_idx(m: Module, next_idx: u64, cur: State, level: u64, trace: Vec<State>) -> Vec<State> fails { EvalError } {
     let env = env_from_state(m, cur)
     if level > 0 {
         env.locals.push(("__tlc_level", Value.Int(level.to_i64())))
@@ -959,9 +963,9 @@ pub fn successors_with(m: Module, next_name: str, cur: State, level: u64, trace:
     if trace.len() > 0 {
         env.locals.push(("Trace", states_trace_value(m, trace)))
     }
-    let outcomes = match eval_expr_try(m, d.body, env.clone())? {
+    let outcomes = match eval_expr_try(m, m.defs[next_idx].body, env.clone())? {
         .Some(o) => o,
-        .None => lazy_next_outcomes(m, d.body, env.clone())?,
+        .None => lazy_next_outcomes(m, m.defs[next_idx].body, env.clone())?,
     }
     let states: Vec<State> = []
     for o in outcomes {
@@ -1148,7 +1152,7 @@ priv fn trace_value(m: Module, nodes: Vec<Node>, id: u64) -> Value {
     Value.Seq(recs)
 }
 
-priv fn expr_uses_trace(e: Expr) -> bool {
+priv fn expr_uses_trace(e: view Expr) -> bool {
     match e {
         Expr.Var(n) => n == "Trace",
         Expr.OpCall(_, args) => {
@@ -1258,16 +1262,24 @@ pub fn check_with_options(m: Module, invariants: Vec<str>, max_states: Option<u6
 }
 
 pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64>, init_name: str, next_name: str, cfg: CheckCfg) -> CheckResult fails { EvalError } {
-    check_impl(m, invariants, max_states, init_name, next_name, cfg, 1, { jobs => eval_jobs_seq(m, next_name, jobs) })?
+    let next_idx = match find_with_arity_idx(m, next_name.clone(), 0) {
+        .Some(i) => i,
+        .None => fail EvalError { message: "unknown operator '$next_name' for Next" },
+    }
+    check_impl(m, invariants, max_states, init_name, next_name, cfg, 1, { jobs => eval_jobs_seq(m, next_idx, jobs) })?
 }
 
 pub fn check_with_config_parallel(m: Module, invariants: Vec<str>, max_states: Option<u64>, init_name: str, next_name: str, cfg: CheckCfg) -> CheckResult needs { std.tasks.Tasks } fails { EvalError } {
     let w0 = if cfg.workers == 0 { std.tasks.Tasks.width() } else { cfg.workers }
     let workers = if w0 < 1 { 1 } else { w0 }
+    let next_idx = match find_with_arity_idx(m, next_name.clone(), 0) {
+        .Some(i) => i,
+        .None => fail EvalError { message: "unknown operator '$next_name' for Next" },
+    }
     if workers <= 1 {
-        check_impl(m, invariants, max_states, init_name, next_name, cfg, 1, { jobs => eval_jobs_seq(m, next_name, jobs) })?
+        check_impl(m, invariants, max_states, init_name, next_name, cfg, 1, { jobs => eval_jobs_seq(m, next_idx, jobs) })?
     } else {
-        check_impl(m, invariants, max_states, init_name, next_name, cfg, workers, { jobs => eval_jobs_par(m, next_name, jobs, workers) })?
+        check_impl(m, invariants, max_states, init_name, next_name, cfg, workers, { jobs => eval_jobs_par(m, next_idx, jobs, workers) })?
     }
 }
 
@@ -1419,6 +1431,10 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
     let batch_start: u64 = 0
     let batch_end: u64 = 0
     let batch_results: Vec<ParSucc> = []
+    let next_idx = match find_with_arity_idx(m, next_name.clone(), 0) {
+        .Some(i) => i,
+        .None => fail EvalError { message: "unknown operator '$next_name' for Next" },
+    }
     while head < queue.len() && !limit_hit && !stop_loop {
         let cur_idx = head
         let id = queue[head]
@@ -1445,7 +1461,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
         let succ_res: ParSucc = if workers > 1 {
             batch_results[cur_idx - batch_start].clone()
         } else {
-            par_succ_one(m, next_name.clone(), node.state, node.depth, tr.clone())
+            par_succ_one(m, next_idx, node.state, node.depth, tr.clone())
         }
         if !succ_res.ok {
             let message = succ_res.msg
@@ -1707,12 +1723,16 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
         }
     }
     let stop_exit = false
+    let next_idx = match find_with_arity_idx(m, next_name.clone(), 0) {
+        .Some(i) => i,
+        .None => fail EvalError { message: "unknown operator '$next_name' for Next" },
+    }
     while head < queue.len() && !limit_hit && !stop_exit {
         let id = queue[head]
         head += 1
         let cur = states[id].clone()
         let trace: Vec<State> = if graph_trace { graph_path(states, parents, id) } else { [] }
-        let succs = successors_with(m, next_name, cur, depths[id], trace)?
+        let succs = successors_with_idx(m, next_idx, cur, depths[id], trace)?
         for s0 in succs {
             if state_requests_exit(s0.clone()) {
                 stop_exit = true
@@ -1904,24 +1924,24 @@ priv struct ParJob {
     skip: bool
 }
 
-priv fn par_succ_one(m: Module, next_name: str, st: State, depth: u64, tr: Vec<State>) -> ParSucc {
+priv fn par_succ_one(m: Module, next_idx: u64, st: State, depth: u64, tr: Vec<State>) -> ParSucc {
     try {
-        ParSucc { ok: true, msg: "", states: successors_with(m, next_name, st, depth, tr)? }
+        ParSucc { ok: true, msg: "", states: successors_with_idx(m, next_idx, st, depth, tr)? }
     } catch {
         EvalError { message } => ParSucc { ok: false, msg: message, states: [] },
     }
 }
 
-priv fn eval_jobs_seq(m: Module, next_name: str, jobs: Vec<ParJob>) -> Vec<ParSucc> {
+priv fn eval_jobs_seq(m: Module, next_idx: u64, jobs: Vec<ParJob>) -> Vec<ParSucc> {
     let out: Vec<ParSucc> = []
     for j in jobs {
         if j.skip { out.push(ParSucc { ok: true, msg: "", states: [] }) }
-        else { out.push(par_succ_one(m, next_name.clone(), j.st.clone(), j.depth, j.trace.clone())) }
+        else { out.push(par_succ_one(m, next_idx, j.st.clone(), j.depth, j.trace.clone())) }
     }
     out
 }
 
-priv fn eval_jobs_par(m: Module, next_name: str, jobs: Vec<ParJob>, workers: u64) -> Vec<ParSucc> needs { std.tasks.Tasks } {
+priv fn eval_jobs_par(m: Module, next_idx: u64, jobs: Vec<ParJob>, workers: u64) -> Vec<ParSucc> needs { std.tasks.Tasks } {
     let n = jobs.len()
     if n == 0 { return [] }
     let w = if workers < n { workers } else { n }
@@ -1932,7 +1952,7 @@ priv fn eval_jobs_par(m: Module, next_name: str, jobs: Vec<ParJob>, workers: u64
         let end = if start + chunk < n { start + chunk } else { n }
         for j in start..end {
             if jobs[j].skip { out.push(ParSucc { ok: true, msg: "", states: [] }) }
-            else { out.push(par_succ_one(m, next_name, jobs[j].st.clone(), jobs[j].depth, jobs[j].trace.clone())) }
+            else { out.push(par_succ_one(m, next_idx, jobs[j].st.clone(), jobs[j].depth, jobs[j].trace.clone())) }
         }
         out
     })
