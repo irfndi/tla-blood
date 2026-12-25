@@ -932,6 +932,34 @@ def temporal_checker_regressions():
                         {'status': 'ok'},
                         ['--cfg', str(SPEC_DIR / 'TraceInNext.cfg')])
     assert r.returncode == 0
+    r, d = check_counts(SPEC_DIR / 'RangeInvariantOps.tla',
+                        {'status': 'ok', 'generated': 3, 'distinct': 3, 'depth': 3},
+                        ['--cfg', str(SPEC_DIR / 'RangeInvariantOps.cfg')])
+    assert r.returncode == 0
+
+
+@case
+def invariant_trace_not_built_when_unused():
+    with tempfile.TemporaryDirectory() as tmp:
+        depth = 1500
+        spec = Path(tmp) / 'DeepRangeInv.tla'
+        spec.write_text(
+            '---- MODULE DeepRangeInv ----\n'
+            'EXTENDS Naturals\n'
+            'VARIABLE x\n'
+            'Init == x = 0\n'
+            f"Next == x < {depth} /\\ x' = x + 1\n"
+            f'Inv == x \\in 0..{depth} /\\ ({{TRUE}} = {{TRUE}})\n'
+            '====\n'
+        )
+        cfg = Path(tmp) / 'DeepRangeInv.cfg'
+        cfg.write_text('INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n')
+        start = time.monotonic()
+        r, d = check_counts(spec, {'status': 'ok', 'distinct': depth + 1},
+                            ['--cfg', str(cfg)])
+        elapsed = time.monotonic() - start
+        assert r.returncode == 0
+        assert elapsed < 2, f'deep invariant check took {elapsed:.1f}s for {depth} states'
 
 
 @case

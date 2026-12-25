@@ -899,16 +899,16 @@ pub fn successors_with(m: Module, next_name: str, cur: State, level: u64, trace:
         .Some(d) => d,
         .None => fail EvalError { message: "unknown operator '$next_name' for Next" },
     }
-    let env = env_from_state(m, cur.clone())
+    let env = env_from_state(m, cur)
     if level > 0 {
         env.locals.push(("__tlc_level", Value.Int(level.to_i64())))
     }
     if trace.len() > 0 {
-        env.locals.push(("Trace", states_trace_value(m, trace.clone())))
+        env.locals.push(("Trace", states_trace_value(m, trace)))
     }
-    let outcomes = match eval_expr_try(m, d.body.clone(), env.clone()) {
+    let outcomes = match eval_expr_try(m, d.body, env.clone()) {
         .Some(o) => o,
-        .None => lazy_next_outcomes(m, d.body.clone(), env.clone())?,
+        .None => lazy_next_outcomes(m, d.body, env.clone())?,
     }
     let states: Vec<State> = []
     for o in outcomes {
@@ -1017,7 +1017,7 @@ priv fn invariant_eval_regs(m: Module, inv_name: str, env: Env, regs: Vec<(str, 
     }
     let env2 = inject_regs(env.clone(), regs.clone())
     let pure: Option<Value> = try {
-        .Some(eval_value(m, m.defs[idx].body, env2.clone())?)
+        .Some(eval_value(m, m.defs[idx].body, env2)?)
     } catch {
         NotPure { .. } => .None,
         EvalError { message } => fail EvalError { message },
@@ -1095,15 +1095,105 @@ priv fn trace_value(m: Module, nodes: Vec<Node>, id: u64) -> Value {
     Value.Seq(recs)
 }
 
-priv fn any_invariant_uses_trace(m: Module, invariants: Vec<str>) -> bool {
-    let names: Vec<str> = ["Trace"]
-    for inv in invariants {
-        match m.find(inv.clone()) {
-            .Some(d) => if expr_mentions_any(d.body, names.clone()) { return true },
-            .None => (),
-        }
+priv fn expr_uses_trace(e: Expr) -> bool {
+    match e {
+        Expr.Var(n) => n == "Trace",
+        Expr.OpCall(_, args) => {
+            for a in args { if expr_uses_trace(a) { return true } }
+            false
+        },
+        Expr.Apply(f, args) => {
+            if expr_uses_trace(f) { return true }
+            for a in args { if expr_uses_trace(a) { return true } }
+            false
+        },
+        Expr.Field(b, _) => expr_uses_trace(b),
+        Expr.Unary(_, inner) => expr_uses_trace(inner),
+        Expr.Binary(_, l, r) => expr_uses_trace(l) || expr_uses_trace(r),
+        Expr.If(c, a, b) => expr_uses_trace(c) || expr_uses_trace(a) || expr_uses_trace(b),
+        Expr.Tuple(items) => {
+            for x in items { if expr_uses_trace(x) { return true } }
+            false
+        },
+        Expr.SetEnum(items) => {
+            for x in items { if expr_uses_trace(x) { return true } }
+            false
+        },
+        Expr.SetFilter(binders, body) => {
+            for b in binders { if expr_uses_trace(b.domain) { return true } }
+            expr_uses_trace(body)
+        },
+        Expr.SetMap(body, binders) => {
+            for b in binders { if expr_uses_trace(b.domain) { return true } }
+            expr_uses_trace(body)
+        },
+        Expr.FuncCtor(binders, body) => {
+            for b in binders { if expr_uses_trace(b.domain) { return true } }
+            expr_uses_trace(body)
+        },
+        Expr.FuncSet(a, b) => expr_uses_trace(a) || expr_uses_trace(b),
+        Expr.Record(fields) => {
+            for f in fields { if expr_uses_trace(f.1) { return true } }
+            false
+        },
+        Expr.RecordSet(fields) => {
+            for f in fields { if expr_uses_trace(f.1) { return true } }
+            false
+        },
+        Expr.Quant(_, binders, body) => {
+            for b in binders { if expr_uses_trace(b.domain) { return true } }
+            expr_uses_trace(body)
+        },
+        Expr.Let(defs, body) => {
+            for d in defs { if expr_uses_trace(d.2) { return true } }
+            expr_uses_trace(body)
+        },
+        Expr.Case(arms, default) => {
+            for a in arms {
+                if expr_uses_trace(a.0) || expr_uses_trace(a.1) { return true }
+            }
+            match default {
+                .Some(d) => expr_uses_trace(d),
+                .None => false,
+            }
+        },
+        Expr.Except(base, updates) => {
+            if expr_uses_trace(base) { return true }
+            for u in updates {
+                if expr_uses_trace(u.value) { return true }
+                for p in u.path {
+                    match p {
+                        ExceptPath.Index(ix) => if expr_uses_trace(ix) { return true },
+                        ExceptPath.Field(_) => (),
+                    }
+                }
+            }
+            false
+        },
+        Expr.Unchanged(inner) => expr_uses_trace(inner),
+        Expr.ActionOp(inner, _) => expr_uses_trace(inner),
+        Expr.PrimeExpr(inner) => expr_uses_trace(inner),
+        Expr.Choose(binders, body) => {
+            for b in binders { if expr_uses_trace(b.domain) { return true } }
+            expr_uses_trace(body)
+        },
+        Expr.ChooseAny(_, body) => expr_uses_trace(body),
+        Expr.Lambda(_, body) => expr_uses_trace(body),
+        Expr.Always(inner) => expr_uses_trace(inner),
+        Expr.Eventually(inner) => expr_uses_trace(inner),
+        _ => false,
+    }
+}
+
+priv fn module_uses_trace(m: Module) -> bool {
+    for d in m.defs {
+        if expr_uses_trace(d.body) { return true }
     }
     false
+}
+
+priv fn any_invariant_uses_trace(m: Module, invariants: Vec<str>) -> bool {
+    module_uses_trace(m)
 }
 
 pub fn check(m: Module, invariants: Vec<str>, max_states: Option<u64>, init_name: str, next_name: str) -> CheckResult fails { EvalError } {
@@ -1139,6 +1229,7 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
     }
     let sym = symmetry_cfg(m, cfg.symmetry.clone())?
     let need_trace = invariants.len() > 0 && any_invariant_uses_trace(m, invariants.clone())
+    let next_trace = module_uses_trace(m)
     let max_depth = cfg.max_depth
     let cont = cfg.continue_on_violation
     let violations: Vec<Violation> = []
@@ -1164,7 +1255,7 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
         if cok {
             generated += 1
             let id = nodes.len()
-            let added = !seen.contains(st.key.clone()) && !limit_hit
+            let added = !seen.contains(st.key) && !limit_hit
             if added {
                 if max_states is .Some(lim) && seen.len() >= lim {
                     limit_hit = true
@@ -1177,13 +1268,13 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
             if (added || view.len() > 0) && invariants.len() > 0 {
                 let inv_env = env0.clone()
                 if need_trace && added && nodes.len() > id {
-                    inv_env.locals.push(("Trace", trace_value(m, nodes.clone(), id)))
+                    inv_env.locals.push(("Trace", trace_value(m, nodes, id)))
                 }
                 for inv in invariants.clone() {
-                    let (inv_ok, regs2) = invariant_eval_regs(m, inv.clone(), inv_env.clone(), regs.clone())?
+                    let (inv_ok, regs2) = invariant_eval_regs(m, inv, inv_env, regs)?
                     regs = regs2
                     if !inv_ok {
-                        let trace: Vec<State> = if nodes.len() > id { build_trace(nodes.clone(), id) } else { let one: Vec<State> = []; one.push(st.clone()); one }
+                        let trace: Vec<State> = if nodes.len() > id { build_trace(nodes, id) } else { let one: Vec<State> = []; one.push(st.clone()); one }
                         if cont {
                             violations.push(Violation { kind: "invariant", name: inv.clone(), message: "Invariant violation", trace: trace.clone() })
                         } else {
@@ -1203,7 +1294,7 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
             }
         } else {
             for inv in invariants.clone() {
-                let (inv_ok, regs2) = invariant_eval_regs(m, inv.clone(), env0.clone(), regs.clone())?
+                let (inv_ok, regs2) = invariant_eval_regs(m, inv, env0, regs)?
                 regs = regs2
                 if !inv_ok {
                     let trace: Vec<State> = [st.clone()]
@@ -1230,9 +1321,9 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
         let id = queue[head]
         head += 1
         let node = nodes[id].clone()
-        let cur_trace = build_trace(nodes.clone(), id)
         if !(max_depth > 0 && node.depth >= max_depth) {
-        let succs = successors_with(m, next_name.clone(), node.state.clone(), node.depth, cur_trace.clone())?
+        let tr: Vec<State> = if next_trace { build_trace(nodes, id) } else { [] }
+        let succs = successors_with(m, next_name, node.state, node.depth, tr)?
         if succs.len() == 0 && cfg.check_deadlock {
             return CheckResult {
                 status: Status.Deadlock,
@@ -1246,10 +1337,10 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
             }
         }
         for s0 in succs {
-            if state_requests_exit(s0.clone()) {
+            if s0.tlc.len() > 0 && state_requests_exit(s0) {
                 stop_loop = true
             }
-            let cok = constraint_holds(m, constraints.clone(), s0)?
+            let cok = if constraints.len() == 0 { true } else { constraint_holds(m, constraints, s0)? }
             if cok {
                 let k = if view.len() == 0 && sym.perms.len() == 0 { s0.key.clone() } else { identity_key(m, s0.clone(), view.clone(), sym.clone())? }
                 let s = if view.len() == 0 && sym.perms.len() == 0 {
@@ -1259,7 +1350,7 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
                 }
                 generated += 1
                 let new_id = nodes.len()
-                let added = !seen.contains(s.key.clone()) && !limit_hit
+                let added = !seen.contains(s.key) && !limit_hit
                 if added {
                     if max_states is .Some(lim) && seen.len() >= lim {
                         limit_hit = true
@@ -1270,15 +1361,15 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
                     }
                 }
                 if (added || view.len() > 0) && invariants.len() > 0 {
-                    let env0 = state_env_at(m, s.clone(), node.depth + 1)
+                    let env0 = state_env_at(m, s, node.depth + 1)
                     if need_trace && added && nodes.len() > new_id {
-                        env0.locals.push(("Trace", trace_value(m, nodes.clone(), new_id)))
+                        env0.locals.push(("Trace", trace_value(m, nodes, new_id)))
                     }
                     for inv in invariants.clone() {
-                        let (inv_ok, regs2) = invariant_eval_regs(m, inv.clone(), env0.clone(), regs.clone())?
+                        let (inv_ok, regs2) = invariant_eval_regs(m, inv, env0, regs)?
                         regs = regs2
                         if !inv_ok {
-                            let trace = if nodes.len() > new_id { build_trace(nodes.clone(), new_id) } else { build_trace(nodes.clone(), id) }
+                            let trace = if nodes.len() > new_id { build_trace(nodes, new_id) } else { build_trace(nodes, id) }
                             if cont {
                                 violations.push(Violation { kind: "invariant", name: inv.clone(), message: "Invariant violation", trace: trace.clone() })
                             } else {
@@ -1297,12 +1388,12 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
                     }
                 }
             } else {
-                let env0 = state_env_at(m, s0.clone(), node.depth + 1)
+                let env0 = state_env_at(m, s0, node.depth + 1)
                 for inv in invariants.clone() {
-                    let (inv_ok, regs2) = invariant_eval_regs(m, inv.clone(), env0.clone(), regs.clone())?
+                    let (inv_ok, regs2) = invariant_eval_regs(m, inv, env0, regs)?
                     regs = regs2
                     if !inv_ok {
-                        let base: Vec<State> = build_trace(nodes.clone(), id)
+                        let base: Vec<State> = build_trace(nodes, id)
                         let trace: Vec<State> = base.clone()
                         trace.push(s0.clone())
                         if cont {
@@ -1421,6 +1512,7 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
     let limit_hit = false
     let view = cfg.view.clone()
     let constraints = cfg.constraints.clone()
+    let graph_trace = module_uses_trace(m)
     let sym = symmetry_cfg(m, cfg.symmetry.clone())?
 
     let init_states = initial_states(m, init_name.clone())?
@@ -1453,8 +1545,8 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
         let id = queue[head]
         head += 1
         let cur = states[id].clone()
-        let trace = graph_path(states.clone(), parents.clone(), id)
-        let succs = successors_with(m, next_name.clone(), cur, depths[id], trace)?
+        let trace: Vec<State> = if graph_trace { graph_path(states, parents, id) } else { [] }
+        let succs = successors_with(m, next_name, cur, depths[id], trace)?
         for s0 in succs {
             if state_requests_exit(s0.clone()) {
                 stop_exit = true
