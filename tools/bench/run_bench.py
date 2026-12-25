@@ -67,17 +67,20 @@ VERDICT_MAP = {
 }
 
 
-def mem_limiter(mb):
-    def lim():
-        b = int(mb) * 1024 * 1024
-        resource.setrlimit(resource.RLIMIT_AS, (b, b))
-    return lim
+def spawn_limited(cmd, mem_mb, **kwargs):
+    p = subprocess.Popen(cmd, **kwargs)
+    try:
+        b = int(mem_mb) * 1024 * 1024
+        resource.prlimit(p.pid, resource.RLIMIT_AS, (b, b))
+    except (AttributeError, OSError, ValueError):
+        pass
+    return p
 
 
 def run_checker(cmd, timeout, mem_mb=1200):
     t0 = time.monotonic()
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                         start_new_session=True, preexec_fn=mem_limiter(mem_mb))
+    p = spawn_limited(cmd, mem_mb, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                      start_new_session=True)
     try:
         so, se = p.communicate(timeout=timeout)
         ms = int((time.monotonic() - t0) * 1000)
@@ -170,9 +173,8 @@ def run_oracle(spec, cfg, timeout):
     # everystate resolves modules in the spec's directory
     cmd = ["everystate", "-workers", "1", "-json", str(spec), "-config", str(cfg)]
     t0 = time.monotonic()
-    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                         cwd=str(spec.parent), start_new_session=True,
-                         preexec_fn=mem_limiter(2200))
+    p = spawn_limited(cmd, 2200, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                      cwd=str(spec.parent), start_new_session=True)
     try:
         eso, ese = p.communicate(timeout=timeout)
         erc = p.returncode
@@ -348,11 +350,14 @@ def main():
                 done[(rec.get("spec"), rec.get("cfg"))] = rec
             except Exception:
                 pass
+    case_keys = {(c.get("spec"), c.get("cfg")) for c in cases}
+    done = {k: v for k, v in done.items() if k in case_keys}
     todo = [c for c in cases if (c.get("spec"), c.get("cfg")) not in done]
     print(f"{len(done)} resumed, {len(todo)} to run", file=sys.stderr)
     results = list(done.values())
     if not args.resume and partial.exists():
         partial.unlink()
+    write_lock = threading.Lock()
     with open(partial, "a") as pf:
         def work(c):
             if oracle_cache is not None and c["spec"]:
@@ -366,8 +371,9 @@ def main():
                          oracle_cache, oracle_sink, oracle_tag)
             if use_es:
                 r["_cmp"] = compare(r)
-            pf.write(json.dumps(r) + "\n")
-            pf.flush()
+            with write_lock:
+                pf.write(json.dumps(r) + "\n")
+                pf.flush()
             return r
         if args.workers <= 1:
             for c in todo:
