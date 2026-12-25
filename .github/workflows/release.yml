@@ -7,8 +7,43 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref }}
+
 jobs:
-  release:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Cache Blood toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood
+          key: blood-toolchain-${{ runner.os }}-0.0.23
+
+      - name: Install Blood
+        run: |
+          if [ ! -x "$HOME/.blood/bin/blood" ]; then
+            curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+            sh install.sh
+          fi
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Cache Blood build store
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/blood
+          key: blood-store-${{ runner.os }}-${{ hashFiles('src/**', 'package.blood') }}
+          restore-keys: |
+            blood-store-${{ runner.os }}-
+
+      - name: Check and test
+        run: |
+          blood check
+          blood test
+
+  build:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
@@ -24,16 +59,27 @@ jobs:
           fi
           echo "Releasing tla-blood $version"
 
+      - name: Cache Blood toolchain
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood
+          key: blood-toolchain-${{ runner.os }}-0.0.23
+
       - name: Install Blood
         run: |
-          curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
-          sh install.sh
+          if [ ! -x "$HOME/.blood/bin/blood" ]; then
+            curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh
+            sh install.sh
+          fi
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
-      - name: Check and test
-        run: |
-          blood check
-          blood test
+      - name: Cache Blood build store
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/blood
+          key: blood-store-${{ runner.os }}-${{ hashFiles('src/**', 'package.blood') }}
+          restore-keys: |
+            blood-store-${{ runner.os }}-
 
       - name: Build and smoke-test the CLI
         run: |
@@ -48,13 +94,33 @@ jobs:
             exit 1
           fi
 
+      - name: Upload release binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-binary
+          path: ./tla-blood
+          if-no-files-found: error
+
+  publish:
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Download release binary
+        uses: actions/download-artifact@v4
+        with:
+          name: release-binary
+          path: dist
+
       - name: Publish GitHub release
-        env:
-          GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           tag="$GITHUB_REF_NAME"
           asset="tla-blood-${tag}-linux-x86_64"
-          cp ./tla-blood "$asset"
+          cp dist/tla-blood "$asset"
+          chmod +x "$asset"
           gh release create "$tag" "$asset" \
             --title "tla-blood $tag" \
             --generate-notes \
