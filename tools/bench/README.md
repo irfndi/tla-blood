@@ -28,6 +28,11 @@ python3 tools/bench/run_bench.py --bin ./tla-blood --timeout 2 --workers 1
 python3 tools/bench/run_bench.py --bin ./tla-blood --source everystate --no-everystate
 ```
 
+Everystate oracle verdicts are deterministic, so they are cached in
+`tools/bench/.oracle-cache.jsonl` (keyed by spec, cfg, timeout, max-states and
+the oracle binary's size/mtime) and reused across runs and threads; a hit skips
+the everystate subprocess entirely. Pass `--oracle-cache ''` to disable.
+
 `run_bench.py` pairs each `.cfg` with the sibling `.tla` whose stem matches the
 longest prefix of the config stem (falling back to the directory's single spec).
 For each case it records exit code, verdict (`ok` / `violated` / `error` /
