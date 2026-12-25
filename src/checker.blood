@@ -37,6 +37,7 @@ pub enum Status {
     Liveness
     Incomplete
     Error
+    Assumption
 }
 
 pub struct Violation {
@@ -70,6 +71,7 @@ pub fn status_name(s: Status) -> str {
         Status.Liveness => "liveness",
         Status.Incomplete => "incomplete",
         Status.Error => "error",
+        Status.Assumption => "assumption",
     }
 }
 
@@ -81,6 +83,35 @@ pub fn status_exit_code(r: CheckResult) -> u8 {
         Status.Liveness => 13u8,
         Status.Incomplete => 0u8,
         Status.Error => 75u8,
+        Status.Assumption => 10u8,
+    }
+}
+
+priv fn is_assert_failure(msg: str) -> bool {
+    msg == "Assertion failed" || msg.starts_with("Assertion failed:")
+}
+
+pub fn normalize_eval_error(msg: str) -> str {
+    if msg == "Assertion failed" {
+        return "The first argument of Assert evaluated to FALSE; the second argument was:\n\"\"".clone()
+    }
+    if msg.starts_with("Assertion failed: ") && msg.len() > 18 {
+        let rest = msg[18..msg.len()].clone()
+        return "The first argument of Assert evaluated to FALSE; the second argument was:\n${rest}".clone()
+    }
+    msg.clone()
+}
+
+priv fn eval_error_at(message: str, generated: u64, distinct: u64, queue: u64, depth: u64, trace: Vec<State>) -> CheckResult {
+    CheckResult {
+        status: Status.Error,
+        invariant: "",
+        message: normalize_eval_error(message),
+        generated,
+        distinct,
+        queue,
+        depth,
+        trace: trace.clone(),
     }
 }
 
@@ -127,6 +158,7 @@ pub struct CheckCfg {
     pub view: str
     pub alias: str
     pub constraints: Vec<str>
+    pub action_constraints: Vec<str> = []
     pub postconditions: Vec<str>
     pub symmetry: str
     pub max_depth: u64 = 0
@@ -134,7 +166,7 @@ pub struct CheckCfg {
 }
 
 priv fn default_check_cfg(check_deadlock: bool) -> CheckCfg {
-    CheckCfg { check_deadlock, view: "", alias: "", constraints: [], postconditions: [], symmetry: "" }
+    CheckCfg { check_deadlock, view: "", alias: "", constraints: [], action_constraints: [], postconditions: [], symmetry: "" }
 }
 
 priv fn eval_cfg_operator(m: Module, name: str, move env: Env) -> Value fails { EvalError } {
@@ -300,6 +332,23 @@ priv fn constraint_holds(m: Module, constraints: Vec<str>, st: State) -> bool fa
     let ok = true
     for c in constraints {
         if ok && !named_predicate(m, c.clone(), env_from_state(m, st.clone()))? {
+            ok = false
+        }
+    }
+    ok
+}
+
+priv fn action_constraint_holds(m: Module, constraints: Vec<str>, cur: State, nxt: State) -> bool fails { EvalError } {
+    if constraints.len() == 0 {
+        return true
+    }
+    let env = env_from_state(m, cur.clone())
+    for i in 0..m.vars.len() {
+        env.next.insert(m.vars[i].clone(), nxt.values[i].clone())
+    }
+    let ok = true
+    for c in constraints {
+        if ok && !named_predicate(m, c.clone(), env.clone())? {
             ok = false
         }
     }
@@ -787,11 +836,14 @@ fn states_trace_value(m: Module, states: Vec<State>) -> Value {
     Value.Seq(recs)
 }
 
-fn eval_expr_try(m: Module, e: Expr, env: Env) -> Option<Vec<Outcome>> {
+fn eval_expr_try(m: Module, e: Expr, env: Env) -> Option<Vec<Outcome>> fails { EvalError } {
     let r: Option<Vec<Outcome>> = try {
         .Some(eval_expr(m, e.clone(), env.clone())?)
     } catch {
-        EvalError { .. } => .None,
+        EvalError { message } => {
+            if is_assert_failure(message.clone()) { fail EvalError { message } }
+            .None
+        },
     }
     r
 }
@@ -836,8 +888,8 @@ fn lazy_binder_combos(m: Module, binders: Vec<Binder>, idx: u64, base: Env, acc:
 fn lazy_next_outcomes(m: Module, e: Expr, env: Env) -> Vec<Outcome> fails { EvalError } {
     match e.clone() {
         Expr.Binary(BinOp.Or, l, r) => {
-            let a = eval_expr_try(m, l.clone(), env.clone())
-            let b = eval_expr_try(m, r.clone(), env.clone())
+            let a = eval_expr_try(m, l.clone(), env.clone())?
+            let b = eval_expr_try(m, r.clone(), env.clone())?
             match (a, b) {
                 (Option.Some(x), Option.Some(y)) => append_outcomes(x, y),
                 (Option.Some(x), Option.None) => x,
@@ -854,7 +906,7 @@ fn lazy_next_outcomes(m: Module, e: Expr, env: Env) -> Vec<Outcome> fails { Eval
                     for combo in combos {
                         let env2 = env.clone()
                         for c in combo { env2.locals.push(c.clone()) }
-                        match eval_expr_try(m, body.clone(), env2) {
+                        match eval_expr_try(m, body.clone(), env2)? {
                             .Some(os) => {
                                 any_ok = true
                                 for o in os { out.push(o.clone()) }
@@ -906,7 +958,7 @@ pub fn successors_with(m: Module, next_name: str, cur: State, level: u64, trace:
     if trace.len() > 0 {
         env.locals.push(("Trace", states_trace_value(m, trace)))
     }
-    let outcomes = match eval_expr_try(m, d.body, env.clone()) {
+    let outcomes = match eval_expr_try(m, d.body, env.clone())? {
         .Some(o) => o,
         .None => lazy_next_outcomes(m, d.body, env.clone())?,
     }
@@ -1207,10 +1259,12 @@ pub fn check_with_options(m: Module, invariants: Vec<str>, max_states: Option<u6
 pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64>, init_name: str, next_name: str, cfg: CheckCfg) -> CheckResult fails { EvalError } {
     let view = cfg.view.clone()
     let constraints = cfg.constraints.clone()
+    let action_constraints = cfg.action_constraints.clone()
     let posts = cfg.postconditions.clone()
     let roots: Vec<str> = [init_name.clone(), next_name.clone()]
     for inv in invariants.clone() { roots.push(inv.clone()) }
     for c in constraints.clone() { roots.push(c.clone()) }
+    for c in action_constraints.clone() { roots.push(c.clone()) }
     for p in posts.clone() { roots.push(p.clone()) }
     if view.len() > 0 { roots.push(view.clone()) }
     let m = with_const_cache_roots(m.clone(), roots)
@@ -1220,6 +1274,11 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
     for c in constraints.clone() {
         if m.find(c.clone()) is .None {
             fail EvalError { message: "unknown CONSTRAINT operator '$c'" }
+        }
+    }
+    for c in action_constraints.clone() {
+        if m.find(c.clone()) is .None {
+            fail EvalError { message: "unknown ACTION_CONSTRAINT operator '$c'" }
         }
     }
     for pc in posts.clone() {
@@ -1242,9 +1301,19 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
     let limit_hit = false
     let stop_loop = false
 
-    let inits = initial_states(m, init_name.clone())?
+    let inits = try { initial_states(m, init_name.clone())? } catch {
+        EvalError { message } => {
+            if is_assert_failure(message.clone()) { return eval_error_at(message, 0, 0, 0, 0, []) }
+            fail EvalError { message }
+        },
+    }
     for st0 in inits {
-        let cok = constraint_holds(m, constraints.clone(), st0)?
+        let cok = try { constraint_holds(m, constraints.clone(), st0)? } catch {
+            EvalError { message } => {
+                if is_assert_failure(message.clone()) { return eval_error_at(message, generated, seen.len(), queue.len() - head, 1, [st0.clone()]) }
+                fail EvalError { message }
+            },
+        }
         let st = if cok {
             let k = if view.len() == 0 && sym.perms.len() == 0 { st0.key.clone() } else { identity_key(m, st0.clone(), view.clone(), sym.clone())? }
             State { values: st0.values.clone(), key: k, tlc: st0.tlc.clone() }
@@ -1271,7 +1340,15 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
                     inv_env.locals.push(("Trace", trace_value(m, nodes, id)))
                 }
                 for inv in invariants.clone() {
-                    let (inv_ok, regs2) = invariant_eval_regs(m, inv, inv_env, regs)?
+                    let (inv_ok, regs2) = try { invariant_eval_regs(m, inv, inv_env, regs)? } catch {
+                        EvalError { message } => {
+                            if is_assert_failure(message.clone()) {
+                                let trace: Vec<State> = if nodes.len() > id { build_trace(nodes, id) } else { let one: Vec<State> = []; one.push(st.clone()); one }
+                                return eval_error_at(message, generated, seen.len(), queue.len() - head, 1, trace)
+                            }
+                            fail EvalError { message }
+                        },
+                    }
                     regs = regs2
                     if !inv_ok {
                         let trace: Vec<State> = if nodes.len() > id { build_trace(nodes, id) } else { let one: Vec<State> = []; one.push(st.clone()); one }
@@ -1294,7 +1371,12 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
             }
         } else {
             for inv in invariants.clone() {
-                let (inv_ok, regs2) = invariant_eval_regs(m, inv, env0, regs)?
+                let (inv_ok, regs2) = try { invariant_eval_regs(m, inv, env0, regs)? } catch {
+                    EvalError { message } => {
+                        if is_assert_failure(message.clone()) { return eval_error_at(message, generated, seen.len(), queue.len() - head, 1, [st.clone()]) }
+                        fail EvalError { message }
+                    },
+                }
                 regs = regs2
                 if !inv_ok {
                     let trace: Vec<State> = [st.clone()]
@@ -1323,7 +1405,12 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
         let node = nodes[id].clone()
         if !(max_depth > 0 && node.depth >= max_depth) {
         let tr: Vec<State> = if next_trace { build_trace(nodes, id) } else { [] }
-        let succs = successors_with(m, next_name, node.state, node.depth, tr)?
+        let succs = try { successors_with(m, next_name, node.state, node.depth, tr)? } catch {
+            EvalError { message } => {
+                if is_assert_failure(message.clone()) { return eval_error_at(message, generated, seen.len(), queue.len() - head, node.depth, build_trace(nodes, id)) }
+                fail EvalError { message }
+            },
+        }
         if succs.len() == 0 && cfg.check_deadlock {
             return CheckResult {
                 status: Status.Deadlock,
@@ -1340,8 +1427,19 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
             if s0.tlc.len() > 0 && state_requests_exit(s0) {
                 stop_loop = true
             }
-            let cok = if constraints.len() == 0 { true } else { constraint_holds(m, constraints, s0)? }
-            if cok {
+            let cok = if constraints.len() == 0 { true } else { try { constraint_holds(m, constraints, s0)? } catch {
+                EvalError { message } => {
+                    if is_assert_failure(message.clone()) {
+                        let base: Vec<State> = build_trace(nodes, id)
+                        let trace: Vec<State> = base.clone()
+                        trace.push(s0.clone())
+                        return eval_error_at(message, generated + 1, seen.len(), queue.len() - head, node.depth + 1, trace)
+                    }
+                    fail EvalError { message }
+                },
+            } }
+            let aok = if action_constraints.len() == 0 { true } else { action_constraint_holds(m, action_constraints.clone(), node.state.clone(), s0.clone())? }
+            if cok && aok {
                 let k = if view.len() == 0 && sym.perms.len() == 0 { s0.key.clone() } else { identity_key(m, s0.clone(), view.clone(), sym.clone())? }
                 let s = if view.len() == 0 && sym.perms.len() == 0 {
                     s0.clone()
@@ -1366,7 +1464,15 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
                         env0.locals.push(("Trace", trace_value(m, nodes, new_id)))
                     }
                     for inv in invariants.clone() {
-                        let (inv_ok, regs2) = invariant_eval_regs(m, inv, env0, regs)?
+                        let (inv_ok, regs2) = try { invariant_eval_regs(m, inv, env0, regs)? } catch {
+                            EvalError { message } => {
+                                if is_assert_failure(message.clone()) {
+                                    let trace = if nodes.len() > new_id { build_trace(nodes, new_id) } else { build_trace(nodes, id) }
+                                    return eval_error_at(message, generated, seen.len(), queue.len() - head, node.depth + 1, trace)
+                                }
+                                fail EvalError { message }
+                            },
+                        }
                         regs = regs2
                         if !inv_ok {
                             let trace = if nodes.len() > new_id { build_trace(nodes, new_id) } else { build_trace(nodes, id) }
@@ -1387,10 +1493,20 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
                         }
                     }
                 }
-            } else {
+            } else if cok {
                 let env0 = state_env_at(m, s0, node.depth + 1)
                 for inv in invariants.clone() {
-                    let (inv_ok, regs2) = invariant_eval_regs(m, inv, env0, regs)?
+                    let (inv_ok, regs2) = try { invariant_eval_regs(m, inv, env0, regs)? } catch {
+                        EvalError { message } => {
+                            if is_assert_failure(message.clone()) {
+                                let base: Vec<State> = build_trace(nodes, id)
+                                let trace: Vec<State> = base.clone()
+                                trace.push(s0.clone())
+                                return eval_error_at(message, generated, seen.len(), queue.len() - head, node.depth + 1, trace)
+                            }
+                            fail EvalError { message }
+                        },
+                    }
                     regs = regs2
                     if !inv_ok {
                         let base: Vec<State> = build_trace(nodes, id)
@@ -1432,7 +1548,12 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
             post_tlc0.push(r.clone())
         }
     }
-    let failed_post = check_postconditions(m, posts.clone(), generated, seen.len(), queue.len() - head, max_depth_of(nodes), post_tlc0)?
+    let failed_post = try { check_postconditions(m, posts.clone(), generated, seen.len(), queue.len() - head, max_depth_of(nodes), post_tlc0)? } catch {
+        EvalError { message } => {
+            if is_assert_failure(message.clone()) { return eval_error_at(message, generated, seen.len(), queue.len() - head, max_depth_of(nodes), []) }
+            fail EvalError { message }
+        },
+    }
     if failed_post.len() > 0 {
         return CheckResult {
             status: Status.Invariant,

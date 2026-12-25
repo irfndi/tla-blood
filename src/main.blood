@@ -1788,13 +1788,13 @@ priv fn load_extends(m: Module, dir: str, depth: u64, reg: Vec<Module>, libs: Ve
         }
         i += 1
     }
-    Module { name: m.name.clone(), vars: vars.clone(), defs: defs.clone(), extends: m.extends.clone(), instances: m.instances.clone(), nested: m.nested.clone(), constants: m.constants.clone(), index: def_index(defs.clone()) }
+    Module { name: m.name.clone(), vars: vars.clone(), defs: defs.clone(), extends: m.extends.clone(), instances: m.instances.clone(), nested: m.nested.clone(), constants: m.constants.clone(), index: def_index(defs.clone()), assumes: m.assumes.clone() }
 }
 
 priv fn add_spec_action_def(m: Module, name: str, body: Expr) -> Module {
     let defs = m.defs.clone()
     defs.push(Def { name: name.clone(), params: [], body: body.clone() })
-    Module { name: m.name.clone(), vars: m.vars.clone(), defs: defs.clone(), extends: m.extends.clone(), instances: m.instances.clone(), nested: m.nested.clone(), index: def_index(defs) }
+    Module { name: m.name.clone(), vars: m.vars.clone(), defs: defs.clone(), extends: m.extends.clone(), instances: m.instances.clone(), nested: m.nested.clone(), index: def_index(defs), assumes: m.assumes.clone() }
 }
 
 priv fn error_result(message: str) -> CheckResult {
@@ -1811,11 +1811,7 @@ priv fn error_result(message: str) -> CheckResult {
 }
 
 priv fn eval_error_result(message: str) -> CheckResult {
-    let msg = message.clone()
-    if message == "Assertion failed" {
-        msg = "The first argument of Assert evaluated to FALSE; the second argument was:\n\"\""
-    }
-    error_result(msg)
+    error_result(normalize_eval_error(message))
 }
 
 priv fn postcondition_unbound(m: Module, posts: Vec<str>) -> str {
@@ -2264,7 +2260,7 @@ priv fn apply_constants(m: Module, constants: Vec<(str, str)>) -> (Module, str) 
                 all_defs.push(Def { name: d.name.clone(), params: d.params.clone(), body: subst_expr(d.body.clone(), subs_ov, []), op_params: d.op_params.clone() })
             }
         }
-        (Module { name: m.name.clone(), vars: m.vars.clone(), defs: all_defs.clone(), extends: m.extends.clone(), instances: m.instances.clone(), constants: m.constants.clone(), index: def_index(all_defs) }, "")
+        (Module { name: m.name.clone(), vars: m.vars.clone(), defs: all_defs.clone(), extends: m.extends.clone(), instances: m.instances.clone(), constants: m.constants.clone(), index: def_index(all_defs), assumes: m.assumes.clone() }, "")
     }
 }
 
@@ -2437,6 +2433,7 @@ priv fn issue_title(ctx: ReportContext, result: CheckResult) -> str {
         Status.Incomplete => "tla-blood: check incomplete (max states reached) on ${name}",
         Status.Error => "tla-blood: ${result.message} in ${name}",
         Status.Liveness => "tla-blood: temporal property ${result.invariant} violated in ${name}",
+        Status.Assumption => "tla-blood: ${result.message} in ${name}",
         Status.Ok => "tla-blood: report for ${name}",
     }
 }
@@ -2467,6 +2464,9 @@ priv fn build_issue_body(ctx: ReportContext, result: CheckResult, module: Module
             out.push("- States: ${result.generated} generated, ${result.distinct} distinct\n")
         },
         Status.Error => {
+            out.push("- Result: ${result.message}\n")
+        },
+        Status.Assumption => {
             out.push("- Result: ${result.message}\n")
         },
         Status.Ok => {
@@ -4288,6 +4288,35 @@ priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs
         return 151u8
     }
 
+    match check_assumptions(module.clone()) {
+        .Some(amsg) => {
+            let astat = if amsg.contains("could not be evaluated") { Status.Error } else { Status.Assumption }
+            let ar = CheckResult {
+                status: astat,
+                invariant: "",
+                message: amsg.clone(),
+                generated: 0,
+                distinct: 0,
+                queue: 0,
+                depth: 0,
+                trace: [],
+            }
+            let ameta = ReportMeta { spec_path: opts.spec_path.clone(), time: current_time_text(), action_label: "", step_labels: [], seed: 0, aril: opts.aril, init_count: 1, coverage: [] }
+            let aout = if opts.json {
+                let j = result_json(module.clone(), ar.clone())
+                j.push("\n")
+                j
+            } else if opts.tool {
+                tool_text(module.clone(), ar.clone(), ameta)
+            } else {
+                result_text_meta(module.clone(), ar.clone(), ameta)
+            }
+            std.sys.Stdio.write_out(aout) ?? ()
+            return 10u8
+        },
+        .None => (),
+    }
+    let library_no_state = cfg.spec.len() == 0 && cfg.init.len() == 0 && module.vars.len() == 0 && (module.find("Init".clone()) is .None)
     {
         let bad = ""
         if cfg.spec.len() > 0 && module.find(cfg.spec.clone()) is .None {
@@ -4320,6 +4349,13 @@ priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs
             }
         }
         if bad.len() == 0 {
+            for con in cfg.action_constraints.clone() {
+                if bad.len() == 0 && (module.find(con.clone()) is .None) {
+                    bad = "The action constraint ${con} specified in the configuration file\nis not defined in the specification."
+                }
+            }
+        }
+        if bad.len() == 0 {
             for prop in cfg.properties.clone() {
                 if bad.len() == 0 && module.find(prop.clone()) is .None {
                     bad = "The property ${prop} specified in the configuration file\nis not defined in the specification."
@@ -4340,7 +4376,7 @@ priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs
                 }
             }
         }
-        if bad.len() == 0 && cfg.spec.len() == 0 && cfg.init.len() == 0 {
+        if bad.len() == 0 && cfg.spec.len() == 0 && cfg.init.len() == 0 && !library_no_state {
             bad = "The configuration file did not specify the initial state predicate (Init).".clone()
         }
         if bad.len() > 0 {
@@ -4407,6 +4443,21 @@ priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs
         }
     }
 
+    if library_no_state {
+        let lr = CheckResult { status: Status.Ok, invariant: "", message: "", generated: 0, distinct: 0, queue: 0, depth: 0, trace: [] }
+        let lmeta = ReportMeta { spec_path: opts.spec_path.clone(), time: current_time_text(), action_label: "", step_labels: [], seed: 0, aril: opts.aril, init_count: 1, coverage: [] }
+        let lout = if opts.json {
+            let j = result_json_full(module.clone(), lr.clone(), opts.warnings.clone(), opts.aril, [])
+            j.push("\n")
+            j
+        } else if opts.tool {
+            tool_text(module.clone(), lr.clone(), lmeta)
+        } else {
+            result_text_meta(module.clone(), lr.clone(), lmeta)
+        }
+        std.sys.Stdio.write_out(lout) ?? ()
+        return 0u8
+    }
     let empty_model = false
     let init_msg = ""
     if init_name.len() == 0 {
@@ -4502,6 +4553,7 @@ priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs
                         view: cfg.view.clone(),
                         alias: cfg.alias.clone(),
                         constraints: cfg.constraints.clone(),
+                        action_constraints: cfg.action_constraints.clone(),
                         postconditions: cfg.postcondition.clone(),
                         symmetry: if cfg.symmetry.len() > 0 { cfg.symmetry[0].clone() } else { "" },
                         max_depth: 0,
@@ -4512,6 +4564,7 @@ priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs
                         view: cfg.view.clone(),
                         alias: cfg.alias.clone(),
                         constraints: cfg.constraints.clone(),
+                        action_constraints: cfg.action_constraints.clone(),
                         postconditions: [],
                         symmetry: if cfg.symmetry.len() > 0 { cfg.symmetry[0].clone() } else { "" },
                         max_depth: 0,
@@ -4547,6 +4600,7 @@ priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs
                         view: cfg.view.clone(),
                         alias: cfg.alias.clone(),
                         constraints: cfg.constraints.clone(),
+                        action_constraints: cfg.action_constraints.clone(),
                         postconditions: cfg.postcondition.clone(),
                         symmetry: if cfg.symmetry.len() > 0 { cfg.symmetry[0].clone() } else { "" },
                         max_depth: 0,
@@ -4566,6 +4620,7 @@ priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs
                         view: cfg.view.clone(),
                         alias: cfg.alias.clone(),
                         constraints: cfg.constraints.clone(),
+                        action_constraints: cfg.action_constraints.clone(),
                         postconditions: [],
                         symmetry: if cfg.symmetry.len() > 0 { cfg.symmetry[0].clone() } else { "" },
                         max_depth: 0,

@@ -1167,6 +1167,8 @@ def assert_postcondition_and_cfg_override():
     r, d = json_case(spec)
     assert r.returncode == 14, r.returncode
     assert d['status'] == 'error' and 'first argument of Assert evaluated to FALSE' in d['message'], d
+    assert (d['generated'], d['distinct'], d['depth']) == (1, 1, 1), d
+    assert d['trace'] == [{'action': None, 'state': {'x': '0'}}], d
     t = run(spec)
     assert t.returncode == 14 and 'Error: The first argument of Assert evaluated to FALSE' in t.stdout, t.stdout
 
@@ -1184,6 +1186,48 @@ def assert_postcondition_and_cfg_override():
     spec = SPEC_DIR / 'OvrInst.tla'
     r, d = check_counts(spec, {'status': 'ok', 'generated': 5, 'distinct': 4, 'depth': 3})
     assert r.returncode == 0
+
+
+@case
+def assumption_violation_and_stateless_library_modules():
+    spec = SPEC_DIR / 'AssumeFalse.tla'
+    r, d = json_case(spec)
+    assert r.returncode == 10, r.returncode
+    assert d['status'] == 'assumption' and 'is false.' in d['message'], d
+    assert d['message'].startswith('Assumption line ') and 'of module AssumeFalse is false.' in d['message'], d
+    t = run(spec)
+    assert t.returncode == 10 and 'Error: Assumption line ' in t.stdout, t.stdout
+
+    spec = SPEC_DIR / 'AssumeEvalError.tla'
+    r, d = json_case(spec)
+    assert r.returncode == 10, r.returncode
+    assert d['status'] == 'error' and 'could not be evaluated' in d['message'], d
+
+    spec = SPEC_DIR / 'LibraryOnly.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'generated': 0, 'distinct': 0, 'depth': 0})
+    assert r.returncode == 0
+    assert d['vars'] == [], d
+
+
+@case
+def unknown_constraint_config_error():
+    spec = SPEC_DIR / 'CfgConstraint.tla'
+    r, d = json_case(spec, ['--cfg', str(SPEC_DIR / 'CfgConstraintUnknown.cfg')])
+    assert r.returncode == 151, r.returncode
+    assert d['status'] == 'setup-error' and d['kind'] == 'config', d
+    assert 'The constraint NoSuchConstraint specified in the configuration file' in d['message'], d
+
+    spec = SPEC_DIR / 'ActionConstraint.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'distinct': 3})
+    assert r.returncode == 0
+
+    with tempfile.TemporaryDirectory() as tmp:
+        t = Path(tmp)
+        (t / 'BadActionConstraint.cfg').write_text('INIT Init\nNEXT Next\nACTION_CONSTRAINT Missing\n')
+        r, d = json_case(spec, ['--cfg', str(t / 'BadActionConstraint.cfg')])
+        assert r.returncode == 151, r.returncode
+        assert d['status'] == 'setup-error' and d['kind'] == 'config', d
+        assert 'The action constraint Missing specified in the configuration file' in d['message'], d
 
 
 @case
