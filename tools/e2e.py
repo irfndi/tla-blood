@@ -2422,6 +2422,17 @@ def eval_seam_hooks_assume_seq_let_temporal():
     assert r.returncode == 13
 
 
+@case
+def let_bound_index_and_quantifier_order():
+    r, d = check_counts(SPEC_DIR / 'LetBoundIndex.tla', {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'LetBoundIndex.cfg')])
+    assert r.returncode == 0
+
+    r, d = check_counts(SPEC_DIR / 'QuantifierOrder.tla',
+                        {'status': 'invariant', 'name': 'NotFourth', 'generated': 5, 'distinct': 5},
+                        ['--cfg', str(SPEC_DIR / 'QuantifierOrder.cfg')])
+    assert r.returncode == 12
+
 
 if __name__ == '__main__':
     sys.exit(main())

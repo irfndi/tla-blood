@@ -6767,6 +6767,9 @@ pub fn eval_value(m: Module, e: view Expr, env: Env) -> Value fails { EvalError,
             match lfun {
                 .Some(lop) => match lop {
                     Expr.Lambda(lps, lbody) => {
+                        if lps.len() != args.len() {
+                            fail EvalError { message: "operator applied to ${args.len()} arguments, expected ${lps.len()}" }
+                        }
                         let e2 = env.clone()
                         for i in 0..lps.len() {
                             let av = eval_value(m, args[i], env)?
@@ -6775,10 +6778,7 @@ pub fn eval_value(m: Module, e: view Expr, env: Env) -> Value fails { EvalError,
                         let eb = bump_depth(m, e2)?
                         return eval_value(m, lbody, eb)?
                     },
-                    _ => {
-                        let eb = bump_depth(m, env.clone())?
-                        return eval_value(m, lop, eb)?
-                    },
+                    _ => (),
                 },
                 .None => (),
             }
@@ -7364,7 +7364,9 @@ priv fn eval_value_quant(m: Module, kind: QuantKind, binders: view Vec<Binder>, 
     if idx >= binders.len() {
         return eval_value(m, body, env)?
     }
-    let b = binders[idx]
+    let rev = binders_reverse_order(binders)
+    let bi = if rev { binders.len() - 1 - idx } else { idx }
+    let b = binders[bi]
     let bname = b.name.clone()
     let domv = eval_value(m, b.domain, env)?
     let items = match enumerable_set(m, domv)? {
@@ -8402,13 +8404,27 @@ priv fn enumerable_set(m: Module, v: Value) -> Option<Vec<Value>> fails { EvalEr
     }
 }
 
+priv fn binders_reverse_order(binders: view Vec<Binder>) -> bool {
+    if binders.len() <= 1 { return false }
+    for j in 0..binders.len() {
+        for i in 0..j {
+            for nm in split_names(binders[i].name.clone()) {
+                if expr_uses_name(binders[j].domain, nm) { return false }
+            }
+        }
+    }
+    true
+}
+
 priv fn collect_bindings(m: Module, binders: view Vec<Binder>, idx: u64, move env: Env) -> Vec<Env> fails { EvalError } {
     if idx >= binders.len() {
         let out: Vec<Env> = []
         out.push(env)
         return out
     }
-    let b = binders[idx]
+    let rev = binders_reverse_order(binders)
+    let bi = if rev { binders.len() - 1 - idx } else { idx }
+    let b = binders[bi]
     let dom = eval_single(m, b.domain, env.clone())?
     let items = match enumerable_set(m, dom.value.clone())? {
         .Some(items) => items,
