@@ -1836,37 +1836,112 @@ def fuzzer_workdir_and_summary_isolation():
 @case
 def install_script_stale_lock_and_default_swap():
     import hashlib
+    sh = shutil.which('sh') or '/bin/sh'
     with tempfile.TemporaryDirectory() as tmp:
         t = Path(tmp)
+        home = t / 'home'
+        home.mkdir()
+        tmpdir = t / 'tmp'
+        tmpdir.mkdir(mode=0o700)
+        env = {
+            'HOME': str(home),
+            'TMPDIR': str(tmpdir),
+            'PATH': '/usr/local/bin:/usr/bin:/bin',
+            'PWD': str(t),
+            'LC_ALL': 'C',
+            'LANG': 'C',
+            'TZ': 'UTC',
+        }
+
+        def make_archive(version):
+            payload = t / f'payload-{version}'
+            (payload / 'std-store').mkdir(parents=True)
+            (payload / 'blood').write_text(f'#!/bin/sh\nprintf \'blood {version}\\n\'\n')
+            (payload / 'blood').chmod(0o755)
+            (payload / 'blood-dev').write_text(f'#!/bin/sh\nprintf \'blood-dev {version}\\n\'\n')
+            (payload / 'blood-dev').chmod(0o755)
+            (payload / 'std-store' / 'sysroot.k2').write_bytes(b'x')
+            archive = t / f'blood-{version}-linux-x86_64.tar.gz'
+            subprocess.run(['tar', '-czf', str(archive), '-C', str(payload), '.'],
+                           check=True, env=env, cwd=str(t))
+            digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+            sums = t / f'SHA256SUMS-{version}.txt'
+            sums.write_text(f'{digest}  {archive.name}\n')
+            return archive, sums
+
+        def install_cmd(root, version, archive, sums):
+            return [sh, str(ROOT / 'install.sh'), '--version', version, '--root', str(root),
+                    '--archive', str(archive), '--checksums', str(sums)]
+
+        def run_install(cmd):
+            return subprocess.run(cmd, capture_output=True, text=True, timeout=60,
+                                  env=env, cwd=str(t))
+
+        def dead_pid():
+            p = subprocess.Popen([sh, '-c', 'exit 0'], env=env, cwd=str(t),
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL)
+            p.wait()
+            try:
+                os.kill(p.pid, 0)
+            except ProcessLookupError:
+                return p.pid
+            raise AssertionError(f'reaped child pid {p.pid} is unexpectedly alive')
+
         root = t / 'blood-home'
-        stale_lock = root / 'toolchains' / '.install.lock.d'
+        toolchains = root / 'toolchains'
+        stale_lock = toolchains / '.install.lock.d'
         stale_lock.mkdir(parents=True)
-        (stale_lock / 'pid').write_text('999999\n')
-        payload = t / 'payload'
-        (payload / 'std-store').mkdir(parents=True)
-        (payload / 'blood').write_text('#!/bin/sh\nprintf \'blood 0.0.23\\n\'\n')
-        (payload / 'blood').chmod(0o755)
-        (payload / 'blood-dev').write_text('#!/bin/sh\nprintf \'blood-dev 0.0.23\\n\'\n')
-        (payload / 'blood-dev').chmod(0o755)
-        (payload / 'std-store' / 'sysroot.k2').write_bytes(b'x')
-        archive = t / 'blood-0.0.23-linux-x86_64.tar.gz'
-        subprocess.run(['tar', '-czf', str(archive), '-C', str(payload), '.'], check=True)
-        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
-        sums = t / 'SHA256SUMS.txt'
-        sums.write_text(f'{digest}  {archive.name}\n')
-        (t / 'tmp').mkdir(mode=0o700)
-        env = dict(os.environ, TMPDIR=str(t / 'tmp'))
-        cmd = ['sh', str(ROOT / 'install.sh'), '--version', '0.0.23', '--root', str(root),
-               '--archive', str(archive), '--checksums', str(sums)]
-        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60, env=env)
-        assert r.returncode == 0, (r.stdout, r.stderr)
+        (stale_lock / 'pid').write_text(f'{dead_pid()}\n')
+        (stale_lock / 'stale-marker').write_text('stale\n')
+        archive, sums = make_archive('0.0.23')
+        cmd = install_cmd(root, '0.0.23', archive, sums)
+
+        r = run_install(cmd)
+        assert r.returncode == 0, (r.returncode, r.stdout, r.stderr)
         assert 'removed stale install lock' in r.stdout, r.stdout
+        assert 'Installed blood 0.0.23 to' in r.stdout, r.stdout
+        assert not stale_lock.exists(), r.stdout
+        assert not list(toolchains.glob('.install.lock.d.stale.*'))
+
+        # Atomic default swap: every shim names the same versioned toolchain.
         assert (root / 'default').is_symlink()
+        assert os.readlink(root / 'default') == 'toolchains/v0.0.23'
         assert os.readlink(root / 'bin' / 'blood') == '../default/blood'
-        assert (root / 'bin' / 'blood-dev').is_symlink()
+        assert os.readlink(root / 'bin' / 'blood-dev') == '../default/blood-dev'
+        assert (root / 'bin' / 'blood').resolve() == (toolchains / 'v0.0.23' / 'blood').resolve()
+        ver = subprocess.run([str(root / 'bin' / 'blood'), '--version'],
+                             capture_output=True, text=True, timeout=10, env=env)
+        assert ver.returncode == 0 and ver.stdout.strip() == 'blood 0.0.23', (ver.stdout, ver.stderr)
+        assert not list(root.rglob('.stage-*'))
+        assert not list(root.rglob('.tc-link.*'))
+        assert not list(tmpdir.glob('blood-install.*'))
+
+        # Re-running over an installed toolchain is idempotent and preserves the swap.
+        r2 = run_install(cmd)
+        assert r2.returncode == 0 and 'already installed' in r2.stdout, (r2.returncode, r2.stdout, r2.stderr)
+        assert os.readlink(root / 'bin' / 'blood') == '../default/blood'
         assert not stale_lock.exists()
-        r2 = subprocess.run(cmd, capture_output=True, text=True, timeout=60, env=env)
-        assert r2.returncode == 0 and 'already installed' in r2.stdout, (r2.stdout, r2.stderr)
+
+        # Upgrading swaps the default atomically from v0.0.23 to v0.0.24.
+        archive2, sums2 = make_archive('0.0.24')
+        r3 = run_install(install_cmd(root, '0.0.24', archive2, sums2))
+        assert r3.returncode == 0, (r3.returncode, r3.stdout, r3.stderr)
+        assert os.readlink(root / 'default') == 'toolchains/v0.0.24'
+        assert os.readlink(root / 'bin' / 'blood') == '../default/blood'
+        assert os.readlink(root / 'bin' / 'blood-dev') == '../default/blood-dev'
+        assert (root / 'bin' / 'blood').resolve() == (toolchains / 'v0.0.24' / 'blood').resolve()
+        assert not list(root.rglob('.tc-link.*'))
+
+        # A pid-less stale lock (holder killed before writing its pid) is recovered.
+        root2 = t / 'blood-home2'
+        lock2 = root2 / 'toolchains' / '.install.lock.d'
+        lock2.mkdir(parents=True)
+        r4 = run_install(install_cmd(root2, '0.0.23', archive, sums))
+        assert r4.returncode == 0, (r4.returncode, r4.stdout, r4.stderr)
+        assert 'removed stale install lock' in r4.stdout, r4.stdout
+        assert not lock2.exists()
+        assert (root2 / 'default').is_symlink()
 
 
 @case
