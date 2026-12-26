@@ -1,6 +1,7 @@
 # tla-blood benchmark results
 
-29/2063 cases pass (1.4%), elapsed 104s, everystate=on.
+Raw: 29/2063 cases produce ok/violated (1.4%), elapsed 104s, everystate=on.
+Valid-input oracle (everystate returns ok/violated): 0/0 produce a verdict (0.0%); exact match (verdict, invariant name, distinct count): 0/0 (0.0%).
 
 | source | cases | pass | violated | error | timeout | es compared | match | mismatch | es-error (tb ok) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|

@@ -491,23 +491,21 @@ def tlc_depth_simulate_generate_and_seed_semantics():
     g, gd = json_case(spec, ['-generate', 'num=3', '-seed', '7', '-depth', '3'] + cfg)
     assert gd['mode'] == 'generate' and gd['traces'] == 3
     # an invariant violation is detected by simulation
-    nf = SPEC_DIR.parent.parent / 'tests' / 'e2e' / 'tmp_nf.cfg'
-    nf.write_text('INIT Init\nNEXT Next\nINVARIANT NeverFour\nCHECK_DEADLOCK FALSE\n')
-    try:
+    with tempfile.TemporaryDirectory() as tmp:
+        nf = Path(tmp) / 'nf.cfg'
+        nf.write_text('INIT Init\nNEXT Next\nINVARIANT NeverFour\nCHECK_DEADLOCK FALSE\n')
         rv, dv = json_case(spec, ['-simulate', 'num=20', '-seed', '3', '-depth', '20', '-config', str(nf)])
         assert dv['status'] == 'invariant' and dv['name'] == 'NeverFour' and rv.returncode == 12, dv
-    finally:
-        nf.unlink()
 
 
 @case
 def tlc_continue_tool_dump_and_unknown_flag():
     spec = SPEC_DIR / 'Counter.tla'
-    nf = SPEC_DIR.parent.parent / 'tests' / 'e2e' / 'tmp_continue.cfg'
-    nf.write_text('INIT Init\nNEXT Next\nINVARIANT NeverFour\nCHECK_DEADLOCK FALSE\n')
-    dot = SPEC_DIR.parent.parent / 'tests' / 'e2e' / 'tmp_graph.dot'
-    proj = SPEC_DIR.parent.parent / 'tests' / 'e2e' / 'tmp_proj'
-    try:
+    with tempfile.TemporaryDirectory() as tmp:
+        nf = Path(tmp) / 'continue.cfg'
+        nf.write_text('INIT Init\nNEXT Next\nINVARIANT NeverFour\nCHECK_DEADLOCK FALSE\n')
+        dot = Path(tmp) / 'graph.dot'
+        proj = Path(tmp) / 'proj'
         rc, dc = json_case(spec, ['-continue', '-config', str(nf)])
         assert rc.returncode == 12, 'TLC -continue -json exits with the first violation code'
         assert dc['status'] == 'invariant' and dc['name'] == 'NeverFour', dc
@@ -524,10 +522,6 @@ def tlc_continue_tool_dump_and_unknown_flag():
         assert pj['variable'] == 'steps' and pj['initial'] and pj['edges'], pj
         bad = run(spec, ['--definitely-unknown'])
         assert bad.returncode != 0 and 'unknown option' in bad.stderr and 'Usage: tla-blood' in bad.stderr
-    finally:
-        nf.unlink(missing_ok=True)
-        dot.unlink(missing_ok=True)
-        Path(str(proj) + '.json').unlink(missing_ok=True)
 
 
 @case
@@ -1717,6 +1711,232 @@ def round8_pure_eval_and_residuals():
     r, d = check_counts(SPEC_DIR / 'Round8Residuals.tla', {'status': 'ok', 'generated': 2, 'distinct': 1},
                         ['--cfg', str(SPEC_DIR / 'Round8Residuals.cfg')])
     assert r.returncode == 0, (r.returncode, d)
+
+
+def _load_tool_module(name, relpath):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(name, str(ROOT / relpath))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@case
+def bench_runner_safety_regressions():
+    rb = _load_tool_module('run_bench_mod', 'tools/bench/run_bench.py')
+    with tempfile.TemporaryDirectory() as tmp:
+        t = Path(tmp)
+        corpus = t / 'corpus' / 'fake'
+        corpus.mkdir(parents=True)
+        for name in ('CaseA', 'CaseB'):
+            (corpus / f'{name}.tla').write_text(
+                f'---- MODULE {name} ----\nVARIABLE x\nInit == x = 0\n'
+                f"Next == x' = 1\nInv == x \\in {{0,1}}\n====\n")
+            (corpus / f'{name}.cfg').write_text(
+                'INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n')
+        fast = t / 'fake-fast.sh'
+        fast.write_text('#!/bin/sh\nprintf \'{"status":"ok","distinct":1}\\n\'\nexit 0\n')
+        fast.chmod(0o755)
+        slow = t / 'fake-slow.sh'
+        slow.write_text('#!/bin/sh\nsleep 0.4\nprintf \'{"status":"ok","distinct":1}\\n\'\nexit 0\n')
+        slow.chmod(0o755)
+        silent = t / 'fake-silent.sh'
+        silent.write_text('#!/bin/sh\nexit 0\n')
+        silent.chmod(0o755)
+        script = str(ROOT / 'tools' / 'bench' / 'run_bench.py')
+        common = [sys.executable, script, '--corpus', str(t / 'corpus'), '--no-everystate',
+                  '--no-lock', '--timeout', '5', '--max-states', '100']
+
+        # F-S2-5: dotted --out names must not collide via Path.with_suffix.
+        for out in ('out.v1', 'out.v2'):
+            r = subprocess.run(common + ['--bin', str(fast), '--out', str(t / out)],
+                               capture_output=True, text=True, timeout=30)
+            assert r.returncode == 0, (r.stdout, r.stderr)
+        assert (t / 'out.v1.json').exists() and (t / 'out.v2.json').exists()
+        assert not (t / 'out.json').exists()
+        assert len(json.loads((t / 'out.v1.json').read_text())['results']) == 2
+
+        # F-S2-4: a concurrent run on the same --out fails fast instead of interleaving.
+        p = subprocess.Popen(common + ['--bin', str(slow), '--out', str(t / 'same')],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        partial = t / 'same.partial.jsonl'
+        deadline = time.monotonic() + 5
+        while not partial.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        time.sleep(0.1)
+        r2 = subprocess.run(common + ['--bin', str(fast), '--out', str(t / 'same')],
+                            capture_output=True, text=True, timeout=30)
+        out, err = p.communicate(timeout=30)
+        assert p.returncode == 0, (out, err)
+        assert r2.returncode != 0 and 'already being written' in r2.stderr, (r2.returncode, r2.stderr)
+        assert len(json.loads((t / 'same.json').read_text())['results']) == 2
+
+        # F-S2-6: --resume must not trust a partial recorded for another binary/options.
+        stale = t / 'stale.partial.jsonl'
+        rec = json.loads((t / 'out.v1.json').read_text())['results'][0]
+        rec['_run'] = {'bin': 'other-binary', 'timeout': 99, 'max_states': 1, 'everystate': False}
+        stale.write_text(json.dumps(rec) + '\n')
+        r = subprocess.run(common + ['--bin', str(fast), '--out', str(t / 'stale'), '--resume'],
+                           capture_output=True, text=True, timeout=30)
+        assert r.returncode == 0 and '0 resumed, 2 to run' in r.stderr, (r.stdout, r.stderr)
+        r = subprocess.run(common + ['--bin', str(fast), '--out', str(t / 'out.v1'), '--resume'],
+                           capture_output=True, text=True, timeout=30)
+        assert r.returncode == 0 and '2 resumed, 0 to run' in r.stderr, (r.stdout, r.stderr)
+
+        # F-S2-7: a torn oracle-cache tail is truncated instead of swallowing the next record.
+        cache = t / 'oracle.jsonl'
+        cache.write_text('{"key": ["a"], "es": {"verd')
+        rb.append_oracle_record(cache, ('s', 'c', 1, 2, 'tag'), {'verdict': 'ok'})
+        lines = [json.loads(line) for line in cache.read_text().splitlines() if line.strip()]
+        assert len(lines) == 1 and lines[0]['key'][0] == 's', lines
+
+        # F-S5-16: exit 0 without JSON output is not a passing verdict.
+        case = {'source': 'fake', 'spec': str(corpus / 'CaseA.tla'), 'cfg': str(corpus / 'CaseA.cfg')}
+        res = rb.run_case(str(silent), case, 5, False, 100)
+        assert res['tb']['verdict'] == 'no-output', res['tb']
+
+        # F-S6-10: timeout-vs-timeout is not a match and not covered by the oracle columns.
+        to = {'source': 's', 'tb': {'verdict': 'timeout'}, 'es': {'verdict': 'timeout'}}
+        to['_cmp'] = rb.compare(to)
+        assert to['_cmp'] != 'match', to['_cmp']
+        ok = {'source': 's', 'tb': {'verdict': 'ok'}, 'es': {'verdict': 'ok'}, '_cmp': 'match'}
+        by, _ = rb.summarize([to, ok])
+        assert by['s']['compared'] == 1 and by['s']['match'] == 1, by['s']
+
+
+@case
+def fuzzer_workdir_and_summary_isolation():
+    with tempfile.TemporaryDirectory() as tmp:
+        t = Path(tmp)
+        fake_tb = t / 'tb.sh'
+        fake_tb.write_text('#!/bin/sh\nprintf \'{"status":"ok","distinct":1}\\n\'\n')
+        fake_tb.chmod(0o755)
+        fake_ev = t / 'ev.sh'
+        fake_ev.write_text('#!/bin/sh\nprintf \'{"status":"ok","distinct":1}\\n\'\n')
+        fake_ev.chmod(0o755)
+        work = t / 'work'
+        findings = t / 'findings'
+        summary = t / 'out' / 'summary.json'
+        for _ in range(2):
+            subprocess.run([sys.executable, str(ROOT / 'tools' / 'fuzz_everystate.py'),
+                            '--seeds', '1', '--start', '4', '--tla-blood', str(fake_tb),
+                            '--everystate', str(fake_ev), '--workdir', str(work),
+                            '--findings', str(findings), '--summary', str(summary)],
+                           capture_output=True, text=True, timeout=60)
+        runs = [p for p in work.iterdir() if p.is_dir() and p.name.startswith('run-')]
+        assert len(runs) >= 2, [p.name for p in work.iterdir()]
+        assert not (work / 'case').exists()
+        for run in runs:
+            assert any(p.name.startswith('case-') for p in run.iterdir()), [p.name for p in run.iterdir()]
+        assert summary.exists() and json.loads(summary.read_text())['seeds_run'] == 1
+        assert not list(summary.parent.glob('*.tmp'))
+
+
+@case
+def install_script_stale_lock_and_default_swap():
+    import hashlib
+    with tempfile.TemporaryDirectory() as tmp:
+        t = Path(tmp)
+        root = t / 'blood-home'
+        stale_lock = root / 'toolchains' / '.install.lock.d'
+        stale_lock.mkdir(parents=True)
+        (stale_lock / 'pid').write_text('999999\n')
+        payload = t / 'payload'
+        (payload / 'std-store').mkdir(parents=True)
+        (payload / 'blood').write_text('#!/bin/sh\nprintf \'blood 0.0.23\\n\'\n')
+        (payload / 'blood').chmod(0o755)
+        (payload / 'blood-dev').write_text('#!/bin/sh\nprintf \'blood-dev 0.0.23\\n\'\n')
+        (payload / 'blood-dev').chmod(0o755)
+        (payload / 'std-store' / 'sysroot.k2').write_bytes(b'x')
+        archive = t / 'blood-0.0.23-linux-x86_64.tar.gz'
+        subprocess.run(['tar', '-czf', str(archive), '-C', str(payload), '.'], check=True)
+        digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+        sums = t / 'SHA256SUMS.txt'
+        sums.write_text(f'{digest}  {archive.name}\n')
+        (t / 'tmp').mkdir(mode=0o700)
+        env = dict(os.environ, TMPDIR=str(t / 'tmp'))
+        cmd = ['sh', str(ROOT / 'install.sh'), '--version', '0.0.23', '--root', str(root),
+               '--archive', str(archive), '--checksums', str(sums)]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=60, env=env)
+        assert r.returncode == 0, (r.stdout, r.stderr)
+        assert 'removed stale install lock' in r.stdout, r.stdout
+        assert (root / 'default').is_symlink()
+        assert os.readlink(root / 'bin' / 'blood') == '../default/blood'
+        assert (root / 'bin' / 'blood-dev').is_symlink()
+        assert not stale_lock.exists()
+        r2 = subprocess.run(cmd, capture_output=True, text=True, timeout=60, env=env)
+        assert r2.returncode == 0 and 'already installed' in r2.stdout, (r2.stdout, r2.stderr)
+
+
+@case
+def release_script_lock_resume_and_version_bump():
+    with tempfile.TemporaryDirectory() as tmp:
+        t = Path(tmp)
+        repo = t / 'repo'
+        repo.mkdir()
+        origin = t / 'origin.git'
+        subprocess.run(['git', 'init', '--bare', '-b', 'main', str(origin)], check=True, capture_output=True)
+        subprocess.run(['git', 'init', '-b', 'main'], cwd=repo, check=True, capture_output=True)
+        (repo / 'scripts').mkdir()
+        for f in ('release.sh', 'check-version.sh'):
+            shutil.copy2(ROOT / 'scripts' / f, repo / 'scripts' / f)
+        (repo / 'src').mkdir()
+        (repo / 'src' / 'main.blood').write_text('const TOOL_VERSION: str = "0.3.0"\n')
+        (repo / 'src' / 'report.blood').write_text(
+            'out.push("TLC2 Version 2.19 (tla-blood 0.3.0)")\n'
+            'out.push("x (tla-blood 0.3.0, Rust)")\n')
+        (repo / 'package.blood').write_text('package tla_blood {\n    version: "0.3.0"\n}\n')
+        (repo / 'CHANGELOG.md').write_text(
+            '# Changelog\n\n## [Unreleased]\n\n- thing\n\n'
+            '[Unreleased]: https://github.com/irfndi/tla-blood/compare/v0.3.0...HEAD\n'
+            '[0.3.0]: https://github.com/irfndi/tla-blood/releases/tag/v0.3.0\n')
+        subprocess.run(['git', 'config', 'user.name', 'tla-blood e2e'], cwd=repo, check=True)
+        subprocess.run(['git', 'config', 'user.email', 'e2e@example.invalid'], cwd=repo, check=True)
+        subprocess.run(['git', 'add', '-A'], cwd=repo, check=True)
+        subprocess.run(['git', 'commit', '-m', 'init'], cwd=repo, check=True, capture_output=True)
+        subprocess.run(['git', 'remote', 'add', 'origin', str(origin)], cwd=repo, check=True)
+        subprocess.run(['git', 'push', '-u', 'origin', 'main'], cwd=repo, check=True, capture_output=True)
+        r = subprocess.run(['bash', str(repo / 'scripts' / 'release.sh'), '0.4.0'],
+                           cwd=repo, capture_output=True, text=True, timeout=60)
+        assert r.returncode == 0, (r.stdout, r.stderr)
+        assert 'version: "0.4.0"' in (repo / 'package.blood').read_text()
+        assert 'TOOL_VERSION: str = "0.4.0"' in (repo / 'src' / 'main.blood').read_text()
+        report = (repo / 'src' / 'report.blood').read_text()
+        assert 'tla-blood 0.4.0' in report and '0.3.0' not in report, report
+        assert '## [0.4.0]' in (repo / 'CHANGELOG.md').read_text()
+        assert not (repo / 'CHANGELOG.md.tmp').exists()
+        tags = subprocess.run(['git', 'ls-remote', '--tags', 'origin'], cwd=repo,
+                              capture_output=True, text=True, check=True).stdout
+        assert 'refs/tags/v0.4.0' in tags
+        chk = subprocess.run(['bash', str(repo / 'scripts' / 'check-version.sh'), str(repo)],
+                             capture_output=True, text=True)
+        assert chk.returncode == 0, (chk.stdout, chk.stderr)
+        subprocess.run(['git', '--git-dir', str(origin), 'tag', '-d', 'v0.4.0'], check=True, capture_output=True)
+        r2 = subprocess.run(['bash', str(repo / 'scripts' / 'release.sh'), '0.4.0'],
+                            cwd=repo, capture_output=True, text=True, timeout=60)
+        assert r2.returncode == 0, (r2.stdout, r2.stderr)
+        tags = subprocess.run(['git', 'ls-remote', '--tags', 'origin'], cwd=repo,
+                              capture_output=True, text=True, check=True).stdout
+        assert 'refs/tags/v0.4.0' in tags
+        if shutil.which('flock'):
+            import fcntl
+            with open(repo / '.git' / 'tla-release.lock', 'a+') as fh:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                r3 = subprocess.run(['bash', str(repo / 'scripts' / 'release.sh'), '0.5.0'],
+                                    cwd=repo, capture_output=True, text=True, timeout=30)
+                assert r3.returncode != 0 and 'another release is already in progress' in r3.stderr, (r3.returncode, r3.stderr)
+
+
+@case
+def ci_and_release_workflow_contract():
+    ci = (ROOT / '.github' / 'workflows' / 'ci.yml').read_text()
+    assert 'tools/e2e.py --binary' in ci
+    assert 'scripts/check-version.sh' in ci
+    rel = (ROOT / '.github' / 'workflows' / 'release.yml').read_text()
+    assert 'concurrency:' in rel
+    assert 'gh release upload' in rel and '--clobber' in rel
+    assert 'scripts/check-version.sh' in rel
+
 
 if __name__ == '__main__':
     sys.exit(main())

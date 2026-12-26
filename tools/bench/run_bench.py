@@ -10,7 +10,7 @@ stem match. Both checkers are invoked with JSON output; verdicts, invariant
 names, distinct-state counts and timings are recorded, then grouped by root
 cause (normalised tla-blood error) in results.md.
 """
-import argparse, json, os, re, resource, shutil, signal, subprocess, sys, threading, time
+import argparse, fcntl, json, os, re, resource, shutil, signal, subprocess, sys, tempfile, threading, time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -40,20 +40,89 @@ def pair_spec(cfg: Path, tl=None):
     return None
 
 
-def discover():
+def discover(corpus=None):
+    corpus_path = Path(corpus) if corpus else CORPUS
     cases = []
     tl_by_dir = {}
-    for p in CORPUS.rglob("*.tla"):
+    for p in corpus_path.rglob("*.tla"):
         tl_by_dir.setdefault(p.parent, {})[p.stem] = p
     base = str(BENCH) + os.sep
-    corpus = str(CORPUS) + os.sep
-    for cfg in sorted(CORPUS.rglob("*.cfg")):
+    corpus = str(corpus_path) + os.sep
+
+    def rel(p):
+        s = str(p)
+        return s[len(base):] if s.startswith(base) else s
+
+    for cfg in sorted(corpus_path.rglob("*.cfg")):
         cfg_s = str(cfg)
         source = cfg_s[len(corpus):].split(os.sep)[0]
         spec = pair_spec(cfg, tl_by_dir.get(cfg.parent, {}))
-        cases.append({"source": source, "cfg": cfg_s[len(base):],
-                      "spec": None if spec is None else str(spec)[len(base):]})
+        cases.append({"source": source, "cfg": rel(cfg),
+                      "spec": None if spec is None else rel(spec)})
     return cases
+
+
+def out_base(out):
+    s = str(out)
+    return s[:-5] if s.endswith(".json") else s
+
+
+def bin_tag(path):
+    p = str(Path(path).resolve())
+    try:
+        st = os.stat(p)
+        return f"{p}:{st.st_size}:{st.st_mtime_ns}"
+    except OSError:
+        return p
+
+
+def run_meta(bin_path, timeout, max_states, everystate):
+    return {"bin": bin_tag(bin_path), "timeout": timeout,
+            "max_states": max_states, "everystate": bool(everystate)}
+
+
+def atomic_write_text(path, text):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def append_oracle_record(path, key, es):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    line = (json.dumps({"key": list(key), "es": es}) + "\n").encode()
+    with open(str(path) + ".lock", "a+") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX)
+        try:
+            fd = os.open(str(path), os.O_RDWR | os.O_CREAT, 0o644)
+            try:
+                size = os.lseek(fd, 0, os.SEEK_END)
+                if size > 0:
+                    os.lseek(fd, size - 1, os.SEEK_SET)
+                    if os.read(fd, 1) != b"\n":
+                        os.lseek(fd, 0, os.SEEK_SET)
+                        data = os.read(fd, size)
+                        cut = data.rfind(b"\n") + 1
+                        os.ftruncate(fd, cut)
+                os.lseek(fd, 0, os.SEEK_END)
+                os.write(fd, line)
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        finally:
+            fcntl.flock(lf, fcntl.LOCK_UN)
 
 
 VERDICT_MAP = {
@@ -145,7 +214,9 @@ def run_case(bin_path, case, timeout, everystate, max_states=20000,
                 tb["error"] = msg[:220]
                 tb["key"] = norm_err(msg)
         elif rc == 0:
-            tb["verdict"] = "ok"
+            tb["verdict"] = "no-output"
+            tb["error"] = "exited 0 without JSON output"
+            tb["key"] = "no-output"
         else:
             tb["verdict"] = "error"
             msg = (se.strip() or so.strip() or "")
@@ -196,7 +267,8 @@ def run_oracle(spec, cfg, timeout):
             es["name"] = j.get("name") or ""
             es["distinct"] = j.get("distinct")
         elif erc == 0:
-            es["verdict"] = "ok"
+            es["verdict"] = "no-output"
+            es["error"] = "exited 0 without JSON output"
         else:
             es["verdict"] = "error"
             es["error"] = (ese.strip() or eso.strip() or "").splitlines()[0][:200] if (ese.strip() or eso.strip()) else ""
@@ -221,10 +293,12 @@ def compare(r):
     tb, es = r.get("tb"), r.get("es")
     if not es:
         return "n/a"
-    if tb.get("verdict") == "error" or tb.get("verdict") == "no-spec":
+    if tb.get("verdict") in ("error", "no-spec", "no-output"):
         return "tb-error"
-    if es.get("verdict") == "error":
+    if es.get("verdict") in ("error", "no-output"):
         return "es-error"
+    if es.get("verdict") not in ("ok", "violated"):
+        return "es-nonvalid"
     if tb.get("verdict") != es.get("verdict"):
         return "verdict-mismatch"
     if tb.get("verdict") == "violated" and tb.get("name") != es.get("name"):
@@ -263,15 +337,49 @@ def summarize(results):
                 g["repro"] = {"spec": r["spec"], "cfg": r["cfg"], "error": r["tb"].get("error", "")}
         es = r.get("es")
         if es:
-            if es.get("verdict") != "error":
+            if es.get("verdict") in ("ok", "violated"):
                 s["compared"] += 1
                 if r.get("_cmp") == "match":
                     s["match"] += 1
                 elif r.get("_cmp") in ("verdict-mismatch", "name-mismatch", "distinct-mismatch"):
                     s["mismatch"] += 1
-            elif v in ("ok", "violated"):
+            elif es.get("verdict") in ("error", "no-output") and v in ("ok", "violated"):
                 s["es_only"] += 1
     return by_source, groups
+
+
+def render_md(results, use_es, elapsed_s):
+    by_source, groups = summarize(results)
+    md = []
+    total = sum(s["total"] for s in by_source.values())
+    passing = sum(s["pass"] for s in by_source.values())
+    valid = [r for r in results if r.get("es", {}).get("verdict") in ("ok", "violated")]
+    vtb = [r for r in valid if r["tb"].get("verdict") in ("ok", "violated")]
+    vmatch = [r for r in valid if r.get("_cmp") == "match"]
+    md.append(f"# tla-blood benchmark results\n\nRaw: {passing}/{total} cases produce ok/violated ({100*passing/max(total,1):.1f}%), elapsed {elapsed_s:.0f}s, everystate={'on' if use_es else 'off'}.")
+    if use_es:
+        md.append(f"Valid-input oracle (everystate returns ok/violated): {len(vtb)}/{len(valid)} produce a verdict ({100*len(vtb)/max(len(valid),1):.1f}%); exact match (verdict, invariant name, distinct count): {len(vmatch)}/{len(valid)} ({100*len(vmatch)/max(len(valid),1):.1f}%).\n")
+    md.append("| source | cases | pass | violated | error | timeout | es compared | match | mismatch | es-error (tb ok) |")
+    md.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    for src in sorted(by_source):
+        s = by_source[src]
+        md.append(f"| {src} | {s['total']} | {s['pass']} | {s['violated']} | {s['error']} | {s['timeout']} | {s['compared']} | {s['match']} | {s['mismatch']} | {s['es_only']} |")
+    md.append("\n## Failure groups (tla-blood errors, normalised)\n")
+    md.append("| count | error | sources | minimal repro |")
+    md.append("|---:|---|---|---|")
+    for key, g in sorted(groups.items(), key=lambda kv: -kv[1]["count"]):
+        srcs = ", ".join(f"{k}({v})" for k, v in sorted(g["sources"].items(), key=lambda x: -x[1]))
+        rp = g["repro"]
+        err = (rp or {}).get("error", key).replace("|", "\\|")
+        md.append(f"| {g['count']} | {err} | {srcs} | `{rp['spec']}` + `{rp['cfg']}` |" if rp else f"| {g['count']} | {err} | {srcs} | |")
+    mismatches = [r for r in results if r.get("_cmp") in ("verdict-mismatch", "name-mismatch", "distinct-mismatch")]
+    if mismatches:
+        md.append("\n## Differentials vs everystate\n")
+        md.append("| cmp | source | spec | cfg | tb | es |")
+        md.append("|---|---|---|---|---|---|")
+        for r in mismatches[:200]:
+            md.append(f"| {r['_cmp']} | {r['source']} | {Path(r['spec']).name} | {Path(r['cfg']).name} | {r['tb'].get('verdict')} {r['tb'].get('name','')} {r['tb'].get('distinct','')} | {r['es'].get('verdict')} {r['es'].get('name','')} {r['es'].get('distinct','')} |")
+    return "\n".join(md) + "\n", passing, total
 
 
 def main():
@@ -294,14 +402,38 @@ def main():
     ap.add_argument("--allow-many-workers", action="store_true",
                     help="allow --workers above 4 (the shared device caps at 4)")
     ap.add_argument("--cases-file", default="", help="run only the configs listed in this file, one cfg path per line (from a results.json 'cfg' value or a corpus-relative path)")
+    ap.add_argument("--corpus", default=str(CORPUS), help="corpus root directory (default: tools/bench/corpus)")
+    ap.add_argument("--recalc", action="store_true", help="recompute <out>.md from an existing <out>.json without running cases")
     args = ap.parse_args()
     if args.workers > 4 and not args.allow_many_workers:
         print(f"warning: --workers {args.workers} exceeds the shared-device cap of 4; using 4 "
               f"(pass --allow-many-workers to override)", file=sys.stderr)
         args.workers = 4
+    base = out_base(args.out)
+    outjson = Path(base + ".json")
+    outmd = Path(base + ".md")
+    partial = Path(base + ".partial.jsonl")
+    if args.recalc:
+        data = json.loads(outjson.read_text())
+        results = data.get("results", [])
+        use_es = bool(data.get("everystate"))
+        if use_es:
+            for r in results:
+                r["_cmp"] = compare(r)
+        text, _, _ = render_md(results, use_es, data.get("elapsed_s", 0))
+        atomic_write_text(outmd, text)
+        print(f"recomputed {outmd} from {outjson}")
+        return
+    partial.parent.mkdir(parents=True, exist_ok=True)
+    out_lock_fh = open(partial, "a+")
+    try:
+        fcntl.flock(out_lock_fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        print(f"error: output {base} is already being written by another bench run "
+              f"(partial {partial} is locked); wait for it or choose a different --out", file=sys.stderr)
+        sys.exit(2)
     lock_fh = None
     if args.lock and not args.no_lock:
-        import fcntl
         Path(args.lock).parent.mkdir(parents=True, exist_ok=True)
         lock_fh = open(args.lock, "a+")
         try:
@@ -310,7 +442,7 @@ def main():
             print(f"bench lock {args.lock} is held; waiting for the running bench to finish", file=sys.stderr)
             fcntl.flock(lock_fh, fcntl.LOCK_EX)
     bin_path = str(Path(args.bin).resolve())
-    cases = discover()
+    cases = discover(args.corpus)
     if args.source:
         cases = [c for c in cases if c["source"] == args.source]
     if args.shard:
@@ -354,17 +486,17 @@ def main():
 
         def oracle_sink(key, es):
             with cache_lock:
-                with open(cache_file, "a") as cf:
-                    cf.write(json.dumps({"key": list(key), "es": es}) + "\n")
+                append_oracle_record(cache_file, key, es)
     print(f"{len(cases)} cases, everystate={'on' if use_es else 'off'}, oracle cache {len(oracle_cache or {})} entries", file=sys.stderr)
     t0 = time.time()
-    Path(args.out).parent.mkdir(parents=True, exist_ok=True)
-    partial = Path(args.out).with_suffix(".partial.jsonl")
+    meta = run_meta(bin_path, args.timeout, args.max_states, use_es)
     done = {}
     if args.resume and partial.exists():
         for line in partial.read_text().splitlines():
             try:
                 rec = json.loads(line)
+                if rec.get("_run") != meta:
+                    continue
                 done[(rec.get("spec"), rec.get("cfg"))] = rec
             except Exception:
                 pass
@@ -373,10 +505,8 @@ def main():
     todo = [c for c in cases if (c.get("spec"), c.get("cfg")) not in done]
     print(f"{len(done)} resumed, {len(todo)} to run", file=sys.stderr)
     results = list(done.values())
-    if not args.resume and partial.exists():
-        partial.unlink()
     write_lock = threading.Lock()
-    with open(partial, "a") as pf:
+    with open(partial, "a" if args.resume else "w") as pf:
         def work(c):
             if oracle_cache is not None and c["spec"]:
                 k = (c["spec"], c["cfg"], args.timeout, args.max_states, oracle_tag)
@@ -387,6 +517,7 @@ def main():
                         cache_stats["miss"] += 1
             r = run_case(bin_path, c, args.timeout, use_es, args.max_states,
                          oracle_cache, oracle_sink, oracle_tag)
+            r["_run"] = meta
             if use_es:
                 r["_cmp"] = compare(r)
             with write_lock:
@@ -406,43 +537,11 @@ def main():
     for r in results:
         if use_es:
             r["_cmp"] = compare(r)
-    by_source, groups = summarize(results)
-    outdir = Path(args.out)
-    outdir.parent.mkdir(parents=True, exist_ok=True)
-    outjson = outdir.with_suffix(".json")
-    outjson.write_text(json.dumps({"elapsed_s": round(time.time() - t0, 1),
-                                   "everystate": use_es, "results": results}, indent=1))
-    md = []
-    total = sum(s["total"] for s in by_source.values())
-    passing = sum(s["pass"] for s in by_source.values())
-    valid = [r for r in results if r.get("es", {}).get("verdict") in ("ok", "violated")]
-    vtb = [r for r in valid if r["tb"].get("verdict") in ("ok", "violated")]
-    vmatch = [r for r in valid if r.get("_cmp") == "match"]
-    md.append(f"# tla-blood benchmark results\n\nRaw: {passing}/{total} cases produce ok/violated ({100*passing/max(total,1):.1f}%), elapsed {time.time()-t0:.0f}s, everystate={'on' if use_es else 'off'}.")
-    if use_es:
-        md.append(f"Valid-input oracle (everystate returns ok/violated): {len(vtb)}/{len(valid)} produce a verdict ({100*len(vtb)/max(len(valid),1):.1f}%); exact match (verdict, invariant name, distinct count): {len(vmatch)}/{len(valid)} ({100*len(vmatch)/max(len(valid),1):.1f}%).\n")
-    md.append("| source | cases | pass | violated | error | timeout | es compared | match | mismatch | es-error (tb ok) |")
-    md.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
-    for src in sorted(by_source):
-        s = by_source[src]
-        md.append(f"| {src} | {s['total']} | {s['pass']} | {s['violated']} | {s['error']} | {s['timeout']} | {s['compared']} | {s['match']} | {s['mismatch']} | {s['es_only']} |")
-    md.append("\n## Failure groups (tla-blood errors, normalised)\n")
-    md.append("| count | error | sources | minimal repro |")
-    md.append("|---:|---|---|---|")
-    for key, g in sorted(groups.items(), key=lambda kv: -kv[1]["count"]):
-        srcs = ", ".join(f"{k}({v})" for k, v in sorted(g["sources"].items(), key=lambda x: -x[1]))
-        rp = g["repro"]
-        err = (rp or {}).get("error", key).replace("|", "\\|")
-        md.append(f"| {g['count']} | {err} | {srcs} | `{rp['spec']}` + `{rp['cfg']}` |" if rp else f"| {g['count']} | {err} | {srcs} | |")
-    mismatches = [r for r in results if r.get("_cmp") in ("verdict-mismatch", "name-mismatch", "distinct-mismatch")]
-    if mismatches:
-        md.append("\n## Differentials vs everystate\n")
-        md.append("| cmp | source | spec | cfg | tb | es |")
-        md.append("|---|---|---|---|---|---|")
-        for r in mismatches[:200]:
-            md.append(f"| {r['_cmp']} | {r['source']} | {Path(r['spec']).name} | {Path(r['cfg']).name} | {r['tb'].get('verdict')} {r['tb'].get('name','')} {r['tb'].get('distinct','')} | {r['es'].get('verdict')} {r['es'].get('name','')} {r['es'].get('distinct','')} |")
-    outmd = outdir.with_suffix(".md")
-    outmd.write_text("\n".join(md) + "\n")
+    elapsed_s = round(time.time() - t0, 1)
+    atomic_write_text(outjson, json.dumps({"elapsed_s": elapsed_s,
+                                           "everystate": use_es, "results": results}, indent=1))
+    text, passing, total = render_md(results, use_es, elapsed_s)
+    atomic_write_text(outmd, text)
     print(f"wrote {outjson} and {outmd}; pass {passing}/{total}")
 
 
