@@ -91,6 +91,10 @@ priv fn infix_prec_below(text: str, limit: u8) -> bool {
     }
 }
 
+priv fn is_prefix_op_sym(text: str) -> bool {
+    text == "-." || text == "^+" || text == "^*" || text == "^#"
+}
+
 priv fn is_infix_sym(text: str) -> bool {
     if text.starts_with("\\") && text != "\\E" && text != "\\A" && text != "\\EE" && text != "\\AA" && text != "\\exists" && text != "\\forall" && text != "\\neg" && text != "\\lnot" && text != "\\not" { return true }
     if text == "|-" || text == "|=" || text == "-|" || text == "=|" || text == "<:" || text == "::=" { return true }
@@ -332,7 +336,7 @@ priv fn parse_postfix(mut p: Parser) -> Expr fails { SyntaxError } {
         } else if t.kind is .Symbol && t.text == "!" {
             p.advance()
             let f = p.peek()
-            if f.kind is .Ident || f.kind is .Int || (f.kind is .Symbol && (f.text.starts_with("$") || is_infix_sym(f.text.clone()))) {
+            if f.kind is .Ident || f.kind is .Int || (f.kind is .Symbol && (f.text.starts_with("$") || is_infix_sym(f.text.clone()) || is_prefix_op_sym(f.text.clone()))) {
                 p.advance()
                 base = Expr.OpCall("!", [base, Expr.Str(f.text)])
             } else if f.kind is .Symbol && f.text == "(" {
@@ -508,6 +512,7 @@ priv fn parse_binders(mut p: Parser) -> Vec<Binder> fails { SyntaxError } {
                 if joined.len() > 0 { joined.push(",") }
                 joined.push(name)
             }
+            if names.len() == 1 { joined.push(",") }
             binders.push(Binder { name: joined.clone(), domain: domain.clone() })
         } else {
             for name in names {
@@ -622,6 +627,17 @@ priv fn parse_def_params(mut p: Parser) -> Vec<str> fails { SyntaxError } {
         expect_sym(mut p, "]")?
     }
     params
+}
+
+priv fn parse_func_def_binders(mut p: Parser) -> Vec<Binder> fails { SyntaxError } {
+    p.advance() // [
+    let binders: Vec<Binder> = []
+    if !is_sym(p, "]") {
+        let bs = parse_binders(mut p)?
+        for b in bs { binders.push(b.clone()) }
+    }
+    expect_sym(mut p, "]")?
+    binders
 }
 
 priv fn parse_let(mut p: Parser) -> Expr fails { SyntaxError } {
@@ -952,7 +968,7 @@ priv fn parse_primary(mut p: Parser) -> Expr fails { SyntaxError } {
             p.stop_bullets = saved
             return Expr.Tuple(items)
         }
-        if is_infix_sym(t.text.clone()) || (t.text.starts_with("\\") && t.text != "\\E" && t.text != "\\A" && t.text != "\\EE" && t.text != "\\AA" && t.text != "\\exists" && t.text != "\\forall") || t.text == "@@" || t.text == ":>" || t.text == "^^" {
+        if is_infix_sym(t.text.clone()) || is_prefix_op_sym(t.text.clone()) || (t.text.starts_with("\\") && t.text != "\\E" && t.text != "\\A" && t.text != "\\EE" && t.text != "\\AA" && t.text != "\\exists" && t.text != "\\forall") || t.text == "@@" || t.text == ":>" || t.text == "^^" {
             p.advance()
             let after = p.peek()
             if after.kind is .Symbol && after.text == "(" {
@@ -1406,13 +1422,22 @@ priv fn parse_one_module(mut p: Parser) -> Module fails { SyntaxError } {
             assumes.push((first_tok.line, first_tok.col, last_tok.line, end_col, assumption))
         } else if t.kind is .Ident {
             let n1 = peek_at(p, 1)
-            if n1.kind is .Symbol && (is_infix_sym(n1.text.clone()) || n1.text.starts_with("\\")) {
-                let a = p.advance()
-                let op = p.advance()
-                let b = expect_ident(mut p)?
-                expect_sym(mut p, "==")?
-                let body = parse_expr(mut p, 0)?
-                defs.push(Def { name: "infix:${op.text}", params: [a.text, b.text], body })
+            if n1.kind is .Symbol && (is_infix_sym(n1.text.clone()) || is_prefix_op_sym(n1.text.clone()) || n1.text.starts_with("\\")) {
+                let n2 = peek_at(p, 2)
+                if n2.kind is .Symbol && n2.text == "==" {
+                    let a = p.advance()
+                    let op = p.advance()
+                    p.advance()
+                    let body = parse_expr(mut p, 0)?
+                    defs.push(Def { name: op.text, params: [a.text], body })
+                } else {
+                    let a = p.advance()
+                    let op = p.advance()
+                    let b = expect_ident(mut p)?
+                    expect_sym(mut p, "==")?
+                    let body = parse_expr(mut p, 0)?
+                    defs.push(Def { name: "infix:${op.text}", params: [a.text, b.text], body })
+                }
             } else if n1.kind is .Symbol && n1.text == "(" && peek_at(p, 2).kind is .Symbol && is_infix_sym(peek_at(p, 2).text.clone()) && peek_at(p, 3).kind is .Symbol && peek_at(p, 3).text == ")" {
                 let a = p.advance()
                 p.advance()
@@ -1424,18 +1449,25 @@ priv fn parse_one_module(mut p: Parser) -> Module fails { SyntaxError } {
                 defs.push(Def { name: "infix:(${op.text})", params: [a.text, b.text], body })
             } else {
                 let def_name = p.advance()
-                let params = parse_def_params(mut p)?
-                expect_sym(mut p, "==")?
-                let b0 = p.peek()
-                if b0.kind is .Ident && b0.text == "INSTANCE" {
-                    p.advance()
-                    let mn = expect_ident(mut p)?
-                    let subs = parse_instance_with(mut p)?
-                    instances.push(Instance { alias: def_name.text.clone(), module: mn.text.clone(), subs, params: params.clone(), local: local_next })
-                    defs.push(Def { name: def_name.text, params, body: Expr.Bool(true) })
-                } else {
+                if is_sym(p, "[") {
+                    let binders = parse_func_def_binders(mut p)?
+                    expect_sym(mut p, "==")?
                     let body = parse_expr(mut p, 0)?
-                    defs.push(Def { name: def_name.text, params, body })
+                    defs.push(Def { name: def_name.text, params: [], body: Expr.FuncCtor(binders, body) })
+                } else {
+                    let params = parse_def_params(mut p)?
+                    expect_sym(mut p, "==")?
+                    let b0 = p.peek()
+                    if b0.kind is .Ident && b0.text == "INSTANCE" {
+                        p.advance()
+                        let mn = expect_ident(mut p)?
+                        let subs = parse_instance_with(mut p)?
+                        instances.push(Instance { alias: def_name.text.clone(), module: mn.text.clone(), subs, params: params.clone(), local: local_next })
+                        defs.push(Def { name: def_name.text, params, body: Expr.Bool(true) })
+                    } else {
+                        let body = parse_expr(mut p, 0)?
+                        defs.push(Def { name: def_name.text, params, body })
+                    }
                 }
             }
         } else if t.kind is .Symbol && t.text == "[" && peek_at(p, 1).kind is .Symbol && peek_at(p, 1).text == "]" && peek_at(p, 2).kind is .Ident {
@@ -1445,7 +1477,7 @@ priv fn parse_one_module(mut p: Parser) -> Module fails { SyntaxError } {
             expect_sym(mut p, "==")?
             let body = parse_expr(mut p, 0)?
             defs.push(Def { name: "[]", params: [op_only.text], body })
-        } else if t.kind is .Symbol && (is_infix_sym(t.text.clone()) || t.text == "(") {
+        } else if t.kind is .Symbol && (is_infix_sym(t.text.clone()) || is_prefix_op_sym(t.text.clone()) || t.text == "(") {
             let opname: str = ""
             if t.text == "(" {
                 p.advance()

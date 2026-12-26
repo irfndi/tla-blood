@@ -789,7 +789,18 @@ priv fn find_module_text(dir: str, name: str, libs: Vec<str>) -> Option<str> nee
 }
 
 priv fn parse_module_lenient(text: str) -> Module {
-    let toks = try { lex(text)? } catch { SyntaxError { line, message } => {
+    let work = try {
+        match translate_pluscal(text.clone())? {
+            .Some(t) => t,
+            .None => text.clone(),
+        }
+    } catch {
+        PcalError { message } => {
+            let _ = message
+            text.clone()
+        },
+    }
+    let toks = try { lex(work)? } catch { SyntaxError { line, message } => {
         let _ = line; let _ = message; []
     } }
     if toks.len() == 0 {
@@ -860,7 +871,18 @@ priv fn add_registry(reg: Vec<Module>, m: Module) -> Vec<Module> {
 priv fn parse_file_module(path: str) -> Option<Module> needs { std.sys.Fs } {
     match read_file(path) {
         .Some(text) => {
-            let toks = try { lex(text)? } catch {
+            let work = try {
+                match translate_pluscal(text.clone())? {
+                    .Some(t) => t,
+                    .None => text.clone(),
+                }
+            } catch {
+                PcalError { message } => {
+                    let _ = message
+                    text.clone()
+                },
+            }
+            let toks = try { lex(work)? } catch {
                 SyntaxError { line, message } => {
                     let _ = line
                     let _ = message
@@ -4549,6 +4571,21 @@ priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs
     if init_name.len() == 0 {
         if cfg.spec.len() > 0 {
             if spec_resolved {
+                if module.vars.len() == 0 {
+                    let nr = CheckResult { status: Status.Ok, invariant: "", message: "", generated: 0, distinct: 0, queue: 0, depth: 0, trace: [] }
+                    let nmeta = ReportMeta { spec_path: opts.spec_path.clone(), time: current_time_text(), action_label: "", step_labels: [], seed: 0, aril: opts.aril, init_count: 1, coverage: [] }
+                    let nout = if opts.json {
+                        let j = result_json_full(module.clone(), nr.clone(), opts.warnings.clone(), opts.aril, [])
+                        j.push("\n")
+                        j
+                    } else if opts.tool {
+                        tool_text(module.clone(), nr.clone(), nmeta)
+                    } else {
+                        result_text_meta(module.clone(), nr.clone(), nmeta)
+                    }
+                    std.sys.Stdio.write_out(nout) ?? ()
+                    return 0u8
+                }
                 empty_model = true
                 init_msg = "SPECIFICATION '${cfg.spec}' has no initial-state conjunct"
             } else {
@@ -4659,10 +4696,14 @@ priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs
                         max_depth: 0,
                         continue_on_violation: opts.continue_flag,
                         workers: opts.workers,
-                        swallow_next_errors: true,
                     }
-                    let base = check_with_config_parallel(module.clone(), invariants.clone(), opts.max_states, init_name.clone(), next_name.clone(), basecfg)?
-                    {
+                    let base = try {
+                        check_with_config_parallel(module.clone(), invariants.clone(), opts.max_states, init_name.clone(), next_name.clone(), basecfg)?
+                    } catch {
+                        EvalError { message } => eval_error_result(message),
+                    }
+                    let next_errored = base.status is .Error && !base.message.contains("Assert")
+                    if base.status is .Ok || next_errored {
                         let props: Vec<(str, Expr)> = []
                         for pname in cfg.properties.clone() {
                             match module.find(pname.clone()) {
@@ -4678,6 +4719,8 @@ priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs
                         }
                         let lr = check_temporal_properties(module.clone(), graph, props, fairness, plimit)?
                         if lr.status is .Ok { base } else { lr }
+                    } else {
+                        base
                     }
                 } catch {
                     EvalError { message } => eval_error_result(message),
