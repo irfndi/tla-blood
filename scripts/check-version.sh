@@ -31,6 +31,10 @@ if [ -f src/report.blood ]; then
     echo "error: src/report.blood has version literals not matching package.blood '${pkg}': $(echo "$bad" | tr '\n' ' ')" >&2
     fail=1
   fi
+  if ! grep -q 'tla-blood [0-9]' src/report.blood && ! grep -q '\${TOOL_VERSION}' src/report.blood; then
+    echo "error: src/report.blood has neither a 'tla-blood <version>' literal nor \${TOOL_VERSION} interpolation" >&2
+    fail=1
+  fi
 fi
 
 if [ -n "${BINARY:-}" ] && [ -x "$BINARY" ]; then
