@@ -1703,6 +1703,12 @@ def round6_eval_reuse_and_local_let():
                         ['--cfg', str(SPEC_DIR / 'Round6QualOpArg.cfg')])
     assert r.returncode == 0, (r.returncode, d)
 
+@case
+def round7_pure_quant_let():
+    r, d = check_counts(SPEC_DIR / 'Round7PureQuantLet.tla', {'status': 'ok', 'generated': 24, 'distinct': 16, 'depth': 2},
+                        ['--cfg', str(SPEC_DIR / 'Round7PureQuantLet.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
 if __name__ == '__main__':
     sys.exit(main())
 
