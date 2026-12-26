@@ -1607,6 +1607,10 @@ def error_class_wave_regressions():
     r, d = check_counts(SPEC_DIR / 'PrefixOpDef.tla', {'status': 'ok', 'generated': 2, 'distinct': 1},
                         ['--cfg', str(SPEC_DIR / 'PrefixOpDef.cfg')])
     assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'TemporalDeadlockBase.tla',
+                        {'status': 'deadlock', 'generated': 3, 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'TemporalDeadlockBase.cfg')])
+    assert r.returncode != 0, (r.returncode, d)
 
 
 @case
