@@ -2524,6 +2524,20 @@ def cfg_tlc_directives_and_let_tuple_index():
     assert r.returncode == 0 and d['status'] == 'ok', (r.returncode, d)
 
 
+@case
+def issue_227_228_robustness_regressions():
+    r, d = check_counts(SPEC_DIR / 'AssumeResiduals.tla', {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'AssumeResiduals.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'HugeSetMapConst.tla', {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'HugeSetMapConst.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = json_case(SPEC_DIR / 'OutcomeLimit.tla', ['--cfg', str(SPEC_DIR / 'OutcomeLimit.cfg')])
+    assert r.returncode == 75, (r.returncode, d)
+    assert d['status'] == 'error' and 'too many possible outcomes' in d['message'], d
+
+
+
 if __name__ == '__main__':
     sys.exit(main())
 
