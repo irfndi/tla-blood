@@ -1104,6 +1104,8 @@ pub fn eval_expr(m: Module, e: view Expr, move env: Env) -> Vec<Outcome> fails {
             for d in defs {
                 if d.1.len() > 0 || d.0.contains("!") || contains_prime(d.2) {
                     simple = false
+                } else if simple && expr_writes_next(m, d.2, 0) {
+                    simple = false
                 }
             }
             let names_ok = true
@@ -1338,6 +1340,22 @@ priv fn eval_choose_any(m: Module, name: str, body: view Expr, move env: Env) ->
         }
     }
     fail EvalError { message: "CHOOSE found no satisfying value" }
+}
+
+priv fn apply_local_lambda(m: Module, ps: Vec<str>, body: view Expr, vals: Vec<Value>, move env: Env) -> Vec<Outcome> fails { EvalError } {
+    let base_locals = env.locals.len()
+    let saved_depth = env.depth
+    let e2 = bind_local_values(env, ps, vals)
+    let e3 = bump_depth(m, e2)?
+    let outs = eval_expr(m, body, e3)?
+    let restored: Vec<Outcome> = []
+    for o in move outs {
+        let eo = o.env
+        eo.depth = saved_depth
+        eo.locals.truncate(base_locals)
+        restored.push(Outcome { value: o.value, env: eo })
+    }
+    restored
 }
 
 priv fn bind_local_values(env: Env, names: Vec<str>, values: Vec<Value>) -> Env {
@@ -2987,6 +3005,15 @@ priv fn set_intersect_value(a: Value, b: Value) -> Value {
     }
 }
 
+priv fn is_operator_expr(e: view Expr) -> bool {
+    match e {
+        Expr.Lambda(_, _) => true,
+        Expr.Var(_) => true,
+        Expr.OpCall(n, _) => n == "!",
+        _ => false,
+    }
+}
+
 priv fn op_local_lookup(env: Env, name: str) -> Option<Expr> {
     for k in 0..env.oplocals.len() {
         let i = env.oplocals.len() - 1 - k
@@ -3013,10 +3040,12 @@ priv fn op_local_arity(env: Env, name: str, n: u64) -> Option<Expr> {
 priv fn eval_local_let(m: Module, defs: Vec<(str, Vec<str>, Expr)>, body: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     let base = env.oplocals.len()
     for d in defs {
-        if d.1.len() == 0 {
-            env.oplocals.push((d.0.clone(), d.2.clone()))
-        } else {
-            env.oplocals.push((d.0.clone(), Expr.Lambda(d.1.clone(), d.2.clone())))
+        let op = if d.1.len() == 0 { d.2.clone() } else { Expr.Lambda(d.1.clone(), d.2.clone()) }
+        env.oplocals.push((d.0.clone(), op.clone()))
+        if d.0.starts_with("infix:") {
+            let bare = d.0[6..].clone()
+            env.oplocals.push((bare.clone(), op.clone()))
+            env.oplocals.push(("infix:(${bare})", op.clone()))
         }
     }
     let outs = eval_expr(m, body, env)?
@@ -3190,7 +3219,7 @@ priv fn op_arg_expr(m: Module, env: Env, a: view Expr) -> Option<Expr> {
         },
         Expr.Var(v) => {
             if op_local_lookup(env, v.clone()) is .Some(op) {
-                .Some(op)
+                if is_operator_expr(op.clone()) { .Some(op) } else { .None }
             } else if is_builtin_op_arg(v.clone()) || v == "--" || v == "++" || v == "**" || v == "//" || v == "%%" || v == "&&" || v == "||" || v == "^" || v == "^^" {
                 .Some(a.to_owned())
             } else if local_lookup(env, v.clone()) is .None && env.vars.lookup(v.clone()) is .None {
@@ -3635,15 +3664,23 @@ priv fn eval_op_call(m: Module, name: str, args: view Vec<Expr>, move env: Env) 
         return eval_builtin_op_call(m, name, args, env)?
     }
     if op_local_lookup(env, name.clone()) is .Some(opexpr) {
-        let opval = match opexpr {
-            Expr.Lambda(_, _) => true,
-            Expr.Var(_) => true,
-            _ => false,
-        }
+        let opval = is_operator_expr(opexpr)
         if opval {
             match opexpr {
-                Expr.Lambda(ps, _) => if ps.len() != args.len() {
-                    fail EvalError { message: "'$name' takes ${ps.len()} arguments, got ${args.len()}" }
+                Expr.Lambda(ps, body) => {
+                    if ps.len() != args.len() {
+                        fail EvalError { message: "'$name' takes ${ps.len()} arguments, got ${args.len()}" }
+                    }
+                    let vals: Vec<Value> = []
+                    let cur = env
+                    for i in 0..args.len() {
+                        let a = args[i]
+                        let o = eval_single(m, a, move cur)?
+                        vals.push(o.value)
+                        cur = o.env
+                    }
+                    let do_args = vals
+                    return apply_local_lambda(m, ps, body, do_args, cur)?
                 },
                 _ => (),
             }
@@ -3743,11 +3780,7 @@ priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move en
         return outcome(Value.Bool(inside), ro.env)
     }
     if op_local_lookup(env, name.clone()) is .Some(opexpr) {
-        let opval = match opexpr {
-            Expr.Lambda(_, _) => true,
-            Expr.Var(_) => true,
-            _ => false,
-        }
+        let opval = is_operator_expr(opexpr)
         if opval {
             match opexpr {
                 Expr.Lambda(ps, _) => if ps.len() != args.len() {
@@ -5587,6 +5620,64 @@ fn eval_single(m: Module, e: view Expr, move env: Env) -> Outcome fails { EvalEr
     }
 }
 
+priv fn expr_writes_next(m: Module, e: view Expr, depth: u64) -> bool {
+    if depth > 8 { return true }
+    match e {
+        Expr.Int(_) | Expr.Bool(_) | Expr.Str(_) | Expr.At => false,
+        Expr.Prime(_) => true,
+        Expr.Var(n) => match m.index.lookup(n.clone()) {
+            .Some(i) => if m.defs[i].params.len() == 0 { expr_writes_next(m, m.defs[i].body, depth + 1) } else { false },
+            .None => false,
+        },
+        Expr.OpCall(n, args) => {
+            for a in args.clone() { if expr_writes_next(m, a, depth + 1) { return true } }
+            match find_with_arity_idx(m, n, args.len()) {
+                .Some(i) => if i < m.defs.len() && m.defs[i].params.len() == args.len() { expr_writes_next(m, m.defs[i].body, depth + 1) } else { false },
+                .None => false,
+            }
+        },
+        Expr.Apply(f, args) => {
+            if expr_writes_next(m, f, depth + 1) { return true }
+            for a in args.clone() { if expr_writes_next(m, a, depth + 1) { return true } }
+            false
+        },
+        Expr.Field(b, _) => expr_writes_next(m, b, depth + 1),
+        Expr.Unary(_, inner) => expr_writes_next(m, inner, depth + 1),
+        Expr.Binary(_, l, r) => expr_writes_next(m, l, depth + 1) || expr_writes_next(m, r, depth + 1),
+        Expr.If(c, a, b) => expr_writes_next(m, c, depth + 1) || expr_writes_next(m, a, depth + 1) || expr_writes_next(m, b, depth + 1),
+        Expr.Tuple(items) | Expr.SetEnum(items) => {
+            for x in items.clone() { if expr_writes_next(m, x, depth + 1) { return true } }
+            false
+        },
+        Expr.Record(fields) => {
+            for f in fields.clone() { if expr_writes_next(m, f.1, depth + 1) { return true } }
+            false
+        },
+        Expr.Let(defs, body) => {
+            for d in defs.clone() { if expr_writes_next(m, d.2, depth + 1) { return true } }
+            expr_writes_next(m, body, depth + 1)
+        },
+        Expr.Quant(_, binders, body) => {
+            for b in binders.clone() { if expr_writes_next(m, b.domain, depth + 1) { return true } }
+            expr_writes_next(m, body, depth + 1)
+        },
+        Expr.SetFilter(binders, body) | Expr.SetMap(body, binders) => {
+            for b in binders.clone() { if expr_writes_next(m, b.domain, depth + 1) { return true } }
+            expr_writes_next(m, body, depth + 1)
+        },
+        Expr.FuncCtor(binders, body) => {
+            for b in binders.clone() { if expr_writes_next(m, b.domain, depth + 1) { return true } }
+            expr_writes_next(m, body, depth + 1)
+        },
+        Expr.Choose(binders, body) => {
+            for b in binders.clone() { if expr_writes_next(m, b.domain, depth + 1) { return true } }
+            expr_writes_next(m, body, depth + 1)
+        },
+        Expr.ChooseAny(_, body) => expr_writes_next(m, body, depth + 1),
+        _ => false,
+    }
+}
+
 priv fn contains_prime(e: view Expr) -> bool {
     match e {
         Expr.Prime(_) => true,
@@ -6017,11 +6108,7 @@ priv fn eval_apply(m: Module, f: view Expr, args: view Vec<Expr>, move env: Env)
         },
         Expr.Var(name) => {
             if op_local_lookup(env, name.clone()) is .Some(op) {
-                let opval = match op {
-                    Expr.Lambda(_, _) => true,
-                    Expr.Var(_) => true,
-                    _ => false,
-                }
+                let opval = is_operator_expr(op)
                 if opval {
                     match op {
                         Expr.Lambda(ps, _) => if ps.len() == args.len() {
@@ -8252,10 +8339,13 @@ priv fn eval_quant(m: Module, kind: QuantKind, binders: Vec<Binder>, body: view 
                     let err_env = dom.env.clone()
                     let cur = dom.env
                     let saved_next = cur.next.clone()
+                    let saved_vars = cur.vars.clone()
+                    let saved_var_len = cur.vars.len()
                     let saved_oplocals = cur.oplocals.len()
                     let saved_aliases = cur.aliases.len()
                     let base_locals = cur.locals.len()
                     for item in move items {
+                        if cur.vars.len() != saved_var_len { cur.vars = saved_vars.clone() }
                         cur.locals.truncate(base_locals)
                         cur.oplocals.truncate(saved_oplocals)
                         cur.aliases.truncate(saved_aliases)
@@ -8387,10 +8477,13 @@ priv fn eval_set_filter(m: Module, binders: Vec<Binder>, body: view Expr, move e
                 let err_env = dom.env.clone()
                 let cur = dom.env
                 let saved_next = cur.next.clone()
+                let saved_vars = cur.vars.clone()
+                let saved_var_len = cur.vars.len()
                 let saved_oplocals = cur.oplocals.len()
                 let saved_aliases = cur.aliases.len()
                 let base_locals = cur.locals.len()
                 for item in move items {
+                    if cur.vars.len() != saved_var_len { cur.vars = saved_vars.clone() }
                     cur.locals.truncate(base_locals)
                     cur.oplocals.truncate(saved_oplocals)
                     cur.aliases.truncate(saved_aliases)
