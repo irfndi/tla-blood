@@ -116,6 +116,52 @@ priv fn parse_constant_line(line: str) -> Option<(str, str)> {
     .None
 }
 
+/// Remove TLC config comments: `(* ... *)` blocks (possibly multi-line) and
+/// `\*` comments to end of line, leaving string literals untouched.
+priv fn strip_cfg_comments(text: str) -> str {
+    let out: str = ""
+    let n: u64 = text.len()
+    let i: u64 = 0
+    let in_str = false
+    while i < n {
+        let c = text.byte(i)
+        if in_str {
+            if c == '\\' && i + 1 < n {
+                out.push_byte(c)
+                i += 1
+                out.push_byte(text.byte(i))
+                i += 1
+            } else {
+                if c == '"' { in_str = false }
+                out.push_byte(c)
+                i += 1
+            }
+        } else if c == '"' {
+            in_str = true
+            out.push_byte(c)
+            i += 1
+        } else if c == '\\' && i + 1 < n && text.byte(i + 1) == '*' {
+            while i < n && text.byte(i) != '\n' { i += 1 }
+        } else if c == '(' && i + 1 < n && text.byte(i + 1) == '*' {
+            i += 2
+            let closed = false
+            while i < n && !closed {
+                if text.byte(i) == '*' && i + 1 < n && text.byte(i + 1) == ')' {
+                    i += 2
+                    closed = true
+                } else {
+                    if text.byte(i) == '\n' { out.push_byte('\n') }
+                    i += 1
+                }
+            }
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    out
+}
+
 priv fn join_tokens(tokens: Vec<str>, start: u64, end: u64) -> str {
     let out: str = ""
     let i = start
@@ -145,7 +191,7 @@ pub fn parse_cfg(text: str) -> Config {
     let definitions: Vec<(str, str)> = []
     let check_deadlock = true
     let mode: str = ""
-    let lines = text.lines()
+    let lines = strip_cfg_comments(text.clone()).lines()
     for raw in lines {
         let line = raw.trim()
         if line.len() == 0 || line.starts_with("\\*") {

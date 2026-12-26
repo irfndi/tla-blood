@@ -1593,6 +1593,23 @@ def final_four_issue_regressions():
 
 
 @case
+def error_class_wave_regressions():
+    r, d = check_counts(SPEC_DIR / 'CfgComments.tla', {'status': 'ok', 'generated': 3, 'distinct': 2},
+                        ['--cfg', str(SPEC_DIR / 'CfgComments.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'PlusCalImport.tla', {'status': 'ok', 'generated': 4, 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'PlusCalImport.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    assert d.get('vars') == ['pc', 'v'], d
+    r, d = check_counts(SPEC_DIR / 'FunctionDefArgs.tla', {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'FunctionDefArgs.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'PrefixOpDef.tla', {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'PrefixOpDef.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
+@case
 def caret_subscript_assume_enum_stack_regressions():
     r, d = check_counts(SPEC_DIR / 'CaretPrecedence.tla', {'status': 'ok', 'generated': 2, 'distinct': 1},
                         ['--cfg', str(SPEC_DIR / 'CaretPrecedence.cfg')])
