@@ -245,7 +245,7 @@ pub fn result_text_meta(m: Module, r: CheckResult, meta: ReportMeta) -> str {
                     out.push(trace_text_meta(m.clone(), one, meta.action_label.clone()))
                     out.push("\n")
                 }
-                out.push("Model checking completed. No error has been found.\n")
+                out.push("Model checking completed. Invariant violation(s) found.\n")
                 out.push("  Estimates of the probability that TLC did not check all reachable states\n")
                 out.push("  because two distinct states had the same fingerprint:\n")
                 out.push("  calculated (optimistic):  val = 1.0E-19\n")
@@ -271,14 +271,37 @@ pub fn result_text_meta(m: Module, r: CheckResult, meta: ReportMeta) -> str {
             }
         },
         Status.Invariant => {
-            out.push("Error: Invariant ${r.invariant} is violated.\n")
-            out.push("Error: The behavior up to this point is:\n")
-            out.push(trace_text_meta(m, r.clone(), meta.action_label.clone()))
-            out.push("\n")
-            out.push(counts_line(r.clone()))
-            out.push("\n")
-            out.push("The depth of the complete state graph search is ${r.depth}.\n")
-            out.push("Finished in 00s at ($stamp)\n")
+            if r.violations.len() > 0 {
+                for v in r.violations.clone() {
+                    out.push("Error: Invariant ${v.name} is violated.\n")
+                    out.push("Error: The behavior up to this point is:\n")
+                    let one = CheckResult {
+                        status: Status.Invariant,
+                        invariant: v.name.clone(),
+                        message: v.message.clone(),
+                        generated: 0,
+                        distinct: 0,
+                        queue: 0,
+                        depth: v.trace.len(),
+                        trace: v.trace.clone(),
+                    }
+                    out.push(trace_text_meta(m.clone(), one, meta.action_label.clone()))
+                    out.push("\n")
+                }
+                out.push(counts_line(r.clone()))
+                out.push("\n")
+                out.push("The depth of the complete state graph search is ${r.depth}.\n")
+                out.push("Finished in 00s at ($stamp)\n")
+            } else {
+                out.push("Error: Invariant ${r.invariant} is violated.\n")
+                out.push("Error: The behavior up to this point is:\n")
+                out.push(trace_text_meta(m, r.clone(), meta.action_label.clone()))
+                out.push("\n")
+                out.push(counts_line(r.clone()))
+                out.push("\n")
+                out.push("The depth of the complete state graph search is ${r.depth}.\n")
+                out.push("Finished in 00s at ($stamp)\n")
+            }
         },
         Status.Deadlock => {
             out.push("Error: Deadlock reached.\n")
@@ -509,11 +532,22 @@ pub fn tool_text(m: Module, r: CheckResult, meta: ReportMeta) -> str {
             out.push(tool_msg(2186, 0, "Finished in 00ms at ($stamp)".clone()))
         },
         Status.Invariant => {
-            out.push(tool_msg(2110, 1, "Invariant ${r.invariant} is violated.".clone()))
-            out.push(tool_msg(2121, 1, "The behavior up to this point is:".clone()))
-            for i in 0..r.trace.len() {
-                let lbl = if i < meta.step_labels.len() { meta.step_labels[i].clone() } else { if i == 0 { "<Initial predicate>".clone() } else { meta.action_label.clone() } }
-                out.push(tool_msg(2217, 4, tool_state_text(i + 1, lbl, m.clone(), r.trace[i].clone())))
+            if r.violations.len() > 0 {
+                for v in r.violations.clone() {
+                    out.push(tool_msg(2110, 1, "Invariant ${v.name} is violated.".clone()))
+                    out.push(tool_msg(2121, 1, "The behavior up to this point is:".clone()))
+                    for i in 0..v.trace.len() {
+                        let lbl = if i == 0 { "<Initial predicate>".clone() } else { meta.action_label.clone() }
+                        out.push(tool_msg(2217, 4, tool_state_text(i + 1, lbl, m.clone(), v.trace[i].clone())))
+                    }
+                }
+            } else {
+                out.push(tool_msg(2110, 1, "Invariant ${r.invariant} is violated.".clone()))
+                out.push(tool_msg(2121, 1, "The behavior up to this point is:".clone()))
+                for i in 0..r.trace.len() {
+                    let lbl = if i < meta.step_labels.len() { meta.step_labels[i].clone() } else { if i == 0 { "<Initial predicate>".clone() } else { meta.action_label.clone() } }
+                    out.push(tool_msg(2217, 4, tool_state_text(i + 1, lbl, m.clone(), r.trace[i].clone())))
+                }
             }
             out.push(tool_msg(2199, 0, "${r.generated} states generated, ${r.distinct} distinct states found, ${r.queue} states left on queue.".clone()))
             out.push(tool_msg(2194, 0, "The depth of the complete state graph search is ${r.depth}.".clone()))
