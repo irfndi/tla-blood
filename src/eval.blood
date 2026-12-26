@@ -129,7 +129,7 @@ priv fn light_env(e: Env) -> Env {
     Env { vars: e.vars.clone(), next: e.next.clone(), locals: [], aliases: e.aliases.clone(), oplocals: e.oplocals.clone(), depth: e.depth }
 }
 
-priv fn expr_uses_name_local(e: view Expr, names: Vec<str>) -> bool {
+priv fn expr_uses_name_local(e: view Expr, names: view Vec<str>) -> bool {
     match e {
         Expr.Int(_) => false,
         Expr.Bool(_) => false,
@@ -137,33 +137,33 @@ priv fn expr_uses_name_local(e: view Expr, names: Vec<str>) -> bool {
         Expr.At => true,
         Expr.Prime(_) => true,
         Expr.Var(n) => {
-            for nm in names { if n == nm { return true } }
+            for i in 0..names.len() { if n == names[i] { return true } }
             false
         },
         Expr.OpCall(opn, args) => {
-            for nm in names.clone() { if opn == nm { return true } }
-            for a in args { if expr_uses_name_local(a, names.clone()) { return true } }
+            for i in 0..names.len() { if opn == names[i] { return true } }
+            for a in args { if expr_uses_name_local(a, names) { return true } }
             false
         },
         Expr.Apply(f, args) => {
-            if expr_uses_name_local(f, names.clone()) { return true }
-            for a in args { if expr_uses_name_local(a, names.clone()) { return true } }
+            if expr_uses_name_local(f, names) { return true }
+            for a in args { if expr_uses_name_local(a, names) { return true } }
             false
         },
         Expr.Field(b, _) => expr_uses_name_local(b, names),
         Expr.Unary(_, inner) => expr_uses_name_local(inner, names),
-        Expr.Binary(_, l, r) => expr_uses_name_local(l, names.clone()) || expr_uses_name_local(r, names),
-        Expr.If(c, a, b) => expr_uses_name_local(c, names.clone()) || expr_uses_name_local(a, names.clone()) || expr_uses_name_local(b, names),
+        Expr.Binary(_, l, r) => expr_uses_name_local(l, names) || expr_uses_name_local(r, names),
+        Expr.If(c, a, b) => expr_uses_name_local(c, names) || expr_uses_name_local(a, names) || expr_uses_name_local(b, names),
         Expr.Tuple(items) => {
-            for x in items { if expr_uses_name_local(x, names.clone()) { return true } }
+            for x in items { if expr_uses_name_local(x, names) { return true } }
             false
         },
         Expr.SetEnum(items) => {
-            for x in items { if expr_uses_name_local(x, names.clone()) { return true } }
+            for x in items { if expr_uses_name_local(x, names) { return true } }
             false
         },
         Expr.Record(fs) => {
-            for f in fs { if expr_uses_name_local(f.1, names.clone()) { return true } }
+            for f in fs { if expr_uses_name_local(f.1, names) { return true } }
             false
         },
         Expr.Choose(_, body) => expr_uses_name_local(body, names),
@@ -172,11 +172,16 @@ priv fn expr_uses_name_local(e: view Expr, names: Vec<str>) -> bool {
     }
 }
 
-priv fn arg_uses_locals(e: Env, expr: view Expr) -> bool {
+priv fn env_local_names(e: Env) -> Vec<str> {
     let names: Vec<str> = []
-    for l in e.locals.clone() { names.push(l.0.clone()) }
-    for l in e.oplocals.clone() { names.push(l.0.clone()) }
-    if names.len() == 0 { return false }
+    for i in 0..e.locals.len() { names.push(e.locals[i].0.clone()) }
+    for i in 0..e.oplocals.len() { names.push(e.oplocals[i].0.clone()) }
+    names
+}
+
+priv fn arg_uses_locals(e: Env, expr: view Expr) -> bool {
+    if e.locals.len() == 0 && e.oplocals.len() == 0 { return false }
+    let names = env_local_names(e)
     expr_uses_name_local(expr, names)
 }
 
@@ -5357,6 +5362,7 @@ priv fn bind_call_args(m: Module, idx: u64, args: view Vec<Expr>, move env: Env)
     let opexprs: Vec<Option<Expr>> = []
     let argnames: Vec<Option<str>> = []
     let thunk_flags: Vec<bool> = []
+    let local_names = env_local_names(env)
     for i in 0..args.len() {
         let a = args[i]
         argnames.push(var_of(a))
@@ -5367,7 +5373,8 @@ priv fn bind_call_args(m: Module, idx: u64, args: view Vec<Expr>, move env: Env)
             },
             .None => {
                 opexprs.push(.None)
-                let eager = arg_uses_locals(env, a) || expr_may_touch_next(m, a, 0) || expr_arg_is_total(a)
+                let uses_local = local_names.len() > 0 && expr_uses_name_local(a, local_names)
+                let eager = uses_local || expr_may_touch_next(m, a, 0) || expr_arg_is_total(a)
                 thunk_flags.push(!eager)
             },
         }
