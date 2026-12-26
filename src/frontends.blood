@@ -151,7 +151,7 @@ pub fn extract_with_dispatch(source: str, path: str, lang: IrLang, opts: IrModel
     }
 }
 
-pub fn run_source_cli(c: SourceCli) -> u8 needs { std.sys.Fs, std.sys.Stdio, SysCall, std.mem.Arena } {
+pub fn run_source_cli(c: SourceCli) -> u8 needs { std.sys.Fs, std.sys.Stdio, SysCall, std.mem.Arena, std.sys.Clock } {
     let source = try {
         std.sys.Fs.read_text(c.path.clone())?
     } catch {
@@ -163,6 +163,19 @@ pub fn run_source_cli(c: SourceCli) -> u8 needs { std.sys.Fs, std.sys.Stdio, Sys
             std.sys.Stdio.eprintln("Error: cannot read source '${c.path}'")
             return 255u8
         },
+    }
+    let user_cfg_text = ""
+    let has_user_cfg = c.cfg_path.len() > 0
+    if has_user_cfg {
+        match read_file(c.cfg_path.clone()) {
+            .Some(t) => {
+                user_cfg_text = t.clone()
+            },
+            .None => {
+                std.sys.Stdio.eprintln("Error: cannot read configuration file '${c.cfg_path}'")
+                return 151u8
+            },
+        }
     }
     let lang_opt = source_lang(c.path.clone(), c.lang.clone())
     let lang = match lang_opt {
@@ -210,19 +223,18 @@ pub fn run_source_cli(c: SourceCli) -> u8 needs { std.sys.Fs, std.sys.Stdio, Sys
         std.sys.Stdio.eprintln("Error: emitter rejected model")
         return 255u8
     }
-    if c.emit_tla {
-        if c.emit_cfg {
-            std.sys.Stdio.write_out(emitted.cfg.clone()) ?? ()
-        } else {
-            let out = emitted.tla.clone()
-            out.push("\n")
-            out.push(emitted.cfg.clone())
-            std.sys.Stdio.write_out(out) ?? ()
+    if c.emit_tla || c.emit_cfg {
+        let out = ""
+        if c.emit_tla {
+            out.push(emitted.tla.clone())
+            if c.emit_cfg {
+                out.push("\n")
+            }
         }
-        return 0u8
-    }
-    if c.emit_cfg {
-        std.sys.Stdio.write_out(emitted.cfg.clone()) ?? ()
+        if c.emit_cfg {
+            out.push(emitted.cfg.clone())
+        }
+        std.sys.Stdio.write_out(out) ?? ()
         return 0u8
     }
     emit_diagnostics([], model.notes.clone(), c.json, c.path.clone())
@@ -239,47 +251,80 @@ pub fn run_source_cli(c: SourceCli) -> u8 needs { std.sys.Fs, std.sys.Stdio, Sys
         },
     }
     let cfg = parse_cfg(emitted.cfg.clone())
+    let ucfg = if has_user_cfg { parse_cfg(user_cfg_text.clone()) } else { Config { invariants: [], constants: [] } }
+    if ucfg.errors.len() > 0 {
+        std.sys.Stdio.eprintln("Error: config error: ${ucfg.errors[0]}")
+        return 151u8
+    }
     let invariants: Vec<str> = []
-    for inv in cfg.invariants { invariants.push(inv.clone()) }
-    for inv in c.invariants {
+    for inv in cfg.invariants.clone() { invariants.push(inv.clone()) }
+    for inv in ucfg.invariants.clone() {
         if !invariants.contains(inv.clone()) { invariants.push(inv.clone()) }
     }
-    let init_name = if cfg.init.len() > 0 { cfg.init.clone() } else { "Init" }
-    let next_name = if cfg.next.len() > 0 { cfg.next.clone() } else { "Next" }
+    for inv in c.invariants.clone() {
+        if !invariants.contains(inv.clone()) { invariants.push(inv.clone()) }
+    }
+    let init_name = if ucfg.init.len() > 0 { ucfg.init.clone() } else if cfg.init.len() > 0 { cfg.init.clone() } else { "Init".clone() }
+    let next_name = if ucfg.next.len() > 0 { ucfg.next.clone() } else if cfg.next.len() > 0 { cfg.next.clone() } else { "Next".clone() }
+    let check_deadlock = if has_user_cfg { ucfg.check_deadlock } else { cfg.check_deadlock }
+    let ccfg = CheckCfg {
+        check_deadlock: check_deadlock,
+        view: ucfg.view.clone(),
+        alias: ucfg.alias.clone(),
+        constraints: ucfg.constraints.clone(),
+        action_constraints: ucfg.action_constraints.clone(),
+        postconditions: ucfg.postcondition.clone(),
+        symmetry: if ucfg.symmetry.len() > 0 { ucfg.symmetry[0].clone() } else { "" },
+        max_depth: 0,
+        continue_on_violation: false,
+        workers: 1,
+        invariants: invariants.clone(),
+    }
     let result = try {
-        check(module.clone(), invariants, c.max_states.clone(), init_name, next_name)?
+        check_with_config(module.clone(), invariants.clone(), c.max_states.clone(), init_name, next_name, ccfg)?
     } catch {
         EvalError { message } => error_result_pub(message),
     }
     let mut_result = result.clone()
-    if (c.report_dir.len() > 0 || c.github_issue) && (result.status is .Invariant || result.status is .Error) {
-        let rc = ReportContext {
-            spec_path: c.path.clone(),
-            spec_text: emitted.tla.clone(),
-            cfg_path: "",
-            cfg_text: emitted.cfg.clone(),
-            command: "tla-blood check ${c.path}",
-            repro: "tla-blood check ${c.path}",
+    let rp = ""
+    if c.report_dir.len() > 0 || c.github_issue {
+        if !(result.status is .Ok) {
+            let rc = ReportContext {
+                spec_path: c.path.clone(),
+                spec_text: emitted.tla.clone(),
+                cfg_path: c.cfg_path.clone(),
+                cfg_text: if has_user_cfg { user_cfg_text.clone() } else { emitted.cfg.clone() },
+                command: "tla-blood check ${c.path}",
+                repro: "tla-blood check ${c.path}",
+            }
+            let fake_opts = CliOptions {
+                invariants: [],
+                bounds: [],
+                warnings: [],
+                report_dir: c.report_dir.clone(),
+                github_issue: c.github_issue,
+                repo: c.repo.clone(),
+            }
+            rp = failure_bundle(rc, fake_opts, .Some(module.clone()), result.clone())
+        } else if c.report_dir.len() > 0 {
+            let fake_opts = CliOptions {
+                invariants: [],
+                bounds: [],
+                warnings: [],
+                report_dir: c.report_dir.clone(),
+            }
+            clear_failure_bundle(fake_opts)
         }
-        let fake_opts = CliOptions {
-            invariants: [],
-            bounds: [],
-            warnings: [],
-            report_dir: c.report_dir.clone(),
-            github_issue: c.github_issue,
-            repo: c.repo.clone(),
-        }
-        let _ = failure_bundle(rc, fake_opts, .Some(module.clone()), result.clone())
     }
     let output = if c.json {
-        let j = result_json(module, result.clone())
+        let j = with_report_pointer(result_json(module, result.clone()), rp)
         j.push("\n")
         j
     } else {
         result_text(module, result.clone())
     }
     std.sys.Stdio.write_out(output) ?? ()
-    status_exit_code(result)
+    final_exit_code(result)
 }
 
 pub fn error_result_pub(message: str) -> CheckResult {

@@ -46,8 +46,10 @@ TLA+ the checker covers (see [Benchmark corpus](#benchmark-corpus)).
 - **Reproducible failures** — `--report DIR` writes a self-contained bundle (`report.json`,
   `report.md`, `issue.md`, `spec.tla`, `report.cfg`); `--github-issue` files it through `gh`
   or prints the exact command and a prefilled new-issue URL when `gh` is unavailable.
-- **CI-friendly exit codes** — `0` success, `12` safety/invariant violation, `2` usage error,
-  `75` evaluation error, `150` parse/read error, `151` configuration error.
+- **CI-friendly exit codes** — `0` success, `2` usage error, `10` assumption false, `11` deadlock,
+  `12` safety/invariant violation, `13` temporal property violation, `14` assert failure,
+  `75` evaluation error, `124` incomplete (max-states or depth limit), `150` parse/read error,
+  `151` configuration error.
 
 ## Install
 
@@ -359,21 +361,21 @@ tla-blood check <source> [--lang ts|js|py|go|java|cs|cpp|rust|php|rb] [--bound N
 | `--cfg FILE` | Use `FILE` as the `.cfg`. When omitted, `SPEC.cfg` (replacing the `.tla` suffix) is used if it exists. |
 | `-json` | Emit one JSON object with `status`, `name` (violated invariant), `message`, `generated`, `distinct`, `queue`, `depth`, `vars` and `trace`. |
 | `--invariant NAME` | Add an invariant on top of the `.cfg` entries. Repeatable. |
-| `--max-states N` | Stop after `N` distinct states and report status `incomplete`. |
+| `--max-states N` | Stop after `N` distinct states and report status `incomplete` (exit `124`). |
 | `--report DIR` | Write the reproducible report bundle to `DIR` on failure/incomplete results. |
 | `--github-issue` | File the report bundle as a GitHub issue via `gh`, with a printed fallback command and URL. |
 | `--repo owner/repo` | Repository to use with `--github-issue` (otherwise inferred from the git remote). |
 | `--lang ts\|js\|py\|go\|java\|cs\|cpp\|rust\|php\|rb` | Force the source language instead of inferring it from the extension (`csharp`, `cxx`, `rs`, `ruby` are accepted aliases). |
 | `--bound NAME=...` | Override an inferred bound (repeatable); `@tla:bound` works inline in the source. |
-| `--emit-tla` | With `check`, print the generated TLA+ module (and config) instead of checking. |
-| `--emit-cfg` | With `check`, print only the generated `.cfg`. |
+| `--emit-tla` | With `check`, print the generated TLA+ module instead of checking. |
+| `--emit-cfg` | With `check`, print the generated `.cfg` (both flags print the module then its `.cfg`). |
 | `-h`, `--help` | Print the usage summary and exit `0`. |
 | `-deadlock` | Do not report states with no successors as deadlocks (TLC/everystate semantics; deadlock exit code is 11). |
-| `-depth N` | Cap the search or simulation depth at `N` states (simulation default 100). |
+| `-depth N` | Cap the search or simulation depth at `N` levels (simulation default 100); a capped search reports `incomplete` (exit `124`). |
 | `-simulate [num=N]` | Random-walk simulation of `N` traces (default 1000) with `-depth`, checking invariants and deadlocks. |
 | `-generate [num=N]` | TLC's generator mode framing for random behaviours (`mode: "generate"`, reports as implemented via one random successor per step). |
 | `-seed N` | Seed random simulation/generation; the same seed repeats the run. |
-| `-continue` | Report every invariant violation and keep searching; exits `0` when the search completes ("No error has been found"). |
+| `-continue` | Report every invariant violation and keep searching; exits with the violation code (`12`) when any violation was found. |
 | `-tool` | Wrap output in TLC's `@!@!@STARTMSG`/`@!@!@ENDMSG` framing. |
 | `-dump [dot\|projected:VAR] FILE` | Write the explored state graph as DOT or a value-projected JSON graph. |
 | `-workers N\|auto` | Accepted for TLC/everystate compatibility; the search is sequential. |
