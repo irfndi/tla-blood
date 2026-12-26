@@ -1320,6 +1320,159 @@ priv fn forced_pairs(m: Module, v: Value) -> Option<Vec<(Value, Value)>> fails {
     }
 }
 
+
+priv fn value_pairs_of(v: Value) -> Vec<(Value, Value)> {
+    let out: Vec<(Value, Value)> = []
+    match v {
+        Value.Func(p) => {
+            for q in p {
+                out.push(q.clone())
+            }
+        },
+        Value.Rec(fs) => {
+            for f in fs {
+                out.push((Value.Str(f.0.clone()), f.1.clone()))
+            }
+        },
+        Value.Seq(xs) | Value.Tuple(xs) => {
+            for i in 0..xs.len() {
+                out.push((Value.Int((i + 1).to_i64()), xs[i].clone()))
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+
+priv fn graph_lookup_idx(items: view Vec<Value>, x: Value) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0..items.len() {
+        if found is .None && value_eq(items[i].clone(), x.clone()) { found = .Some(i) }
+    }
+    found
+}
+
+priv fn graph_parts(m: Module, g: Value) -> Option<(Vec<Value>, Vec<Vec<u64>>, Vec<(Value, Value)>)> fails { EvalError } {
+    let nodes: Vec<Value> = []
+    let edges: Vec<(Value, Value)> = []
+    let fields: Vec<(str, Value)> = match g {
+        Value.Rec(fs) => fs,
+        Value.Func(pairs) => match func_rec_fields(pairs) { .Some(fs) => fs, .None => return .None },
+        _ => return .None,
+    }
+    let nv: Option<Value> = .None
+    let ev: Option<Value> = .None
+    for f in fields {
+        if f.0 == "node" { nv = .Some(f.1.clone()) }
+        if f.0 == "edge" { ev = .Some(f.1.clone()) }
+    }
+    let nvv = match nv { .Some(x) => force_value(m, x)?, .None => return .None }
+    let evv = match ev { .Some(x) => force_value(m, x)?, .None => return .None }
+    match nvv.clone() {
+        Value.Set(xs) => { for x in xs { nodes.push(force_value(m, x.clone())?) } },
+        _ => return .None,
+    }
+    let raw_edges: Vec<Value> = []
+    match evv.clone() {
+        Value.Set(xs) => { for x in xs { raw_edges.push(force_value(m, x.clone())?) } },
+        _ => return .None,
+    }
+    let undirected = false
+    let saw_set = false
+    let saw_tuple = false
+    for e in raw_edges.clone() {
+        match e {
+            Value.Set(_) => saw_set = true,
+            Value.Tuple(_) | Value.Seq(_) => saw_tuple = true,
+            _ => (),
+        }
+    }
+    if saw_set && !saw_tuple { undirected = true }
+    if undirected {
+        for e in raw_edges {
+            match e {
+                Value.Set(xs) => {
+                    let ep: Vec<Value> = xs
+                    if ep.len() == 1 {
+                        if graph_lookup_idx(nodes.clone(), ep[0].clone()) is .Some(_) { edges.push((ep[0].clone(), ep[0].clone())) }
+                    } else if ep.len() == 2 {
+                        if graph_lookup_idx(nodes.clone(), ep[0].clone()) is .Some(_) && graph_lookup_idx(nodes.clone(), ep[1].clone()) is .Some(_) {
+                            edges.push((ep[0].clone(), ep[1].clone()))
+                            edges.push((ep[1].clone(), ep[0].clone()))
+                        }
+                    }
+                },
+                _ => (),
+            }
+        }
+    } else {
+        for e in raw_edges {
+            match e {
+                Value.Tuple(xs) | Value.Seq(xs) => {
+                    if xs.len() == 2 {
+                        if graph_lookup_idx(nodes.clone(), xs[0].clone()) is .Some(_) && graph_lookup_idx(nodes.clone(), xs[1].clone()) is .Some(_) {
+                            edges.push((xs[0].clone(), xs[1].clone()))
+                        }
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+    let adj: Vec<Vec<u64>> = []
+    for i in 0..nodes.len() { adj.push([]) }
+    for e in edges.clone() {
+        let a = graph_lookup_idx(nodes.clone(), e.0.clone())
+        let b = graph_lookup_idx(nodes.clone(), e.1.clone())
+        match (a, b) {
+            (.Some(ai), .Some(bi)) => adj[ai].push(bi),
+            _ => (),
+        }
+    }
+    .Some((nodes, adj, edges))
+}
+
+priv fn graph_dfs(adj: view Vec<Vec<u64>>, cur: u64, visited: Vec<bool>, path: Vec<u64>, mut out: Vec<Vec<u64>>, mut count: u64) fails { EvalError } {
+    if count >= 1000000u64 { fail EvalError { message: "SimplePath has too many paths to enumerate" } }
+    count += 1
+    out.push(path.clone())
+    let nb = adj[cur]
+    for i in 0..nb.len() {
+        let j = nb[i]
+        if j < visited.len() && !visited[j] {
+            let v2 = visited.clone()
+            v2[j] = true
+            let p2 = path.clone()
+            p2.push(j)
+            graph_dfs(adj, j, v2, p2, mut out, mut count)?
+        }
+    }
+}
+
+priv fn graph_reachable(adj: view Vec<Vec<u64>>, from: u64, to: u64) -> bool {
+    if from == to { return true }
+    let seen: Vec<bool> = []
+    for i in 0..adj.len() { seen.push(false) }
+    let queue: Vec<u64> = [from]
+    seen[from] = true
+    let head: u64 = 0
+    while head < queue.len() {
+        let cur = queue[head]
+        head += 1
+        let nb = adj[cur]
+        for i in 0..nb.len() {
+            let j = nb[i]
+            if j == to { return true }
+            if j < seen.len() && !seen[j] {
+                seen[j] = true
+                queue.push(j)
+            }
+        }
+    }
+    false
+}
+
 priv fn seq_items(v: Value) -> Option<Vec<Value>> {
     match v {
         Value.Tuple(xs) => .Some(xs.clone()),
@@ -3268,7 +3421,7 @@ priv fn is_builtin_op_name(name: str) -> bool {
         return name == "BagIn" || name == "Front" || name == "IOEnv" || name == "Print" || name == "Range" || name == "SeqOf" || name == "Seq_n" || name == "ToSet" || name == "UNION"
     }
     if n == 6 {
-        return name == "Append" || name == "Assert" || name == "DOMAIN" || name == "IOExec" || name == "PrintT" || name == "SUBSET" || name == "SubSeq" || name == "SumBag" || name == "SumSet" || name == "TLCGet" || name == "TLCSet" || name == "\\circ"
+        return name == "Append" || name == "Assert" || name == "choose" || name == "IsABag" || name == "SubBag" || name == "DOMAIN" || name == "IOExec" || name == "PrintT" || name == "SUBSET" || name == "SubSeq" || name == "SumBag" || name == "SumSet" || name == "TLCGet" || name == "TLCSet" || name == "\\circ"
     }
     if n == 7 {
         return name == "AssertT" || name == "CSVRead" || name == "ENABLED" || name == "Flatten" || name == "FoldBag" || name == "FoldSeq" || name == "FoldSet" || name == "Reverse" || name == "SortSeq" || name == "TLCEval" || name == "\\equiv" || name == "\\oplus" || name == "kSubset"
@@ -3280,25 +3433,28 @@ priv fn is_builtin_op_name(name: str) -> bool {
         return name == "BitwiseOr" || name == "FoldRight" || name == "ReduceSeq" || name == "ReduceSet" || name == "SelectSeq" || name == "ShiftLeft"
     }
     if n == 10 {
-        return name == "BitwiseAnd" || name == "BitwiseXor" || name == "BoundedSeq" || name == "CSVRecords" || name == "ProductSet" || name == "ShiftRight"
+        return name == "BitwiseAnd" || name == "BitwiseXor" || name == "BoundedSeq" || name == "CSVRecords" || name == "ProductSet" || name == "ShiftRight" || name == "SimplePath"
     }
     if n == 11 {
         return name == "Cardinality" || name == "IOSerialize" || name == "IsFiniteSet" || name == "IsInjective"
     }
     if n == 12 {
-        return name == "Permutations" || name == "RandomSubset" || name == "SetToSortSeq" || name == "\\sqsubseteq"
+        return name == "Permutations" || name == "RandomSubset" || name == "SetToSortSeq" || name == "FoldFunction" || name == "\\sqsubseteq"
     }
     if n == 13 {
         return name == "IODeserialize" || name == "JsonSerialize" || name == "PickSuccessor" || name == "RandomElement" || name == "TLCModelValue"
     }
     if n == 14 {
-        return name == "CSVWriteRecord"
+        return name == "CSVWriteRecord" || name == "MapThenFoldSet" || name == "AreConnectedIn"
     }
     if n == 15 {
         return name == "JsonDeserialize" || name == "TLCGetOrDefault" || name == "ndJsonSerialize"
     }
     if n == 17 {
-        return name == "ndJsonDeserialize"
+        return name == "ndJsonDeserialize" || name == "FoldFunctionOnSet" || name == "ReplaceAllSubSeqs"
+    }
+    if n == 19 {
+        return name == "IsStronglyConnected" || name == "ConnectedComponents"
     }
     false
 }
@@ -3462,17 +3618,22 @@ priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move en
     }
     if name == "ToString" && args.len() == 1 {
         let o = eval_single(m, args[0], env)?
-        return outcome(Value.Str(value_to_string(o.value.clone())), o.env)
+        let fv = try { force_value(m, o.value.clone())? } catch { EvalError { .. } => o.value.clone() }
+        return outcome(Value.Str(value_to_string(fv)), o.env)
     }
     if name == "Range" && args.len() == 1 {
         let o = eval_single(m, args[0], env)?
         let ov = un_lazy(m, o.value.clone())?
         let items: Vec<Value> = []
-        match ov {
+        match ov.clone() {
             Value.Func(pairs) => { for p in pairs { items.push(p.1.clone()) } },
+            Value.Rec(fields) => { for f in fields { items.push(f.1.clone()) } },
             Value.Seq(items0) => { for x in items0 { items.push(x.clone()) } },
             Value.Tuple(items0) => { for x in items0 { items.push(x.clone()) } },
-            _ => fail EvalError { message: "Range requires a function or sequence" },
+            _ => match seq_items(ov.clone()) {
+                .Some(xs) => { for x in xs { items.push(x.clone()) } },
+                .None => fail EvalError { message: "Range requires a function or sequence" },
+            },
         }
         return outcome(make_set(items), o.env)
     }
@@ -3795,9 +3956,10 @@ priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move en
             Value.Tuple(xs) => xs,
             _ => fail EvalError { message: "Front requires a sequence" },
         }
-        if items.len() == 0 { fail EvalError { message: "Front of empty sequence" } }
         let out: Vec<Value> = []
-        for i in 0..items.len() - 1 { out.push(items[i].clone()) }
+        if items.len() > 0 {
+            for i in 0..items.len() - 1 { out.push(items[i].clone()) }
+        }
         let seq = ov.clone() is Value.Seq(_)
         if seq { return outcome(Value.Seq(out), o.env) }
         return outcome(Value.Tuple(out), o.env)
@@ -3853,14 +4015,17 @@ priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move en
     if name == "IsInjective" && args.len() >= 1 {
         let o = eval_single(m, args[0], env)?
         let ov = un_lazy(m, o.value.clone())?
-        let pairs = match ov.clone() {
-            Value.Func(p) => p,
+        let vals: Vec<Value> = []
+        match ov.clone() {
+            Value.Func(p) => { for q in p { vals.push(q.1.clone()) } },
+            Value.Rec(fs) => { for f in fs { vals.push(f.1.clone()) } },
+            Value.Seq(xs) | Value.Tuple(xs) => { for x in xs { vals.push(x.clone()) } },
             _ => fail EvalError { message: "IsInjective requires a function" },
         }
         let injective = true
-        for i in 0..pairs.len() {
-            for j in 0..pairs.len() {
-                if i != j && value_eq(pairs[i].1.clone(), pairs[j].1.clone()) {
+        for i in 0..vals.len() {
+            for j in 0..vals.len() {
+                if i != j && value_eq(vals[i].clone(), vals[j].clone()) {
                     injective = false
                 }
             }
@@ -4016,7 +4181,8 @@ priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move en
     }
     if name == "ToString" && args.len() == 1 {
         let o = eval_single(m, args[0], env)?
-        return outcome(Value.Str(value_to_string(o.value.clone())), o.env)
+        let fv = try { force_value(m, o.value.clone())? } catch { EvalError { .. } => o.value.clone() }
+        return outcome(Value.Str(value_to_string(fv)), o.env)
     }
     if name == "IsFiniteSet" && args.len() == 1 {
         match args[0].clone() {
@@ -4195,7 +4361,7 @@ priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move en
     if name == "FoldLeft" && args.len() == 3 {
         let bo = eval_single(m, args[1], env)?
         let so = eval_single(m, args[2], bo.env.clone())?
-        let items = match seq_items(so.value.clone()) {
+        let items = match seq_items(force_value(m, so.value.clone())?) {
             .Some(xs) => xs,
             .None => fail EvalError { message: "FoldLeft requires a sequence" },
         }
@@ -4208,7 +4374,7 @@ priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move en
     if name == "FoldRight" && args.len() == 3 {
         let so = eval_single(m, args[1], env)?
         let bo = eval_single(m, args[2], so.env.clone())?
-        let items = match seq_items(so.value.clone()) {
+        let items = match seq_items(force_value(m, so.value.clone())?) {
             .Some(xs) => xs,
             .None => fail EvalError { message: "FoldRight requires a sequence" },
         }
@@ -4222,9 +4388,12 @@ priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move en
     }
     if name == "ToSet" && args.len() == 1 {
         let o = eval_single(m, args[0], env)?
-        let items = match o.value.clone() {
-            Value.Seq(xs) => xs,
-            Value.Tuple(xs) => xs,
+        let fv = force_value(m, o.value.clone())?
+        let items: Vec<Value> = []
+        match fv.clone() {
+            Value.Seq(xs) | Value.Tuple(xs) => { for x in xs { items.push(x.clone()) } },
+            Value.Func(pairs) => { for p in pairs { items.push(p.1.clone()) } },
+            Value.Rec(fs) => { for f in fs { items.push(f.1.clone()) } },
             _ => fail EvalError { message: "ToSet requires a sequence" },
         }
         return outcome(make_set(items), o.env)
@@ -4264,6 +4433,10 @@ priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move en
     if name == "IsPrefix" && args.len() == 2 {
         let so = eval_single(m, args[0], env)?
         let to = eval_single(m, args[1], so.env.clone())?
+        match (so.value.clone(), to.value.clone()) {
+            (Value.Str(x), Value.Str(y)) => return outcome(Value.Bool(y.starts_with(x)), to.env),
+            _ => (),
+        }
         let a = match so.value.clone() { Value.Seq(xs) => xs, Value.Tuple(xs) => xs, _ => fail EvalError { message: "IsPrefix requires sequences" } }
         let b = match to.value.clone() { Value.Seq(xs) => xs, Value.Tuple(xs) => xs, _ => fail EvalError { message: "IsPrefix requires sequences" } }
         let ok = a.len() <= b.len()
@@ -4288,6 +4461,196 @@ priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move en
         }
         if size > 100000 { fail EvalError { message: "${name} result is too large" } }
         return outcome(make_set(bounded_seqs(alph, lim)), no.env)
+    }
+    if name == "FoldFunction" && args.len() == 3 {
+        let bo = eval_single(m, args[1], env)?
+        let acc = bo.value.clone()
+        let fno = eval_single(m, args[2], bo.env.clone())?
+        let fv = force_value(m, fno.value.clone())?
+        let pairs = value_pairs_of(fv.clone())
+        let keys: Vec<Value> = []
+        for p in pairs.clone() { keys.push(p.0.clone()) }
+        let sorted_keys = sort_values(keys)
+        for k in sorted_keys {
+            let v = match func_lookup(pairs.clone(), k.clone()) {
+                .Some(x) => x,
+                .None => apply_func_value(m, fv.clone(), k.clone(), fno.env.clone())?,
+            }
+            acc = apply_operator(m, args[0].clone(), [v, acc.clone()], fno.env.clone())?
+        }
+        return outcome(acc, fno.env)
+    }
+    if name == "FoldFunctionOnSet" && args.len() == 4 {
+        let bo = eval_single(m, args[1], env)?
+        let acc = bo.value.clone()
+        let fno = eval_single(m, args[2], bo.env.clone())?
+        let fv = force_value(m, fno.value.clone())?
+        let pairs = value_pairs_of(fv.clone())
+        let io = eval_single(m, args[3], fno.env.clone())?
+        let indices = match io.value.clone() { Value.Set(xs) => sort_values(xs), _ => fail EvalError { message: "FoldFunctionOnSet requires a set" } }
+        for k in indices {
+            let v = match func_lookup(pairs.clone(), k.clone()) {
+                .Some(x) => x,
+                .None => apply_func_value(m, fv.clone(), k.clone(), io.env.clone())?,
+            }
+            acc = apply_operator(m, args[0].clone(), [v, acc.clone()], io.env.clone())?
+        }
+        return outcome(acc, io.env)
+    }
+    if name == "choose" && args.len() == 2 {
+        let no = eval_single(m, args[0], env)?
+        let ko = eval_single(m, args[1], no.env.clone())?
+        let n = match no.value { Value.Int(x) => x, _ => fail EvalError { message: "choose requires a natural number" } }
+        let k = match ko.value { Value.Int(x) => x, _ => fail EvalError { message: "choose requires a natural number" } }
+        if n < 0 || k < 0 || k > n {
+            return outcome(Value.Int(0), ko.env)
+        }
+        let kk = if k > n - k { n - k } else { k }
+        let res: i64 = 1
+        let i: i64 = 1
+        while i <= kk {
+            res = res * (n - kk + i) / i
+            i += 1
+        }
+        return outcome(Value.Int(res), ko.env)
+    }
+    if (name == "SimplePath" || name == "AreConnectedIn" || name == "IsStronglyConnected" || name == "ConnectedComponents") {
+        let need = if name == "SimplePath" || name == "ConnectedComponents" { 1 } else if name == "AreConnectedIn" { 3 } else { 1 }
+        if args.len().to_i64() == need.to_i64() {
+            let eval_last = need - 1
+            let go = eval_single(m, args[eval_last], env.clone())?
+            let parts = match graph_parts(m, go.value.clone())? { .Some(p) => p, .None => fail EvalError { message: "$name requires a graph record with node and edge fields" } }
+            let nodes = parts.0
+            let adj = parts.1
+            if name == "SimplePath" {
+                let out: Vec<Vec<u64>> = []
+                let count: u64 = 0
+                for i in 0..nodes.len() {
+                    let vis: Vec<bool> = []
+                    for k in 0..nodes.len() { vis.push(false) }
+                    vis[i] = true
+                    let path: Vec<u64> = [i]
+                    graph_dfs(adj.clone(), i, vis, path, mut out, mut count)?
+                }
+                let paths: Vec<Value> = []
+                for p in out {
+                    let items: Vec<Value> = []
+                    for idx in p { items.push(nodes[idx].clone()) }
+                    paths.push(Value.Seq(items))
+                }
+                return outcome(make_set(paths), go.env)
+            }
+            if name == "AreConnectedIn" {
+                let mo = eval_single(m, args[0], env.clone())?
+                let mv = match mo.value { Value.LazyFunc(_,_,_,_,_,_) | Value.Thunk(_) => force_value(m, mo.value.clone())?, _ => mo.value.clone() }
+                let no = eval_single(m, args[1], mo.env.clone())?
+                let nv = match no.value { Value.LazyFunc(_,_,_,_,_,_) | Value.Thunk(_) => force_value(m, no.value.clone())?, _ => no.value.clone() }
+                let mi = match graph_lookup_idx(nodes.clone(), mv.clone()) { .Some(x) => x, .None => return outcome(Value.Bool(false), no.env) }
+                let ni = match graph_lookup_idx(nodes.clone(), nv.clone()) { .Some(x) => x, .None => return outcome(Value.Bool(false), no.env) }
+                return outcome(Value.Bool(graph_reachable(adj, mi, ni)), no.env)
+            }
+            if name == "IsStronglyConnected" {
+                let ok = true
+                for i in 0..nodes.len() {
+                    for j in 0..nodes.len() {
+                        if !graph_reachable(adj.clone(), i, j) { ok = false }
+                    }
+                }
+                return outcome(Value.Bool(ok), go.env)
+            }
+            let comps: Vec<Value> = []
+            let seen: Vec<bool> = []
+            for k in 0..nodes.len() { seen.push(false) }
+            for i in 0..nodes.len() {
+                if !seen[i] {
+                    let queue: Vec<u64> = [i]
+                    seen[i] = true
+                    let members: Vec<Value> = []
+                    let head: u64 = 0
+                    while head < queue.len() {
+                        let cur = queue[head]
+                        head += 1
+                        members.push(nodes[cur].clone())
+                        let nb = adj[cur]
+                        for q in 0..nb.len() {
+                            let j = nb[q]
+                            if j < seen.len() && !seen[j] { seen[j] = true; queue.push(j) }
+                        }
+                    }
+                    comps.push(make_set(members))
+                }
+            }
+            return outcome(make_set(comps), go.env)
+        }
+    }
+    if name == "ReplaceAllSubSeqs" && args.len() == 3 {
+        let ro = eval_single(m, args[0], env)?
+        let so = eval_single(m, args[1], ro.env.clone())?
+        let to = eval_single(m, args[2], so.env.clone())?
+        let all_str = ro.value is Value.Str(_) && so.value is Value.Str(_) && to.value is Value.Str(_)
+        let r_items = match seq_items(force_value(m, ro.value.clone())?) { .Some(xs) => xs, .None => fail EvalError { message: "ReplaceAllSubSeqs requires sequences" } }
+        let s_items = match seq_items(force_value(m, so.value.clone())?) { .Some(xs) => xs, .None => fail EvalError { message: "ReplaceAllSubSeqs requires sequences" } }
+        let t_items = match seq_items(force_value(m, to.value.clone())?) { .Some(xs) => xs, .None => fail EvalError { message: "ReplaceAllSubSeqs requires sequences" } }
+        let out: Vec<Value> = []
+        if s_items.len() == 0 {
+            out.push(r_items[0].clone())
+            for i in 0..t_items.len() {
+                out.push(t_items[i].clone())
+                if i + 1 < t_items.len() { out.push(r_items[0].clone()) }
+            }
+        } else {
+            let i = 0
+            let slen = s_items.len()
+            while i < t_items.len() {
+                let matched = i + slen <= t_items.len()
+                if matched {
+                    for j in 0..slen {
+                        if !value_eq(t_items[i + j].clone(), s_items[j].clone()) { matched = false }
+                    }
+                }
+                if matched {
+                    for x in r_items.clone() { out.push(x.clone()) }
+                    i += slen
+                } else {
+                    out.push(t_items[i].clone())
+                    i += 1
+                }
+            }
+        }
+        if all_str {
+            let text: str = ""
+            for x in out {
+                match x { Value.Str(t) => text.push(t), _ => () }
+            }
+            return outcome(Value.Str(text), to.env)
+        }
+        return outcome(Value.Seq(out), to.env)
+    }
+    if name == "MapThenFoldSet" && args.len() == 5 {
+        let bo = eval_single(m, args[1], env)?
+        let acc = bo.value.clone()
+        let so = eval_single(m, args[4], bo.env.clone())?
+        let items = match so.value.clone() { Value.Set(xs) => xs, _ => fail EvalError { message: "MapThenFoldSet requires a set" } }
+        let cur = items
+        let chosen: Vec<Value> = []
+        while cur.len() > 0 {
+            let cset = make_set(cur.clone())
+            let x = apply_operator(m, args[3].clone(), [cset.clone()], so.env.clone())?
+            chosen.push(x.clone())
+            let rest: Vec<Value> = []
+            let removed = false
+            for y in cur.clone() {
+                if !removed && value_eq(y.clone(), x.clone()) { removed = true } else { rest.push(y.clone()) }
+            }
+            cur = rest
+        }
+        let i = chosen.len()
+        while i > 0 {
+            i -= 1
+            let fv = apply_operator(m, args[2].clone(), [chosen[i].clone()], so.env.clone())?
+            acc = apply_operator(m, args[0].clone(), [fv, acc.clone()], so.env.clone())?
+        }
+        return outcome(acc, so.env)
     }
     if name == "kSubset" && args.len() == 2 {
         let ko = eval_single(m, args[0], env)?
@@ -4351,11 +4714,71 @@ priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move en
             let count = match pair.1 { Value.Int(n) => n, _ => 1 }
             let j: i64 = 0
             while j < count {
-                acc = apply_operator(m, args[0].clone(), [pair.0.clone(), acc.clone()], bag.env.clone())?
+                acc = apply_operator(m, args[0].clone(), [acc.clone(), pair.0.clone()], bag.env.clone())?
                 j += 1
             }
         }
         return outcome(acc, bag.env)
+    }
+    if name == "IsABag" && args.len() == 1 {
+        let o = eval_single(m, args[0], env)?
+        let fv = try { force_value(m, o.value.clone())? } catch { EvalError { .. } => o.value.clone() }
+        let ok = true
+        match fv {
+            Value.Func(pairs) => { for p in pairs { match p.1 { Value.Int(n) => if n <= 0 { ok = false }, _ => { ok = false } } } },
+            Value.Rec(fs) => { for f in fs { match f.1 { Value.Int(n) => if n <= 0 { ok = false }, _ => { ok = false } } } },
+            Value.Seq(xs) | Value.Tuple(xs) => { for x in xs { match x { Value.Int(n) => if n <= 0 { ok = false }, _ => { ok = false } } } },
+            _ => { ok = false },
+        }
+        return outcome(Value.Bool(ok), o.env)
+    }
+    if name == "SubBag" && args.len() == 1 {
+        let o = eval_single(m, args[0], env)?
+        let fv = try { force_value(m, o.value.clone())? } catch { EvalError { .. } => o.value.clone() }
+        let pairs: Vec<(Value, Value)> = []
+        match fv.clone() {
+            Value.Func(ps) => { for p in ps { pairs.push((p.0.clone(), p.1.clone())) } },
+            Value.Rec(fs) => { for f in fs { pairs.push((Value.Str(f.0.clone()), f.1.clone())) } },
+            _ => (),
+        }
+        let all_str = true
+        for p in pairs.clone() { if !(p.0 is Value.Str(_)) { all_str = false } }
+        let combos: Vec<Vec<(Value, i64)>> = [[]]
+        for p in pairs.clone() {
+            let cnt = match p.1 { Value.Int(n) => n, _ => 0 }
+            let next: Vec<Vec<(Value, i64)>> = []
+            for c in combos.clone() {
+                let j: i64 = 0
+                while j <= cnt {
+                    let c2 = c.clone()
+                    if j > 0 { c2.push((p.0.clone(), j)) }
+                    next.push(c2)
+                    j += 1
+                }
+            }
+            combos = next
+        }
+        let out: Vec<Value> = []
+        for c in combos {
+            if c.len() == 0 {
+                out.push(Value.Tuple([]))
+            } else if all_str {
+                let fields: Vec<(str, Value)> = []
+                for ci in 0..c.len() {
+                    let cp = c[ci].clone()
+                    match cp.0 { Value.Str(k) => fields.push((k.clone(), Value.Int(cp.1))), _ => () }
+                }
+                out.push(make_rec(fields))
+            } else {
+                let ps: Vec<(Value, Value)> = []
+                for ci in 0..c.len() {
+                    let cp = c[ci].clone()
+                    ps.push((cp.0.clone(), Value.Int(cp.1)))
+                }
+                out.push(make_func(ps))
+            }
+        }
+        return outcome(make_set(out), o.env)
     }
     if name == "SumBag" && args.len() == 1 {
         let bo = eval_single(m, args[0], env)?
@@ -5790,7 +6213,8 @@ pub fn eval_value(m: Module, e: view Expr, env: Env) -> Value fails { EvalError,
             }
             if name == "ToString" && args.len() == 1 {
                 let v = eval_value(m, args[0].clone(), env)?
-                return Value.Str(value_to_string(v))
+                let fv = try { force_value(m, v.clone())? } catch { EvalError { .. } => v.clone() }
+                return Value.Str(value_to_string(fv))
             }
             if name == "Seq" && args.len() == 1 {
                 let v = eval_value(m, args[0].clone(), env)?
@@ -6901,6 +7325,38 @@ priv fn eval_eq_plain(m: Module, left: view Expr, right: view Expr, move env: En
 priv fn eval_in(m: Module, left: view Expr, right: view Expr, move env: Env, negated: bool) -> Vec<Outcome> fails { EvalError } {
     match right {
         Expr.OpCall(nm, sargs) => {
+            if nm == "kSubset" && sargs.len() == 2 {
+                let ko = eval_single(m, sargs[0], env.clone())?
+                let so = eval_single(m, sargs[1], ko.env.clone())?
+                let symbolic = match so.value {
+                    Value.NatSet | Value.IntSet | Value.StrSet => true,
+                    _ => false,
+                }
+                if symbolic {
+                    let k = match ko.value { Value.Int(n) => n, _ => fail EvalError { message: "kSubset requires an integer" } }
+                    let lo = eval_single(m, left, so.env.clone())?
+                    let inside = match lo.value.clone() {
+                        Value.Set(xs) => {
+                            let ok = xs.len().to_i64() == k
+                            if ok {
+                                for x in xs {
+                                    let member = match (so.value.clone(), x.clone()) {
+                                        (Value.NatSet, Value.Int(v)) => v >= 0,
+                                        (Value.IntSet, Value.Int(_)) => true,
+                                        (Value.StrSet, Value.Str(_)) => true,
+                                        _ => false,
+                                    }
+                                    if !member { ok = false }
+                                }
+                            }
+                            ok
+                        },
+                        _ => false,
+                    }
+                    let res = if negated { !inside } else { inside }
+                    return outcome(Value.Bool(res), lo.env)
+                }
+            }
             if nm == "Seq" && sargs.len() == 1 {
                 let special_set = match sargs[0] {
                     Expr.Var(nm2) => nm2,
@@ -7181,6 +7637,10 @@ priv fn enumerable_set(m: Module, v: Value) -> Option<Vec<Value>> fails { EvalEr
                 let partials: Vec<Vec<(str, Value)>> = []
                 partials.push([])
                 for i in 0..fields.len() {
+                    let n = field_enums[i].len()
+                    if n > 0 && partials.len() > MAX_ENUM_SET / n {
+                        fail EvalError { message: "record set has too many elements to enumerate" }
+                    }
                     let next: Vec<Vec<(str, Value)>> = []
                     for p in partials {
                         for x in field_enums[i].clone() {
@@ -7228,7 +7688,7 @@ priv fn enumerable_set(m: Module, v: Value) -> Option<Vec<Value>> fails { EvalEr
                     level.push(one)
                 }
                 let depth: u64 = 1
-                while level.len() > 0 && depth < 8 && out.len() + level.len() <= 128u64 {
+                while level.len() > 0 && depth < 8 && out.len() + level.len() <= 4096u64 {
                     for p in level.clone() {
                         out.push(Value.Seq(p.clone()))
                     }
@@ -7240,7 +7700,7 @@ priv fn enumerable_set(m: Module, v: Value) -> Option<Vec<Value>> fails { EvalEr
                             next.push(q)
                         }
                     }
-                    if next.len() + out.len() > 128 {
+                    if next.len() + out.len() > 4096 {
                         level.clear()
                     } else {
                         level = next
