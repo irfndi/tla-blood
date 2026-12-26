@@ -120,7 +120,7 @@ def queue_ok_and_incomplete():
         bundle = Path(tmp) / 'queue-incomplete'
         r, d = check_counts(spec, {'status': 'incomplete', 'distinct': 5},
                             ['--max-states', '5', '--report', str(bundle), '--json'])
-        assert r.returncode == 0
+        assert r.returncode == 124
         assert (bundle / 'report.json').exists()
         assert (bundle / 'report.md').exists()
         assert (bundle / 'spec.tla').exists()
@@ -836,7 +836,7 @@ def parser_operator_gaps_deep():
         r, d = check_counts(SPEC_DIR / 'HigherOrderOps.tla',
                             {'status': 'incomplete', 'distinct': 2},
                             ['--max-states', '2', '--report', str(bundle), '--json'])
-        assert r.returncode == 0
+        assert r.returncode == 124
         rep = json.loads((bundle / 'report.json').read_text())
         assert rep['stats']['distinct'] == 2
         assert 'MODULE HigherOrderOps' in rep['spec']
@@ -1717,6 +1717,33 @@ def round8_pure_eval_and_residuals():
     r, d = check_counts(SPEC_DIR / 'Round8Residuals.tla', {'status': 'ok', 'generated': 2, 'distinct': 1},
                         ['--cfg', str(SPEC_DIR / 'Round8Residuals.cfg')])
     assert r.returncode == 0, (r.returncode, d)
+
+@case
+def audit_semantics_wave_b_regressions():
+    counts = []
+    for w in ('1', '2', '4'):
+        r, d = check_counts(SPEC_DIR / 'RegisterWorkers.tla',
+                            {'status': 'ok', 'generated': 7, 'distinct': 5, 'depth': 3},
+                            ['--cfg', str(SPEC_DIR / 'RegisterWorkers.cfg'), '-workers', w])
+        assert r.returncode == 0, (w, r.returncode, d)
+        counts.append((d['generated'], d['distinct'], d['depth']))
+    assert len(set(counts)) == 1, counts
+    r, d = check_counts(SPEC_DIR / 'BuiltinShadow.tla', {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'BuiltinShadow.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'ExtendsRelations.tla', {'status': 'ok', 'generated': 3, 'distinct': 2},
+                        ['--cfg', str(SPEC_DIR / 'ExtendsRelations.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'TlcStats.tla', {'status': 'ok', 'generated': 4, 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'TlcStats.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r = check_source(SPEC_DIR / 'HelperCall.ts', ['-json'])
+    assert r.returncode != 0, (r.returncode, r.stdout, r.stderr)
+    assert 'E_UNSUPPORTED_CALL' in r.stdout, (r.stdout, r.stderr)
+    r, d = check_counts(SPEC_DIR / 'Queue.tla', {'status': 'incomplete', 'distinct': 5},
+                        ['--max-states', '5', '--json'])
+    assert r.returncode == 124, (r.returncode, d)
+
 
 if __name__ == '__main__':
     sys.exit(main())
