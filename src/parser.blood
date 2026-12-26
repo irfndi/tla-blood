@@ -298,7 +298,14 @@ priv fn parse_unary(mut p: Parser) -> Expr fails { SyntaxError } {
         } else {
             p.advance()
             let inner = parse_unary(mut p)?
-            Expr.Unary(UnOp.Neg, inner)
+            let nt = p.peek()
+            if nt.kind is .Symbol && (nt.text == "\\div" || nt.text == "/") {
+                p.advance()
+                let rhs = parse_expr(mut p, 91)?
+                Expr.Unary(UnOp.Neg, Expr.Binary(BinOp.Div, inner, rhs))
+            } else {
+                Expr.Unary(UnOp.Neg, inner)
+            }
         }
     } else {
         parse_postfix(mut p)?
@@ -1426,14 +1433,19 @@ priv fn parse_one_module(mut p: Parser) -> Module fails { SyntaxError } {
         } else if t.kind is .Ident && t.text == "ASSUME" {
             p.advance()
             let t1 = peek_at(p, 1)
+            let named_assume = ""
             if p.peek().kind is .Ident && t1.kind is .Symbol && t1.text == "==" {
+                let an = p.advance()
                 p.advance()
-                p.advance()
+                named_assume = an.text
             }
             let first_tok = p.peek()
             let assumption = parse_expr(mut p, 0)?
             let last_tok = if p.pos > 0 { p.toks[p.pos - 1].clone() } else { first_tok.clone() }
             let end_col = if last_tok.text.len() > 0 { last_tok.col + last_tok.text.len() - 1 } else { last_tok.col }
+            if named_assume.len() > 0 {
+                defs.push(Def { name: named_assume.clone(), params: [], body: assumption.clone() })
+            }
             assumes.push((first_tok.line, first_tok.col, last_tok.line, end_col, assumption))
         } else if t.kind is .Ident {
             let n1 = peek_at(p, 1)
