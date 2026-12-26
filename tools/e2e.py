@@ -1665,6 +1665,19 @@ def semantics_residual_regressions():
     r, d = check_counts(SPEC_DIR / 'SemanticsResiduals.tla', {'status': 'ok', 'generated': 2, 'distinct': 1},
                         ['--cfg', str(SPEC_DIR / 'SemanticsResiduals.cfg')])
     assert r.returncode == 0, (r.returncode, d)
+@case
+def perf_wave4_regressions():
+    r, d = check_counts(SPEC_DIR / 'QualifiedFuncDef.tla', {'status': 'ok', 'generated': 4, 'distinct': 4},
+                        ['--cfg', str(SPEC_DIR / 'QualifiedFuncDef.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'EqPrimeApply.tla', {'status': 'ok', 'generated': 3, 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'EqPrimeApply.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'EqAliasAssign.tla', {'status': 'ok', 'generated': 9, 'distinct': 4},
+                        ['--cfg', str(SPEC_DIR / 'EqAliasAssign.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
 
 
 if __name__ == '__main__':
