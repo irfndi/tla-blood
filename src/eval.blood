@@ -46,6 +46,7 @@ const DEPTH_LIMIT_DEFAULT: u64 = 1000
 /// product or record set. Bigger sets fail with a clean evaluability error
 /// instead of driving the arena out of memory.
 const MAX_ENUM_SET: u64 = 1000000
+const MAX_OUTCOMES: u64 = 100000
 
 /// Record the evaluator's recursion budget for the process's effective stack.
 /// The budget lives in `m.index` under a `$`-prefixed key no TLA+ identifier can
@@ -168,9 +169,39 @@ priv fn expr_uses_name_local(e: view Expr, names: view Vec<str>) -> bool {
             for f in fs { if expr_uses_name_local(f.1, names) { return true } }
             false
         },
-        Expr.Choose(_, body) => expr_uses_name_local(body, names),
+        Expr.Choose(bs, body) | Expr.SetFilter(bs, body) | Expr.Quant(_, bs, body) => {
+            for b in bs { if expr_uses_name_local(b.domain, names) { return true } }
+            expr_uses_name_local(body, names)
+        },
+        Expr.SetMap(body, bs) | Expr.FuncCtor(bs, body) => {
+            for b in bs { if expr_uses_name_local(b.domain, names) { return true } }
+            expr_uses_name_local(body, names)
+        },
         Expr.ChooseAny(_, body) => expr_uses_name_local(body, names),
-        _ => true,
+        Expr.Except(base, us) => {
+            if expr_uses_name_local(base, names) { return true }
+            for u in us.clone() { if expr_uses_name_local(u.value, names) { return true } }
+            false
+        },
+        Expr.Unchanged(inner) | Expr.Always(inner) | Expr.Eventually(inner) | Expr.PrimeExpr(inner) => expr_uses_name_local(inner, names),
+        Expr.ActionOp(inner, _) => expr_uses_name_local(inner, names),
+        Expr.Let(defs, body) => {
+            for d in defs.clone() { if expr_uses_name_local(d.2, names) { return true } }
+            expr_uses_name_local(body, names)
+        },
+        Expr.Case(arms, default) => {
+            for a in arms.clone() { if expr_uses_name_local(a.0, names) || expr_uses_name_local(a.1, names) { return true } }
+            match default {
+                .Some(d) => expr_uses_name_local(d, names),
+                .None => false,
+            }
+        },
+        Expr.FuncSet(a, b) => expr_uses_name_local(a, names) || expr_uses_name_local(b, names),
+        Expr.Lambda(_, body) => expr_uses_name_local(body, names),
+        Expr.RecordSet(fs) => {
+            for f in fs { if expr_uses_name_local(f.1, names) { return true } }
+            false
+        },
     }
 }
 
@@ -3671,7 +3702,7 @@ priv fn is_builtin_op_name(name: str) -> bool {
         return name == "BagOfAll" || name == "BagToSet" || name == "CSVWrite" || name == "Contains" || name == "FoldLeft" || name == "FunAsSeq" || name == "IsPrefix" || name == "Quantify" || name == "RemoveAt" || name == "Restrict" || name == "SetToBag" || name == "SetToSeq" || name == "TLCCache" || name == "TLCDefer" || name == "ToString"
     }
     if n == 9 {
-        return name == "BitwiseOr" || name == "FoldRight" || name == "ReduceSeq" || name == "ReduceSet" || name == "SelectSeq" || name == "ShiftLeft"
+        return name == "BitwiseOr" || name == "ChiSquare" || name == "FoldRight" || name == "ReduceSeq" || name == "ReduceSet" || name == "SelectSeq" || name == "ShiftLeft"
     }
     if n == 10 {
         return name == "BitwiseAnd" || name == "BitwiseXor" || name == "BoundedSeq" || name == "CSVRecords" || name == "ProductSet" || name == "ShiftRight" || name == "SimplePath"
@@ -3767,6 +3798,137 @@ priv fn eval_op_call(m: Module, name: str, args: view Vec<Expr>, move env: Env) 
     eval_op_call_generic(m, name, args, env)?
 }
 
+priv fn bag_pairs(v: view Value) -> Option<Vec<(Value, Value)>> {
+    match v {
+        Value.Func(ps) => .Some(ps.clone()),
+        Value.Rec(fs) => {
+            let out: Vec<(Value, Value)> = []
+            for f in fs.clone() { out.push((Value.Str(f.0.clone()), f.1.clone())) }
+            .Some(out)
+        },
+        Value.Seq(xs) | Value.Tuple(xs) => {
+            let out: Vec<(Value, Value)> = []
+            for i in 0..xs.len() { out.push((Value.Int((i + 1).to_i64()), xs[i].clone())) }
+            .Some(out)
+        },
+        _ => .None,
+    }
+}
+
+priv fn ln_gamma(z: f64) -> f64 {
+    let coeffs: Vec<f64> = [76.18009172947146, -86.50532032941677, 24.01409824083091, -1.231739572450155, 0.001208650973866179, -0.000005395239384953]
+    let x = z
+    let y = z
+    let tmp = x + 5.5
+    tmp = tmp - (x + 0.5) * tmp.ln()
+    let ser: f64 = 1.000000000190015
+    for j in 0..6 {
+        y = y + 1.0
+        ser = ser + coeffs[j] / y
+    }
+    return -tmp + (2.5066282746310005 * ser / x).ln()
+}
+
+priv fn gamma_p_series(a: f64, x: f64) -> f64 {
+    let gln = ln_gamma(a)
+    let ap = a
+    let sum: f64 = 1.0 / a
+    let del: f64 = sum
+    let n: i64 = 0
+    let done = false
+    while n < 1000 && !done {
+        n = n + 1
+        ap = ap + 1.0
+        del = del * x / ap
+        sum = sum + del
+        let mag = if sum < 0.0 { -sum } else { sum }
+        let dmag = if del < 0.0 { -del } else { del }
+        if dmag < mag * 0.000000000001 { done = true }
+    }
+    return sum * (-x + a * x.ln() - gln).exp()
+}
+
+priv fn gamma_q_cf(a: f64, x: f64) -> f64 {
+    let gln = ln_gamma(a)
+    let tiny: f64 = 0.000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001
+    let b = x + 1.0 - a
+    let c: f64 = 1.0 / tiny
+    let d: f64 = 1.0 / b
+    let h = d
+    let i: i64 = 0
+    let done = false
+    while i < 1000 && !done {
+        i = i + 1
+        let fi = i.to_f64()
+        let an: f64 = -(fi) * (fi - a)
+        b = b + 2.0
+        d = an * d + b
+        if d < tiny && d > -tiny { d = tiny }
+        c = b + an / c
+        if c < tiny && c > -tiny { c = tiny }
+        d = 1.0 / d
+        let del = d * c
+        h = h * del
+        if del > 0.99999999999 && del < 1.00000000001 { done = true }
+    }
+    return (-x + a * x.ln() - gln).exp() * h
+}
+
+priv fn gamma_q(a: f64, x: f64) -> f64 {
+    if x <= 0.0 { return 1.0 }
+    if x < a + 1.0 {
+        return 1.0 - gamma_p_series(a, x)
+    }
+    gamma_q_cf(a, x)
+}
+
+priv fn chi_numbers(v: view Value) -> Option<Vec<i64>> {
+    let out: Vec<i64> = []
+    let ok = true
+    match v.clone() {
+        Value.Seq(xs) | Value.Tuple(xs) => {
+            for x in xs { match x { Value.Int(n) => out.push(n), _ => { ok = false } } }
+        },
+        Value.Func(ps) => {
+            for p in ps { match p.1 { Value.Int(n) => out.push(n), _ => { ok = false } } }
+        },
+        Value.Rec(fs) => {
+            for f in fs { match f.1 { Value.Int(n) => out.push(n), _ => { ok = false } } }
+        },
+        Value.Set(xs) => {
+            for x in xs { match x { Value.Int(n) => out.push(n), _ => { ok = false } } }
+        },
+        _ => { ok = false },
+    }
+    if ok { .Some(out) } else { .None }
+}
+
+priv fn parse_decimal_f64(s: str) -> f64 {
+    let val: f64 = 0.0
+    let scale: f64 = 1.0
+    let seen_dot = false
+    for c in s.chars() {
+        if c == 46u32 {
+            seen_dot = true
+        } else if c >= 48u32 && c <= 57u32 {
+            let d: f64 = (c - 48u32).to_f64()
+            if seen_dot {
+                scale = scale * 10.0
+                val = val + d / scale
+            } else {
+                val = val * 10.0 + d
+            }
+        }
+    }
+    val
+}
+
+priv fn outcome_limit(n: u64) fails { EvalError } {
+    if n > MAX_OUTCOMES {
+        fail EvalError { message: "expression has too many possible outcomes to enumerate" }
+    }
+}
+
 priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move env: Env) -> Vec<Outcome> fails { EvalError } {
     if (name == "^^" || name == "&" || name == "|" || name == "BitwiseAnd" || name == "BitwiseOr" || name == "BitwiseXor" || name == "ShiftLeft" || name == "ShiftRight") && args.len() == 2 {
         let lo = eval_single(m, args[0], env)?
@@ -3793,8 +3955,8 @@ priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move en
     if name == "\\sqsubseteq" && args.len() == 2 {
         let lo = eval_single(m, args[0], env)?
         let ro = eval_single(m, args[1], lo.env.clone())?
-        let inside = match (lo.value.clone(), ro.value.clone()) {
-            (Value.Func(p1), Value.Func(p2)) => {
+        let inside = match (bag_pairs(lo.value.clone()), bag_pairs(ro.value.clone())) {
+            (.Some(p1), .Some(p2)) => {
                 let ok = true
                 for p in p1.clone() {
                     match p.1.clone() {
@@ -3812,12 +3974,14 @@ priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move en
                 }
                 ok
             },
-            (Value.Set(xs), Value.Set(ys)) => {
-                let ok = true
-                for x in xs { if !set_contains(ys.clone(), x.clone()) { ok = false } }
-                ok
+            _ => match (lo.value.clone(), ro.value.clone()) {
+                (Value.Set(xs), Value.Set(ys)) => {
+                    let ok = true
+                    for x in xs { if !set_contains(ys.clone(), x.clone()) { ok = false } }
+                    ok
+                },
+                _ => false,
             },
-            _ => false,
         }
         return outcome(Value.Bool(inside), ro.env)
     }
@@ -5349,6 +5513,40 @@ priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move en
             },
             _ => fail EvalError { message: "unsupported ! application" },
         }
+    }
+    if name == "ChiSquare" && args.len() == 3 {
+        let eo = eval_single(m, args[0], env.clone())?
+        let ao = eval_single(m, args[1], eo.env.clone())?
+        let alo = eval_single(m, args[2], ao.env.clone())?
+        let evv = try { force_value(m, eo.value.clone())? } catch { EvalError { .. } => eo.value.clone() }
+        let avv = try { force_value(m, ao.value.clone())? } catch { EvalError { .. } => ao.value.clone() }
+        let ev = match chi_numbers(evv) { .Some(v) => v, .None => fail EvalError { message: "ChiSquare requires numeric vectors" } }
+        let av = match chi_numbers(avv) { .Some(v) => v, .None => fail EvalError { message: "ChiSquare requires numeric vectors" } }
+        if ev.len() != av.len() || ev.len() < 2 {
+            fail EvalError { message: "ChiSquare requires matching vectors of at least two counts" }
+        }
+        let alpha = match alo.value.clone() {
+            Value.Str(s) => parse_decimal_f64(s),
+            Value.Int(n) => n.to_f64(),
+            _ => fail EvalError { message: "ChiSquare requires a significance level" },
+        }
+        let chi2: f64 = 0.0
+        let e_sum: f64 = 0.0
+        let a_sum: f64 = 0.0
+        for i in 0..ev.len() {
+            if ev[i] <= 0 { fail EvalError { message: "ChiSquare expected counts must be positive" } }
+            e_sum = e_sum + ev[i].to_f64()
+            a_sum = a_sum + av[i].to_f64()
+        }
+        for i in 0..ev.len() {
+            let e = ev[i].to_f64() * a_sum / e_sum
+            let a = av[i].to_f64()
+            let d = a - e
+            chi2 = chi2 + d * d / e
+        }
+        let df: f64 = (ev.len() - 1).to_f64()
+        let p = gamma_q(df / 2.0, chi2 / 2.0)
+        return outcome(Value.Bool(p >= alpha), alo.env)
     }
     eval_op_call_generic(m, name, args, env)?
 }
@@ -7427,7 +7625,10 @@ priv fn eval_binary(m: Module, op: BinOp, left: view Expr, right: view Expr, mov
                         let rights = eval_expr(m, right, lo.env)?
                         for ro in move rights {
                             match ro.value {
-                                Value.Bool(true) => outs.push(ro),
+                                Value.Bool(true) => {
+                                    outs.push(ro)
+                                    outcome_limit(outs.len())?
+                                },
                                 Value.Bool(false) => {
                                     fallback = .Some(ro.env)
                                 },
@@ -7462,7 +7663,10 @@ priv fn eval_binary(m: Module, op: BinOp, left: view Expr, right: view Expr, mov
                 let lefts = eval_expr(m, left, move env)?
                 for lo in move lefts {
                     match lo.value {
-                        Value.Bool(true) => outs.push(lo),
+                        Value.Bool(true) => {
+                            outs.push(lo)
+                            outcome_limit(outs.len())?
+                        },
                         Value.Bool(false) => {
                             fallback = .Some(lo.env)
                         },
@@ -7492,7 +7696,10 @@ priv fn eval_binary(m: Module, op: BinOp, left: view Expr, right: view Expr, mov
                 }
                 for ro in move rights {
                     match ro.value {
-                        Value.Bool(true) => outs.push(ro),
+                        Value.Bool(true) => {
+                            outs.push(ro)
+                            outcome_limit(outs.len())?
+                        },
                         Value.Bool(false) => {
                             fallback = .Some(ro.env)
                         },
@@ -7511,7 +7718,10 @@ priv fn eval_binary(m: Module, op: BinOp, left: view Expr, right: view Expr, mov
                 let lefts = eval_expr(m, left, env.clone())?
                 for lo in move lefts {
                     match lo.value {
-                        Value.Bool(true) => outs.push(lo),
+                        Value.Bool(true) => {
+                            outs.push(lo)
+                            outcome_limit(outs.len())?
+                        },
                         Value.Bool(false) => {
                             fallback = .Some(lo.env)
                         },
@@ -7531,7 +7741,10 @@ priv fn eval_binary(m: Module, op: BinOp, left: view Expr, right: view Expr, mov
                 }
                 for ro in move rights {
                     match ro.value {
-                        Value.Bool(true) => outs.push(ro),
+                        Value.Bool(true) => {
+                            outs.push(ro)
+                            outcome_limit(outs.len())?
+                        },
                         Value.Bool(false) => {
                             fallback = .Some(ro.env)
                         },
@@ -8149,6 +8362,7 @@ priv fn eval_in(m: Module, left: view Expr, right: view Expr, move env: Env, neg
                     let e2 = ro.env.clone()
                     e2.next.insert(real.clone(), item.clone())
                     outs.push(Outcome { value: Value.Bool(true), env: e2 })
+                    outcome_limit(outs.len())?
                 }
                 if outs.len() == 0 {
                     outcome(Value.Bool(false), ro.env)
@@ -8163,6 +8377,7 @@ priv fn eval_in(m: Module, left: view Expr, right: view Expr, move env: Env, neg
                         let e2 = ro.env.clone()
                         e2.vars.insert(name.clone(), item.clone())
                         outs.push(Outcome { value: Value.Bool(true), env: e2 })
+                        outcome_limit(outs.len())?
                     }
                     if outs.len() == 0 {
                         outcome(Value.Bool(false), ro.env)
@@ -8744,6 +8959,7 @@ priv fn eval_quant(m: Module, kind: QuantKind, binders: view Vec<Binder>, body: 
                             match o.value {
                                 Value.Bool(true) => {
                                     outs.push(Outcome { value: Value.Bool(true), env: o.env })
+                                    outcome_limit(outs.len())?
                                 },
                                 Value.Bool(false) => {
                                     reuse = .Some(o.env)
@@ -8984,6 +9200,17 @@ priv fn eval_set_filter(m: Module, binders: view Vec<Binder>, body: view Expr, m
 }
 
 priv fn eval_set_map(m: Module, body: view Expr, binders: Vec<Binder>, move env: Env) -> Vec<Outcome> fails { EvalError } {
+    let bnames: Vec<str> = []
+    for b in binders.clone() {
+        for nm in split_names(b.name.clone()) { bnames.push(nm.clone()) }
+    }
+    if !expr_uses_name_local(body, bnames) {
+        let o = eval_single(m, body, env.clone())?
+        let items: Vec<Value> = []
+        let _ = binders
+        items.push(o.value)
+        return outcome(make_set(items), o.env)
+    }
     let envs = collect_bindings(m, binders, 0, env.clone())?
     let items: Vec<Value> = []
     for e2 in envs {
