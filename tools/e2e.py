@@ -1642,6 +1642,25 @@ def caret_subscript_assume_enum_stack_regressions():
 
 
 @case
+def perf_wave3_correctness_regressions():
+    r, d = check_counts(SPEC_DIR / 'CircSeqConcat.tla', {'status': 'ok', 'generated': 3, 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'CircSeqConcat.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'EmptySetBullet.tla', {'status': 'ok', 'generated': 3, 'distinct': 2},
+                        ['--cfg', str(SPEC_DIR / 'EmptySetBullet.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'PrecedenceCons.tla', {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'PrecedenceCons.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'SymbolOpParam.tla', {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'SymbolOpParam.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'LibraryModules.tla', {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'LibraryModules.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
+@case
 def semantics_residual_regressions():
     r, d = check_counts(SPEC_DIR / 'SemanticsResiduals.tla', {'status': 'ok', 'generated': 2, 'distinct': 1},
                         ['--cfg', str(SPEC_DIR / 'SemanticsResiduals.cfg')])
