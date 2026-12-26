@@ -2391,6 +2391,21 @@ def audit_residuals_four_defects():
     assert f'(tla-blood {version}' in simtext.stdout, (version, simtext.stdout[:200])
 
 
+@case
+def cfg_tlc_directives_and_let_tuple_index():
+    spec = SPEC_DIR / 'CfgDirectives.tla'
+    r, d = json_case(spec, ['--cfg', str(SPEC_DIR / 'CfgDirectives.cfg')])
+    assert r.returncode == 0 and d['status'] == 'ok', (r.returncode, d)
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = Path(tmp) / 'Bad.cfg'
+        cfg.write_text('SPECIFICATION Spec\nINVARANT NeverFour\n')
+        r, d = json_case(spec, ['--cfg', str(cfg)])
+        assert r.returncode == 151 and d['status'] == 'setup-error' and d['kind'] == 'config', (r.returncode, d)
+    let = SPEC_DIR / 'LetTupleIndex.tla'
+    r, d = json_case(let, ['--cfg', str(SPEC_DIR / 'LetTupleIndex.cfg')])
+    assert r.returncode == 0 and d['status'] == 'ok', (r.returncode, d)
+
+
 if __name__ == '__main__':
     sys.exit(main())
 
