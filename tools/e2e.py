@@ -2389,6 +2389,38 @@ def audit_residuals_four_defects():
     assert f'(tla-blood {version}' in tool.stdout, (version, tool.stdout[:200])
     simtext = run(SPEC_DIR / 'Counter.tla', ['-simulate', 'num=1', '-seed', '1', '-depth', '2'])
     assert f'(tla-blood {version}' in simtext.stdout, (version, simtext.stdout[:200])
+@case
+def eval_seam_hooks_assume_seq_let_temporal():
+    spec = SPEC_DIR / 'AssumePrintT.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'generated': 3, 'distinct': 2},
+                        ['--cfg', str(SPEC_DIR / 'AssumePrintT.cfg')])
+    assert r.returncode == 0
+    assert '"assume-printt"' in r.stdout, r.stdout
+
+    spec = SPEC_DIR / 'AssumePrintTFalse.tla'
+    r, d = check_counts(spec, {'status': 'assumption'},
+                        ['--cfg', str(SPEC_DIR / 'AssumePrintTFalse.cfg')])
+    assert r.returncode == 10
+    assert '"before-false"' in r.stdout and 'is false.' in d['message'], (r.stdout, d)
+
+    r, d = check_counts(SPEC_DIR / 'AssumeRuntimeBuiltin.tla', {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'AssumeRuntimeBuiltin.cfg')])
+    assert r.returncode == 0
+    assert '"checking"  1' in r.stdout, r.stdout
+
+    r, d = check_counts(SPEC_DIR / 'SeqMembership.tla', {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'SeqMembership.cfg')])
+    assert r.returncode == 0
+
+    r, d = check_counts(SPEC_DIR / 'LetFunctionDefs.tla', {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'LetFunctionDefs.cfg')])
+    assert r.returncode == 0
+
+    r, d = check_counts(SPEC_DIR / 'TemporalLetFunctionPrime.tla',
+                        {'status': 'liveness', 'name': 'Prop', 'distinct': 4},
+                        ['--cfg', str(SPEC_DIR / 'TemporalLetFunctionPrime.cfg')])
+    assert r.returncode == 13
+
 
 
 if __name__ == '__main__':
