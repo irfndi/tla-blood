@@ -6495,8 +6495,8 @@ pub fn force_value(m: Module, move v: Value) -> Value fails { EvalError } {
             let changed = false
             let out: Vec<Value> = []
             for x in items {
+                if value_has_lazy(x.clone()) { changed = true }
                 let fx = force_value(m, x.clone())?
-                if !value_eq(fx.clone(), x.clone()) { changed = true }
                 out.push(fx)
             }
             if changed { Value.Tuple(out) } else { v }
@@ -6505,8 +6505,8 @@ pub fn force_value(m: Module, move v: Value) -> Value fails { EvalError } {
             let changed = false
             let out: Vec<Value> = []
             for x in items {
+                if value_has_lazy(x.clone()) { changed = true }
                 let fx = force_value(m, x.clone())?
-                if !value_eq(fx.clone(), x.clone()) { changed = true }
                 out.push(fx)
             }
             if changed { Value.Seq(out) } else { v }
@@ -6515,8 +6515,8 @@ pub fn force_value(m: Module, move v: Value) -> Value fails { EvalError } {
             let changed = false
             let out: Vec<Value> = []
             for x in items {
+                if value_has_lazy(x.clone()) { changed = true }
                 let fx = force_value(m, x.clone())?
-                if !value_eq(fx.clone(), x.clone()) { changed = true }
                 out.push(fx)
             }
             if changed { make_set(out) } else { v }
@@ -6525,8 +6525,8 @@ pub fn force_value(m: Module, move v: Value) -> Value fails { EvalError } {
             let changed = false
             let out: Vec<(str, Value)> = []
             for f in fields {
+                if value_has_lazy(f.1.clone()) { changed = true }
                 let fx = force_value(m, f.1.clone())?
-                if !value_eq(fx.clone(), f.1.clone()) { changed = true }
                 out.push((f.0.clone(), fx))
             }
             if changed { make_rec(out) } else { v }
@@ -6535,8 +6535,8 @@ pub fn force_value(m: Module, move v: Value) -> Value fails { EvalError } {
             let changed = false
             let out: Vec<(Value, Value)> = []
             for p in pairs {
+                if value_has_lazy(p.1.clone()) { changed = true }
                 let fx = force_value(m, p.1.clone())?
-                if !value_eq(fx.clone(), p.1.clone()) { changed = true }
                 out.push((p.0.clone(), fx))
             }
             if changed { make_func(out) } else { v }
@@ -6579,7 +6579,7 @@ pub fn eval_value(m: Module, e: view Expr, env: Env) -> Value fails { EvalError,
             }
             if op_local_lookup(env, name.clone()) is .Some(op) {
                 match op {
-                    Expr.Lambda(ps, _) => fail EvalError { message: "'$name' takes ${ps.len()} arguments, got 0" },
+                    Expr.Lambda(ps, _) => fail NotPure {},
                     _ => (),
                 }
             }
@@ -6667,6 +6667,29 @@ pub fn eval_value(m: Module, e: view Expr, env: Env) -> Value fails { EvalError,
             }
         },
         Expr.Apply(f, args) => {
+            let lfun: Option<Expr> = match f {
+                Expr.Var(fn_) => op_local_lookup(env.clone(), fn_.clone()),
+                Expr.Lambda(lps0, lbody0) => .Some(Expr.Lambda(lps0.clone(), lbody0.clone())),
+                _ => .None,
+            }
+            match lfun {
+                .Some(lop) => match lop {
+                    Expr.Lambda(lps, lbody) => {
+                        let e2 = env.clone()
+                        for i in 0..lps.len() {
+                            let av = eval_value(m, args[i], env)?
+                            e2.locals.push((lps[i].clone(), av))
+                        }
+                        let eb = bump_depth(m, e2)?
+                        return eval_value(m, lbody, eb)?
+                    },
+                    _ => {
+                        let eb = bump_depth(m, env.clone())?
+                        return eval_value(m, lop, eb)?
+                    },
+                },
+                .None => (),
+            }
             let fval = eval_value(m, f, env)?
             let keys: Vec<Value> = []
             for a in args {
@@ -6680,21 +6703,21 @@ pub fn eval_value(m: Module, e: view Expr, env: Env) -> Value fails { EvalError,
                 fail NotPure {}
             }
             if name == "Len" && args.len() == 1 {
-                let v = eval_value(m, args[0].clone(), env)?
+                let v = un_lazy(m, eval_value(m, args[0].clone(), env)?)?
                 match seq_items(v) {
                     .Some(items) => return Value.Int(items.len().to_i64()),
                     .None => fail EvalError { message: "Len requires a sequence" },
                 }
             }
             if name == "Head" && args.len() == 1 {
-                let v = eval_value(m, args[0].clone(), env)?
+                let v = un_lazy(m, eval_value(m, args[0].clone(), env)?)?
                 match seq_items(v.clone()) {
                     .Some(items) => if items.len() > 0 { return items[0].clone() } else { fail EvalError { message: "Head of empty sequence" } },
                     .None => fail EvalError { message: "Head requires a sequence" },
                 }
             }
             if name == "Tail" && args.len() == 1 {
-                let v = eval_value(m, args[0].clone(), env)?
+                let v = un_lazy(m, eval_value(m, args[0].clone(), env)?)?
                 match seq_items(v.clone()) {
                     .Some(items) => {
                         let rest: Vec<Value> = []
@@ -6705,7 +6728,7 @@ pub fn eval_value(m: Module, e: view Expr, env: Env) -> Value fails { EvalError,
                 }
             }
             if name == "Append" && args.len() == 2 {
-                let sv = eval_value(m, args[0].clone(), env)?
+                let sv = un_lazy(m, eval_value(m, args[0].clone(), env)?)?
                 let vv = eval_value(m, args[1].clone(), env)?
                 match seq_items(sv.clone()) {
                     .Some(items) => {
@@ -6782,6 +6805,23 @@ pub fn eval_value(m: Module, e: view Expr, env: Env) -> Value fails { EvalError,
                 }
                 return make_set(out)
             }
+            if op_local_arity(env.clone(), name.clone(), args.len()) is .Some(lop) {
+                match lop {
+                    Expr.Lambda(lps, lbody) => {
+                        let e2 = env.clone()
+                        for i in 0..lps.len() {
+                            let av = eval_value(m, args[i], env)?
+                            e2.locals.push((lps[i].clone(), av))
+                        }
+                        let eb = bump_depth(m, e2)?
+                        return eval_value(m, lbody, eb)?
+                    },
+                    _ => {
+                        let eb = bump_depth(m, env.clone())?
+                        return eval_value(m, lop, eb)?
+                    },
+                }
+            }
             match find_with_arity_idx(m, name.clone(), args.len()) {
                 .None => fail NotPure {},
                 .Some(idx) => {
@@ -6816,6 +6856,23 @@ pub fn eval_value(m: Module, e: view Expr, env: Env) -> Value fails { EvalError,
                     }
                 },
             }
+        },
+        Expr.Let(defs, body) => {
+            let cur = env.clone()
+            for d in defs {
+                if d.0.contains("!") || contains_prime(d.2) || expr_writes_next(m, d.2, 0) {
+                    fail NotPure {}
+                }
+                let op = if d.1.len() == 0 { d.2.clone() } else { Expr.Lambda(d.1.clone(), d.2.clone()) }
+                cur.oplocals.push((d.0.clone(), op.clone()))
+                if d.0.starts_with("infix:") {
+                    let bare = d.0[6..].clone()
+                    cur.oplocals.push((bare.clone(), op.clone()))
+                    cur.oplocals.push(("infix:(${bare})", op.clone()))
+                }
+            }
+            let eb = bump_depth(m, cur)?
+            eval_value(m, body, eb)?
         },
         Expr.If(c, t, f) => {
             match eval_value(m, c, env)? {
@@ -6867,17 +6924,35 @@ pub fn eval_value(m: Module, e: view Expr, env: Env) -> Value fails { EvalError,
                     }
                 },
                 BinOp.Eq => {
-                    if may_bind(m, env, left) || may_bind(m, env, right) {
+                    if eq_side_special(m, env, left, 0) || eq_side_special(m, env, right, 0) {
                         fail NotPure {}
                     }
                     let a = eval_value(m, left, env)?
                     let b = eval_value(m, right, env)?
-                    Value.Bool(value_eq(a, b))
+                    match (a.clone(), b.clone()) {
+                        (Value.Int(x), Value.Int(y)) => Value.Bool(x == y),
+                        (Value.Str(x), Value.Str(y)) => Value.Bool(x == y),
+                        (Value.Bool(x), Value.Bool(y)) => Value.Bool(x == y),
+                        _ => {
+                            let fa = force_value(m, a)?
+                            let fb = force_value(m, b)?
+                            Value.Bool(value_eq(fa, fb))
+                        },
+                    }
                 },
                 BinOp.Neq => {
                     let a = eval_value(m, left, env)?
                     let b = eval_value(m, right, env)?
-                    Value.Bool(!value_eq(a, b))
+                    match (a.clone(), b.clone()) {
+                        (Value.Int(x), Value.Int(y)) => Value.Bool(x != y),
+                        (Value.Str(x), Value.Str(y)) => Value.Bool(x != y),
+                        (Value.Bool(x), Value.Bool(y)) => Value.Bool(x != y),
+                        _ => {
+                            let fa = force_value(m, a)?
+                            let fb = force_value(m, b)?
+                            Value.Bool(!value_eq(fa, fb))
+                        },
+                    }
                 },
                 BinOp.Add | BinOp.Sub | BinOp.Mul | BinOp.Div | BinOp.Mod
                 | BinOp.Lt | BinOp.Le | BinOp.Gt | BinOp.Ge => {
@@ -6911,6 +6986,9 @@ pub fn eval_value(m: Module, e: view Expr, env: Env) -> Value fails { EvalError,
                     let b = match eval_value(m, right, env)? {
                         Value.Int(n) => n,
                         _ => fail EvalError { message: ".. requires integers" },
+                    }
+                    if range_too_large(a, b) {
+                        fail EvalError { message: "range $a..$b has too many elements to enumerate" }
                     }
                     let items: Vec<Value> = []
                     let i = a

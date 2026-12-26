@@ -1709,6 +1709,15 @@ def round7_pure_quant_let():
                         ['--cfg', str(SPEC_DIR / 'Round7PureQuantLet.cfg')])
     assert r.returncode == 0, (r.returncode, d)
 
+@case
+def round8_pure_eval_and_residuals():
+    r, d = check_counts(SPEC_DIR / 'Round8PureEval.tla', {'status': 'ok', 'generated': 3, 'distinct': 2},
+                        ['--cfg', str(SPEC_DIR / 'Round8PureEval.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Round8Residuals.tla', {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'Round8Residuals.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
 if __name__ == '__main__':
     sys.exit(main())
 
