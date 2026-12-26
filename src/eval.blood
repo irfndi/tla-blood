@@ -33,6 +33,8 @@ pub struct Env {
     pub aliases: Vec<(str, str)>
     pub oplocals: Vec<(str, Expr)>
     pub depth: u64 = 0
+    pub prints: Vec<str> = []
+    pub capture_prints: bool = false
 }
 
 const STACK_BUDGET_KEY: str = "$$stack_depth_limit"
@@ -126,7 +128,7 @@ priv fn local_lookup(env: Env, name: str) -> Option<Value> {
 }
 
 priv fn light_env(e: Env) -> Env {
-    Env { vars: e.vars.clone(), next: e.next.clone(), locals: [], aliases: e.aliases.clone(), oplocals: e.oplocals.clone(), depth: e.depth }
+    Env { vars: e.vars.clone(), next: e.next.clone(), locals: [], aliases: e.aliases.clone(), oplocals: e.oplocals.clone(), depth: e.depth, prints: e.prints.clone(), capture_prints: e.capture_prints }
 }
 
 priv fn expr_uses_name_local(e: view Expr, names: view Vec<str>) -> bool {
@@ -199,6 +201,8 @@ priv fn snapshot_env(e: Env) -> Env {
         aliases: als,
         oplocals: ops,
         depth: e.depth,
+        prints: e.prints.clone(),
+        capture_prints: e.capture_prints,
     }
 }
 
@@ -3044,13 +3048,33 @@ priv fn op_local_arity(env: Env, name: str, n: u64) -> Option<Expr> {
 
 priv fn eval_local_let(m: Module, defs: Vec<(str, Vec<str>, Expr)>, body: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     let base = env.oplocals.len()
+    let base_aliases = env.aliases.len()
     for d in defs {
-        let op = if d.1.len() == 0 { d.2.clone() } else { Expr.Lambda(d.1.clone(), d.2.clone()) }
-        env.oplocals.push((d.0.clone(), op.clone()))
-        if d.0.starts_with("infix:") {
-            let bare = d.0[6..].clone()
-            env.oplocals.push((bare.clone(), op.clone()))
-            env.oplocals.push(("infix:(${bare})", op.clone()))
+        let inst_mod: Option<str> = match d.2.clone() {
+            Expr.OpCall(nm, iargs) => if nm == "__INSTANCE__" && iargs.len() >= 1 {
+                match iargs[0].clone() {
+                    Expr.Str(s) => .Some(s),
+                    _ => .None,
+                }
+            } else {
+                .None
+            },
+            _ => .None,
+        }
+        match inst_mod {
+            .Some(mn) => {
+                env.aliases.push((d.0.clone(), mn))
+                env.oplocals.push((d.0.clone(), Expr.Bool(true)))
+            },
+            .None => {
+                let op = if d.1.len() == 0 { d.2.clone() } else { Expr.Lambda(d.1.clone(), d.2.clone()) }
+                env.oplocals.push((d.0.clone(), op.clone()))
+                if d.0.starts_with("infix:") {
+                    let bare = d.0[6..].clone()
+                    env.oplocals.push((bare.clone(), op.clone()))
+                    env.oplocals.push(("infix:(${bare})", op.clone()))
+                }
+            },
         }
     }
     let outs = eval_expr(m, body, env)?
@@ -3058,6 +3082,7 @@ priv fn eval_local_let(m: Module, defs: Vec<(str, Vec<str>, Expr)>, body: view E
     for o in move outs {
         let oo = o
         oo.env.oplocals.truncate(base)
+        oo.env.aliases.truncate(base_aliases)
         out.push(oo)
     }
     out
@@ -3199,6 +3224,10 @@ priv fn eval_qualified_call(m: Module, head: view Expr, field: str, args: view V
             let std_mod = is_standard_base(first.clone()) || first == "TLC" || first == "TCLExt"
             match alias_module_name(m, first.clone()) {
                 .Some(mn) => if is_standard_base(mn) { std_mod = true },
+                .None => (),
+            }
+            match alias_target(env.clone(), first.clone()) {
+                .Some(mn) => if is_standard_base(mn.clone()) || mn == "TLC" || mn == "TCLExt" { std_mod = true },
                 .None => (),
             }
             if std_mod {
@@ -3651,7 +3680,7 @@ priv fn is_builtin_op_name(name: str) -> bool {
         return name == "Cardinality" || name == "IOSerialize" || name == "IsFiniteSet" || name == "IsInjective" || name == "\\sqsubseteq"
     }
     if n == 12 {
-        return name == "Permutations" || name == "RandomSubset" || name == "SetToSortSeq" || name == "FoldFunction"
+        return name == "Permutations" || name == "RandomSubset" || name == "SetToSortSeq" || name == "TLCGetAndSet" || name == "FoldFunction"
     }
     if n == 13 {
         return name == "IODeserialize" || name == "JsonSerialize" || name == "PickSuccessor" || name == "RandomElement" || name == "TLCModelValue"
@@ -3853,17 +3882,28 @@ priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move en
     }
     if (name == "Print" || name == "PrintT") && args.len() >= 1 {
         let cur = env.clone()
+        let first = Value.Bool(true)
         let last = Value.Bool(true)
-        let lv = last
         for i in 0..args.len() {
             let a = args[i]
-            let o = eval_single(m, a, cur.clone())?
-            lv = o.value
+            let o = eval_single(m, a, cur)?
+            if i == 0 { first = o.value.clone() }
+            last = o.value
+            cur = o.env
+        }
+        if cur.capture_prints {
+            let first_shown = try { value_show(force_value(m, first.clone())?) } catch { EvalError { .. } => value_show(first.clone()) }
+            if name == "PrintT" {
+                cur.prints.push(first_shown)
+            } else {
+                let last_shown = try { value_show(force_value(m, last.clone())?) } catch { EvalError { .. } => value_show(last.clone()) }
+                cur.prints.push("${first_shown}  ${last_shown}")
+            }
         }
         if name == "PrintT" {
-            return outcome(Value.Bool(true), env)
+            return outcome(Value.Bool(true), cur)
         }
-        return outcome(lv, env)
+        return outcome(last, cur)
     }
     if name == "Assert" && args.len() >= 1 {
         let o = eval_single(m, args[0], env.clone())?
@@ -4021,6 +4061,42 @@ priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move en
             ne.locals.push((lname, vo.value.clone()))
         }
         return outcome(Value.Bool(true), ne)
+    }
+    if name == "TLCGetAndSet" && args.len() == 4 {
+        let ko = eval_single(m, args[0], env.clone())?
+        let key = match ko.value.clone() {
+            Value.Str(text) => text.clone(),
+            Value.Int(n) => "${n}",
+            _ => "",
+        }
+        let lname = "__tlc_${key}"
+        let cur0 = ko.env.clone()
+        let oldv: Option<Value> = if key.len() > 0 { local_lookup(cur0.clone(), lname.clone()) } else { Option.None }
+        let cur1 = cur0.clone()
+        let old = match oldv {
+            .Some(v) => v,
+            .None => {
+                let do_ = eval_single(m, args[3], cur0)?
+                cur1 = do_.env
+                do_.value
+            },
+        }
+        let vo = eval_single(m, args[2], cur1.clone())?
+        let cur2 = vo.env.clone()
+        let newv = apply_operator(m, args[1].clone(), [old.clone(), vo.value.clone()], cur2.clone())?
+        if key.len() > 0 {
+            let replaced = false
+            for i in 0..cur2.locals.len() {
+                if cur2.locals[i].0 == lname {
+                    cur2.locals[i].1 = newv.clone()
+                    replaced = true
+                }
+            }
+            if !replaced {
+                cur2.locals.push((lname, newv.clone()))
+            }
+        }
+        return outcome(old, cur2)
     }
     if name == "TLCDefer" && args.len() >= 1 {
         return outcome(Value.Bool(true), env)
@@ -5247,6 +5323,10 @@ priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move en
                             .Some(mn) => if is_standard_base(mn) { std_mod = true },
                             .None => (),
                         }
+                        match alias_target(env.clone(), first.clone()) {
+                            .Some(mn) => if is_standard_base(mn.clone()) || mn == "TLC" || mn == "TCLExt" { std_mod = true },
+                            .None => (),
+                        }
                         if std_mod {
                             let no_args: Vec<Expr> = []
                             return eval_op_call(m, field.clone(), no_args, env)?
@@ -6226,6 +6306,10 @@ priv fn eval_apply(m: Module, f: view Expr, args: view Vec<Expr>, move env: Env)
                                 let std_mod = is_standard_base(first.clone());
                                 match alias_module_name(m, first.clone()) {
                                     .Some(mn) => if is_standard_base(mn) { std_mod = true },
+                                    .None => (),
+                                }
+                                match alias_target(env.clone(), first.clone()) {
+                                    .Some(mn) => if is_standard_base(mn.clone()) || mn == "TLC" || mn == "TCLExt" { std_mod = true },
                                     .None => (),
                                 }
                                 if std_mod {
@@ -9810,23 +9894,27 @@ priv fn expr_refs_runtime_builtin(m: Module, e: view Expr, depth: u64) -> bool {
 
 /// Evaluate the module's top-level ASSUME clauses in an empty state. Returns the
 /// TLC-style message for the first assumption that evaluates to FALSE, or None.
-pub fn check_assumptions(m: Module) -> Option<str> {
+pub fn check_assumptions(m: Module) -> Option<str> needs { std.sys.Stdio } {
     for a in m.assumes.clone() {
-        if expr_refs_runtime_builtin(m, a.4.clone(), 0) {
-            continue
-        }
-        let outs = try { eval_expr(m, a.4.clone(), Env.new())? } catch {
+        let env = Env.new()
+        env.capture_prints = true
+        let outs = try { eval_expr(m, a.4.clone(), env)? } catch {
             EvalError { message } => {
                 return .Some("Assumption line ${a.0}, col ${a.1} to line ${a.2}, col ${a.3} of module ${m.name} could not be evaluated: $message.")
             },
         }
+        let false_seen = false
         for o in outs {
+            for line in o.env.prints.clone() {
+                std.sys.Stdio.write_out("${line}\n") ?? ()
+            }
             match o.value {
-                Value.Bool(false) => {
-                    return .Some("Assumption line ${a.0}, col ${a.1} to line ${a.2}, col ${a.3} of module ${m.name} is false.")
-                },
+                Value.Bool(false) => { false_seen = true },
                 _ => (),
             }
+        }
+        if false_seen {
+            return .Some("Assumption line ${a.0}, col ${a.1} to line ${a.2}, col ${a.3} of module ${m.name} is false.")
         }
     }
     .None
