@@ -1,76 +1,45 @@
-# tla-blood benchmark results — wave 3 triage (main b7284f4 after #110)
+# tla-blood benchmark results
 
-Raw: 3,593/6,623 cases produce ok/violated (54.3%), elapsed 630.6s, everystate=on.
-Breakdown: ok 2,108, violated 1,485, error 1,101, timeout 620, incomplete 0, no-spec 1,309.
-Valid-input oracle (everystate returns ok/violated): 2,578/3,301 produce a verdict (78.1%); exact match (verdict, invariant name, distinct count): 1,674/3,301 (50.7%).
-Parse/config/PlusCal errors: 50 total (31 oracle-backed).
-Soundness/differential: 56 false positives, 409 missed violations (372 LET-init 0-state false ok, 37 temporal/liveness), 81 invariant-name mismatches, 358 distinct-count mismatches.
-Command: `python3 tools/bench/run_bench.py --bin ./tla-blood --timeout 2 --workers 8 --max-states 20000 --out tools/bench/results-wave3` (binary main b7284f4).
-
-## Ranked remaining blockers (wave 3 dispatch)
-
-Ranked by oracle-backed configs affected (everystate returns a verdict for the same cfg), then raw configs. `blocked` = no tla-blood verdict (error/timeout) unless noted; rows 2-4 are wrong-verdict/soundness classes.
-
-| rank | root cause | blocked (raw) | oracle-backed | issue | minimal repro / note |
-|---:|---|---:|---:|---|---|
-| 1 | Timeouts at 2 s cap (evaluator/exploration performance) | 620 | 408 | #83 (perf), #67 (prism) | community-fuzztla/regression-tests/tlc-performance/tlc-performance-003-repro/M.tla (everystate ok 6; tla-blood >2 s); community-tlx/tests/specs/L12 (ok 3); tlx-031 ConstantBound (violated 2) |
-| 2 | Init wrapped in LET under SPECIFICATION yields 0 states (silent false ok) | 372 | 372 | #111 | community-linux-formal/kernel/dcache/atomic-count/tla/DentryAtomic.tla + imb_a_fuse.cfg (tb ok/0 states; everystate FreezeHeld violated, 66 distinct); minimal LetInitSpec |
-| 3 | False positives vs everystate | 56 | 56 | #90 | community-fuzztla/regression-tests/ttla/ttla-007-repro/InfiniteFinite.tla (tb Inv violated, es ok); 28 newly evaluated configs |
-| 4 | Liveness / temporal-property mismatches (missed violations) | 37 | 37 | #99, #90 | community-tlx/tests/specs/VL3.tla + VL4.tla (tb ok 2 states; everystate violated Live) |
-| 5 | Undefined-expression / type-error semantics (mostly fuzztla expected-error) | 248 | 35 | audit | everystate-003-repro/AngleStutter.tla (CASE has no matching arm); CHOOSE/div-by-zero/key-not-in-domain |
-| 6 | Unknown operator (operator symbols, WF subscripts, stdlib/community modules) | 89 | 34 | #55, #62 | tla-ts .../github687/Github687spec.tla (`$$`); irontla-004-repro/ParamLabel.tla (`::`); community-tlx DyrReduce (`Half`); WF_x/WF_vars |
-| 7 | Unknown identifier (INSTANCE / multi-module scoping residual) | 76 | 33 | #85, #101 | tlaplus test61.tla (`IM!Init`); tla-ts instances/Binders.tla (`y_r`); AssignmentInit.tla (`s`) |
-| 8 | Evaluation recursion limit exceeded | 59 | 31 | #112 | community-fuzztla/regression-tests/TLC/tlc-019-repro/PrefixOverflow.tla + .cfg (everystate violated Live, 6 distinct) |
-| 9 | Parser / config / PlusCal gaps | 50 | 31 | #62 | community-tlx/tests/specs/SX1.tla (`unexpected token << at top level`); everystate/test/regress/Labels.tla |
-| 10 | Tuple index out of bounds | 157 | 24 | #88 | community-fuzztla/regression-tests/everystate/everystate-015-v7/ConstantFalseTableau.tla (`tuple index 2 out of bounds`) |
-| 11 | Operator arity / application resolution | 47 | 23 | #92 | community-mongodb-tla/MultiShardTxn/MCMultiShardTxn.tla (`CC!CT_RC takes 2 arguments, got 0`) |
-| 12 | Primed/LET/UNCHANGED and variable-assignment scoping | 50 | 22 | #87 | irontla-046-v4/PrimedDefinition.tla (`primed variable x is not bound`); community-ewd998/MCEWD998.tla (`variable terminationDetected is not assigned`) |
-| 13 | Bags operators (:>, @@, (+), bag ops) | 24 | 18 | #31 | community-tlaplus-communitymodules/tests/GH037/ShiVizTests.tla (`@@ requires functions`); tlaplus test49.tla |
-| 14 | Temporal/liveness property evaluation errors | 21 | 17 | #113, #99 | community-tlx/tests/specs/TSXPropParam.tla (`temporal operator [] cannot be evaluated`); temporal nesting too deep |
-| 15 | Quantifier/set comprehension residual | 40 | 16 | #86 | community-fuzztla/regression-tests/irontla/irontla-020-v7/SubsetBound.tla (`quantifier domain must be a set`) |
-| 16 | Assertion failed (spec-expected / oracle disagreement) | 26 | 14 | audit | tlaplus/general/tests/test16.tla |
-| 17 | Unknown invariant/property/constraint (cfg pairing + PlusCal translation) | 166 | 13 | audit, #62 | tlaplus/.../test-model/DieHard.tla (PlusCal comment block); EWD998Chan ACTION_CONSTRAINT |
-| 18 | Other runtime errors | 48 | 4 | — | blood trap arena_out_of_memory in eval_arith_cmp (UnionTailComparison); misc |
-
-Issues: new #111 (LET-wrapped Init under SPECIFICATION -> 0 states), #112 (evaluation recursion limit), #113 (`[]` in PROPERTY bodies); closed as fixed #84, #91, #94, #95, #96, #97, #98, #102, #103; updated #31, #55, #62, #67, #83, #85, #86, #87, #88, #90, #92, #99, #100, #101, #104.
+Raw: 3593/6623 cases produce ok/violated (54.3%), elapsed 631s, everystate=on.
+Valid-input oracle (everystate returns ok/violated): 2578/3301 produce a verdict (78.1%); exact match (verdict, invariant name, distinct count): 1674/3301 (50.7%).
 
 | source | cases | pass | violated | error | timeout | es compared | match | mismatch | es-error (tb ok) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| community-blockingqueue | 10 | 2 | 0 | 4 | 4 | 8 | 3 | 2 | 1 |
-| community-bookkeeper-tlaplus | 4 | 0 | 0 | 3 | 1 | 4 | 0 | 1 | 0 |
-| community-ceph-consensus | 11 | 0 | 0 | 1 | 10 | 11 | 8 | 2 | 0 |
-| community-ewd998 | 9 | 5 | 1 | 3 | 1 | 8 | 4 | 2 | 0 |
+| community-blockingqueue | 10 | 2 | 0 | 4 | 4 | 3 | 1 | 2 | 1 |
+| community-bookkeeper-tlaplus | 4 | 0 | 0 | 3 | 1 | 2 | 0 | 1 | 0 |
+| community-ceph-consensus | 11 | 0 | 0 | 1 | 10 | 1 | 0 | 1 | 0 |
+| community-ewd998 | 9 | 5 | 1 | 3 | 1 | 6 | 4 | 1 | 0 |
 | community-fpaxos-tlaplus | 1 | 0 | 0 | 1 | 0 | 0 | 0 | 0 | 0 |
-| community-fuzztla | 1404 | 1013 | 791 | 383 | 8 | 838 | 513 | 211 | 296 |
-| community-irontla | 74 | 61 | 14 | 11 | 2 | 67 | 49 | 14 | 0 |
-| community-jolt-tla | 10 | 0 | 0 | 10 | 0 | 10 | 0 | 0 | 0 |
-| community-kafka-tlaplus | 35 | 2 | 0 | 0 | 33 | 35 | 28 | 7 | 0 |
-| community-linux-formal | 2208 | 919 | 14 | 1144 | 145 | 1067 | 35 | 1029 | 0 |
-| community-mongodb-tla | 13 | 0 | 0 | 10 | 3 | 8 | 3 | 0 | 0 |
-| community-paxos-simple | 2 | 0 | 0 | 1 | 1 | 2 | 1 | 0 | 0 |
-| community-pragmatic-formal | 31 | 1 | 1 | 8 | 22 | 29 | 7 | 16 | 0 |
-| community-radix-tree | 5 | 2 | 0 | 3 | 0 | 5 | 0 | 2 | 0 |
-| community-raft-tlaplus | 9 | 0 | 0 | 0 | 9 | 9 | 8 | 1 | 0 |
-| community-s3-wal-tlaplus | 15 | 0 | 0 | 7 | 8 | 15 | 8 | 0 | 0 |
-| community-table-formats-tlaplus | 2 | 0 | 0 | 0 | 2 | 2 | 2 | 0 | 0 |
-| community-tezedge | 19 | 0 | 0 | 12 | 7 | 18 | 2 | 5 | 0 |
-| community-tidb-tlaplus | 24 | 12 | 0 | 6 | 6 | 24 | 2 | 16 | 0 |
-| community-tlaplus-communitymodules | 4 | 1 | 0 | 2 | 1 | 3 | 2 | 0 | 0 |
+| community-fuzztla | 1404 | 1013 | 791 | 383 | 8 | 628 | 512 | 66 | 296 |
+| community-irontla | 74 | 61 | 14 | 11 | 2 | 53 | 48 | 4 | 0 |
+| community-jolt-tla | 10 | 0 | 0 | 10 | 0 | 0 | 0 | 0 | 0 |
+| community-kafka-tlaplus | 35 | 2 | 0 | 0 | 33 | 7 | 0 | 7 | 0 |
+| community-linux-formal | 2208 | 919 | 14 | 1144 | 145 | 813 | 14 | 799 | 0 |
+| community-mongodb-tla | 13 | 0 | 0 | 10 | 3 | 1 | 0 | 0 | 0 |
+| community-paxos-simple | 2 | 0 | 0 | 1 | 1 | 0 | 0 | 0 | 0 |
+| community-pragmatic-formal | 31 | 1 | 1 | 8 | 22 | 17 | 1 | 16 | 0 |
+| community-radix-tree | 5 | 2 | 0 | 3 | 0 | 0 | 0 | 0 | 0 |
+| community-raft-tlaplus | 9 | 0 | 0 | 0 | 9 | 0 | 0 | 0 | 0 |
+| community-s3-wal-tlaplus | 15 | 0 | 0 | 7 | 8 | 0 | 0 | 0 | 0 |
+| community-table-formats-tlaplus | 2 | 0 | 0 | 0 | 2 | 0 | 0 | 0 | 0 |
+| community-tezedge | 19 | 0 | 0 | 12 | 7 | 0 | 0 | 0 | 0 |
+| community-tidb-tlaplus | 24 | 12 | 0 | 6 | 6 | 9 | 0 | 8 | 0 |
+| community-tlaplus-communitymodules | 4 | 1 | 0 | 2 | 1 | 2 | 1 | 0 | 0 |
 | community-tlaplus-specs | 2 | 0 | 0 | 1 | 1 | 2 | 0 | 1 | 0 |
-| community-tlx | 692 | 409 | 186 | 225 | 58 | 551 | 250 | 155 | 60 |
-| community-vsr-tlaplus | 18 | 4 | 0 | 11 | 3 | 7 | 3 | 4 | 0 |
-| everystate | 107 | 80 | 23 | 23 | 4 | 90 | 57 | 20 | 7 |
-| tla-ts | 719 | 456 | 170 | 226 | 37 | 533 | 336 | 104 | 53 |
-| tlaplus | 724 | 394 | 151 | 239 | 91 | 629 | 298 | 141 | 45 |
-| tlaplus-examples | 242 | 81 | 20 | 68 | 93 | 240 | 98 | 75 | 1 |
-| workspace-aetherdex | 23 | 15 | 12 | 0 | 8 | 23 | 16 | 7 | 0 |
+| community-tlx | 692 | 409 | 186 | 225 | 58 | 390 | 235 | 113 | 60 |
+| community-vsr-tlaplus | 18 | 4 | 0 | 11 | 3 | 0 | 0 | 0 | 0 |
+| everystate | 107 | 80 | 23 | 23 | 4 | 75 | 57 | 7 | 7 |
+| tla-ts | 719 | 456 | 170 | 226 | 37 | 451 | 332 | 77 | 53 |
+| tlaplus | 724 | 394 | 151 | 239 | 91 | 498 | 272 | 89 | 45 |
+| tlaplus-examples | 242 | 81 | 20 | 68 | 93 | 142 | 58 | 58 | 1 |
+| workspace-aetherdex | 23 | 15 | 12 | 0 | 8 | 22 | 15 | 7 | 0 |
 | workspace-beam-clmm | 1 | 0 | 0 | 0 | 1 | 1 | 0 | 1 | 0 |
 | workspace-goflux | 5 | 2 | 1 | 0 | 3 | 5 | 2 | 3 | 0 |
 | workspace-meets-match | 1 | 1 | 0 | 0 | 0 | 1 | 1 | 0 | 0 |
-| workspace-nexus-arc | 9 | 7 | 6 | 0 | 2 | 9 | 8 | 1 | 0 |
+| workspace-nexus-arc | 9 | 7 | 6 | 0 | 2 | 8 | 7 | 1 | 0 |
 | workspace-open-polymarket | 5 | 5 | 2 | 0 | 0 | 5 | 5 | 0 | 0 |
 | workspace-perpflip | 19 | 5 | 3 | 0 | 14 | 19 | 5 | 14 | 0 |
-| workspace-prism-liquidity-agent | 166 | 116 | 90 | 8 | 42 | 158 | 109 | 49 | 0 |
+| workspace-prism-liquidity-agent | 166 | 116 | 90 | 8 | 42 | 140 | 104 | 36 | 0 |
 
 ## Failure groups (tla-blood errors, normalised)
 
@@ -143,54 +112,19 @@ Issues: new #111 (LET-wrapped Init under SPECIFICATION -> 0 states), #112 (evalu
 | verdict-mismatch | community-blockingqueue | BlockingQueueFair.tla | BlockingQueueFair.cfg | timeout   | ok  5264 |
 | verdict-mismatch | community-blockingqueue | BlockingQueueSplit.tla | BlockingQueueSplit.cfg | timeout   | ok  1600 |
 | verdict-mismatch | community-bookkeeper-tlaplus | BookKeeperProtocol.tla | BookKeeperProtocol.cfg | timeout   | violated  42 |
-| verdict-mismatch | community-ceph-consensus | ceph.tla | tlc.cfg | timeout   | setup-error  None |
 | verdict-mismatch | community-ceph-consensus | MC.tla | MC.cfg | timeout   | violated  1726 |
 | verdict-mismatch | community-ewd998 | MCAsyncTerminationDetection.tla | MCAsyncTerminationDetection.cfg | timeout   | ok  513 |
-| verdict-mismatch | community-ewd998 | SmokeEWD998.tla | SmokeEWD998.cfg | ok  0 | timeout   |
-| verdict-mismatch | community-fuzztla | Repro.tla | Repro.cfg | ok  0 | timeout   |
-| verdict-mismatch | community-fuzztla | ReproVariant.tla | ReproVariant.cfg | ok  0 | setup-error  None |
 | verdict-mismatch | community-fuzztla | SharedSet.tla | SharedSet.cfg | timeout   | violated  4000 |
-| verdict-mismatch | community-fuzztla | NameClash.tla | NameClash.cfg | violated Inv 1 | setup-error  None |
-| verdict-mismatch | community-fuzztla | NameClash.tla | NameClash.cfg | violated Inv 1 | invariant-init Inv 1 |
-| verdict-mismatch | community-fuzztla | LabelledFalse.tla | LabelledFalse.cfg | violated  3 | implied-init line 7, col 30 to line 7, col 34 of module LabelledFalse 1 |
 | name-mismatch | community-fuzztla | LabelledFalse.tla | LabelledFalse.cfg | violated  3 | violated Prop 2 |
-| verdict-mismatch | community-fuzztla | LabelledFalse.tla | LabelledFalse.cfg | violated  3 | implied-init Prop 1 |
-| verdict-mismatch | community-fuzztla | LabelledFalse.tla | LabelledFalse.cfg | violated  3 | setup-error  None |
-| verdict-mismatch | community-fuzztla | LabelledFalse.tla | LabelledFalse.cfg | violated  3 | setup-error  None |
-| verdict-mismatch | community-fuzztla | LabelledFalse.tla | LabelledFalse.cfg | violated  3 | implied-init Prop 1 |
-| verdict-mismatch | community-fuzztla | QuantifierDomain.tla | QuantifierDomain.cfg | violated Inv 1 | invariant-init Inv 1 |
-| verdict-mismatch | community-fuzztla | SetCollision.tla | SetCollision.cfg | violated Inv 2 | invariant-init Inv 2 |
 | name-mismatch | community-fuzztla | LabeledBox.tla | LabeledBox.cfg | violated  4 | violated Prop 3 |
-| verdict-mismatch | community-fuzztla | LabelledFalse.tla | LabelledFalse.cfg | violated  3 | implied-init line 9, col 30 to line 9, col 34 of module LabelledFalse 1 |
 | name-mismatch | community-fuzztla | LabelledFalse.tla | LabelledFalse.cfg | violated  3 | violated Prop 2 |
-| verdict-mismatch | community-fuzztla | LabelledFalse.tla | LabelledFalse.cfg | violated  3 | implied-init Prop 1 |
-| verdict-mismatch | community-fuzztla | LabelledFalse.tla | LabelledFalse.cfg | violated  3 | implied-init Prop 1 |
-| verdict-mismatch | community-fuzztla | LabelledFalse.tla | LabelledFalse.cfg | violated  3 | setup-error  None |
-| verdict-mismatch | community-fuzztla | LabelledFalse.tla | LabelledFalse.cfg | violated  3 | setup-error  None |
-| verdict-mismatch | community-fuzztla | LabelledFalse.tla | LabelledFalse.cfg | violated  3 | setup-error  None |
 | name-mismatch | community-fuzztla | ConstantFalseTableau.tla | ConstantFalseTableau.cfg | violated  3 | violated Prop 2 |
 | name-mismatch | community-fuzztla | ConstantFalseTableau.tla | ConstantFalseTableau.cfg | violated  3 | violated Prop 2 |
 | name-mismatch | community-fuzztla | ConstantFalseTableau.tla | ConstantFalseTableau.cfg | violated  3 | violated Prop 2 |
 | name-mismatch | community-fuzztla | ConstantFalseTableau.tla | ConstantFalseTableau.cfg | violated  3 | violated Prop 2 |
 | name-mismatch | community-fuzztla | ConstantFalseTableau.tla | ConstantFalseTableau.cfg | violated  3 | violated Prop 2 |
 | name-mismatch | community-fuzztla | ConstantFalseTableau.tla | ConstantFalseTableau.cfg | violated  3 | violated Prop 2 |
-| verdict-mismatch | community-fuzztla | NonconstantAssume.tla | NonconstantAssume.cfg | violated  3 | setup-error  None |
-| verdict-mismatch | community-fuzztla | StatePredProp.tla | StatePredProp.cfg | violated  3 | implied-init Prop 1 |
 | name-mismatch | community-fuzztla | StatePredProp.tla | StatePredProp.cfg | violated  3 | violated Prop 2 |
-| verdict-mismatch | community-fuzztla | Remaining.tla | Remaining.cfg | violated  3 | implied-init line 7, col 24 to line 7, col 28 of module Remaining 1 |
-| verdict-mismatch | community-fuzztla | Remaining.tla | Remaining.cfg | violated  3 | implied-init Prop 1 |
-| verdict-mismatch | community-fuzztla | Remaining.tla | Remaining.cfg | violated  3 | implied-init line 7, col 34 to line 7, col 38 of module Remaining 1 |
-| verdict-mismatch | community-fuzztla | StatePredProp.tla | StatePredProp.cfg | violated  3 | implied-init line 7, col 9 to line 7, col 13 of module StatePredProp 1 |
-| verdict-mismatch | community-fuzztla | StatePredProp.tla | StatePredProp.cfg | violated  3 | implied-init line 7, col 24 to line 7, col 28 of module StatePredProp 1 |
-| verdict-mismatch | community-fuzztla | EnabledUnassigned.tla | EnabledUnassigned.cfg | violated Inv 1 | invariant-init Inv 1 |
-| verdict-mismatch | community-fuzztla | ConstFalseInv.tla | ConstFalseInv.cfg | violated Inv 1 | setup-error  None |
-| verdict-mismatch | community-fuzztla | ConstFalseInv.tla | ConstFalseInv.cfg | violated Inv 1 | setup-error  None |
-| verdict-mismatch | community-fuzztla | ConstFalseInv.tla | ConstFalseInv.cfg | ok  0 | setup-error  None |
-| verdict-mismatch | community-fuzztla | ConstFalseInv.tla | ConstFalseInv.cfg | violated Inv 1 | setup-error  None |
-| verdict-mismatch | community-fuzztla | ConstFalseInv.tla | ConstFalseInv.cfg | violated Inv 1 | setup-error  None |
-| verdict-mismatch | community-fuzztla | Remaining.tla | Remaining.cfg | violated  3 | setup-error  None |
-| verdict-mismatch | community-fuzztla | ZeroPower.tla | ZeroPower.cfg | violated  3 | setup-error  None |
-| verdict-mismatch | community-fuzztla | ZeroPower.tla | ZeroPower.cfg | violated  3 | setup-error  None |
 | verdict-mismatch | community-fuzztla | SubsetBound.tla | SubsetBound.cfg | ok  1 | violated Inv 2 |
 | verdict-mismatch | community-fuzztla | SubsetBound.tla | SubsetBound.cfg | ok  1 | violated Inv 2 |
 | verdict-mismatch | community-fuzztla | ImplicitStuttering.tla | ImplicitStuttering.cfg | ok  2 | violated Prop 2 |
@@ -211,132 +145,167 @@ Issues: new #111 (LET-wrapped Init under SPECIFICATION -> 0 states), #112 (evalu
 | name-mismatch | community-fuzztla | SafetyConjunct.tla | SafetyConjunct.cfg | violated  3 | violated Q 2 |
 | name-mismatch | community-fuzztla | SafetyConjunct.tla | SafetyConjunct.cfg | violated  3 | violated Q 2 |
 | name-mismatch | community-fuzztla | SafetyConjunct.tla | SafetyConjunct.cfg | violated  3 | violated line 7, col 24 to line 7, col 32 of module SafetyConjunct 2 |
-| verdict-mismatch | community-fuzztla | SafetyConjunct.tla | SafetyConjunct.cfg | violated  3 | invariant-init FALSE 1 |
 | name-mismatch | community-fuzztla | SafetyConjunct.tla | SafetyConjunct.cfg | violated  3 | violated Prop 2 |
-| verdict-mismatch | community-fuzztla | Remaining.tla | Remaining.cfg | violated  3 | setup-error  None |
-| verdict-mismatch | community-fuzztla | Remaining.tla | Remaining.cfg | violated  3 | implied-init line 7, col 27 to line 7, col 31 of module Remaining 1 |
-| verdict-mismatch | community-fuzztla | Remaining.tla | Remaining.cfg | violated  3 | implied-init Prop 1 |
-| verdict-mismatch | community-fuzztla | ConstantFalseProperty.tla | ConstantFalseProperty.cfg | violated  3 | setup-error  None |
-| verdict-mismatch | community-fuzztla | ConstantFalseProperty.tla | ConstantFalseProperty.cfg | violated  3 | setup-error  None |
-| verdict-mismatch | community-fuzztla | ConstantFalseProperty.tla | ConstantFalseProperty.cfg | violated  3 | setup-error  None |
 | name-mismatch | community-fuzztla | ConstantFalseProperty.tla | ConstantFalseProperty.cfg | violated  3 | violated Prop 2 |
-| verdict-mismatch | community-fuzztla | ConstantFalseProperty.tla | ConstantFalseProperty.cfg | violated  3 | implied-init line 7, col 10 to line 7, col 23 of module ConstantFalseProperty 1 |
-| verdict-mismatch | community-fuzztla | ConstantFalseProperty.tla | ConstantFalseProperty.cfg | violated  3 | setup-error  None |
-| verdict-mismatch | community-fuzztla | Remaining.tla | Remaining.cfg | violated  3 | implied-init Prop 1 |
-| verdict-mismatch | community-fuzztla | ConstantBeforeSearch.tla | ConstantBeforeSearch.cfg | violated Inv 1 | invariant-init Inv 1 |
-| verdict-mismatch | community-fuzztla | ConstantBeforeSearch.tla | ConstantBeforeSearch.cfg | violated Inv 1 | invariant-init Inv 1 |
-| verdict-mismatch | community-fuzztla | ActionPropertyFirst.tla | ActionPropertyFirst.cfg | violated Inv 1 | invariant-init Inv 1 |
 | name-mismatch | community-fuzztla | ActionPropertyFirst.tla | ActionPropertyFirst.cfg | violated Inv 3 | violated Prop 2 |
 | name-mismatch | community-fuzztla | InfiniteProduct.tla | InfiniteProduct.cfg | violated Inv 1 | violated  3 |
-| verdict-mismatch | community-fuzztla | InfiniteProduct.tla | InfiniteProduct.cfg | violated  3 | setup-error  None |
 | name-mismatch | community-fuzztla | InfiniteProduct.tla | InfiniteProduct.cfg | violated Inv 1 | violated  3 |
 | name-mismatch | community-fuzztla | InfiniteProduct.tla | InfiniteProduct.cfg | violated Inv 1 | violated  3 |
 | name-mismatch | community-fuzztla | InfiniteProduct.tla | InfiniteProduct.cfg | violated Inv 1 | violated  3 |
 | verdict-mismatch | community-fuzztla | LabelledLetOperator.tla | LabelledLetOperator.cfg | ok  0 | violated  3 |
 | name-mismatch | community-fuzztla | Mult.tla | Mult.cfg | violated  3 | violated P 2 |
-| verdict-mismatch | community-fuzztla | OpArgPrime.tla | OpArgPrime.cfg | violated P 1 | setup-error  None |
-| verdict-mismatch | community-fuzztla | OpArgPrime.tla | OpArgPrime.cfg | ok  2 | setup-error  None |
-| verdict-mismatch | community-fuzztla | OpArgPrime.tla | OpArgPrime.cfg | ok  2 | setup-error  None |
-| verdict-mismatch | community-fuzztla | NestedLeadsTo.tla | NestedLeadsTo.cfg | violated  4 | timeout   |
-| verdict-mismatch | community-fuzztla | LetFunDomain.tla | LetFunDomain.cfg | ok  1 | setup-error  None |
-| verdict-mismatch | community-fuzztla | LetFunDomain.tla | LetFunDomain.cfg | ok  1 | setup-error  None |
-| verdict-mismatch | community-fuzztla | LetFunDomain.tla | LetFunDomain.cfg | ok  1 | setup-error  None |
-| verdict-mismatch | community-fuzztla | LetFunDomain.tla | LetFunDomain.cfg | ok  1 | setup-error  None |
-| verdict-mismatch | community-fuzztla | GuardDisjunct.tla | GuardDisjunct.cfg | violated  1 | setup-error  None |
-| verdict-mismatch | community-fuzztla | ConstProduct.tla | ConstProduct.cfg | violated Inv 1 | invariant-init Inv 1 |
-| verdict-mismatch | community-fuzztla | ConstProduct.tla | ConstProduct.cfg | violated Inv 1 | invariant-init Inv 1 |
-| verdict-mismatch | community-fuzztla | ConstProduct.tla | ConstProduct.cfg | violated Inv 1 | invariant-init Inv 1 |
-| verdict-mismatch | community-fuzztla | ConstProduct.tla | ConstProduct.cfg | violated Inv 1 | invariant-init Inv 1 |
-| verdict-mismatch | community-fuzztla | ConstProduct.tla | ConstProduct.cfg | violated Inv 1 | invariant-init Inv 1 |
-| verdict-mismatch | community-fuzztla | ConstProduct.tla | ConstProduct.cfg | violated Inv 1 | invariant-init Inv 1 |
-| verdict-mismatch | community-fuzztla | SubsetBound.tla | SubsetBound.cfg | ok  1 | timeout   |
-| verdict-mismatch | community-fuzztla | SubsetBound.tla | SubsetBound.cfg | ok  1 | timeout   |
-| verdict-mismatch | community-fuzztla | SubsetBound.tla | SubsetBound.cfg | ok  1 | timeout   |
 | name-mismatch | community-fuzztla | IfProp.tla | IfProp.cfg | violated  4 | violated Prop 2 |
 | name-mismatch | community-fuzztla | IfProp.tla | IfProp.cfg | violated  4 | violated Prop 2 |
 | name-mismatch | community-fuzztla | IfProp.tla | IfProp.cfg | violated  4 | violated Prop 2 |
 | name-mismatch | community-fuzztla | IfProp.tla | IfProp.cfg | violated  4 | violated Prop 2 |
 | name-mismatch | community-fuzztla | IfProp.tla | IfProp.cfg | violated  4 | violated Prop 2 |
 | name-mismatch | community-fuzztla | IfProp.tla | IfProp.cfg | violated  4 | violated Prop 2 |
-| verdict-mismatch | community-fuzztla | IfProp.tla | IfProp.cfg | violated  4 | implied-init line 7, col 9 to line 7, col 13 of module IfProp 1 |
-| verdict-mismatch | community-fuzztla | VariantSegv.tla | VariantSegv.cfg | ok  1 | setup-error  None |
 | verdict-mismatch | community-fuzztla | ForallThenError.tla | ForallThenError.cfg | timeout   | ok  2 |
-| verdict-mismatch | community-fuzztla | ConstantConjunct.tla | ConstantConjunct.cfg | violated  3 | setup-error  None |
-| verdict-mismatch | community-fuzztla | ConstantConjunct.tla | ConstantConjunct.cfg | violated  3 | setup-error  None |
-| verdict-mismatch | community-fuzztla | ConstantConjunct.tla | ConstantConjunct.cfg | violated  3 | setup-error  None |
-| verdict-mismatch | community-fuzztla | ConstantConjunct.tla | ConstantConjunct.cfg | violated  3 | setup-error  None |
-| verdict-mismatch | community-fuzztla | ConstantConjunct.tla | ConstantConjunct.cfg | violated  3 | implied-init line 8, col 9 to line 8, col 13 of module ConstantConjunct 1 |
-| verdict-mismatch | community-fuzztla | ConstantConjunct.tla | ConstantConjunct.cfg | violated  3 | setup-error  None |
-| verdict-mismatch | community-fuzztla | ConstantConjunct.tla | ConstantConjunct.cfg | violated  3 | setup-error  None |
-| verdict-mismatch | community-fuzztla | ConstantConjunct.tla | ConstantConjunct.cfg | violated Inv 2 | setup-error  None |
-| verdict-mismatch | community-fuzztla | Remaining.tla | Remaining.cfg | violated  3 | setup-error  None |
-| verdict-mismatch | community-fuzztla | EnabledInit.tla | EnabledInit.cfg | violated Inv 1 | invariant-init Inv 1 |
 | name-mismatch | community-fuzztla | StepProperty.tla | StepProperty.cfg | violated  3 | violated Prop 2 |
-| verdict-mismatch | community-fuzztla | EnabledConst.tla | EnabledConst.cfg | violated Inv 1 | invariant-init Inv 1 |
 | name-mismatch | community-fuzztla | EnabledPrime.tla | EnabledPrime.cfg | violated  2 | violated Inv 2 |
 | verdict-mismatch | community-fuzztla | SubsetBound.tla | SubsetBound.cfg | ok  1 | violated Inv 2 |
-| verdict-mismatch | community-fuzztla | FalseConjunct.tla | FalseConjunct.cfg | violated  3 | setup-error  None |
-| verdict-mismatch | community-fuzztla | FalseConjunct.tla | FalseConjunct.cfg | violated  3 | setup-error  None |
-| verdict-mismatch | community-fuzztla | FalseConjunct.tla | FalseConjunct.cfg | violated  3 | setup-error  None |
 | name-mismatch | community-fuzztla | SafetyTableau.tla | SafetyTableau.cfg | violated  3 | violated Prop 3 |
 | name-mismatch | community-fuzztla | SafetyTableau.tla | SafetyTableau.cfg | violated  3 | violated Prop 2 |
 | verdict-mismatch | community-fuzztla | M.tla | M.cfg | timeout   | ok  6 |
-| verdict-mismatch | community-fuzztla | FalseConjunct.tla | FalseConjunct.cfg | violated  3 | setup-error  None |
-| verdict-mismatch | community-fuzztla | FalseConjunct.tla | FalseConjunct.cfg | violated  3 | setup-error  None |
-| verdict-mismatch | community-fuzztla | FalseConjunct.tla | FalseConjunct.cfg | violated  3 | setup-error  None |
-| verdict-mismatch | community-fuzztla | FalseConjunct.tla | FalseConjunct.cfg | violated  3 | setup-error  None |
-| verdict-mismatch | community-fuzztla | FalseConjunct.tla | FalseConjunct.cfg | violated  3 | setup-error  None |
 | name-mismatch | community-fuzztla | EnabledPrime.tla | EnabledPrime.cfg | violated  2 | violated Inv 2 |
-| verdict-mismatch | community-fuzztla | FalseOperator.tla | FalseOperator.cfg | violated  3 | setup-error  None |
-| verdict-mismatch | community-fuzztla | FalseOperator.tla | FalseOperator.cfg | violated  3 | setup-error  None |
-| verdict-mismatch | community-fuzztla | FalseOperator.tla | FalseOperator.cfg | violated  3 | setup-error  None |
-| verdict-mismatch | community-fuzztla | FalseOperator.tla | FalseOperator.cfg | violated  3 | setup-error  None |
-| verdict-mismatch | community-fuzztla | FalseOperator.tla | FalseOperator.cfg | violated  3 | setup-error  None |
-| verdict-mismatch | community-fuzztla | FalseOperator.tla | FalseOperator.cfg | violated  3 | setup-error  None |
-| verdict-mismatch | community-fuzztla | FalseOperator.tla | FalseOperator.cfg | violated  3 | setup-error  None |
-| verdict-mismatch | community-fuzztla | FalseOperator.tla | FalseOperator.cfg | violated  3 | setup-error  None |
-| verdict-mismatch | community-fuzztla | FalseOperator.tla | FalseOperator.cfg | violated  3 | implied-init Prop 1 |
-| verdict-mismatch | community-fuzztla | FoldLower.tla | FoldLower.cfg | violated Inv 1 | setup-error  None |
-| verdict-mismatch | community-fuzztla | SplitBound.tla | SplitBound.cfg | ok  0 | timeout   |
-| verdict-mismatch | community-fuzztla | FairnessFirst.tla | FairnessFirst.cfg | violated Inv 1 | invariant-init Inv 1 |
-| verdict-mismatch | community-fuzztla | FairnessFirst.tla | FairnessFirst.cfg | violated Inv 1 | invariant-init Inv 1 |
-| verdict-mismatch | community-fuzztla | FairnessFirst.tla | FairnessFirst.cfg | violated Inv 1 | invariant-init Inv 1 |
-| verdict-mismatch | community-fuzztla | LabelledFalse.tla | LabelledFalse.cfg | violated  3 | implied-init line 8, col 30 to line 8, col 34 of module LabelledFalse 1 |
 | name-mismatch | community-fuzztla | LabelledFalse.tla | LabelledFalse.cfg | violated  3 | violated Prop 2 |
-| verdict-mismatch | community-fuzztla | LabelledFalse.tla | LabelledFalse.cfg | violated  3 | implied-init Prop 1 |
-| verdict-mismatch | community-fuzztla | LabelledFalse.tla | LabelledFalse.cfg | violated  3 | setup-error  None |
-| verdict-mismatch | community-fuzztla | LabelledFalse.tla | LabelledFalse.cfg | violated  3 | setup-error  None |
-| verdict-mismatch | community-fuzztla | LiteralOrder.tla | LiteralOrder.cfg | violated Inv 1 | setup-error  None |
-| verdict-mismatch | community-fuzztla | LiteralOrder.tla | LiteralOrder.cfg | violated  3 | setup-error  None |
-| verdict-mismatch | community-fuzztla | LiteralOrder.tla | LiteralOrder.cfg | violated  3 | setup-error  None |
-| verdict-mismatch | community-fuzztla | LiteralOrder.tla | LiteralOrder.cfg | violated  3 | setup-error  None |
-| verdict-mismatch | community-fuzztla | LiteralOrder.tla | LiteralOrder.cfg | violated  3 | setup-error  None |
-| verdict-mismatch | community-fuzztla | LiteralOrder.tla | LiteralOrder.cfg | violated  3 | setup-error  None |
-| verdict-mismatch | community-fuzztla | LiteralOrder.tla | LiteralOrder.cfg | violated  3 | setup-error  None |
 | verdict-mismatch | community-fuzztla | ConstantBound.tla | ConstantBound.cfg | timeout   | violated Inv 2 |
 | verdict-mismatch | community-fuzztla | ConstantBound.tla | ConstantBound.cfg | timeout   | violated Inv 2 |
 | verdict-mismatch | community-fuzztla | ConstantBound.tla | ConstantBound.cfg | timeout   | violated Inv 2 |
-| verdict-mismatch | community-fuzztla | FoldedProperty.tla | FoldedProperty.cfg | violated Prop 2 | implied-init Prop 1 |
-| verdict-mismatch | community-fuzztla | FoldedProperty.tla | FoldedProperty.cfg | violated Prop 2 | setup-error  None |
-| verdict-mismatch | community-fuzztla | FoldedProperty.tla | FoldedProperty.cfg | violated Prop 2 | setup-error  None |
-| verdict-mismatch | community-fuzztla | FoldedProperty.tla | FoldedProperty.cfg | violated Inv 1 | invariant-init Inv 1 |
-| verdict-mismatch | community-fuzztla | FoldFilter.tla | FoldFilter.cfg | ok  1 | setup-error  None |
-| verdict-mismatch | community-fuzztla | FoldFilter.tla | FoldFilter.cfg | violated Inv 1 | setup-error  None |
-| verdict-mismatch | community-fuzztla | FoldFilter.tla | FoldFilter.cfg | ok  1 | setup-error  None |
-| verdict-mismatch | community-fuzztla | FoldFilter.tla | FoldFilter.cfg | ok  1 | setup-error  None |
-| verdict-mismatch | community-fuzztla | FoldFilter.tla | FoldFilter.cfg | ok  1 | setup-error  None |
 | verdict-mismatch | community-fuzztla | InfiniteFinite.tla | InfiniteFinite.cfg | violated Inv 1 | ok  1 |
 | verdict-mismatch | community-fuzztla | InfiniteFinite.tla | InfiniteFinite.cfg | violated Inv 1 | ok  1 |
 | verdict-mismatch | community-fuzztla | InfiniteFinite.tla | InfiniteFinite.cfg | violated Inv 1 | ok  1 |
 | verdict-mismatch | community-fuzztla | InfiniteFinite.tla | InfiniteFinite.cfg | violated Inv 1 | ok  1 |
 | verdict-mismatch | community-fuzztla | InfiniteFinite.tla | InfiniteFinite.cfg | violated Inv 1 | ok  1 |
 | verdict-mismatch | community-fuzztla | InfiniteFinite.tla | InfiniteFinite.cfg | violated Inv 1 | ok  1 |
-| verdict-mismatch | community-fuzztla | EmptyForall.tla | EmptyForall.cfg | violated  3 | setup-error  None |
-| verdict-mismatch | community-fuzztla | EmptyForall.tla | EmptyForall.cfg | violated  3 | setup-error  None |
-| verdict-mismatch | community-fuzztla | EmptyForall.tla | EmptyForall.cfg | violated  3 | setup-error  None |
-| verdict-mismatch | community-fuzztla | EmptyForall.tla | EmptyForall.cfg | violated  3 | setup-error  None |
-| verdict-mismatch | community-fuzztla | EmptyForall.tla | EmptyForall.cfg | violated  3 | implied-init Prop 1 |
 | name-mismatch | community-fuzztla | BoxBox.tla | BoxBox.cfg | violated  3 | violated Prop 3 |
-| verdict-mismatch | community-fuzztla | Taut.tla | Taut.cfg | violated  3 | setup-error  None |
-| verdict-mismatch | community-fuzztla | LabeledBox.tla | LabeledBox.cfg | violated Prop 4 | invariant-init Prop 1 |
-| verdict-mismatch | community-fuzztla | ConstFalseFun.tla | ConstFalseFun.cfg | violated Inv 1 | setup-error  None |
+| name-mismatch | community-fuzztla | ConstantFalseTableau.tla | ConstantFalseTableau.cfg | violated  3 | violated Prop 2 |
+| verdict-mismatch | community-irontla | LargeLiveness.tla | LargeLiveness.cfg | timeout   | ok  110000 |
+| verdict-mismatch | community-irontla | NestedTemporal.tla | NestedTemporal.cfg | ok  2 | violated Property 2 |
+| verdict-mismatch | community-irontla | StutterEventually.tla | StutterEventually.cfg | ok  2 | violated Stable 2 |
+| distinct-mismatch | community-irontla | StutterUnionNat.tla | StutterUnionNat.cfg | ok  1 | ok  4 |
+| verdict-mismatch | community-kafka-tlaplus | kraft_kip_853.tla | kip853_issue1_4_nondisruption.cfg | timeout   | violated NoDisruptiveElection 19 |
+| verdict-mismatch | community-kafka-tlaplus | kraft_kip_853.tla | kip853_reconfig_bfs.cfg | timeout   | violated  144 |
+| verdict-mismatch | community-kafka-tlaplus | kraft_kip_996.tla | kip996_issue2_lease_deadlock.cfg | timeout   | violated  49 |
+| verdict-mismatch | community-kafka-tlaplus | kraft_kip_996.tla | kip996_issue3_asymmetric_prospective.cfg | timeout   | violated  2073 |
+| verdict-mismatch | community-kafka-tlaplus | kraft_kip_996.tla | kip996_reconfig_bfs.cfg | timeout   | violated  1856 |
+| verdict-mismatch | community-kafka-tlaplus | kafka_transactions.tla | kafka_transactions.cfg | ok  0 | violated  12 |
+| verdict-mismatch | community-kafka-tlaplus | kafka_transactions.tla | kafka_transactions.cfg | ok  0 | violated  4762 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_afs.cfg | ok  0 | ok  438 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_afs_put.cfg | ok  0 | ok  1340 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_afsmv.cfg | ok  0 | ok  548 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_afsmv_put.cfg | ok  0 | ok  2592 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_alias_dance.cfg | ok  0 | ok  5713 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_alias_stash.cfg | ok  0 | ok  5087 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_aliash.cfg | ok  0 | ok  668 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_cifs.cfg | ok  0 | ok  189 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_cifs_look.cfg | ok  0 | ok  134 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_cifs_put.cfg | ok  0 | ok  780 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_delete.cfg | ok  0 | ok  297 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_delete_hold.cfg | ok  0 | ok  162 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_delete_lookup.cfg | ok  0 | ok  3483 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_discard.cfg | ok  0 | ok  2108 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_discard_delete.cfg | ok  0 | ok  2572 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_discard_drop.cfg | ok  0 | ok  160 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_discard_put.cfg | ok  0 | ok  97 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_fuse_lru.cfg | ok  0 | ok  6469 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_fuse_put.cfg | ok  0 | ok  236 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_fuse_two.cfg | ok  0 | ok  4055 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_fuse_walk.cfg | ok  0 | ok  829 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_ialias.cfg | ok  0 | ok  3925 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_list_kill.cfg | ok  0 | ok  3046 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_lookup_drop.cfg | ok  0 | ok  140 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_lookup_kill.cfg | ok  0 | ok  1146 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_lru.cfg | ok  0 | ok  234 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_lru_two.cfg | ok  0 | ok  828 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_lru_walk.cfg | ok  0 | ok  444 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_many.cfg | ok  0 | ok  272 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_negative.cfg | ok  0 | ok  7615 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_nfsmv.cfg | ok  0 | ok  238 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_nfsul.cfg | ok  0 | ok  185 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_nfsul_look.cfg | ok  0 | ok  130 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_nfsul_put.cfg | ok  0 | ok  758 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_norcu.cfg | ok  0 | ok  132 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_norcu_hold.cfg | ok  0 | ok  1122 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_ovl.cfg | ok  0 | ok  495 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_ovl_two.cfg | ok  0 | ok  5726 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_parallel.cfg | ok  0 | ok  530 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_parallel_del.cfg | ok  0 | ok  809 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_parallel_loop.cfg | ok  0 | ok  282 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_parallel_loop_lru.cfg | ok  0 | ok  4689 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_parent.cfg | ok  0 | ok  285 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_parent_twice.cfg | ok  0 | ok  461 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_prune.cfg | ok  0 | ok  1552 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_retain.cfg | ok  0 | ok  40 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_stash_kill.cfg | ok  0 | ok  248 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_victim.cfg | ok  0 | ok  1911 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_walk_collect.cfg | ok  0 | ok  256 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | cas_walk_kill.cfg | ok  0 | ok  1603 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_afs.cfg | ok  0 | ok  483 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_afs_put.cfg | ok  0 | ok  1430 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_afsmv.cfg | ok  0 | ok  595 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_afsmv_put.cfg | ok  0 | ok  2834 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_alias_dance.cfg | ok  0 | ok  6332 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_alias_stash.cfg | ok  0 | ok  5699 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_aliash.cfg | ok  0 | ok  668 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_cifs.cfg | ok  0 | ok  189 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_cifs_look.cfg | ok  0 | ok  134 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_cifs_put.cfg | ok  0 | ok  784 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_delete.cfg | ok  0 | ok  296 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_delete_hold.cfg | ok  0 | ok  162 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_delete_lookup.cfg | ok  0 | ok  3554 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_discard.cfg | ok  0 | ok  2302 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_discard_delete.cfg | ok  0 | ok  2914 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_discard_drop.cfg | ok  0 | ok  160 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_discard_put.cfg | ok  0 | ok  97 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_fuse_put.cfg | ok  0 | ok  236 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_fuse_two.cfg | ok  0 | ok  4606 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_fuse_walk.cfg | ok  0 | ok  935 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_ialias.cfg | ok  0 | ok  3925 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_list_kill.cfg | ok  0 | ok  3428 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_lookup_drop.cfg | ok  0 | ok  140 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_lookup_kill.cfg | ok  0 | ok  1146 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_lru.cfg | ok  0 | ok  234 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_lru_two.cfg | ok  0 | ok  828 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_lru_walk.cfg | ok  0 | ok  467 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_many.cfg | ok  0 | ok  272 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_negative.cfg | ok  0 | ok  8087 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_negpolicy.cfg | ok  0 | ok  4363 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_nfsmv.cfg | ok  0 | ok  241 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_nfsul.cfg | ok  0 | ok  186 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_nfsul_look.cfg | ok  0 | ok  130 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_nfsul_put.cfg | ok  0 | ok  764 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_norcu.cfg | ok  0 | ok  132 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_norcu_hold.cfg | ok  0 | ok  1122 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_ovl.cfg | ok  0 | ok  539 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_ovl_two.cfg | ok  0 | ok  6167 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_parallel.cfg | ok  0 | ok  576 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_parallel_del.cfg | ok  0 | ok  852 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_parallel_loop.cfg | ok  0 | ok  305 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_parallel_loop_lru.cfg | ok  0 | ok  5054 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_parent.cfg | ok  0 | ok  285 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_parent_twice.cfg | ok  0 | ok  507 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_pinned.cfg | ok  0 | ok  3204 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_prune.cfg | ok  0 | ok  1702 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_retain.cfg | ok  0 | ok  40 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_stash_kill.cfg | ok  0 | ok  271 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_victim.cfg | ok  0 | ok  1911 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_walk_collect.cfg | ok  0 | ok  279 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | fixed_walk_kill.cfg | ok  0 | ok  1753 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | full_afs.cfg | ok  0 | ok  340 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | full_delete.cfg | ok  0 | ok  208 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | full_lru.cfg | ok  0 | ok  220 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | full_lru_two.cfg | ok  0 | ok  772 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | full_no_fuse_freeze.cfg | ok  0 | ok  223 |
+| distinct-mismatch | community-linux-formal | DentryAtomic.tla | full_walk_collect.cfg | ok  0 | ok  231 |
+| verdict-mismatch | community-linux-formal | DentryAtomic.tla | imb_a_fuse.cfg | ok  0 | violated FreezeHeld 66 |
+| verdict-mismatch | community-linux-formal | DentryAtomic.tla | imb_a_fuse_busy.cfg | ok  0 | violated Reaped 104 |
+| verdict-mismatch | community-linux-formal | DentryAtomic.tla | imb_a_lru.cfg | ok  0 | violated FreezeHeld 171 |
+| verdict-mismatch | community-linux-formal | DentryAtomic.tla | imb_a_lru_busy.cfg | ok  0 | violated NotLost 268 |
+| verdict-mismatch | community-linux-formal | DentryAtomic.tla | imb_b_fuse.cfg | ok  0 | violated ImbWarned 67 |
+| verdict-mismatch | community-linux-formal | DentryAtomic.tla | imb_b_fuse_count.cfg | ok  0 | violated ImbRestored 67 |
+| verdict-mismatch | community-linux-formal | DentryAtomic.tla | imb_b_lookup.cfg | ok  0 | violated FreezeHeld 434 |
+| verdict-mismatch | community-linux-formal | DentryAtomic.tla | imb_c_kill.cfg | ok  0 | violated NoRefOnDead 1667 |
+| verdict-mismatch | community-linux-formal | DentryAtomic.tla | imb_c_lookup.cfg | ok  0 | violated HeldCounted 24 |
+| verdict-mismatch | community-linux-formal | DentryAtomic.tla | imb_c_lookup_kill.cfg | ok  0 | violated NoRefOnDead 736 |
+| verdict-mismatch | community-linux-formal | DentryAtomic.tla | imb_c_walk.cfg | ok  0 | violated HeldCounted 21 |

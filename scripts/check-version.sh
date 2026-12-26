@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Verify every version literal agrees with package.blood (the single source of
+# truth). Usage: scripts/check-version.sh [ROOT]   (BINARY=./tla-blood also checks --version)
+set -euo pipefail
+
+if [ -n "${1:-}" ]; then
+  root="$1"
+else
+  root="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+fi
+cd "$root"
+
+pkg="$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*/\1/p' package.blood | head -n1)"
+if [ -z "$pkg" ]; then
+  echo "error: could not read version from package.blood" >&2
+  exit 1
+fi
+
+fail=0
+if [ -f src/main.blood ]; then
+  mainv="$(sed -n 's/^const TOOL_VERSION: str = "\([^"]*\)".*/\1/p' src/main.blood | head -n1)"
+  if [ "$mainv" != "$pkg" ]; then
+    echo "error: src/main.blood TOOL_VERSION '${mainv}' != package.blood '${pkg}'" >&2
+    fail=1
+  fi
+fi
+
+if [ -f src/report.blood ]; then
+  bad="$(grep -o 'tla-blood [0-9][0-9A-Za-z.-]*' src/report.blood | awk '{print $2}' | sort -u | grep -vx "$pkg" || true)"
+  if [ -n "$bad" ]; then
+    echo "error: src/report.blood has version literals not matching package.blood '${pkg}': $(echo "$bad" | tr '\n' ' ')" >&2
+    fail=1
+  fi
+fi
+
+if [ -n "${BINARY:-}" ] && [ -x "$BINARY" ]; then
+  got="$("$BINARY" --version 2>/dev/null | head -n1 || true)"
+  want="tla-blood $pkg"
+  if [ "$got" != "$want" ]; then
+    echo "error: $BINARY --version says '${got}', expected '${want}'" >&2
+    fail=1
+  fi
+fi
+
+if [ "$fail" -eq 0 ]; then
+  echo "versions consistent at $pkg"
+fi
+exit "$fail"

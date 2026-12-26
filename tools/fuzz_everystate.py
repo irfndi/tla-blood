@@ -25,6 +25,7 @@ import os
 import random
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 # ---------------------------------------------------------------------------
@@ -1092,8 +1093,7 @@ def run_tool(args, timeout=15):
 
 
 def run_case(m, workdir, tla_blood, everystate):
-    d = Path(workdir) / "case"
-    d.mkdir(parents=True, exist_ok=True)
+    d = Path(tempfile.mkdtemp(prefix=f"case-{m['seed']}-", dir=str(workdir)))
     spec = d / f"Fuzz{m['seed']}.tla"
     cfg = d / f"Fuzz{m['seed']}.cfg"
     spec.write_text(m['tla'])
@@ -1269,6 +1269,7 @@ def main():
 
     workdir = Path(os.path.expanduser(args.workdir))
     workdir.mkdir(parents=True, exist_ok=True)
+    run_dir = Path(tempfile.mkdtemp(prefix="run-", dir=str(workdir)))
     findings = Path(args.findings)
     findings.mkdir(parents=True, exist_ok=True)
 
@@ -1284,14 +1285,14 @@ def main():
         if args.only_shape and m['shape'] != args.only_shape:
             continue
         run += 1
-        r = run_case(m, workdir, args.tla_blood, args.everystate)
+        r = run_case(m, run_dir, args.tla_blood, args.everystate)
         shapes[m['shape']] = shapes.get(m['shape'], 0) + 1
         if r['mismatches']:
             counts['mismatch'] += 1
             print(f"[seed {seed} {m['shape']}] MISMATCH: {'; '.join(r['mismatches'])}", flush=True)
             if args.shrink and m['shape'] == 'arith':
                 try:
-                    small, sres = shrink_arith(m, workdir, args.tla_blood, args.everystate, r)
+                    small, sres = shrink_arith(m, run_dir, args.tla_blood, args.everystate, r)
                     r = sres
                 except Exception as exc:
                     print(f"  shrink failed: {exc}", flush=True)
@@ -1299,8 +1300,7 @@ def main():
                 small = m
             else:
                 small = m
-            d = findings / f"seed-{seed}"
-            d.mkdir(parents=True, exist_ok=True)
+            d = Path(tempfile.mkdtemp(prefix=f"seed-{seed}-", dir=str(findings)))
             (d / f"Fuzz{small['seed']}.tla").write_text(small['tla'])
             (d / f"Fuzz{small['seed']}.cfg").write_text(small['cfg'])
             (d / 'mismatch.json').write_text(json.dumps({
@@ -1322,7 +1322,21 @@ def main():
                'ok': counts.get('ok', 0), 'invariant': counts.get('invariant', 0),
                'mismatches': mismatches}
     if args.summary:
-        Path(args.summary).write_text(json.dumps(summary, indent=2))
+        sp = Path(args.summary)
+        sp.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmp = tempfile.mkstemp(prefix=sp.name + ".", suffix=".tmp", dir=str(sp.parent))
+        try:
+            with os.fdopen(fd, "w") as f:
+                f.write(json.dumps(summary, indent=2))
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, sp)
+        except BaseException:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
     print(json.dumps(summary))
     return 1 if mismatches else 0
 
