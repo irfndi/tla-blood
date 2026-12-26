@@ -469,7 +469,7 @@ def extended_operators_and_cfg_model_values():
 def tlc_cli_flags_are_accepted():
     spec = SPEC_DIR / 'Counter.tla'
     for flags in (['-workers', '2'], ['-workers', 'auto'], ['-simulate', 'num=5'],
-                  ['-generate', 'num=5'], ['-depth', '10'], ['-seed', '7'], ['-tool'],
+                  ['-generate', 'num=5'], ['-depth', '20'], ['-seed', '7'],
                   ['-continue'], ['-Xmx512m'], ['-deadlock'],
                   ['-config', str(SPEC_DIR / 'Counter.cfg')]):
         r = run(spec, flags + ['-json'])
@@ -482,7 +482,8 @@ def tlc_depth_simulate_generate_and_seed_semantics():
     spec = SPEC_DIR / 'Counter.tla'
     cfg = ['-config', str(SPEC_DIR / 'Counter.cfg')]
     r, d = json_case(spec, ['-depth', '2'] + cfg)
-    assert d['status'] == 'ok' and d['distinct'] == 15 and d['depth'] == 15, d
+    assert d['status'] == 'incomplete' and d['distinct'] == 2 and d['depth'] == 2, d
+    assert r.returncode == 124, r.returncode
     r1, s1 = json_case(spec, ['-simulate', 'num=5', '-seed', '7', '-depth', '3'] + cfg)
     r2, s2 = json_case(spec, ['-simulate', 'num=5', '-seed', '7', '-depth', '3'] + cfg)
     assert s1 == s2, 'seeded simulation must be reproducible'
@@ -511,7 +512,7 @@ def tlc_continue_tool_dump_and_unknown_flag():
         assert dc['status'] == 'invariant' and dc['name'] == 'NeverFour', dc
         assert 'violations' not in dc, dc
         txt = run(spec, ['-continue', '-config', str(nf)])
-        assert txt.returncode == 0 and 'No error has been found' in txt.stdout
+        assert txt.returncode == 12 and 'No error has been found' not in txt.stdout
         assert txt.stdout.count('is violated') >= 2
         t = run(spec, ['-tool', '-config', str(SPEC_DIR / 'Counter.cfg')])
         assert '@!@!@STARTMSG' in t.stdout and '@!@!@ENDMSG' in t.stdout and t.returncode == 0
@@ -1216,16 +1217,16 @@ def tlc_option_and_exit_code_parity():
     v = subprocess.run([str(BINARY), '-version'], capture_output=True, text=True)
     assert v.returncode == 0 and 'tla-blood' in v.stdout
     n = subprocess.run([str(BINARY)], capture_output=True, text=True)
-    assert n.returncode == 1 and 'Missing input TLA+ module' in n.stderr, (n.returncode, n.stderr)
+    assert n.returncode == 2 and 'Missing input TLA+ module' in n.stderr, (n.returncode, n.stderr)
     u = subprocess.run([str(BINARY), str(spec), '-bogus'], capture_output=True, text=True)
-    assert u.returncode == 1 and 'unknown option' in u.stderr, (u.returncode, u.stderr)
+    assert u.returncode == 2 and 'unknown option' in u.stderr, (u.returncode, u.stderr)
     x = subprocess.run([str(BINARY), str(spec), '-Xmxabc'] + cfg, capture_output=True, text=True)
-    assert x.returncode == 1 and 'Invalid maximum heap size' in x.stderr, (x.returncode, x.stderr)
+    assert x.returncode == 2 and 'Invalid maximum heap size' in x.stderr, (x.returncode, x.stderr)
     r, d = json_case(spec, ['-Xmx1g'] + cfg)
     assert r.returncode == 0 and d['status'] == 'ok' and d.get('warnings'), d
     st = subprocess.run([str(BINARY), str(spec), '-store', 'sqlite:/tmp/tla-blood-test.db'] + cfg,
                         capture_output=True, text=True)
-    assert st.returncode == 1 and 'no SQLite state store' in st.stderr, (st.returncode, st.stderr)
+    assert st.returncode == 2 and 'no SQLite state store' in st.stderr, (st.returncode, st.stderr)
 
 
 @case
@@ -1262,7 +1263,7 @@ def assumption_violation_and_stateless_library_modules():
 
     spec = SPEC_DIR / 'AssumeEvalError.tla'
     r, d = json_case(spec)
-    assert r.returncode == 10, r.returncode
+    assert r.returncode == 75, r.returncode
     assert d['status'] == 'error' and 'could not be evaluated' in d['message'], d
 
     spec = SPEC_DIR / 'LibraryOnly.tla'
@@ -1402,7 +1403,7 @@ def cli_round2_tool_coverage_and_dump_parity():
         acts = {e['from'] + '->' + e['to']: e['actions'] for e in pd['edges']}
         assert acts['4->0'] == ['Reset'] and acts['0->1'] == ['Inc'], acts
         bad = run(spec, ['-dump', 'projected:zz', str(Path(tmp) / 'q')])
-        assert bad.returncode == 1 and 'no variable zz' in bad.stderr, (bad.returncode, bad.stderr)
+        assert bad.returncode == 75 and 'no variable zz' in bad.stderr, (bad.returncode, bad.stderr)
 
 
 @case
@@ -1962,6 +1963,298 @@ def audit_semantics_wave_b_regressions():
                         ['--max-states', '5', '--json'])
     assert r.returncode == 124, (r.returncode, d)
 
+
+@case
+def audit_a_source_cfg_deadlock_and_report_pointer():
+    src = SPEC_DIR / 'TsArrowUtf8.ts'
+    missing = check_source(src, ['--cfg', str(SPEC_DIR / 'audit-a-missing.cfg'), '-json'])
+    assert missing.returncode == 151, (missing.returncode, missing.stdout, missing.stderr)
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = Path(tmp) / 'force.cfg'
+        cfg.write_text('SPECIFICATION Spec\nINVARIANT small\nCHECK_DEADLOCK TRUE\n')
+        r = check_source(src, ['--cfg', str(cfg), '-json'])
+        assert r.returncode == 11, (r.returncode, r.stdout, r.stderr)
+        d = json.loads(r.stdout.strip().splitlines()[-1])
+        assert d['status'] == 'deadlock', d
+        bundle = Path(tmp) / 'src-incomplete'
+        r = check_source(src, ['--max-states', '1', '--report', str(bundle), '-json'])
+        assert r.returncode == 124, (r.returncode, r.stdout, r.stderr)
+        d = json.loads(r.stdout.strip().splitlines()[-1])
+        assert d['status'] == 'incomplete', d
+        assert d.get('report', '').endswith('src-incomplete/report.json'), d
+        assert (bundle / 'report.json').exists()
+        bad = Path(tmp) / 'bad.cfg'
+        bad.write_text('INVARANT small\n')
+        r = check_source(src, ['--cfg', str(bad), '-json'])
+        assert r.returncode == 151 and 'INVARANT' in r.stderr, (r.returncode, r.stdout, r.stderr)
+
+
+@case
+def audit_a_incomplete_and_usage_exit_codes():
+    spec = SPEC_DIR / 'Queue.tla'
+    cfg = ['--cfg', str(SPEC_DIR / 'Queue.cfg')]
+    r, d = json_case(spec, ['--max-states', '5'] + cfg)
+    assert r.returncode == 124 and d['status'] == 'incomplete', (r.returncode, d)
+    t = run(spec, ['--max-states', '5'] + cfg)
+    assert t.returncode == 124 and 'Model checking incomplete' in t.stdout, (t.returncode, t.stdout)
+    r, d = json_case(spec, ['-simulate', 'num=5', '--max-states', '2', '-seed', '1', '-depth', '3'] + cfg)
+    assert r.returncode == 124 and d['status'] == 'incomplete', (r.returncode, d)
+    r, d = json_case(SPEC_DIR / 'Counter.tla', ['-depth', '3', '--cfg', str(SPEC_DIR / 'Counter.cfg')])
+    assert r.returncode == 124 and d['status'] == 'incomplete' and d['depth'] == 3, (r.returncode, d)
+
+
+@case
+def audit_a_continue_text_tool_and_bundle():
+    spec = SPEC_DIR / 'Counter.tla'
+    with tempfile.TemporaryDirectory() as tmp:
+        nf = Path(tmp) / 'cont.cfg'
+        nf.write_text('INIT Init\nNEXT Next\nINVARIANT NeverFour\nCHECK_DEADLOCK FALSE\n')
+        bundle = Path(tmp) / 'cont-rep'
+        t = run(spec, ['-continue', '-config', str(nf), '--report', str(bundle)])
+        assert t.returncode == 12 and 'No error has been found' not in t.stdout, (t.returncode, t.stdout)
+        assert t.stdout.count('is violated') >= 2
+        assert (bundle / 'report.json').exists() and (bundle / 'report.md').exists()
+        tool = run(spec, ['-continue', '-tool', '-config', str(nf)])
+        assert tool.returncode == 12 and 'is violated' in tool.stdout, (tool.returncode, tool.stdout)
+
+
+@case
+def audit_a_unknown_cfg_directive_is_error():
+    spec = SPEC_DIR / 'Counter.tla'
+    with tempfile.TemporaryDirectory() as tmp:
+        cfg = Path(tmp) / 'typo.cfg'
+        cfg.write_text('SPECIFICATION Spec\nINVARANT NeverFour\n')
+        r, d = json_case(spec, ['--cfg', str(cfg)])
+        assert r.returncode == 151 and d['status'] == 'setup-error' and d['kind'] == 'config', (r.returncode, d)
+        assert 'INVARANT' in d['message'] and 'unrecognized' in d['message'], d
+
+
+@case
+def audit_a_report_bundle_closed_unit():
+    spec = SPEC_DIR / 'Counter.tla'
+    ok_cfg = ['--cfg', str(SPEC_DIR / 'Counter.cfg')]
+    with tempfile.TemporaryDirectory() as tmp:
+        t = Path(tmp)
+        bad = t / 'bad.cfg'
+        bad.write_text('INIT Init\nNEXT Next\nINVARIANT NeverFour\n')
+        empty = t / 'empty.cfg'
+        empty.write_text('INIT Init\nNEXT Next\n')
+        b = t / 'rep'
+        r = run(spec, ['--cfg', str(bad), '--report', str(b), '-json'])
+        assert r.returncode == 12 and (b / 'report.cfg').exists()
+        r = run(spec, ['--cfg', str(empty), '--report', str(b), '-json'])
+        assert r.returncode == 0 and not (b / 'report.cfg').exists()
+        assert not (b / 'report.json').exists()
+        # missing cfg still writes the bundle and carries the pointer
+        b2 = t / 'rep-missing'
+        r, d = json_case(spec, ['--cfg', str(t / 'nope.cfg'), '--report', str(b2)])
+        assert r.returncode == 151 and d.get('report', '').endswith('rep-missing/report.json'), d
+        assert (b2 / 'report.json').exists() and (b2 / 'spec.tla').exists()
+        # --report pointing at a regular file: no pointer, error on stderr
+        notafile = t / 'notafile'
+        notafile.write_text('x')
+        r, d = json_case(spec, ['--cfg', str(bad), '--report', str(notafile)])
+        assert r.returncode == 12 and 'report' not in d, d
+        assert 'could not create report directory' in r.stderr, r.stderr
+        # an unwritable bundle file: no pointer
+        b3 = t / 'rep-broken'
+        (b3 / 'report.json').mkdir(parents=True)
+        r, d = json_case(spec, ['--cfg', str(bad), '--report', str(b3)])
+        assert r.returncode == 12 and 'report' not in d, d
+        assert 'could not write report bundle' in r.stderr, r.stderr
+        # a passing run clears a previous bundle
+        r = run(spec, ok_cfg + ['--report', str(b2)])
+        assert r.returncode == 0
+        assert not (b2 / 'report.json').exists()
+        # early semantic failures carry a bundle
+        miss = t / 'MissMod.tla'
+        miss.write_text('---- MODULE MissMod ----\nEXTENDS NoSuchModule\nVARIABLE x\nInit == x = 0\nNext == x\' = x\n====\n')
+        (t / 'MissMod.cfg').write_text('INIT Init\nNEXT Next\n')
+        b4 = t / 'rep-missing-mod'
+        r, d = json_case(miss, ['--report', str(b4)])
+        assert r.returncode == 150 and d.get('report', '').endswith('rep-missing-mod/report.json'), (r.returncode, d)
+        assert (b4 / 'report.json').exists()
+        # concurrent bundles into one directory stay self-consistent
+        b5 = t / 'rep-conc'
+        p1 = subprocess.Popen([str(BINARY), str(SPEC_DIR / 'Ledger.tla'), '--cfg', str(SPEC_DIR / 'Ledger.cfg'),
+                               '--invariant', 'NoZero', '--report', str(b5), '-json'],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        p2 = subprocess.Popen([str(BINARY), str(spec), '--cfg', str(bad),
+                               '--report', str(b5), '-json'],
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        p1.wait(timeout=30)
+        p2.wait(timeout=30)
+        rep = json.loads((b5 / 'report.json').read_text())
+        spec_text = (b5 / 'spec.tla').read_text()
+        assert f"MODULE {rep['spec'].split('MODULE ')[1].split(' ')[0]}" in spec_text, rep['spec']
+
+
+@case
+def audit_a_github_issue_dedup():
+    spec = SPEC_DIR / 'Counter.tla'
+    with tempfile.TemporaryDirectory() as tmp:
+        t = Path(tmp)
+        fakebin = t / 'bin'
+        fakebin.mkdir()
+        log = t / 'gh.log'
+        gh = fakebin / 'gh'
+        gh.write_text('#!/bin/sh\necho "$@" >> ' + str(log) + '\nexit 0\n')
+        gh.chmod(gh.stat().st_mode | stat.S_IXUSR)
+        bundle = t / 'bundle'
+        env = dict(os.environ)
+        env['PATH'] = str(fakebin) + ':' + env.get('PATH', '/usr/bin:/bin')
+        args = [str(BINARY), str(spec), '--invariant', 'NeverFour', '--report', str(bundle),
+                '--github-issue', '--repo', 'acme/widget']
+        r1 = subprocess.run(args, capture_output=True, text=True, env=env, timeout=30)
+        assert r1.returncode == 12, (r1.returncode, r1.stderr)
+        creates1 = [c for c in log.read_text().splitlines() if c.startswith('issue create')]
+        assert len(creates1) == 1, creates1
+        r2 = subprocess.run(args, capture_output=True, text=True, env=env, timeout=30)
+        assert r2.returncode == 12
+        creates2 = [c for c in log.read_text().splitlines() if c.startswith('issue create')]
+        assert len(creates2) == 1, creates2
+        assert 'skipping duplicate' in r2.stderr, r2.stderr
+        assert '.issue-filed' in os.listdir(bundle)
+        assert 'tla-blood-key:' in (bundle / 'issue.md').read_text()
+
+
+@case
+def audit_a_dump_atomic_and_write_errors():
+    spec = SPEC_DIR / 'Counter.tla'
+    cfg = ['--cfg', str(SPEC_DIR / 'Counter.cfg')]
+    with tempfile.TemporaryDirectory() as tmp:
+        t = Path(tmp)
+        ro = t / 'ro'
+        ro.mkdir()
+        ro.chmod(0o555)
+        try:
+            r = run(spec, ['-dump', 'dot', str(ro / 'g.dot')] + cfg)
+            assert r.returncode != 0 and 'cannot write dump file' in r.stderr, (r.returncode, r.stderr)
+        finally:
+            ro.chmod(0o755)
+        r = run(spec, ['-dump', 'dot', str(t / 'missing' / 'g.dot')] + cfg)
+        assert r.returncode != 0 and 'cannot write dump file' in r.stderr, (r.returncode, r.stderr)
+        p1 = subprocess.Popen([str(BINARY), str(spec), '-dump', 'projected:steps', str(t / 'a.json'), '-json'] + cfg,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        p2 = subprocess.Popen([str(BINARY), str(spec), '-dump', 'projected:n', str(t / 'b.json'), '-json'] + cfg,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        p1.wait(timeout=30)
+        p2.wait(timeout=30)
+        assert json.loads((t / 'a.json').read_text())['variable'] == 'steps'
+        assert json.loads((t / 'b.json').read_text())['variable'] == 'n'
+
+
+@case
+def audit_a_simulate_and_flag_validation():
+    spec = SPEC_DIR / 'Counter.tla'
+    cfg = ['--cfg', str(SPEC_DIR / 'Counter.cfg')]
+    t = run(spec, ['-simulate', '-seed', '1', '-depth', '1'] + cfg, timeout=20)
+    assert t.returncode == 0 and 'The number of states generated: 1001' in t.stdout, (t.returncode, t.stdout)
+    r = run(spec, ['-simulate', 'num=abc'] + cfg)
+    assert r.returncode == 2 and 'invalid simulation count' in r.stderr, (r.returncode, r.stderr)
+    r = run(spec, ['-simulate', '-generate'] + cfg)
+    assert r.returncode == 2 and 'cannot combine' in r.stderr, (r.returncode, r.stderr)
+    r = run(spec, ['-json', '-tool'] + cfg)
+    assert r.returncode == 2 and 'cannot combine' in r.stderr, (r.returncode, r.stderr)
+    r = run(spec, ['--repo', 'a/b'] + cfg)
+    assert r.returncode == 2 and '--repo requires --github-issue' in r.stderr, (r.returncode, r.stderr)
+    r = run(spec, ['-workers', 'abc'] + cfg)
+    assert r.returncode == 2 and 'invalid -workers value' in r.stderr, (r.returncode, r.stderr)
+    r, d = json_case(spec, ['-simulate', 'num=2', '-seed', '1', '-depth', '2'] + cfg)
+    assert r.returncode == 0 and d['mode'] == 'simulate' and d['traces'] == 2, d
+
+
+@case
+def audit_a_emit_tla_and_cfg_orthogonal():
+    src = SPEC_DIR / 'TsArrowUtf8.ts'
+    both = check_source(src, ['--emit-tla', '--emit-cfg'])
+    assert both.returncode == 0, both.stderr
+    assert '---- MODULE' in both.stdout and 'SPECIFICATION' in both.stdout, both.stdout
+    only_tla = check_source(src, ['--emit-tla'])
+    assert only_tla.stdout.lstrip().startswith('---- MODULE') or '---- MODULE' in only_tla.stdout
+    only_cfg = check_source(src, ['--emit-cfg'])
+    assert '---- MODULE' not in only_cfg.stdout and 'SPECIFICATION' in only_cfg.stdout
+
+
+@case
+def audit_a_pcal_check_atomic_and_idempotent():
+    with tempfile.TemporaryDirectory() as tmp:
+        t = Path(tmp)
+        pc = t / 'Pip.tla'
+        pc.write_text('---- MODULE Pip ----\nEXTENDS Naturals\n(*--algorithm Pip\nvariables x = 0;\nbegin\n  while x < 2 do\n    x := x + 1;\n  end while;\nend algorithm;*)\n====\n')
+        r = subprocess.run([str(BINARY), 'pcal', '--check', str(pc)], capture_output=True, text=True)
+        assert r.returncode != 0, (r.returncode, r.stdout)
+        r = subprocess.run([str(BINARY), 'pcal', str(pc)], capture_output=True, text=True)
+        assert r.returncode == 0 and 'written' in r.stdout and (t / 'Pip.cfg').exists(), (r.returncode, r.stdout, r.stderr)
+        r = subprocess.run([str(BINARY), 'pcal', str(pc)], capture_output=True, text=True)
+        assert r.returncode == 0 and 'not changed' in r.stdout, (r.returncode, r.stdout, r.stderr)
+        r = subprocess.run([str(BINARY), 'pcal', '--check', str(pc)], capture_output=True, text=True)
+        assert r.returncode == 0, (r.returncode, r.stdout)
+        ro = t / 'ro'
+        ro.mkdir()
+        pc2 = ro / 'Pip2.tla'
+        pc2.write_text('---- MODULE Pip2 ----\nEXTENDS Naturals\n(*--algorithm Pip2\nvariables x = 0;\nbegin\n  x := 1;\nend algorithm;*)\n====\n')
+        ro.chmod(0o555)
+        try:
+            r = subprocess.run([str(BINARY), 'pcal', str(pc2)], capture_output=True, text=True)
+            assert r.returncode != 0 and 'could not write' in r.stderr, (r.returncode, r.stdout, r.stderr)
+            assert 'written' not in r.stdout
+        finally:
+            ro.chmod(0o755)
+
+@case
+def audit_a_pluscal_hooks_constraint_sim_and_unsupported():
+    with tempfile.TemporaryDirectory() as tmp:
+        t = Path(tmp)
+        spec = t / 'Lim.tla'
+        spec.write_text(
+            '---- MODULE Lim ----\n'
+            'EXTENDS Naturals\n'
+            'VARIABLE x\n'
+            'Init == x = 0\n'
+            "Next == IF x < 5 THEN x' = x + 1 ELSE x' = x\n"
+            'Bound == x < 3\n'
+            'Inv == x < 4\n'
+            '====\n')
+        cfg = t / 'Lim.cfg'
+        cfg.write_text('INIT Init\nNEXT Next\nCONSTRAINT Bound\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n')
+        r, d = json_case(spec, ['-simulate', 'num=10', '-seed', '1', '-depth', '20', '--cfg', str(cfg)])
+        assert r.returncode == 0 and d['status'] == 'ok', (r.returncode, d)
+        cfg2 = t / 'LimProp.cfg'
+        cfg2.write_text('INIT Init\nNEXT Next\nPROPERTY Inv\nCHECK_DEADLOCK FALSE\n')
+        r, d = json_case(spec, ['-simulate', 'num=5', '-seed', '1', '-depth', '20', '--cfg', str(cfg2)])
+        assert r.returncode == 75 and d['status'] == 'error' and 'PROPERTY' in d['message'], (r.returncode, d)
+
+        bad = t / 'BadPcal.tla'
+        bad.write_text(
+            '---- MODULE BadPcal ----\n'
+            'EXTENDS Naturals\n'
+            '(*--algorithm BadPcal\n'
+            'variables x = 0;\n'
+            'begin\n'
+            '  frobnicate x;\n'
+            'end algorithm;*)\n'
+            '====\n')
+        r = subprocess.run([str(BINARY), 'pcal', str(bad)], capture_output=True, text=True)
+        assert r.returncode == 1 and 'unsupported PlusCal statement' in r.stderr, (r.returncode, r.stdout, r.stderr)
+        assert 'BEGIN TRANSLATION' not in bad.read_text()
+
+        src = t / 'Stale.tla'
+        src.write_text(
+            '---- MODULE Stale ----\n'
+            'EXTENDS Naturals\n'
+            '(*--algorithm Stale\n'
+            'variables x = 0;\n'
+            'begin\n'
+            '  x := 1;\n'
+            'end algorithm;*)\n'
+            '====\n')
+        tr = subprocess.run([str(BINARY), 'pcal', str(src)], capture_output=True, text=True)
+        assert tr.returncode == 0, (tr.returncode, tr.stdout, tr.stderr)
+        translated = src.read_text()
+        src.write_text(translated + '\n(*--algorithm Stale\nvariables x = 0;\nbegin\n  x := 2;\nend algorithm;*)\n')
+        r = run(src, ['-json', '--cfg', str(t / 'Stale.cfg')])
+        assert 'stale PlusCal translation' in r.stderr, (r.returncode, r.stdout, r.stderr)
 
 if __name__ == '__main__':
     sys.exit(main())

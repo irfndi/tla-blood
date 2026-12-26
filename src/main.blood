@@ -336,7 +336,7 @@ priv fn parse_cli(args: Vec<str>) -> CliOptions fails { UsageError } {
             let store = args[i + 1].clone()
             if store.starts_with("sqlite:") {
                 opts.fatal = "this build has no SQLite state store (build it with: cargo build --release --features sqlite).".clone()
-                opts.fatal_code = 1u8
+                opts.fatal_code = 2u8
             } else {
                 opts.warnings.push("the option -store $store is not supported by tla-blood.".clone())
             }
@@ -3395,6 +3395,17 @@ priv fn strip_translation_block(src: str) -> str {
     out
 }
 
+priv fn pcal_translation_body(src: str) -> str {
+    let out = ""
+    for line in src.lines() {
+        if !line.trim().starts_with("\\* BEGIN TRANSLATION") {
+            out.push(line)
+            out.push("\n")
+        }
+    }
+    out
+}
+
 priv fn pcal_file_hash(src: str) -> str {
     let out = ""
     for line in src.lines() {
@@ -4100,8 +4111,14 @@ priv fn next_random_seed(seed: u64) -> u64 {
     if n == 0 { 1 } else { n }
 }
 
-pub fn simulate_parity(m: Module, invariants: Vec<str>, init_name: str, next_name: str, max_depth: u64, seed: u64, traces: u64, check_deadlock: bool, generate: bool, sim_file: str, aril: u64, max_states: Option<u64>) -> CheckResult needs { std.sys.Fs } fails { EvalError } {
-    let inits = initial_states(m.clone(), init_name.clone())?
+pub fn simulate_parity(m: Module, invariants: Vec<str>, init_name: str, next_name: str, max_depth: u64, seed: u64, traces: u64, check_deadlock: bool, generate: bool, sim_file: str, aril: u64, max_states: Option<u64>, constraints: Vec<str>) -> CheckResult needs { std.sys.Fs } fails { EvalError } {
+    let inits_raw = initial_states(m.clone(), init_name.clone())?
+    let inits: Vec<State> = []
+    for st in inits_raw {
+        if state_constraint_holds(m.clone(), constraints.clone(), st.clone())? {
+            inits.push(st.clone())
+        }
+    }
     let depth_cap = if max_depth > 0 { max_depth } else { 100 }
     let total_traces = if traces == 0 { 4294967295u64 } else { traces }
     let all_traces: Vec<Vec<State>> = []
@@ -4155,7 +4172,13 @@ pub fn simulate_parity(m: Module, invariants: Vec<str>, init_name: str, next_nam
         let steps: u64 = 0
         let alive = true
         while alive && steps < depth_cap && !limit_hit {
-            let succs = successors(m.clone(), next_name.clone(), cur.clone())?
+            let succs_raw = successors(m.clone(), next_name.clone(), cur.clone())?
+            let succs: Vec<State> = []
+            for st in succs_raw {
+                if state_constraint_holds(m.clone(), constraints.clone(), st.clone())? {
+                    succs.push(st.clone())
+                }
+            }
             if succs.len() == 0 {
                 if check_deadlock {
                     return CheckResult {
@@ -4508,7 +4531,27 @@ priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs
     }
 
     let work_text = try {
-        match translate_pluscal(spec_text.clone())? {
+        let existing = translate_pluscal(spec_text.clone())?
+        let stripped_src = strip_translation_block(spec_text.clone())
+        let chosen: Option<str> = if stripped_src.len() != spec_text.len() {
+            match translate_pluscal(stripped_src.clone())? {
+                .Some(fresh) => {
+                    match existing.clone() {
+                        .Some(old) => {
+                            if pcal_translation_body(old) != pcal_translation_body(fresh.clone()) {
+                                std.sys.Stdio.eprintln("Warning: stale PlusCal translation detected; retranslating from the algorithm.")
+                            }
+                        },
+                        .None => (),
+                    }
+                    .Some(fresh)
+                },
+                .None => existing.clone(),
+            }
+        } else {
+            existing.clone()
+        }
+        match chosen {
             .Some(t) => t,
             .None => spec_text.clone(),
         }
@@ -4814,7 +4857,11 @@ priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs
             let result = if opts.simulate || opts.generate {
                 let sim_depth = if opts.depth > 0 { opts.depth } else { 100u64 }
                 try {
-                    simulate_parity(module.clone(), invariants.clone(), init_name.clone(), next_name.clone(), sim_depth, sim_seed, sim_traces_eff, deadlock_check, opts.generate, opts.sim_file.clone(), opts.aril, opts.max_states)?
+                    if cfg.properties.len() > 0 {
+                        error_result("simulation does not support PROPERTY; use a CONJUNCTIVE PROPERTY or run without -simulate".clone())
+                    } else {
+                        simulate_parity(module.clone(), invariants.clone(), init_name.clone(), next_name.clone(), sim_depth, sim_seed, sim_traces_eff, deadlock_check, opts.generate, opts.sim_file.clone(), opts.aril, opts.max_states, cfg.constraints.clone())?
+                    }
                 } catch {
                     EvalError { message } => eval_error_result(message),
                 }
