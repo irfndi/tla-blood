@@ -1939,7 +1939,7 @@ priv fn member_in_expr_depth(m: Module, needle: Value, right: view Expr, env: En
                 match find_with_arity_idx(m, name.clone(), 0) {
                     .Some(idx) => {
                         if m.defs[idx].params.len() == 0 && name != "Nat" && name != "Int" && name != "BOOLEAN" {
-                            return member_in_expr_depth(m, needle, m.defs[idx].body.clone(), env, depth + 1)?
+                            return member_in_expr_depth(m, needle, m.defs[idx].body, env, depth + 1)?
                         }
                     },
                     .None => (),
@@ -1964,8 +1964,8 @@ priv fn member_in_expr_depth(m: Module, needle: Value, right: view Expr, env: En
             if binders.len() != 1 || binders[0].name.contains(",") {
                 return .None
             }
-            let b = binders[0].clone()
-            let dom_v = match member_in_expr_depth(m, needle.clone(), b.domain.clone(), env, depth + 1)? {
+            let b = binders[0]
+            let dom_v = match member_in_expr_depth(m, needle.clone(), b.domain, env, depth + 1)? {
                 .Some(v) => v,
                 .None => return .None,
             }
@@ -7042,7 +7042,7 @@ priv fn eval_value_in(m: Module, left: view Expr, right: view Expr, env: Env, ne
         _ => (),
     }
     let needle = eval_value(m, left, env)?
-    match member_in_expr_fast(m, needle.clone(), right.clone(), env)? {
+    match member_in_expr_fast(m, needle.clone(), right, env)? {
         .Some(Value.Bool(inside)) => {
             if negated { Value.Bool(!inside) } else { Value.Bool(inside) }
         },
@@ -7072,11 +7072,12 @@ priv fn push_binder_value(mut e2: Env, name: str, item: Value) {
     }
 }
 
-priv fn eval_value_quant(m: Module, kind: QuantKind, binders: Vec<Binder>, idx: u64, body: view Expr, env: Env) -> Value fails { EvalError, NotPure } {
+priv fn eval_value_quant(m: Module, kind: QuantKind, binders: view Vec<Binder>, idx: u64, body: view Expr, env: Env) -> Value fails { EvalError, NotPure } {
     if idx >= binders.len() {
         return eval_value(m, body, env)?
     }
-    let b = binders[idx].clone()
+    let b = binders[idx]
+    let bname = b.name.clone()
     let domv = eval_value(m, b.domain, env)?
     let items = match enumerable_set(m, domv)? {
         .Some(xs) => xs,
@@ -7086,8 +7087,8 @@ priv fn eval_value_quant(m: Module, kind: QuantKind, binders: Vec<Binder>, idx: 
         QuantKind.Forall => {
             for item in items {
                 let e2 = env.clone()
-                push_binder_value(mut e2, b.name.clone(), item.clone())
-                match eval_value_quant(m, kind, binders.clone(), idx + 1, body.clone(), e2)? {
+                push_binder_value(mut e2, bname.clone(), item)
+                match eval_value_quant(m, kind, binders, idx + 1, body, e2)? {
                     Value.Bool(true) => (),
                     Value.Bool(false) => return Value.Bool(false),
                     _ => fail EvalError { message: "forall body must be a boolean" },
@@ -7098,8 +7099,8 @@ priv fn eval_value_quant(m: Module, kind: QuantKind, binders: Vec<Binder>, idx: 
         QuantKind.Exists => {
             for item in items {
                 let e2 = env.clone()
-                push_binder_value(mut e2, b.name.clone(), item.clone())
-                match eval_value_quant(m, kind, binders.clone(), idx + 1, body.clone(), e2)? {
+                push_binder_value(mut e2, bname.clone(), item)
+                match eval_value_quant(m, kind, binders, idx + 1, body, e2)? {
                     Value.Bool(true) => return Value.Bool(true),
                     Value.Bool(false) => (),
                     _ => fail EvalError { message: "exists body must be a boolean" },
