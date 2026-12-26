@@ -2256,6 +2256,79 @@ def audit_a_pluscal_hooks_constraint_sim_and_unsupported():
         r = run(src, ['-json', '--cfg', str(t / 'Stale.cfg')])
         assert 'stale PlusCal translation' in r.stderr, (r.returncode, r.stdout, r.stderr)
 
+
+@case
+def audit_residuals_four_defects():
+    q = SPEC_DIR / 'Queue.tla'
+    qcfg = ['--cfg', str(SPEC_DIR / 'Queue.cfg')]
+    t = run(q, ['--max-states', '5', '-tool'] + qcfg)
+    assert t.returncode == 124, (t.returncode, t.stdout[:200], t.stderr)
+
+    sim = SPEC_DIR / 'SimActionConstraint.tla'
+    sim_base = ['-simulate', 'num=1', '-seed', '1', '-depth', '10']
+    for cfg_name, expected_depth in (('SimActionConstraint.cfg', 3),
+                                     ('SimActionConstraintState.cfg', 3),
+                                     ('SimActionConstraintNone.cfg', 11)):
+        r, d = json_case(sim, sim_base + ['--cfg', str(SPEC_DIR / cfg_name)])
+        assert r.returncode == 0 and d['status'] == 'ok' and d['depth'] == expected_depth, (cfg_name, r.returncode, d)
+        if cfg_name == 'SimActionConstraint.cfg' and shutil.which('everystate'):
+            ev = subprocess.run(['everystate'] + sim_base +
+                                ['-config', str(SPEC_DIR / cfg_name), str(sim), '-json'],
+                                capture_output=True, text=True)
+            evd = json.loads(ev.stdout.strip().splitlines()[-1])
+            assert evd['status'] == d['status'] and evd['depth'] == d['depth'], (evd, d)
+    r, d = json_case(sim, ['-generate', 'num=1', '-seed', '1', '-depth', '10',
+                           '--cfg', str(SPEC_DIR / 'SimActionConstraint.cfg')])
+    assert r.returncode == 0 and d['status'] == 'ok' and d['depth'] == 3, (r.returncode, d)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tdir = Path(tmp)
+        src = ('---- MODULE CfgPolicy ----\nEXTENDS Naturals\n'
+               '(*--algorithm CfgPolicy\nvariables x = 0;\nbegin\n  x := 1;\nend algorithm;*)\n====\n')
+        calc = tdir / 'CfgPolicy.tla'
+        calc.write_text(src)
+        cfg = tdir / 'CfgPolicy.cfg'
+        cfg.write_text('SPECIFICATION StaleModel\nCONSTANT N = 2\nINVARIANT KeepMe\n')
+        r = subprocess.run([str(BINARY), 'pcal', str(calc)], capture_output=True, text=True)
+        assert r.returncode == 0 and 'Translation completed' in r.stdout, (r.returncode, r.stdout, r.stderr)
+        body = cfg.read_text()
+        assert 'SPECIFICATION Spec' in body and 'StaleModel' not in body, body
+        assert 'CONSTANT N = 2' in body and 'INVARIANT KeepMe' in body, body
+
+        calc2 = tdir / 'NewCfg.tla'
+        calc2.write_text(src.replace('CfgPolicy', 'NewCfg'))
+        r = subprocess.run([str(BINARY), 'pcal', str(calc2)], capture_output=True, text=True)
+        assert r.returncode == 0, (r.returncode, r.stdout, r.stderr)
+        cfg2 = tdir / 'NewCfg.cfg'
+        assert cfg2.exists() and 'SPECIFICATION Spec' in cfg2.read_text()
+        cfg2.write_text('INIT Init\nNEXT Next\nINVARIANT UserInv\n')
+        calc2.write_text(src.replace('CfgPolicy', 'NewCfg').replace('x := 1;', 'x := 2;'))
+        r = subprocess.run([str(BINARY), 'pcal', str(calc2)], capture_output=True, text=True)
+        assert r.returncode == 0 and 'Updated' in r.stdout and 'preserved' in r.stdout, (r.returncode, r.stdout, r.stderr)
+        body2 = cfg2.read_text()
+        assert 'SPECIFICATION Spec' in body2 and 'INVARIANT UserInv' in body2 and 'INIT Init' in body2, body2
+
+        calc3 = tdir / 'Idem.tla'
+        calc3.write_text(src.replace('CfgPolicy', 'Idem'))
+        r = subprocess.run([str(BINARY), 'pcal', str(calc3)], capture_output=True, text=True)
+        assert r.returncode == 0, (r.returncode, r.stdout, r.stderr)
+        r = subprocess.run([str(BINARY), 'pcal', str(calc3)], capture_output=True, text=True)
+        assert r.returncode == 0 and 'not changed' in r.stdout and 'kept' in r.stdout, (r.returncode, r.stdout, r.stderr)
+        assert 'SPECIFICATION Spec' in (tdir / 'Idem.cfg').read_text()
+
+    pkg = (ROOT / 'package.blood').read_text()
+    version = pkg.split('version:', 1)[1].split('"', 2)[1]
+    chk = subprocess.run(['bash', str(ROOT / 'scripts' / 'check-version.sh'), str(ROOT)],
+                         capture_output=True, text=True)
+    assert chk.returncode == 0, (chk.stdout, chk.stderr)
+    r = run(SPEC_DIR / 'Counter.tla')
+    assert f'(tla-blood {version}' in r.stdout, (version, r.stdout[:200])
+    tool = run(SPEC_DIR / 'Counter.tla', ['-tool'])
+    assert f'(tla-blood {version}' in tool.stdout, (version, tool.stdout[:200])
+    simtext = run(SPEC_DIR / 'Counter.tla', ['-simulate', 'num=1', '-seed', '1', '-depth', '2'])
+    assert f'(tla-blood {version}' in simtext.stdout, (version, simtext.stdout[:200])
+
+
 if __name__ == '__main__':
     sys.exit(main())
 

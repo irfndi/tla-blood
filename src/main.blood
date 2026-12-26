@@ -3446,32 +3446,65 @@ priv fn stored_pcal_checksum(src: str) -> str {
     ""
 }
 
-priv fn write_cfg_if_missing(spec_path: str, nocfg: bool) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+priv fn ensure_pcal_cfg(spec_path: str, nocfg: bool) -> bool needs { std.sys.Fs, std.sys.Stdio } {
     if nocfg { return true }
     let base = if spec_path.ends_with(".tla") { spec_path[0..spec_path.len() - 4].clone() } else { spec_path.clone() }
     let cfg_path = "${base}.cfg"
-    if file_exists(cfg_path.clone()) {
-        return true
-    }
     let text = "SPECIFICATION Spec\n\\* Add statements after this line.\n"
-    let created = try {
-        let fd = std.sys.Fs.open(cfg_path.clone(), std.sys.OpenHow.CreateNew)?
-        let wrote = try {
-            std.sys.Fs.write_all(fd, text)?
-            true
+    if !file_exists(cfg_path.clone()) {
+        let created = try {
+            let fd = std.sys.Fs.open(cfg_path.clone(), std.sys.OpenHow.CreateNew)?
+            let wrote = try {
+                std.sys.Fs.write_all(fd, text)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            std.sys.Fs.close_quiet(move fd)
+            wrote
         } catch {
             std.sys.IoError { .. } => false,
         }
-        std.sys.Fs.close_quiet(move fd)
-        wrote
-    } catch {
-        std.sys.IoError { .. } => false,
+        if !created {
+            std.sys.Stdio.eprintln("Error: could not write ${cfg_path}")
+            return false
+        }
+        std.sys.Stdio.write_out("New file ${cfg_path} written.\n") ?? ()
+        return true
     }
-    if !created {
+    let existing = match read_file(cfg_path.clone()) {
+        .Some(t) => t,
+        .None => {
+            std.sys.Stdio.eprintln("Error: could not read ${cfg_path}")
+            return false
+        },
+    }
+    let out = ""
+    let found = false
+    for line in existing.lines() {
+        let t = line.trim().clone()
+        if t.starts_with("SPECIFICATION") {
+            if !found {
+                out.push("SPECIFICATION Spec\n")
+                found = true
+            }
+        } else {
+            out.push(line)
+            out.push("\n")
+        }
+    }
+    if !found {
+        out = "${text}${out}"
+    }
+    if out == existing {
+        std.sys.Stdio.write_out("Config ${cfg_path} kept (SPECIFICATION Spec already set).\n") ?? ()
+        return true
+    }
+    if !write_file_atomic(cfg_path.clone(), out) {
         std.sys.Stdio.eprintln("Error: could not write ${cfg_path}")
         return false
     }
-    std.sys.Stdio.write_out("New file ${cfg_path} written.\n") ?? ()
+    std.sys.Stdio.write_out("Updated ${cfg_path}: SPECIFICATION Spec set, other settings preserved.\n") ?? ()
     true
 }
 
@@ -3489,7 +3522,7 @@ priv fn str_replace_once(s: str, from: str, to: str) -> str {
 }
 
 priv fn pcal_help() -> str {
-    "pcal.trans Version 1.12 of 01 July 2024\nThis is the PlusCal translator, which translates a PlusCal algorithm into a TLA+ specification.\nThe translator is called by typing\n\n   tla-blood pcal [options] input-file\n\nThe possible options are\n\n  -help  : Types this file instead of running the translator.\n  -wf, -sf, -wfNext, -nof, -termination : fairness options\n  -nocfg : Suppress writing of the .cfg file.\n  -label, -reportLabels : Add missing labels.\n  --check : Say whether the algorithm or its translation changed.\n"
+    "pcal.trans Version 1.12 of 01 July 2024\nThis is the PlusCal translator, which translates a PlusCal algorithm into a TLA+ specification.\nThe translator is called by typing\n\n   tla-blood pcal [options] input-file\n\nThe possible options are\n\n  -help  : Types this file instead of running the translator.\n  -wf, -sf, -wfNext, -nof, -termination : fairness options\n  -nocfg : Suppress writing of the .cfg file.\n  -label, -reportLabels : Add missing labels.\n  --check : Say whether the algorithm or its translation changed.\n\nThe .cfg file is created when missing; an existing .cfg is preserved and only its\nSPECIFICATION directive is kept pointing at the translated model's Spec.\n"
 }
 
 priv fn run_pcal(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
@@ -3577,7 +3610,7 @@ priv fn run_pcal(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             let stored = stored_pcal_checksum(src.clone())
             if stored.len() > 0 && stored == pcal_file_hash(src.clone()) {
                 std.sys.Stdio.write_out("The PlusCal algorithm in module ${base_stem(file_path.clone())} has not changed since its last translation.\n") ?? ()
-                let cfg_ok = write_cfg_if_missing(file_path.clone(), nocfg)
+                let cfg_ok = ensure_pcal_cfg(file_path.clone(), nocfg)
                 if cfg_ok { 0u8 } else { 1u8 }
             } else {
                 std.sys.Stdio.eprintln("Error: no PlusCal algorithm found in ${file_path}")
@@ -3593,7 +3626,7 @@ priv fn run_pcal(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
                 1u8
             } else {
                 std.sys.Stdio.write_out("pcal.trans Version 1.12 of 01 July 2024\nLabels added.\nParsing completed.\nTranslation completed.\nNew file ${file_path} written.\n") ?? ()
-                if write_cfg_if_missing(file_path.clone(), nocfg) { 0u8 } else { 1u8 }
+                if ensure_pcal_cfg(file_path.clone(), nocfg) { 0u8 } else { 1u8 }
             }
         },
     }
@@ -4111,7 +4144,7 @@ priv fn next_random_seed(seed: u64) -> u64 {
     if n == 0 { 1 } else { n }
 }
 
-pub fn simulate_parity(m: Module, invariants: Vec<str>, init_name: str, next_name: str, max_depth: u64, seed: u64, traces: u64, check_deadlock: bool, generate: bool, sim_file: str, aril: u64, max_states: Option<u64>, constraints: Vec<str>) -> CheckResult needs { std.sys.Fs } fails { EvalError } {
+pub fn simulate_parity(m: Module, invariants: Vec<str>, init_name: str, next_name: str, max_depth: u64, seed: u64, traces: u64, check_deadlock: bool, generate: bool, sim_file: str, aril: u64, max_states: Option<u64>, constraints: Vec<str>, action_constraints: Vec<str>) -> CheckResult needs { std.sys.Fs } fails { EvalError } {
     let inits_raw = initial_states(m.clone(), init_name.clone())?
     let inits: Vec<State> = []
     for st in inits_raw {
@@ -4175,7 +4208,7 @@ pub fn simulate_parity(m: Module, invariants: Vec<str>, init_name: str, next_nam
             let succs_raw = successors(m.clone(), next_name.clone(), cur.clone())?
             let succs: Vec<State> = []
             for st in succs_raw {
-                if state_constraint_holds(m.clone(), constraints.clone(), st.clone())? {
+                if action_constraint_holds(m.clone(), action_constraints.clone(), cur.clone(), st.clone())? && state_constraint_holds(m.clone(), constraints.clone(), st.clone())? {
                     succs.push(st.clone())
                 }
             }
@@ -4860,7 +4893,7 @@ priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs
                     if cfg.properties.len() > 0 {
                         error_result("simulation does not support PROPERTY; use a CONJUNCTIVE PROPERTY or run without -simulate".clone())
                     } else {
-                        simulate_parity(module.clone(), invariants.clone(), init_name.clone(), next_name.clone(), sim_depth, sim_seed, sim_traces_eff, deadlock_check, opts.generate, opts.sim_file.clone(), opts.aril, opts.max_states, cfg.constraints.clone())?
+                        simulate_parity(module.clone(), invariants.clone(), init_name.clone(), next_name.clone(), sim_depth, sim_seed, sim_traces_eff, deadlock_check, opts.generate, opts.sim_file.clone(), opts.aril, opts.max_states, cfg.constraints.clone(), cfg.action_constraints.clone())?
                     }
                 } catch {
                     EvalError { message } => eval_error_result(message),
