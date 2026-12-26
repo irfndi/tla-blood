@@ -1688,6 +1688,21 @@ def round5_eval_local_let_and_seq_override():
     assert r.returncode == 0, (r.returncode, d)
 
 
+@case
+def round6_eval_reuse_and_local_let():
+    r, d = check_counts(SPEC_DIR / 'Round6QuantReuse.tla', {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'Round6QuantReuse.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Round6LocalLetState.tla', {'status': 'ok', 'generated': 25, 'distinct': 8, 'depth': 4},
+                        ['--cfg', str(SPEC_DIR / 'Round6LocalLetState.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Round6LetInfixOp.tla', {'status': 'ok', 'generated': 5, 'distinct': 4, 'depth': 4},
+                        ['--cfg', str(SPEC_DIR / 'Round6LetInfixOp.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Round6QualOpArg.tla', {'status': 'ok', 'generated': 5, 'distinct': 4, 'depth': 4},
+                        ['--cfg', str(SPEC_DIR / 'Round6QualOpArg.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
 if __name__ == '__main__':
     sys.exit(main())
 
