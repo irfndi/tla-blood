@@ -1929,6 +1929,68 @@ def release_script_lock_resume_and_version_bump():
 
 
 @case
+def release_script_interpolated_report_version_bump():
+    def init_repo(name, report_text):
+        repo = Path(name)
+        repo.mkdir()
+        origin = Path(name + '-origin.git')
+        subprocess.run(['git', 'init', '--bare', '-b', 'main', str(origin)], check=True, capture_output=True)
+        subprocess.run(['git', 'init', '-b', 'main'], cwd=repo, check=True, capture_output=True)
+        (repo / 'scripts').mkdir()
+        for f in ('release.sh', 'check-version.sh'):
+            shutil.copy2(ROOT / 'scripts' / f, repo / 'scripts' / f)
+        (repo / 'src').mkdir()
+        (repo / 'src' / 'main.blood').write_text('const TOOL_VERSION: str = "0.3.0"\n')
+        (repo / 'src' / 'report.blood').write_text(report_text)
+        (repo / 'package.blood').write_text('package tla_blood {\n    version: "0.3.0"\n}\n')
+        (repo / 'CHANGELOG.md').write_text(
+            '# Changelog\n\n## [Unreleased]\n\n- thing\n\n'
+            '[Unreleased]: https://github.com/irfndi/tla-blood/compare/v0.3.0...HEAD\n'
+            '[0.3.0]: https://github.com/irfndi/tla-blood/releases/tag/v0.3.0\n')
+        subprocess.run(['git', 'config', 'user.name', 'tla-blood e2e'], cwd=repo, check=True)
+        subprocess.run(['git', 'config', 'user.email', 'e2e@example.invalid'], cwd=repo, check=True)
+        subprocess.run(['git', 'add', '-A'], cwd=repo, check=True)
+        subprocess.run(['git', 'commit', '-m', 'init'], cwd=repo, check=True, capture_output=True)
+        subprocess.run(['git', 'remote', 'add', 'origin', str(origin)], cwd=repo, check=True)
+        subprocess.run(['git', 'push', '-u', 'origin', 'main'], cwd=repo, check=True, capture_output=True)
+        return repo
+
+    with tempfile.TemporaryDirectory() as tmp:
+        interp = ('out.push("TLC2 Version 2.19 (tla-blood ${TOOL_VERSION})")\n'
+                  'out.push("x (tla-blood ${TOOL_VERSION}, Rust)")\n')
+        repo = init_repo(str(Path(tmp) / 'interp'), interp)
+        r = subprocess.run(['bash', str(repo / 'scripts' / 'release.sh'), '0.4.0'],
+                           cwd=repo, capture_output=True, text=True, timeout=60)
+        assert r.returncode == 0, (r.stdout, r.stderr)
+        assert 'version: "0.4.0"' in (repo / 'package.blood').read_text()
+        assert 'TOOL_VERSION: str = "0.4.0"' in (repo / 'src' / 'main.blood').read_text()
+        assert (repo / 'src' / 'report.blood').read_text() == interp
+        assert 'src/report.blood' in subprocess.run(['git', 'ls-files'], cwd=repo,
+                                                    capture_output=True, text=True, check=True).stdout
+        chk = subprocess.run(['bash', str(repo / 'scripts' / 'check-version.sh'), str(repo)],
+                             capture_output=True, text=True)
+        assert chk.returncode == 0, (chk.stdout, chk.stderr)
+        tags = subprocess.run(['git', 'ls-remote', '--tags', 'origin'], cwd=repo,
+                              capture_output=True, text=True, check=True).stdout
+        assert 'refs/tags/v0.4.0' in tags
+
+        nover = init_repo(str(Path(tmp) / 'nover'), 'out.push("(tla-blood unknown)")\n')
+        chk = subprocess.run(['bash', str(nover / 'scripts' / 'check-version.sh'), str(nover)],
+                             capture_output=True, text=True)
+        assert chk.returncode != 0 and 'neither' in chk.stderr, (chk.returncode, chk.stdout, chk.stderr)
+        r = subprocess.run(['bash', str(nover / 'scripts' / 'release.sh'), '0.4.0'],
+                           cwd=nover, capture_output=True, text=True, timeout=60)
+        assert r.returncode != 0 and 'no version source found in src/report.blood' in r.stderr, (r.returncode, r.stdout, r.stderr)
+        assert 'version: "0.3.0"' in (nover / 'package.blood').read_text()
+        assert 'TOOL_VERSION: str = "0.3.0"' in (nover / 'src' / 'main.blood').read_text()
+
+        stale = init_repo(str(Path(tmp) / 'stale'), 'out.push("(tla-blood 0.2.0)")\n')
+        r = subprocess.run(['bash', str(stale / 'scripts' / 'release.sh'), '0.4.0'],
+                           cwd=stale, capture_output=True, text=True, timeout=60)
+        assert r.returncode != 0 and 'none matches current 0.3.0' in r.stderr, (r.returncode, r.stdout, r.stderr)
+
+
+@case
 def ci_and_release_workflow_contract():
     ci = (ROOT / '.github' / 'workflows' / 'ci.yml').read_text()
     assert 'tools/e2e.py --binary' in ci

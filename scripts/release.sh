@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Cut a release: bump the version in package.blood (and the version literals in
-# src/main.blood and src/report.blood), rotate CHANGELOG.md, commit, tag vX.Y.Z
+# Cut a release: bump the version in package.blood (and the TOOL_VERSION and
+# version-literal sources in src/main.blood and src/report.blood), rotate CHANGELOG.md, commit, tag vX.Y.Z
 # and push. Pushing the tag runs .github/workflows/release.yml, which verifies
 # the tag, builds/tests the binary and publishes the GitHub release with
 # generated notes.
@@ -124,7 +124,7 @@ if [ "$dry_run" -eq 1 ]; then
     echo "  push main and tag $tag (triggers the release workflow)"
   else
     echo "dry run: $current -> $version"
-    echo "  update package.blood, src/main.blood TOOL_VERSION and src/report.blood version literals to \"$version\""
+    echo "  update package.blood, src/main.blood TOOL_VERSION and any src/report.blood version literals to \"$version\" (a report that interpolates \${TOOL_VERSION} follows automatically)"
     echo "  rotate CHANGELOG.md: add '## [$version] - $date_utc' under Unreleased"
     echo "  commit 'chore(release): $tag'"
     echo "  tag $tag and push main + tag (triggers the release workflow)"
@@ -140,26 +140,40 @@ from pathlib import Path
 cur, new = sys.argv[1], sys.argv[2]
 pkg = Path("package.blood")
 text = pkg.read_text()
-updated, n = re.subn(r'(^\s*version:\s*")[^"]*(")',
-                     lambda m: m.group(1) + new + m.group(2), text, count=1, flags=re.M)
+pkg_updated, n = re.subn(r'(^\s*version:\s*")[^"]*(")',
+                         lambda m: m.group(1) + new + m.group(2), text, count=1, flags=re.M)
 if n != 1:
     raise SystemExit("error: version entry not found in package.blood")
-pkg.write_text(updated)
 
 main = Path("src/main.blood")
 text = main.read_text()
-updated, n = re.subn(r'(const TOOL_VERSION: str = ")[^"]*(")',
-                     lambda m: m.group(1) + new + m.group(2), text, count=1)
+main_updated, n = re.subn(r'(const TOOL_VERSION: str = ")[^"]*(")',
+                          lambda m: m.group(1) + new + m.group(2), text, count=1)
 if n != 1:
     raise SystemExit("error: TOOL_VERSION not found in src/main.blood")
-main.write_text(updated)
 
 report = Path("src/report.blood")
-text = report.read_text()
-updated, n = re.subn(r'tla-blood ' + re.escape(cur) + r'(?=[)",\s])', 'tla-blood ' + new, text)
-if n == 0:
-    raise SystemExit("error: no tla-blood version literals found in src/report.blood")
-report.write_text(updated)
+report_updated = None
+if report.exists():
+    text = report.read_text()
+    updated, n = re.subn(r'tla-blood ' + re.escape(cur) + r'(?=[)",\s])', 'tla-blood ' + new, text)
+    if n > 0:
+        report_updated = updated
+    elif "${TOOL_VERSION}" in text:
+        pass
+    else:
+        stale = sorted(set(re.findall(r'tla-blood (\d[0-9A-Za-z.-]*)', text)))
+        if stale:
+            raise SystemExit("error: src/report.blood has tla-blood version literals ("
+                             + ", ".join(stale) + ") but none matches current " + cur
+                             + "; update them or interpolate ${TOOL_VERSION}")
+        raise SystemExit("error: no version source found in src/report.blood "
+                         "(expected 'tla-blood <version>' literals or ${TOOL_VERSION} interpolation)")
+
+pkg.write_text(pkg_updated)
+main.write_text(main_updated)
+if report_updated is not None:
+    report.write_text(report_updated)
 PY
 
   tmp_changelog="$(mktemp "${TMPDIR:-/tmp}/tla-release-changelog.XXXXXX")"
@@ -198,7 +212,10 @@ PY
     tmp_changelog=""
   fi
 
-  git add package.blood CHANGELOG.md src/main.blood src/report.blood
+  git add package.blood CHANGELOG.md src/main.blood
+  if [ -f src/report.blood ]; then
+    git add src/report.blood
+  fi
   git commit -m "chore(release): $tag"
   git tag -a "$tag" -m "tla-blood $tag"
 fi
