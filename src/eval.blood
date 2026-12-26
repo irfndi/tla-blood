@@ -3200,7 +3200,129 @@ priv fn tlc_io_csv_read(columns: Vec<str>, delim: str, env: Env, path: str) -> V
     Value.Seq(recs)
 }
 
+
+priv fn eval_op_call_generic(m: Module, name: str, args: view Vec<Expr>, move env: Env) -> Vec<Outcome> fails { EvalError } {
+    if args.len() == 0 && m.cached.lookup(name.clone()) is .Some(v) {
+        return outcome(v, env)
+    }
+    match find_with_arity_idx(m, name.clone(), args.len()) {
+        .None => fail EvalError { message: "unknown operator '$name'" },
+        .Some(idx) => {
+            if m.defs[idx].params.len() != args.len() {
+                fail EvalError { message: "'$name' takes ${m.defs[idx].params.len()} arguments, got ${args.len()}" }
+            }
+            let sym_unbound = false
+            for i in 0..args.len() {
+                let a = args[i]
+                if expr_arg_is_unbound(m, env, a) { sym_unbound = true }
+            }
+            if sym_unbound && m.defs[idx].params.len() == args.len() && m.defs[idx].params.len() > 0 {
+                let subs: Vec<(str, Expr)> = []
+                for i in 0..args.len() {
+                    subs.push((m.defs[idx].params[i].clone(), args[i].clone()))
+                }
+                let body = subst_expr(m.defs[idx].body.clone(), subs, [])
+                let caller = env.clone()
+                let e3 = bump_depth(m, env)?
+                let outs = eval_expr(m, body, e3)?
+                let restored: Vec<Outcome> = []
+                for o in outs { restored.push(restore_scope(caller.clone(), o)) }
+                return restored
+            }
+            let base_locals = env.locals.len()
+            let base_oplocals = env.oplocals.len()
+            let base_aliases = env.aliases.len()
+            let e2 = bind_call_args(m, idx, args, env)?
+            let saved = e2.depth
+            let e3 = bump_depth(m, e2)?
+            let outs = eval_expr(m, m.defs[idx].body, e3)?
+            let restored: Vec<Outcome> = []
+            for o in move outs {
+                let eo = o.env
+                eo.depth = saved
+                eo.locals.truncate(base_locals)
+                eo.oplocals.truncate(base_oplocals)
+                eo.aliases.truncate(base_aliases)
+                restored.push(Outcome { value: o.value, env: eo })
+            }
+            restored
+        },
+    }
+}
+
+priv fn is_builtin_op_name(name: str) -> bool {
+    let n = name.len()
+    if n == 1 {
+        return name == "!" || name == "&" || name == "^" || name == "|"
+    }
+    if n == 2 {
+        return name == ":>" || name == "@@" || name == "^^"
+    }
+    if n == 3 {
+        return name == "(+)" || name == "(-)" || name == "Len" || name == "Max" || name == "Min" || name == "Seq" || name == "\\X"
+    }
+    if n == 4 {
+        return name == "Head" || name == "Last" || name == "Tail" || name == "atoi"
+    }
+    if n == 5 {
+        return name == "BagIn" || name == "Front" || name == "IOEnv" || name == "Print" || name == "Range" || name == "SeqOf" || name == "Seq_n" || name == "ToSet" || name == "UNION"
+    }
+    if n == 6 {
+        return name == "Append" || name == "Assert" || name == "DOMAIN" || name == "IOExec" || name == "PrintT" || name == "SUBSET" || name == "SubSeq" || name == "SumBag" || name == "SumSet" || name == "TLCGet" || name == "TLCSet" || name == "\\circ"
+    }
+    if n == 7 {
+        return name == "AssertT" || name == "CSVRead" || name == "ENABLED" || name == "Flatten" || name == "FoldBag" || name == "FoldSeq" || name == "FoldSet" || name == "Reverse" || name == "SortSeq" || name == "TLCEval" || name == "\\equiv" || name == "\\oplus" || name == "kSubset"
+    }
+    if n == 8 {
+        return name == "BagOfAll" || name == "BagToSet" || name == "CSVWrite" || name == "Contains" || name == "FoldLeft" || name == "FunAsSeq" || name == "IsPrefix" || name == "Quantify" || name == "RemoveAt" || name == "Restrict" || name == "SetToBag" || name == "SetToSeq" || name == "TLCCache" || name == "TLCDefer" || name == "ToString" || name == "\\ominus"
+    }
+    if n == 9 {
+        return name == "BitwiseOr" || name == "FoldRight" || name == "ReduceSeq" || name == "ReduceSet" || name == "SelectSeq" || name == "ShiftLeft"
+    }
+    if n == 10 {
+        return name == "BitwiseAnd" || name == "BitwiseXor" || name == "BoundedSeq" || name == "CSVRecords" || name == "ProductSet" || name == "ShiftRight"
+    }
+    if n == 11 {
+        return name == "Cardinality" || name == "IOSerialize" || name == "IsFiniteSet" || name == "IsInjective"
+    }
+    if n == 12 {
+        return name == "Permutations" || name == "RandomSubset" || name == "SetToSortSeq" || name == "\\sqsubseteq"
+    }
+    if n == 13 {
+        return name == "IODeserialize" || name == "JsonSerialize" || name == "PickSuccessor" || name == "RandomElement" || name == "TLCModelValue"
+    }
+    if n == 14 {
+        return name == "CSVWriteRecord"
+    }
+    if n == 15 {
+        return name == "JsonDeserialize" || name == "TLCGetOrDefault" || name == "ndJsonSerialize"
+    }
+    if n == 17 {
+        return name == "ndJsonDeserialize"
+    }
+    false
+}
+
 priv fn eval_op_call(m: Module, name: str, args: view Vec<Expr>, move env: Env) -> Vec<Outcome> fails { EvalError } {
+    if is_builtin_op_name(name) {
+        return eval_builtin_op_call(m, name, args, env)?
+    }
+    if op_local_lookup(env, name.clone()) is .Some(opexpr) {
+        let vals: Vec<Value> = []
+        let cur = env
+        for i in 0..args.len() {
+            let a = args[i]
+            let o = eval_single(m, a, move cur)?
+            vals.push(o.value)
+            cur = o.env
+        }
+        let v = apply_operator(m, opexpr, vals, cur)?
+        return outcome(v, cur)
+    }
+    eval_op_call_generic(m, name, args, env)?
+}
+
+priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move env: Env) -> Vec<Outcome> fails { EvalError } {
     if (name == "^^" || name == "&" || name == "|" || name == "BitwiseAnd" || name == "BitwiseOr" || name == "BitwiseXor" || name == "ShiftLeft" || name == "ShiftRight") && args.len() == 2 {
         let lo = eval_single(m, args[0], env)?
         let ro = eval_single(m, args[1], lo.env.clone())?
@@ -4433,53 +4555,10 @@ priv fn eval_op_call(m: Module, name: str, args: view Vec<Expr>, move env: Env) 
             _ => fail EvalError { message: "unsupported ! application" },
         }
     }
-    if args.len() == 0 && m.cached.lookup(name.clone()) is .Some(v) {
-        return outcome(v, env)
-    }
-    match find_with_arity_idx(m, name.clone(), args.len()) {
-        .None => fail EvalError { message: "unknown operator '$name'" },
-        .Some(idx) => {
-            if m.defs[idx].params.len() != args.len() {
-                fail EvalError { message: "'$name' takes ${m.defs[idx].params.len()} arguments, got ${args.len()}" }
-            }
-            let sym_unbound = false
-            for i in 0..args.len() {
-                let a = args[i]
-                if expr_arg_is_unbound(m, env, a) { sym_unbound = true }
-            }
-            if sym_unbound && m.defs[idx].params.len() == args.len() && m.defs[idx].params.len() > 0 {
-                let subs: Vec<(str, Expr)> = []
-                for i in 0..args.len() {
-                    subs.push((m.defs[idx].params[i].clone(), args[i].clone()))
-                }
-                let body = subst_expr(m.defs[idx].body.clone(), subs, [])
-                let caller = env.clone()
-                let e3 = bump_depth(m, env)?
-                let outs = eval_expr(m, body, e3)?
-                let restored: Vec<Outcome> = []
-                for o in outs { restored.push(restore_scope(caller.clone(), o)) }
-                return restored
-            }
-            let base_locals = env.locals.len()
-            let base_oplocals = env.oplocals.len()
-            let base_aliases = env.aliases.len()
-            let e2 = bind_call_args(m, idx, args, env)?
-            let saved = e2.depth
-            let e3 = bump_depth(m, e2)?
-            let outs = eval_expr(m, m.defs[idx].body, e3)?
-            let restored: Vec<Outcome> = []
-            for o in move outs {
-                let eo = o.env
-                eo.depth = saved
-                eo.locals.truncate(base_locals)
-                eo.oplocals.truncate(base_oplocals)
-                eo.aliases.truncate(base_aliases)
-                restored.push(Outcome { value: o.value, env: eo })
-            }
-            restored
-        },
-    }
+    eval_op_call_generic(m, name, args, env)?
 }
+
+
 
 
 priv fn expr_arg_is_total(e: view Expr) -> bool {
@@ -4531,6 +4610,48 @@ priv fn expr_may_touch_next(m: Module, e: view Expr, depth: u64) -> bool {
 }
 
 priv fn bind_call_args(m: Module, idx: u64, args: view Vec<Expr>, move env: Env) -> Env fails { EvalError } {
+    let nparams = m.defs[idx].params.len()
+    let simple = args.len() == nparams
+    if simple {
+        for i in 0..args.len() {
+            match args[i] {
+                Expr.Int(_) => (),
+                Expr.Bool(_) => (),
+                Expr.Str(_) => (),
+                Expr.Var(n) => {
+                    if !has_local(env, n.clone()) && !env.vars.contains(n.clone()) && !is_module_var(m, n.clone()) {
+                        simple = false
+                    }
+                },
+                _ => { simple = false },
+            }
+        }
+    }
+    if simple {
+        let vals: Vec<Value> = []
+        let cur = env
+        for i in 0..args.len() {
+            let o = eval_single(m, args[i], move cur)?
+            cur = o.env
+            vals.push(o.value)
+        }
+        let k = 0
+        for v in move vals {
+            let pname = m.defs[idx].params[k].clone()
+            cur.locals.push((pname.clone(), move v))
+            match args[k] {
+                Expr.Var(av) => {
+                    let target = canonical_name(cur, av)
+                    if is_module_var(m, target) {
+                        cur.aliases.push((pname.clone(), target))
+                    }
+                },
+                _ => (),
+            }
+            k += 1
+        }
+        return cur
+    }
     let opexprs: Vec<Option<Expr>> = []
     let argnames: Vec<Option<str>> = []
     let thunk_flags: Vec<bool> = []
@@ -4702,6 +4823,20 @@ fn eval_single(m: Module, e: view Expr, move env: Env) -> Outcome fails { EvalEr
             }
         },
         Expr.Field(base, name) => {
+            match base {
+                Expr.Var(vn) => {
+                    if !has_local(env, vn.clone()) && op_local_lookup(env, vn.clone()) is .None {
+                        match env.vars.get_view_str(vn.clone()) {
+                            .Some(vv) => match view_field(vv, name)? {
+                                .Some(fv) => return Outcome { value: fv, env },
+                                .None => (),
+                            },
+                            .None => (),
+                        }
+                    }
+                },
+                _ => (),
+            }
             let bo = eval_single(m, base, move env)?
             let v = match bo.value {
                 Value.Rec(fields) => match rec_lookup(fields, name) {
@@ -4720,7 +4855,7 @@ fn eval_single(m: Module, e: view Expr, move env: Env) -> Outcome fails { EvalEr
             match f {
                 Expr.Var(name) => {
                     if !has_local(env, name.clone()) && op_local_lookup(env, name.clone()) is .None && env.vars.contains(name.clone()) {
-                        let (keys, cur) = eval_arg_keys(m, args.clone(), env)?
+                        let (keys, cur) = eval_arg_keys(m, args, env)?
                         let key = if keys.len() == 1 { keys[0].clone() } else { Value.Tuple(keys.clone()) }
                         match cur.vars.get_view_str(name.clone()) {
                             .Some(vv) => match vv.clone() {
@@ -4968,6 +5103,23 @@ priv fn find_with_arity_idx(m: Module, name: str, n: u64) -> Option<u64> {
             return .Some(i)
         },
         .None => (),
+    }
+    if m.index.len() > 0 {
+        if n == 2 {
+            match m.index.lookup("${name}#${n}") {
+                .Some(j) => return .Some(j),
+                .None => (),
+            }
+            let alt1 = "infix:${name}"
+            let alt2 = "infix:(${name})"
+            if m.index.lookup(alt1) is .Some(k1) {
+                return .Some(k1)
+            }
+            if m.index.lookup(alt2) is .Some(k2) {
+                return .Some(k2)
+            }
+        }
+        return .None
     }
     let exact: Option<u64> = .None
     let any_name: Option<u64> = .None
@@ -5222,7 +5374,7 @@ priv fn eval_apply(m: Module, f: view Expr, args: view Vec<Expr>, move env: Env)
     match f {
         Expr.Var(name) => {
             if !has_local(env, name.clone()) && op_local_lookup(env, name.clone()) is .None && env.vars.contains(name.clone()) {
-                let (keys, cur) = eval_arg_keys(m, args.clone(), env)?
+                let (keys, cur) = eval_arg_keys(m, args, env)?
                 let key = if keys.len() == 1 { keys[0].clone() } else { Value.Tuple(keys.clone()) }
                 match cur.vars.get_view_str(name.clone()) {
                     .Some(vv) => {
@@ -6542,38 +6694,156 @@ priv fn deref_def_expr(m: Module, e: view Expr, depth: u64) -> Expr {
     }
 }
 
+priv fn eq_side_may_expand(m: Module, e: view Expr, depth: u64) -> bool {
+    if depth > 6 { return true }
+    match e {
+        Expr.PrimeExpr(_) => true,
+        Expr.Var(n) => match m.index.lookup(n.clone()) {
+            .Some(i) => {
+                let d = m.defs[i]
+                if d.params.len() == 0 { eq_side_may_expand(m, d.body, depth + 1) } else { false }
+            },
+            .None => false,
+        },
+        Expr.OpCall(n, args) => {
+            if n == "!" && args.len() == 2 { return true }
+            if args.len() == 0 {
+                match m.index.lookup(n.clone()) {
+                    .Some(i) => {
+                        let d = m.defs[i]
+                        if d.params.len() == 0 { eq_side_may_expand(m, d.body, depth + 1) } else { false }
+                    },
+                    .None => false,
+                }
+            } else {
+                false
+            }
+        },
+        Expr.Apply(f, args) => match f {
+            Expr.Var(n) => match m.index.lookup(n.clone()) {
+                .Some(i) => {
+                    let d = m.defs[i]
+                    if d.params.len() == args.len() {
+                        match d.body {
+                            Expr.Var(p) => {
+                                for k in 0..d.params.len() {
+                                    if d.params[k] == p {
+                                        return eq_side_may_expand(m, args[k], depth + 1)
+                                    }
+                                }
+                                false
+                            },
+                            _ => false,
+                        }
+                    } else {
+                        false
+                    }
+                },
+                .None => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn eq_side_special(m: Module, env: Env, e: view Expr, depth: u64) -> bool {
+    if depth > 6 { return true }
+    match e {
+        Expr.Prime(_) => true,
+        Expr.PrimeExpr(_) => true,
+        Expr.Var(n) => {
+            if has_local(env, n.clone()) || env.vars.contains(n.clone()) {
+                m.index.lookup(n.clone()) is .Some(_)
+            } else {
+                if m.index.lookup(n.clone()) is .Some(i) {
+                    let d = m.defs[i]
+                    if d.params.len() == 0 { eq_side_special(m, env, d.body, depth + 1) } else { false }
+                } else {
+                    is_module_var(m, n.clone())
+                }
+            }
+        },
+        Expr.OpCall(n, args) => {
+            if n == "!" && args.len() == 2 { return true }
+            if args.len() == 0 {
+                match m.index.lookup(n.clone()) {
+                    .Some(i) => {
+                        let d = m.defs[i]
+                        if d.params.len() == 0 { eq_side_special(m, env, d.body, depth + 1) } else { false }
+                    },
+                    .None => false,
+                }
+            } else {
+                false
+            }
+        },
+        Expr.Apply(f, args) => match f {
+            Expr.Var(n) => match m.index.lookup(n.clone()) {
+                .Some(i) => {
+                    let d = m.defs[i]
+                    if d.params.len() == args.len() {
+                        match d.body {
+                            Expr.Var(p) => {
+                                for k in 0..d.params.len() {
+                                    if d.params[k] == p {
+                                        return eq_side_special(m, env, args[k], depth + 1)
+                                    }
+                                }
+                                false
+                            },
+                            _ => false,
+                        }
+                    } else {
+                        false
+                    }
+                },
+                .None => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 priv fn eval_eq(m: Module, left: view Expr, right: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
-    match left.clone() {
+    if !eq_side_special(m, env, left, 0) && !eq_side_special(m, env, right, 0) {
+        return eval_eq_plain(m, left, right, move env)?
+    }
+    match left {
         Expr.Prime(pname) => {
             let target = canonical_name(env, resolve_prime_env(m, env, pname.clone()))
             let ro = eval_single(m, right, move env)?
             return bind_next(ro.env, target, ro.value)
         },
         Expr.Var(vname) => {
-            if m.find(vname.clone()) is .None && is_unbound_var(m, env, vname.clone()) {
+            if m.index.lookup(vname.clone()) is .None && is_unbound_var(m, env, vname.clone()) {
                 let ro = eval_single(m, right, env.clone())?
                 return bind_name(move env, vname.clone(), ro.value, Value.Bool(true))
             }
         },
         _ => (),
     }
-    match right.clone() {
+    match right {
         Expr.Prime(pname) => {
             let target = canonical_name(env, resolve_prime_env(m, env, pname.clone()))
             let lo = eval_single(m, left, move env)?
             return bind_next(lo.env, target, lo.value)
         },
         Expr.Var(vname) => {
-            if m.find(vname.clone()) is .None && is_unbound_var(m, env, vname.clone()) {
+            if m.index.lookup(vname.clone()) is .None && is_unbound_var(m, env, vname.clone()) {
                 let lo = eval_single(m, left, env.clone())?
                 return bind_name(move env, vname.clone(), lo.value, Value.Bool(true))
             }
         },
         _ => (),
     }
-    let left = normalize_prime_expr(m, deref_def_expr(m, expand_identity(m, left.clone()), 0))
-    let right = normalize_prime_expr(m, deref_def_expr(m, expand_identity(m, right.clone()), 0))
-    match prime_of(left.clone()) {
+    if !eq_side_may_expand(m, left, 0) && !eq_side_may_expand(m, right, 0) {
+        return eval_eq_plain(m, left, right, move env)?
+    }
+    let left = normalize_prime_expr(m, deref_def_expr(m, expand_identity(m, left), 0))
+    let right = normalize_prime_expr(m, deref_def_expr(m, expand_identity(m, right), 0))
+    match prime_of(left) {
         .Some(pn) => {
             let target = canonical_name(env, resolve_prime_env(m, env, pn.clone()))
             let ro = eval_single(m, right, move env)?
@@ -6611,11 +6881,12 @@ priv fn eval_eq(m: Module, left: view Expr, right: view Expr, move env: Env) -> 
 }
 
 fn bind_next(move env: Env, name: str, value: Value) -> Vec<Outcome> {
-    if env.next.lookup(name.clone()) is .Some(old) {
-        outcome(Value.Bool(value_eq(old, value.clone())), env)
-    } else {
-        env.next.insert(name.clone(), value.clone())
-        outcome(Value.Bool(true), env)
+    match env.next.lookup(name) {
+        .Some(old) => outcome(Value.Bool(value_eq(old, value)), env),
+        .None => {
+            env.next.insert(name.clone(), value.clone())
+            outcome(Value.Bool(true), env)
+        },
     }
 }
 
