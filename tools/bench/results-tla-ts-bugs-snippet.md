@@ -1,14 +1,10 @@
-# tla-ts bug corpus — `snippet` sweep
+# tla-blood benchmark results
 
-987 reports, 3.7s.
+Raw: 0/0 cases produce ok/violated (0.0%), elapsed 0s, everystate=off.
+| source | cases | pass | violated | error | timeout | es compared | match | mismatch | es-error (tb ok) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 
-| outcome | count | share |
-|---|---:|---:|
-| incomplete | 987 | 100.0% |
+## Failure groups (tla-blood errors, normalised)
 
-## Top errors
-
-| count | message |
-|---:|---|
-| 929 | `unknown operator 'ApplyTo'` |
-| 58 | `unknown operator 'Next' for Next` |
+| count | error | sources | minimal repro |
+|---:|---|---|---|

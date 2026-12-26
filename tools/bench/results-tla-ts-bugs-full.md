@@ -1,17 +1,10 @@
-# tla-ts bug corpus — `full` sweep
+# tla-blood benchmark results
 
-987 reports, 448.1s.
+Raw: 0/0 cases produce ok/violated (0.0%), elapsed 0s, everystate=off.
+| source | cases | pass | violated | error | timeout | es compared | match | mismatch | es-error (tb ok) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 
-| outcome | count | share |
-|---|---:|---:|
-| not-built | 910 | 92.2% |
-| timeout | 48 | 4.9% |
-| error | 28 | 2.8% |
-| no-result | 1 | 0.1% |
+## Failure groups (tla-blood errors, normalised)
 
-## Top errors
-
-| count | message |
-|---:|---|
-| 28 | `evaluation recursion limit exceeded` |
-| 1 | `blood crash: SIGSEGV (signal 11) addr=0x7ffff3728f90 (possible stack overflow)` |
+| count | error | sources | minimal repro |
+|---:|---|---|---|

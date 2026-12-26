@@ -7,6 +7,10 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
   release:
     runs-on: ubuntu-latest
@@ -48,6 +52,9 @@ jobs:
             exit 1
           fi
 
+      - name: Verify version literals match package.blood
+        run: BINARY=./tla-blood scripts/check-version.sh
+
       - name: Publish GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
@@ -55,7 +62,11 @@ jobs:
           tag="$GITHUB_REF_NAME"
           asset="tla-blood-${tag}-linux-x86_64"
           cp ./tla-blood "$asset"
-          gh release create "$tag" "$asset" \
-            --title "tla-blood $tag" \
-            --generate-notes \
-            --verify-tag
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" "$asset" --clobber
+          else
+            gh release create "$tag" "$asset" \
+              --title "tla-blood $tag" \
+              --generate-notes \
+              --verify-tag
+          fi

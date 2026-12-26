@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# Cut a release: bump the version in package.blood, rotate CHANGELOG.md,
-# commit, tag vX.Y.Z and push. Pushing the tag runs .github/workflows/release.yml,
-# which verifies the tag, builds/tests the binary and publishes the GitHub release
-# with generated notes.
+# Cut a release: bump the version in package.blood (and the version literals in
+# src/main.blood and src/report.blood), rotate CHANGELOG.md, commit, tag vX.Y.Z
+# and push. Pushing the tag runs .github/workflows/release.yml, which verifies
+# the tag, builds/tests the binary and publishes the GitHub release with
+# generated notes.
 #
 # Usage: scripts/release.sh <version> [--dry-run]
 #   <version>  SemVer without a leading "v" (e.g. 0.0.2 or 0.1.0-rc.1)
@@ -40,23 +41,63 @@ fi
 root="$(git rev-parse --show-toplevel)"
 cd "$root"
 
+# Serialize concurrent release runs for this checkout (fail fast instead of racing).
+lock_file="$(git rev-parse --git-dir)/tla-release.lock"
+lock_dir=""
+tmp_changelog=""
+cleanup() {
+  [ -n "$tmp_changelog" ] && rm -f -- "$tmp_changelog" 2>/dev/null || :
+  [ -n "$lock_dir" ] && rmdir -- "$lock_dir" 2>/dev/null || :
+}
+trap cleanup EXIT
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"$lock_file"
+  if ! flock -n 9; then
+    echo "error: another release is already in progress (lock $lock_file is held)" >&2
+    exit 1
+  fi
+else
+  lock_dir="$lock_file.d"
+  if ! mkdir -- "$lock_dir" 2>/dev/null; then
+    echo "error: another release is already in progress (lock $lock_dir is held)" >&2
+    exit 1
+  fi
+fi
+
 current="$(sed -n 's/^[[:space:]]*version:[[:space:]]*"\([^"]*\)".*/\1/p' package.blood | head -n1)"
 if [ -z "$current" ]; then
   echo "error: could not read version from package.blood" >&2
   exit 1
 fi
+
+# A version already committed+tagged locally but not pushed is resumed:
+# the missing push is completed instead of refusing as "already at".
+resume=0
 if [ "$version" = "$current" ]; then
-  echo "error: package.blood is already at $version; pass the next version" >&2
-  exit 1
-fi
-newest="$(printf '%s\n%s\n' "$current" "$version" | sort -V | tail -n1)"
-if [ "$newest" != "$version" ]; then
-  echo "error: $version is not newer than current version $current" >&2
-  exit 1
-fi
-if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
-  echo "error: tag v$version already exists locally" >&2
-  exit 1
+  if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
+    resume=1
+    if ! grep -q "^## \[$version\]" CHANGELOG.md; then
+      echo "error: package.blood is already at $version but CHANGELOG.md has no [$version] section" >&2
+      exit 1
+    fi
+  else
+    echo "error: package.blood is already at $version; pass the next version" >&2
+    exit 1
+  fi
+else
+  newest="$(printf '%s\n%s\n' "$current" "$version" | sort -V | tail -n1)"
+  if [ "$newest" != "$version" ]; then
+    echo "error: $version is not newer than current version $current" >&2
+    exit 1
+  fi
+  if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
+    echo "error: tag v$version already exists locally" >&2
+    exit 1
+  fi
+  if [ -n "$(git ls-remote --tags origin "refs/tags/v$version" 2>/dev/null)" ]; then
+    echo "error: tag v$version already exists on origin" >&2
+    exit 1
+  fi
 fi
 if [ -n "$(git status --porcelain)" ]; then
   echo "error: working tree is not clean; commit or stash first" >&2
@@ -69,7 +110,7 @@ if [ "$branch" != "main" ]; then
   exit 1
 fi
 
-if ! grep -q '^## \[Unreleased\]' CHANGELOG.md; then
+if [ "$resume" -eq 0 ] && ! grep -q '^## \[Unreleased\]' CHANGELOG.md; then
   echo "error: CHANGELOG.md has no '## [Unreleased]' section" >&2
   exit 1
 fi
@@ -78,53 +119,95 @@ date_utc="$(date -u +%F)"
 tag="v$version"
 
 if [ "$dry_run" -eq 1 ]; then
-  echo "dry run: $current -> $version"
-  echo "  update package.blood version to \"$version\""
-  echo "  rotate CHANGELOG.md: add '## [$version] - $date_utc' under Unreleased"
-  echo "  commit 'chore(release): $tag'"
-  echo "  tag $tag and push main + tag (triggers the release workflow)"
+  if [ "$resume" -eq 1 ]; then
+    echo "dry run: resume push of existing $tag"
+    echo "  push main and tag $tag (triggers the release workflow)"
+  else
+    echo "dry run: $current -> $version"
+    echo "  update package.blood, src/main.blood TOOL_VERSION and src/report.blood version literals to \"$version\""
+    echo "  rotate CHANGELOG.md: add '## [$version] - $date_utc' under Unreleased"
+    echo "  commit 'chore(release): $tag'"
+    echo "  tag $tag and push main + tag (triggers the release workflow)"
+  fi
   exit 0
 fi
 
-sed -i.bak "s/^\([[:space:]]*version:[[:space:]]*\)\"$current\"/\1\"$version\"/" package.blood
-rm -f package.blood.bak
+if [ "$resume" -eq 0 ]; then
+  python3 - "$current" "$version" <<'PY'
+import re, sys
+from pathlib import Path
 
-awk -v version="$version" -v date="$date_utc" '
-  !done && /^## \[Unreleased\]/ {
-    print
-    print ""
-    print "## [" version "] - " date
-    done = 1
-    next
-  }
-  { print }
-' CHANGELOG.md > CHANGELOG.md.tmp
-mv CHANGELOG.md.tmp CHANGELOG.md
+cur, new = sys.argv[1], sys.argv[2]
+pkg = Path("package.blood")
+text = pkg.read_text()
+updated, n = re.subn(r'(^\s*version:\s*")[^"]*(")',
+                     lambda m: m.group(1) + new + m.group(2), text, count=1, flags=re.M)
+if n != 1:
+    raise SystemExit("error: version entry not found in package.blood")
+pkg.write_text(updated)
 
-sed -i.bak "s|^\[Unreleased\]: .*|[Unreleased]: https://github.com/irfndi/tla-blood/compare/$tag...HEAD|" CHANGELOG.md
-rm -f CHANGELOG.md.bak
+main = Path("src/main.blood")
+text = main.read_text()
+updated, n = re.subn(r'(const TOOL_VERSION: str = ")[^"]*(")',
+                     lambda m: m.group(1) + new + m.group(2), text, count=1)
+if n != 1:
+    raise SystemExit("error: TOOL_VERSION not found in src/main.blood")
+main.write_text(updated)
 
-if ! grep -q "^\[$version\]: " CHANGELOG.md; then
-  awk -v version="$version" -v tag="$tag" '
-    !done && /^\[[0-9]+\.[0-9]+\.[0-9]+/ {
-      print "[" version "]: https://github.com/irfndi/tla-blood/releases/tag/" tag
+report = Path("src/report.blood")
+text = report.read_text()
+updated, n = re.subn(r'tla-blood ' + re.escape(cur) + r'(?=[)",\s])', 'tla-blood ' + new, text)
+if n == 0:
+    raise SystemExit("error: no tla-blood version literals found in src/report.blood")
+report.write_text(updated)
+PY
+
+  tmp_changelog="$(mktemp "${TMPDIR:-/tmp}/tla-release-changelog.XXXXXX")"
+  awk -v version="$version" -v date="$date_utc" '
+    !done && /^## \[Unreleased\]/ {
+      print
+      print ""
+      print "## [" version "] - " date
       done = 1
+      next
     }
     { print }
-    END {
-      if (!done) {
-        print ""
+  ' CHANGELOG.md > "$tmp_changelog"
+  mv "$tmp_changelog" CHANGELOG.md
+  tmp_changelog=""
+
+  sed -i.bak "s|^\[Unreleased\]: .*|[Unreleased]: https://github.com/irfndi/tla-blood/compare/$tag...HEAD|" CHANGELOG.md
+  rm -f CHANGELOG.md.bak
+
+  if ! grep -q "^\[$version\]: " CHANGELOG.md; then
+    tmp_changelog="$(mktemp "${TMPDIR:-/tmp}/tla-release-changelog.XXXXXX")"
+    awk -v version="$version" -v tag="$tag" '
+      !done && /^\[[0-9]+\.[0-9]+\.[0-9]+/ {
         print "[" version "]: https://github.com/irfndi/tla-blood/releases/tag/" tag
+        done = 1
       }
-    }
-  ' CHANGELOG.md > CHANGELOG.md.tmp
-  mv CHANGELOG.md.tmp CHANGELOG.md
+      { print }
+      END {
+        if (!done) {
+          print ""
+          print "[" version "]: https://github.com/irfndi/tla-blood/releases/tag/" tag
+        }
+      }
+    ' CHANGELOG.md > "$tmp_changelog"
+    mv "$tmp_changelog" CHANGELOG.md
+    tmp_changelog=""
+  fi
+
+  git add package.blood CHANGELOG.md src/main.blood src/report.blood
+  git commit -m "chore(release): $tag"
+  git tag -a "$tag" -m "tla-blood $tag"
 fi
 
-git add package.blood CHANGELOG.md
-git commit -m "chore(release): $tag"
-git tag -a "$tag" -m "tla-blood $tag"
 git push origin main
-git push origin "$tag"
+if [ -z "$(git ls-remote --tags origin "refs/tags/$tag" 2>/dev/null)" ]; then
+  git push origin "$tag"
+else
+  echo "Tag $tag already exists on origin; skipping tag push."
+fi
 
 echo "Pushed $tag. The Release workflow will verify the tag, build, test and publish the GitHub release."

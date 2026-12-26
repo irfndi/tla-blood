@@ -323,7 +323,14 @@ swap_symlink() {
     fi
   fi
   if [ "$mv_swap_flag" = "ln" ]; then
-    ln -sfn -- "$target" "$link_path"
+    _ln_tmp="$link_path.tmp.$$"
+    rm -f -- "$_ln_tmp" 2>/dev/null || :
+    if ln -s -- "$target" "$_ln_tmp" 2>/dev/null && mv -f -- "$_ln_tmp" "$link_path" 2>/dev/null; then
+      :
+    else
+      rm -f -- "$_ln_tmp" 2>/dev/null || :
+      ln -sfn -- "$target" "$link_path"
+    fi
   else
     ln -s -- "$target" "$swap_tmp/link"
     mv "$mv_swap_flag" -- "$swap_tmp/link" "$link_path"
@@ -472,6 +479,7 @@ main() {
       _rel_lock=$lock_dir
       lock_dir=""
       if [ ! -L "$_rel_lock" ] && [ -d "$_rel_lock" ]; then
+        rm -f -- "$_rel_lock/pid" 2>/dev/null || :
         rmdir -- "$_rel_lock" 2>/dev/null || :
       fi
     fi
@@ -509,6 +517,17 @@ main() {
   trap cleanup EXIT
   trap 'exit 130' INT
   trap 'exit 143' TERM
+
+
+    # Serialize all install.sh publication + default-switch work under one
+    # root-level atomic POSIX mkdir lock. Uses a distinct .lock.d directory so it
+    # does not collide with manage.blood's persistent flock file at
+    # .install-<ver>.lock; this serializes install.sh instances only (not
+    # manage.blood), so the nested-mv recovery below cleans up any concurrent
+    # publish race with `blood update` / `blood toolchain install`. The holder
+    # writes its pid so a lock left behind by a killed installer is stolen.
+    want_lock="$root/toolchains/.install.lock.d"
+    tries=0
 
   if is_install_complete "$target_dir" && is_provenance_match "$target_dir" "$repo"; then
     say "blood $ver is already installed at $target_dir"
@@ -604,17 +623,33 @@ main() {
     rm -f "$stage_payload/.archive-sha256"
     printf '%s\n' "$actual" > "$stage_payload/.archive-sha256"
     chmod 0755 "$stage_payload"
-
-    # Serialize install.sh publication per version using an atomic POSIX mkdir lock.
-    # Uses a distinct .lock.d directory so it does not collide with manage.blood's
-    # persistent flock file at .install-<ver>.lock; this serializes install.sh
-    # instances only (not manage.blood), so the nested-mv recovery below cleans up
-    # any concurrent publish race with `blood update` / `blood toolchain install`.
-    want_lock="$root/toolchains/.install-$ver.lock.d"
-    tries=0
     while ! mkdir -- "$want_lock" 2>/dev/null; do
       if [ -L "$want_lock" ] || [ -f "$want_lock" ] || [ -p "$want_lock" ] || [ -S "$want_lock" ] || [ -b "$want_lock" ] || [ -c "$want_lock" ]; then
         die "install lock path $want_lock exists and is not a directory"
+      fi
+      holder_pid=""
+      if [ -f "$want_lock/pid" ]; then
+        holder_pid=$(head -n 1 "$want_lock/pid" 2>/dev/null || true)
+      fi
+      steal=0
+      if [ -n "$holder_pid" ]; then
+        case "$holder_pid" in
+          *[!0-9]*) steal=1 ;;
+          *) kill -0 "$holder_pid" 2>/dev/null || steal=1 ;;
+        esac
+      else
+        tries=$((tries + 1))
+        if [ "$tries" -ge 5 ]; then
+          steal=1
+        fi
+      fi
+      if [ "$steal" -eq 1 ]; then
+        stale_lock="$want_lock.stale.$$"
+        if mv -- "$want_lock" "$stale_lock" 2>/dev/null; then
+          rm -rf -- "$stale_lock" 2>/dev/null || :
+          say "removed stale install lock $want_lock"
+          continue
+        fi
       fi
       tries=$((tries + 1))
       if [ "$tries" -ge 300 ]; then
@@ -623,6 +658,8 @@ main() {
       sleep 1
     done
     lock_dir=$want_lock
+    printf '%s\n' "$$" > "$lock_dir/pid" 2>/dev/null || :
+    tries=0
 
     published_concurrent=0
     if [ -e "$target_dir" ] || [ -L "$target_dir" ]; then
@@ -661,7 +698,6 @@ main() {
         say "Installed blood $ver to $target_dir"
       fi
     fi
-    release_lock
   fi
 
   if [ "$set_default" -eq 1 ]; then
@@ -681,6 +717,7 @@ main() {
     fi
     say "Set default toolchain to $ver ($root/bin/blood)"
   fi
+  release_lock
 
   if [ -n "${HOME:-}" ] && [ -f "$HOME/.local/bin/blood" ] && [ ! -L "$HOME/.local/bin/blood" ]; then
     say "Note: $HOME/.local/bin/blood already exists and may shadow this install; remove it or put $root/bin first in PATH."
