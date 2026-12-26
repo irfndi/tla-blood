@@ -1678,6 +1678,14 @@ def perf_wave4_regressions():
     assert r.returncode == 0, (r.returncode, d)
 
 
+@case
+def round5_eval_local_let_and_seq_override():
+    r, d = check_counts(SPEC_DIR / 'LocalLetOps.tla', {'status': 'ok', 'generated': 3, 'distinct': 3, 'depth': 3},
+                        ['--cfg', str(SPEC_DIR / 'LocalLetOps.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'SeqOverride.tla', {'status': 'ok', 'generated': 14, 'distinct': 7, 'depth': 1},
+                        ['--cfg', str(SPEC_DIR / 'SeqOverride.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
 
 
 if __name__ == '__main__':

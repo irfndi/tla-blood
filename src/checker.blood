@@ -157,7 +157,7 @@ priv fn state_key(m: Module, values: Vec<Value>) -> str {
 priv fn make_state(m: Module, values: Vec<Value>) -> State fails { EvalError } {
     let forced: Vec<Value> = []
     for i in 0..values.len() {
-        forced.push(force_value(m, values[i])?)
+        forced.push(force_value(m, values[i].clone())?)
     }
     let key = state_key(m, forced)
     State { values: forced, key }
@@ -1072,7 +1072,7 @@ priv struct SuccRegs {
     regs: Vec<(str, Value)>
 }
 
-priv fn successors_with_idx_regs(m: Module, next_idx: u64, cur: State, level: u64, trace: Vec<State>) -> SuccRegs fails { EvalError } {
+priv fn successors_with_idx_regs(m: Module, next_idx: u64, next_body: view Expr, cur: State, level: u64, trace: Vec<State>) -> SuccRegs fails { EvalError } {
     let env = env_from_state(m, cur)
     if level > 0 {
         env.locals.push(("__tlc_level", Value.Int(level.to_i64())))
@@ -1080,8 +1080,7 @@ priv fn successors_with_idx_regs(m: Module, next_idx: u64, cur: State, level: u6
     if trace.len() > 0 {
         env.locals.push(("Trace", states_trace_value(m, trace)))
     }
-    let next_body = inline_zero_arg_op(m, m.defs[next_idx].body, 0)
-    let outcomes = match eval_expr_try(m, next_body.clone(), env.clone())? {
+    let outcomes = match eval_expr_try(m, next_body, env.clone())? {
         .Some(o) => o,
         .None => lazy_next_outcomes(m, next_body, env.clone())?,
     }
@@ -1114,7 +1113,8 @@ priv fn successors_with_idx_regs(m: Module, next_idx: u64, cur: State, level: u6
 }
 
 pub fn successors_with_idx(m: Module, next_idx: u64, cur: State, level: u64, trace: Vec<State>) -> Vec<State> fails { EvalError } {
-    let r = successors_with_idx_regs(m, next_idx, cur, level, trace)?
+    let next_body = inline_zero_arg_op(m, m.defs[next_idx].body, 0)
+    let r = successors_with_idx_regs(m, next_idx, next_body, cur, level, trace)?
     r.states
 }
 
@@ -1582,6 +1582,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
         .Some(i) => i,
         .None => fail EvalError { message: "unknown operator '$next_name' for Next" },
     }
+    let inlined_next = inline_zero_arg_op(m, m.defs[next_idx].body, 0)
     while head < queue.len() && !limit_hit && !stop_loop {
         let cur_idx = head
         let id = queue[head]
@@ -1608,7 +1609,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
         let succ_res: ParSucc = if workers > 1 {
             batch_results[cur_idx - batch_start].clone()
         } else {
-            par_succ_one(m, next_idx, state_with_regs(node.state.clone(), regs.clone()), node.depth, tr.clone())
+            par_succ_one(m, next_idx, inlined_next, state_with_regs(node.state.clone(), regs.clone()), node.depth, tr.clone())
         }
         let succs: Vec<State> = if !succ_res.ok {
             let message = succ_res.msg
@@ -2117,9 +2118,9 @@ priv struct ParJob {
     skip: bool
 }
 
-priv fn par_succ_one(m: Module, next_idx: u64, st: State, depth: u64, tr: Vec<State>) -> ParSucc {
+priv fn par_succ_one(m: Module, next_idx: u64, next_body: view Expr, st: State, depth: u64, tr: Vec<State>) -> ParSucc {
     try {
-        let r = successors_with_idx_regs(m, next_idx, st, depth, tr)?
+        let r = successors_with_idx_regs(m, next_idx, next_body, st, depth, tr)?
         ParSucc { ok: true, msg: "", states: r.states, regs: r.regs }
     } catch {
         EvalError { message } => ParSucc { ok: false, msg: message, states: [] },
@@ -2128,9 +2129,10 @@ priv fn par_succ_one(m: Module, next_idx: u64, st: State, depth: u64, tr: Vec<St
 
 priv fn eval_jobs_seq(m: Module, next_idx: u64, jobs: Vec<ParJob>) -> Vec<ParSucc> {
     let out: Vec<ParSucc> = []
+    let nb = inline_zero_arg_op(m, m.defs[next_idx].body, 0)
     for j in jobs {
         if j.skip { out.push(ParSucc { ok: true, msg: "", states: [] }) }
-        else { out.push(par_succ_one(m, next_idx, j.st.clone(), j.depth, j.trace.clone())) }
+        else { out.push(par_succ_one(m, next_idx, nb, j.st.clone(), j.depth, j.trace.clone())) }
     }
     out
 }
@@ -2140,13 +2142,14 @@ priv fn eval_jobs_par(m: Module, next_idx: u64, jobs: Vec<ParJob>, workers: u64)
     if n == 0 { return [] }
     let w = if workers < n { workers } else { n }
     let chunk = (n + w - 1) / w
+    let nb = inline_zero_arg_op(m, m.defs[next_idx].body, 0)
     let parts = std.tasks.for_n_bounded(w, w, { k =>
         let out: Vec<ParSucc> = []
         let start = k * chunk
         let end = if start + chunk < n { start + chunk } else { n }
         for j in start..end {
             if jobs[j].skip { out.push(ParSucc { ok: true, msg: "", states: [] }) }
-            else { out.push(par_succ_one(m, next_idx, jobs[j].st.clone(), jobs[j].depth, jobs[j].trace.clone())) }
+            else { out.push(par_succ_one(m, next_idx, nb, jobs[j].st.clone(), jobs[j].depth, jobs[j].trace.clone())) }
         }
         out
     })
