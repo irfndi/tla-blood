@@ -347,7 +347,7 @@ priv fn make_state(m: Module, values: Vec<Value>) -> State fails { EvalError } {
     State { values: forced, key, hash: h }
 }
 
-priv fn env_from_state(m: Module, state: State) -> Env {
+priv fn env_from_state(m: view Module, state: view State) -> Env {
     let vars: Map<str, Value> = Map.new()
     for i in 0..m.vars.len() {
         vars.insert(m.vars[i].clone(), state.values[i].clone())
@@ -359,7 +359,7 @@ priv fn env_from_state(m: Module, state: State) -> Env {
     env
 }
 
-priv fn state_env_at(m: Module, state: State, level: u64) -> Env {
+priv fn state_env_at(m: view Module, state: view State, level: u64) -> Env {
     let env = env_from_state(m, state)
     env.locals.push(("__tlc_level", Value.Int(level.to_i64())))
     env
@@ -595,7 +595,7 @@ priv fn state_values_eq(a: view Vec<Value>, b: view Vec<Value>) -> bool {
     if a.len() != b.len() { return false }
     let same = true
     for i in 0..a.len() {
-        if !value_eq(a[i].clone(), b[i].clone()) { same = false }
+        if !value_eq(a[i], b[i]) { same = false }
     }
     same
 }
@@ -1480,7 +1480,7 @@ priv fn apply_stats(move env: Env, stats: Vec<(str, Value)>) -> Env {
     cur
 }
 
-priv fn inv_state_env(m: Module, uses_regs: bool, st: State, depth: u64, generated: u64, distinct: u64, queue_len: u64) -> Env {
+priv fn inv_state_env(m: view Module, uses_regs: bool, st: view State, depth: u64, generated: u64, distinct: u64, queue_len: u64) -> Env {
     if uses_regs {
         apply_stats(state_env_at(m, st, depth), stats_locals(generated, distinct, queue_len, depth))
     } else {
@@ -1488,7 +1488,7 @@ priv fn inv_state_env(m: Module, uses_regs: bool, st: State, depth: u64, generat
     }
 }
 
-priv fn invariant_eval_regs(m: Module, inv_name: str, env: Env, regs: Vec<(str, Value)>) -> (bool, Vec<(str, Value)>) fails { EvalError } {
+priv fn invariant_eval_regs(m: view Module, inv_name: str, env: view Env, regs: Vec<(str, Value)>) -> (bool, Vec<(str, Value)>) fails { EvalError } {
     let idx = match find_with_arity_idx(m, inv_name.clone(), 0) {
         .Some(i) => i,
         .None => fail EvalError { message: "unknown invariant '$inv_name'" },
@@ -1496,12 +1496,12 @@ priv fn invariant_eval_regs(m: Module, inv_name: str, env: Env, regs: Vec<(str, 
     invariant_eval_body_regs(m, m.defs[idx].body, env, regs)?
 }
 
-priv fn invariant_eval_body_regs(m: Module, body: view Expr, env: Env, regs: Vec<(str, Value)>) -> (bool, Vec<(str, Value)>) fails { EvalError } {
-    let injected: Option<Env> = if regs.len() > 0 { .Some(inject_regs(env.clone(), regs.clone())) } else { .None }
+priv fn invariant_eval_body_regs(m: view Module, body: view Expr, env: view Env, regs: Vec<(str, Value)>) -> (bool, Vec<(str, Value)>) fails { EvalError } {
+    let injected: Option<Env> = if regs.len() > 0 { .Some(inject_regs(env.to_owned(), regs.clone())) } else { .None }
     let pure: Option<Value> = try {
         match injected {
-            .Some(e2) => .Some(eval_value(m, body.clone(), e2)?),
-            .None => .Some(eval_value(m, body.clone(), env)?),
+            .Some(e2) => .Some(eval_value(m, body, e2)?),
+            .None => .Some(eval_value(m, body, env)?),
         }
     } catch {
         NotPure { .. } => .None,
@@ -1514,7 +1514,7 @@ priv fn invariant_eval_body_regs(m: Module, body: view Expr, env: Env, regs: Vec
     }
     let outcomes = match injected {
         .Some(e2) => eval_expr(m, body, e2)?,
-        .None => eval_expr(m, body, env.clone())?,
+        .None => eval_expr(m, body, env.to_owned())?,
     }
     let holds = false
     let out_regs = regs.clone()
@@ -1954,9 +1954,11 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
         let h0: u64 = if cok && fast_id { st0.hash } else { 0u64 }
         let st = if cok {
             if fast_id {
-                State { values: st0.values.clone(), key: "k${h0}", tlc: st0.tlc.clone(), hash: st0.hash }
+                let sx = st0
+                sx.key = "k${h0}"
+                sx
             } else {
-                let rawk = raw_state_key(m, st0.values.clone())
+                let rawk = raw_state_key(m, st0.values)
                 let k = match old_key_cache.lookup(rawk.clone()) {
                     .Some(x) => x,
                     .None => {
@@ -1965,18 +1967,22 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                         x
                     },
                 }
-                State { values: st0.values.clone(), key: k, tlc: st0.tlc.clone(), hash: st0.hash }
+                let sx = st0
+                sx.key = k
+                sx
             }
         } else {
-            State { values: st0.values.clone(), key: "", tlc: st0.tlc.clone(), hash: st0.hash }
+            let sx = st0
+            sx.key = ""
+            sx
         }
-        if cok { absorb_state_tokens(mut m, st.values.clone()) }
-        let env0 = state_env_at(m, st.clone(), 1u64)
+        if cok { absorb_state_tokens(mut m, st.values) }
+        let env0 = state_env_at(m, st, 1u64)
         if cok {
             generated += 1
             let id = nodes.len()
             let added = if fast_id {
-                match lookup_fast_node(nodes, seen_hash, seen_extra, h0, st.values.clone()) {
+                match lookup_fast_node(nodes, seen_hash, seen_extra, h0, st.values) {
                     .Some(_) => false,
                     .None => !limit_hit,
                 }
@@ -1999,7 +2005,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                 }
                 for inv_i in 0..invariants.len() {
                     let inv = invariants[inv_i].clone()
-                    let (inv_ok, regs2) = try { invariant_eval_body_regs(m, inv_bodies[inv_i].clone(), inv_env, regs)? } catch {
+                    let (inv_ok, regs2) = try { invariant_eval_body_regs(m, inv_bodies[inv_i], inv_env, regs)? } catch {
                         EvalError { message } => {
                             if is_assert_failure(message.clone()) {
                                 let trace: Vec<State> = if nodes.len() > id { build_trace(nodes, id) } else { let one: Vec<State> = []; one.push(st.clone()); one }
@@ -2033,7 +2039,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
             let inv_env = if uses_regs { apply_stats(env0.clone(), stats_locals(generated, nodes.len(), queue.len() - head, 1)) } else { env0.clone() }
             for inv_i in 0..invariants.len() {
                     let inv = invariants[inv_i].clone()
-                let (inv_ok, regs2) = try { invariant_eval_body_regs(m, inv_bodies[inv_i].clone(), inv_env.clone(), regs)? } catch {
+                let (inv_ok, regs2) = try { invariant_eval_body_regs(m, inv_bodies[inv_i], inv_env.clone(), regs)? } catch {
                     EvalError { message } => {
                         if is_assert_failure(message.clone()) { return eval_error_at(message, generated, nodes.len(), queue.len() - head, 1, [st.clone()]) }
                         fail EvalError { message }
@@ -2102,8 +2108,11 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
         } else {
             par_succ_one(m, next_idx, inlined_next, state_with_regs(node.state.clone(), regs.clone()), node.depth, tr.clone(), if uses_regs { stats_locals(generated, nodes.len(), queue.len() - head, node.depth) } else { no_stats.clone() })
         }
-        let succs: Vec<State> = if !succ_res.ok {
-            let message = succ_res.msg
+        let succ_ok = succ_res.ok
+        let succ_msg = succ_res.msg
+        let succ_regs = succ_res.regs
+        let succs: Vec<State> = if !succ_ok {
+            let message = succ_msg
             if is_assert_failure(message.clone()) { return eval_error_at(message, generated, nodes.len(), queue.len() - head, node.depth, build_trace(nodes, id)) }
             if cfg.swallow_next_errors {
                 let none: Vec<State> = []
@@ -2112,9 +2121,9 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                 fail EvalError { message }
             }
         } else {
-            succ_res.states.clone()
+            succ_res.states
         }
-        regs = merge_tlc_regs(regs, succ_res.regs.clone())
+        regs = merge_tlc_regs(regs, succ_regs)
         if succs.len() == 0 && cfg.check_deadlock {
             return CheckResult {
                 status: Status.Deadlock,
@@ -2146,7 +2155,9 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
             if cok && aok {
                 let h1: u64 = if fast_id { s0.hash } else { 0u64 }
                 let s = if fast_id {
-                    State { values: s0.values.clone(), key: "k${h1}", tlc: s0.tlc.clone(), hash: s0.hash }
+                    let st = s0
+                    st.key = "k${h1}"
+                    st
                 } else if view.len() == 0 && sym.perms.len() == 0 {
                     s0
                 } else {
@@ -2159,12 +2170,14 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                             x
                         },
                     }
-                    State { values: s0.values.clone(), key: k, tlc: s0.tlc.clone(), hash: s0.hash }
+                    let st = s0
+                    st.key = k
+                    st
                 }
                 generated += 1
                 let new_id = nodes.len()
                 let added = if fast_id {
-                    match lookup_fast_node(nodes, seen_hash, seen_extra, h1, s.values.clone()) {
+                    match lookup_fast_node(nodes, seen_hash, seen_extra, h1, s.values) {
                         .Some(_) => false,
                         .None => !limit_hit,
                     }
@@ -2180,7 +2193,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                         queue.push(new_id)
                     }
                 }
-                if added { absorb_state_tokens(mut m, s.values.clone()) }
+                if added { absorb_state_tokens(mut m, s.values) }
                 if added && invariants.len() > 0 {
                     let env0 = inv_state_env(m, uses_regs, s, node.depth + 1, generated, nodes.len(), queue.len() - head)
                     if need_trace && added && nodes.len() > new_id {
@@ -2188,7 +2201,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                     }
                     for inv_i in 0..invariants.len() {
                     let inv = invariants[inv_i].clone()
-                        let (inv_ok, regs2) = try { invariant_eval_body_regs(m, inv_bodies[inv_i].clone(), env0, regs)? } catch {
+                        let (inv_ok, regs2) = try { invariant_eval_body_regs(m, inv_bodies[inv_i], env0, regs)? } catch {
                             EvalError { message } => {
                                 if is_assert_failure(message.clone()) {
                                     let trace = if nodes.len() > new_id { build_trace(nodes, new_id) } else { build_trace(nodes, id) }
@@ -2222,7 +2235,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                 let env0 = inv_state_env(m, uses_regs, s0, node.depth + 1, generated, nodes.len(), queue.len() - head)
                 for inv_i in 0..invariants.len() {
                     let inv = invariants[inv_i].clone()
-                    let (inv_ok, regs2) = try { invariant_eval_body_regs(m, inv_bodies[inv_i].clone(), env0, regs)? } catch {
+                    let (inv_ok, regs2) = try { invariant_eval_body_regs(m, inv_bodies[inv_i], env0, regs)? } catch {
                         EvalError { message } => {
                             if is_assert_failure(message.clone()) {
                                 let base: Vec<State> = build_trace(nodes, id)
