@@ -2582,6 +2582,15 @@ def property_spec_single_graph_invariant_gate():
     assert [s['state']['x'] for s in d['trace']] == ['0', '2'], d['trace']
 
 
+@case
+def guarded_action_dispatch_regressions():
+    r, d = check_counts(SPEC_DIR / 'GuardedDispatch.tla',
+                        {'status': 'ok', 'generated': 5, 'distinct': 4, 'depth': 4},
+                        ['--cfg', str(SPEC_DIR / 'GuardedDispatch.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    assert d['vars'] == ['pc', 'x']
+
+
 if __name__ == '__main__':
     sys.exit(main())
 

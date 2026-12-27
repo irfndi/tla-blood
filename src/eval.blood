@@ -1818,7 +1818,7 @@ priv fn reduce_let_alias(move e: Expr) -> Expr {
                 _ => Expr.Let(defs.clone(), body),
             }
         },
-        other => other,
+        other => other.clone(),
     }
 }
 
@@ -2016,9 +2016,6 @@ priv fn analyze_fast_guard(m: Module, body: view Expr, param: str) -> Option<(st
         match cur.clone() {
             Expr.Let(defs, inner) => {
                 for d in defs {
-                    if d.1.len() > 0 || d.0.contains("!") || expr_refs_runtime_builtin(m, d.2, 0) {
-                        return .None
-                    }
                     names.push(d.0.clone())
                 }
                 cur = inner.clone()
@@ -2049,8 +2046,10 @@ priv fn analyze_fast_guard(m: Module, body: view Expr, param: str) -> Option<(st
 /// is a pure equality/membership guard over a state function and the parameter.
 pub fn with_fast_guards(move m: Module) -> Module {
     let plans: Vec<(str, Value)> = []
+    let atoms: Vec<Value> = []
     for i in 0..m.defs.len() {
         let d = m.defs[i]
+        let got: Value = Value.Bool(false)
         if d.params.len() == 1 {
             match analyze_fast_guard(m, d.body.clone(), d.params[0].clone()) {
                 .Some((vn, kind, lit)) => {
@@ -2058,16 +2057,214 @@ pub fn with_fast_guards(move m: Module) -> Module {
                     tup.push(Value.Str(vn, 0))
                     tup.push(Value.Int(kind))
                     tup.push(lit)
-                    plans.push(("$$fg:${i}", Value.Tuple(tup)))
+                    got = Value.Tuple(tup)
+                    plans.push(("$$fg:${i}", got.clone()))
                 },
                 .None => (),
+            }
+        }
+        atoms.push(got)
+    }
+    let dplans: Vec<(str, Value)> = []
+    for i in 0..m.defs.len() {
+        let d = m.defs[i]
+        if d.params.len() == 1 {
+            let items = flatten_disjuncts(d.body.clone(), [])
+            if items.len() >= 2 {
+                let param = d.params[0].clone()
+                let ok = true
+                let gvar = ""
+                let entries: Vec<Value> = []
+                for it in items {
+                    if ok {
+                        match it {
+                            Expr.OpCall(cn, cargs) => {
+                                let simple_arg = false
+                                if cargs.len() == 1 {
+                                    match cargs[0] {
+                                        Expr.Var(pv) => if pv == param { simple_arg = true },
+                                        _ => (),
+                                    }
+                                }
+                                if !simple_arg { ok = false } else {
+                                    match find_with_arity_idx(m, cn.clone(), 1) {
+                                        .Some(ci) => {
+                                            match atoms[ci] {
+                                                Value.Tuple(ts) => {
+                                                    if ts.len() == 3 && gvar.len() >= 0 {
+                                                        match ts[0] {
+                                                            Value.Str(vn, _) => {
+                                                                if gvar.len() == 0 { gvar = vn.clone() }
+                                                                if vn != gvar {
+                                                                    ok = false
+                                                                } else {
+                                                                    match ts[1] {
+                                                                        Value.Int(k) => if k == 0 {
+                                                                            let ent: Vec<Value> = []
+                                                                            ent.push(ts[2].clone())
+                                                                            ent.push(Value.Int(ci.to_i64()))
+                                                                            entries.push(Value.Tuple(ent))
+                                                                        } else { ok = false },
+                                                                        _ => { ok = false },
+                                                                    }
+                                                                }
+                                                            },
+                                                            _ => { ok = false },
+                                                        }
+                                                    } else { ok = false }
+                                                },
+                                                _ => { ok = false },
+                                            }
+                                        },
+                                        .None => { ok = false },
+                                    }
+                                }
+                            },
+                            _ => { ok = false },
+                        }
+                    }
+                }
+                if ok && entries.len() > 0 {
+                    let inner: Vec<Value> = []
+                    inner.push(Value.Str(gvar, 0))
+                    inner.push(Value.Int(0))
+                    inner.push(Value.Tuple(entries))
+                    dplans.push(("$$gd:${i}", Value.Tuple(inner)))
+                }
             }
         }
     }
     for pi in 0..plans.len() {
         m.cached.insert(plans[pi].0.clone(), plans[pi].1.clone())
     }
+    for pi in 0..dplans.len() {
+        m.cached.insert(dplans[pi].0.clone(), dplans[pi].1.clone())
+    }
     m
+}
+
+priv fn flatten_disjuncts(e: view Expr, out: Vec<Expr>) -> Vec<Expr> {
+    match e {
+        Expr.Binary(BinOp.Or, l, r) => {
+            let a = flatten_disjuncts(l, out)
+            flatten_disjuncts(r, a)
+        },
+        _ => {
+            let res: Vec<Expr> = []
+            for x in out { res.push(x.clone()) }
+            res.push(e.to_owned())
+            res
+        },
+    }
+}
+
+priv fn resolve_simple_arg(m: Module, env: Env, args: view Vec<Expr>) -> Option<Value> {
+    if args.len() != 1 { return .None }
+    match args[0].clone() {
+        Expr.Var(an) => {
+            match local_index(env, an.clone()) {
+                .Some(li) => match env.locals[li].1 {
+                    Value.Thunk(_) => .None,
+                    v => .Some(v.clone()),
+                },
+                .None => match env.vars.lookup(an.clone()) {
+                    .Some(v) => .Some(v),
+                    .None => match m.cached.lookup(an) {
+                        .Some(v) => .Some(v),
+                        .None => .None,
+                    },
+                },
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn literal_eq(a: Value, b: Value) -> bool {
+    match a {
+        Value.Str(x, _) => match b {
+            Value.Str(y, _) => x == y,
+            _ => false,
+        },
+        Value.Int(x) => match b {
+            Value.Int(y) => x == y,
+            _ => false,
+        },
+        Value.Bool(x) => match b {
+            Value.Bool(y) => x == y,
+            _ => false,
+        },
+        _ => value_eq(a, b),
+    }
+}
+
+priv fn eval_disjunction_plan(m: Module, plan: Value, name: str, args: view Vec<Expr>, env: Env) -> Option<Vec<Outcome>> fails { EvalError } {
+    let gvar = ""
+    let es: Vec<Value> = []
+    match plan {
+        Value.Tuple(items) => {
+            if items.len() != 3 { return .None }
+            match items[0] {
+                Value.Str(vn, _) => { gvar = vn.clone() },
+                _ => return .None,
+            }
+            match items[2] {
+                Value.Tuple(inner) => { for e in inner { es.push(e.clone()) } },
+                _ => return .None,
+            }
+        },
+        _ => return .None,
+    }
+    let av = match resolve_simple_arg(m, env.clone(), args) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    if local_index(env, gvar.clone()) is .Some(_) || op_local_lookup(env, gvar.clone()) is .Some(_) { return .None }
+    let gv = match env.vars.lookup(gvar.clone()) {
+        .Some(v) => v,
+        .None => return .None,
+    }
+    let entry = match gv {
+        Value.Func(pairs) => match func_lookup(pairs, av) {
+            .Some(v) => v,
+            .None => return .Some(outcome(Value.Bool(false), env.clone())),
+        },
+        _ => return .None,
+    }
+    let outs: Vec<Outcome> = []
+    for e in es {
+        match e {
+            Value.Tuple(parts) => {
+                if parts.len() == 2 {
+                    if literal_eq(entry.clone(), parts[0].clone()) {
+                        match parts[1] {
+                            Value.Int(ci) => {
+                                let cname = m.defs[ci.to_u64()].name.clone()
+                                let cargs: Vec<Expr> = []
+                                let nca = args.len()
+                                for ai in 0..nca { cargs.push(args[ai].clone()) }
+                                let sub = eval_op_call(m, cname, cargs, env.clone())?
+                                for o in sub {
+                                    match o.value {
+                                        Value.Bool(true) => outs.push(o.clone()),
+                                        _ => (),
+                                    }
+                                }
+                            },
+                            _ => (),
+                        }
+                    }
+                }
+            },
+            _ => (),
+        }
+    }
+    if outs.len() == 0 {
+        let _ = name
+        .Some(outcome(Value.Bool(false), env.clone()))
+    } else {
+        .Some(outs)
+    }
 }
 
 priv fn fast_guard_false_at(m: Module, env: Env, args: view Vec<Expr>, plan: Value) -> bool {
@@ -4785,6 +4982,38 @@ priv fn tlc_io_csv_read(columns: Vec<str>, delim: str, env: Env, path: str) -> V
 }
 
 
+priv fn simple_arg_value(m: Module, env: Env, a: view Expr) -> Option<Value> {
+    match a {
+        Expr.Int(n) => .Some(Value.Int(n)),
+        Expr.Bool(b) => .Some(Value.Bool(b)),
+        Expr.Str(st) => match m.index.lookup("$$tok:${st}") {
+            .Some(t) => .Some(Value.Str(st.clone(), t)),
+            .None => .Some(Value.Str(st.clone(), 0)),
+        },
+        Expr.Var(n) => {
+            match local_index(env, n) {
+                .Some(li) => match env.locals[li].1 {
+                    Value.Thunk(_) => .None,
+                    v => .Some(v.clone()),
+                },
+                .None => {
+                    if op_local_lookup(env, n.clone()) is .Some(_) { .None }
+                    else {
+                        match env.vars.lookup(n) {
+                            .Some(v) => .Some(v),
+                            .None => match m.cached.lookup(n) {
+                                .Some(v) => .Some(v),
+                                .None => .None,
+                            },
+                        }
+                    }
+                },
+            }
+        },
+        _ => .None,
+    }
+}
+
 priv fn eval_op_call_generic(m: Module, name: str, args: view Vec<Expr>, move env: Env) -> Vec<Outcome> fails { EvalError } {
     if args.len() == 0 && m.cached.lookup(name.clone()) is .Some(v) {
         return outcome(v, env)
@@ -4820,6 +5049,48 @@ priv fn eval_op_call_generic(m: Module, name: str, args: view Vec<Expr>, move en
             }
             if m.defs[idx].params.len() != args.len() {
                 fail EvalError { message: "'$name' takes ${m.defs[idx].params.len()} arguments, got ${args.len()}" }
+            }
+            let fast_simple = true
+            let fast_vals: Vec<Value> = []
+            for i in 0..args.len() {
+                match simple_arg_value(m, env, args[i]) {
+                    .Some(v) => fast_vals.push(v),
+                    .None => { fast_simple = false },
+                }
+            }
+            if fast_simple {
+                let base_locals = env.locals.len()
+                let base_oplocals = env.oplocals.len()
+                let base_aliases = env.aliases.len()
+                let e2 = env
+                let k = 0
+                for v in fast_vals.clone() {
+                    let pname = m.defs[idx].params[k].clone()
+                    e2.locals.push((pname.clone(), v.clone()))
+                    match args[k] {
+                        Expr.Var(av) => {
+                            let target = canonical_name(e2, av)
+                            if is_module_var(m, target) {
+                                e2.aliases.push((pname.clone(), target))
+                            }
+                        },
+                        _ => (),
+                    }
+                    k += 1
+                }
+                let saved = e2.depth
+                let e3 = bump_depth(m, e2)?
+                let outs = eval_expr(m, m.defs[idx].body, e3)?
+                let restored: Vec<Outcome> = []
+                for o in move outs {
+                    let eo = o.env
+                    eo.depth = saved
+                    eo.locals.truncate(base_locals)
+                    eo.oplocals.truncate(base_oplocals)
+                    eo.aliases.truncate(base_aliases)
+                    restored.push(Outcome { value: o.value, env: eo })
+                }
+                return restored
             }
             let all_bound = true
             for i in 0..args.len() {
@@ -5000,6 +5271,13 @@ priv fn eval_op_call(m: Module, name: str, args: view Vec<Expr>, move env: Env) 
         match find_with_arity_idx(m, name.clone(), 1) {
             .Some(fi) => {
                 if fi < m.defs.len() && m.defs[fi].params.len() == 1 {
+                    match m.cached.lookup("$$gd:${fi}") {
+                        .Some(dplan) => match eval_disjunction_plan(m, dplan, name.clone(), args, env.clone())? {
+                            .Some(outs) => return outs,
+                            .None => (),
+                        },
+                        .None => (),
+                    }
                     match m.cached.lookup("$$fg:${fi}") {
                         .Some(plan) => {
                             if fast_guard_false_at(m, env, args, plan) {
