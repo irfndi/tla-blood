@@ -3317,7 +3317,7 @@ for v in __pe {
     []
 }
 
-fn check_ltl(m: Module, graph: view StateGraph, phi: LFormula, until_keys: Vec<str>, fairness: Vec<FairnessObligation>, gf: Vec<LFormula>, product_limit: u64) -> PropertyResult fails { EvalError } {
+fn check_ltl(m: Module, graph: view StateGraph, phi: LFormula, until_keys: Vec<str>, fairness: Vec<FairnessObligation>, gf: Vec<LFormula>, product_limit: u64, rep_state: bool) -> PropertyResult fails { EvalError } {
     let auto_nodes: Vec<AutoNode> = []
     let auto_index: Map<str, u64> = Map.new()
     let auto_succs: Vec<Vec<u64>> = []
@@ -3379,7 +3379,7 @@ fn check_ltl(m: Module, graph: view StateGraph, phi: LFormula, until_keys: Vec<s
             let t = s_edges[ek]
             let t_state = graph.states[t].clone()
             let act_target = if ek < s_estates.len() { s_estates[ek].clone() } else { t_state.clone() }
-            let check_state = if graph.view_merged { with_rep_stats(act_target.clone(), t_state.clone()) } else { t_state.clone() }
+            let check_state = if rep_state || !graph.view_merged { t_state.clone() } else { with_rep_stats(act_target.clone(), t_state.clone()) }
             if node_action_ok(m, node.clone(), s_state.clone(), act_target, s, t * 1000000u64 + ek, mut a_cache)? {
                 for bid in asucc.clone() {
                     let bnode = auto_nodes[bid].clone()
@@ -3771,7 +3771,14 @@ pub fn check_temporal_properties(m: Module, graph: view StateGraph, properties: 
             let phi = acc
             let (phi2, gfs) = pull_gf(phi.clone(), [])
             let untils = collect_untils(phi2.clone(), [])
-            let res = check_ltl(m, graph, phi2, untils, fair.clone(), gfs, product_limit)?
+            let rep_state = match conj.clone() {
+                Expr.Always(inner) => match inner.clone() {
+                    Expr.Eventually(b) => !expr_is_temporal(m, b.clone(), 0),
+                    _ => false,
+                },
+                _ => false,
+            }
+            let res = check_ltl(m, graph, phi2, untils, fair.clone(), gfs, product_limit, rep_state)?
             if res.incomplete {
                 return CheckResult {
                     status: Status.Incomplete,
