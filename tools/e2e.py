@@ -2603,6 +2603,15 @@ def arena_oom_regressions():
 
 
 @case
+def streamed_set_enumeration():
+    r, d = check_counts(SPEC_DIR / 'StreamSetEnum.tla',
+                        {'status': 'ok', 'generated': 922, 'distinct': 461},
+                        ['--cfg', str(SPEC_DIR / 'StreamSetEnum.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    assert d['vars'] == ['x']
+
+
+@case
 def property_spec_single_graph_invariant_gate():
     r, d = check_counts(SPEC_DIR / 'PropertyInvariantBase.tla',
                         {'status': 'invariant', 'name': 'Inv', 'generated': 3, 'distinct': 3, 'queue': 2, 'depth': 2},
