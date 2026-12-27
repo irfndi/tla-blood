@@ -2563,6 +2563,15 @@ def choose_and_set_intern_order_regressions():
     assert r.returncode == 0
 
 
+
+@case
+def arena_oom_regressions():
+    r, d = check_counts(SPEC_DIR / 'ArenaLeaks.tla',
+                        {'status': 'ok', 'generated': 3, 'distinct': 2},
+                        ['--cfg', str(SPEC_DIR / 'ArenaLeaks.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
 if __name__ == '__main__':
     sys.exit(main())
 
