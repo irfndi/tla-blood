@@ -104,7 +104,7 @@ Inv ==
   /\ AssertEq(1 + 1, 2)
   /\ AssertError("boom", TRUE)
   /\ TLCGet("level") \in Nat
-  /\ TLCGetOrDefault("nope", 7) = 7
+  /\ TLCGetOrDefault(99, 7) = 7
   /\ TLCNoOp(5) = 5
   /\ PickSuccessor(TRUE)
   /\ TLCCache(5, "k") = 5
