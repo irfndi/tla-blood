@@ -1888,8 +1888,15 @@ def install_script_stale_lock_and_default_swap():
             sums.write_text(f'{digest}  {archive.name}\n')
             return archive, sums
 
+        installer_src = (ROOT / 'install.sh').read_text()
+        assert 'removed stale install lock' in installer_src, (
+            'install.sh is not the tla-blood installer under test; a workflow step may have '
+            'overwritten the checked-in script')
+        installer = t / 'install.sh'
+        installer.write_text(installer_src)
+
         def install_cmd(root, version, archive, sums):
-            return [sh, str(ROOT / 'install.sh'), '--version', version, '--root', str(root),
+            return [sh, str(installer), '--version', version, '--root', str(root),
                     '--archive', str(archive), '--checksums', str(sums)]
 
         def run_install(cmd):
@@ -1897,17 +1904,21 @@ def install_script_stale_lock_and_default_swap():
                                   env=env, cwd=str(t))
 
         def dead_pid():
-            # A reaped child's pid can be reused by the next process started
-            # here (including the installer itself), which would make the lock
-            # look live; pick an unused pid far above the allocator instead.
-            for pid in range(1 << 20, (1 << 20) - 1000, -1):
-                try:
-                    os.kill(pid, 0)
-                except ProcessLookupError:
-                    return pid
-                except PermissionError:
-                    continue
-            raise AssertionError('could not find an unused high pid')
+            # A pid above the kernel pid_max can never be allocated, so the
+            # seeded dead holder can never be mistaken for a live (reused) pid.
+            limit = 1 << 22
+            try:
+                limit = int(Path('/proc/sys/kernel/pid_max').read_text().strip())
+            except (OSError, ValueError):
+                pass
+            pid = limit + 1
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return pid
+            except (PermissionError, OverflowError, ValueError):
+                pass
+            raise AssertionError(f'pid {pid} above pid_max unexpectedly exists')
 
         root = t / 'blood-home'
         toolchains = root / 'toolchains'
@@ -1923,7 +1934,11 @@ def install_script_stale_lock_and_default_swap():
         assert 'removed stale install lock' in r.stdout, r.stdout
         assert 'Installed blood 0.0.23 to' in r.stdout, r.stdout
         assert not stale_lock.exists(), r.stdout
-        assert not list(toolchains.glob('.install.lock.d.stale.*'))
+        assert not list(toolchains.glob('.install.lock.d.*')), list(toolchains.glob('.install.lock.d.*'))
+        installed = toolchains / 'v0.0.23'
+        assert (installed / 'blood').is_file() and os.access(installed / 'blood', os.X_OK)
+        assert (installed / 'blood-dev').is_file() and os.access(installed / 'blood-dev', os.X_OK)
+        assert (installed / 'std-store' / 'sysroot.k2').is_file()
 
         # Atomic default swap: every shim names the same versioned toolchain.
         assert (root / 'default').is_symlink()
@@ -1963,6 +1978,20 @@ def install_script_stale_lock_and_default_swap():
         assert 'removed stale install lock' in r4.stdout, r4.stdout
         assert not lock2.exists()
         assert (root2 / 'default').is_symlink()
+        assert os.readlink(root2 / 'default') == 'toolchains/v0.0.23'
+
+        # A live pid reused by an unrelated process must not hold the stale
+        # lock: the recorded process starttime does not match the holder's.
+        if Path('/proc/self/stat').exists():
+            root3 = t / 'blood-home3'
+            lock3 = root3 / 'toolchains' / '.install.lock.d'
+            lock3.mkdir(parents=True)
+            (lock3 / 'pid').write_text(f'{os.getpid()}\n1\n')
+            r5 = run_install(install_cmd(root3, '0.0.23', archive, sums))
+            assert r5.returncode == 0, (r5.returncode, r5.stdout, r5.stderr)
+            assert 'removed stale install lock' in r5.stdout, r5.stdout
+            assert not lock3.exists()
+            assert os.readlink(root3 / 'default') == 'toolchains/v0.0.23'
 
 
 @case
@@ -2095,6 +2124,12 @@ def ci_and_release_workflow_contract():
     assert 'concurrency:' in rel
     assert 'gh release upload' in rel and '--clobber' in rel
     assert 'scripts/check-version.sh' in rel
+    # The bootstrap installer is an upstream download; it must never overwrite
+    # the checked-in install.sh that the e2e suite exercises.
+    for wf in (ci, rel):
+        assert 'sh install.sh' not in wf, 'workflow runs the repository install.sh as a bootstrap'
+        assert 'curl -fsSLO' not in wf
+        assert 'blood-install.sh' in wf
 @case
 def audit_semantics_wave_b_regressions():
     counts = []

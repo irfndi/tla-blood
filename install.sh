@@ -98,6 +98,32 @@ is_provenance_match() {
     [ "$(cat "$dir/.source-repo" 2>/dev/null || true)" = "$want_repo" ]
 }
 
+stat_mtime_seconds() {
+  if stat -Lc %Y /dev/null >/dev/null 2>&1; then
+    stat -Lc %Y "$1" 2>/dev/null
+  else
+    stat -Lf %m "$1" 2>/dev/null
+  fi
+}
+
+# Read process state and starttime (field 22 of /proc/<pid>/stat, field 20
+# after the comm field). Comparing starttime detects pid reuse; a zombie
+# process is no longer a live holder.
+proc_state_start() {
+  _pss_stat="/proc/$1/stat"
+  [ -r "$_pss_stat" ] || return 1
+  _pss_rest=$(sed -e 's/^.*) //' "$_pss_stat" 2>/dev/null) || return 1
+  _pss_pair=$(printf '%s\n' "$_pss_rest" | awk '{print $1, $20}') || return 1
+  proc_state=${_pss_pair%% *}
+  proc_start=${_pss_pair#* }
+  [ -n "$proc_state" ] && [ -n "$proc_start" ] && [ "$proc_state" != "$proc_start" ]
+}
+
+proc_start_time() {
+  proc_state_start "$1" || return 1
+  printf '%s\n' "$proc_start"
+}
+
 sha256_of() {
   if command -v sha256sum >/dev/null 2>&1; then
     sha256sum "$1" | awk '{print tolower($1)}'
@@ -532,7 +558,7 @@ main() {
     # writes its pid so a lock left behind by a killed installer is stolen.
     want_lock="$root/toolchains/.install.lock.d"
     lock_ticks=0
-    missing_pid_ticks=0
+    lock_grace_seconds=2
 
   if is_install_complete "$target_dir" && is_provenance_match "$target_dir" "$repo"; then
     say "blood $ver is already installed at $target_dir"
@@ -633,22 +659,42 @@ main() {
         die "install lock path $want_lock exists and is not a directory"
       fi
       holder_pid=""
+      holder_start=""
       if [ -f "$want_lock/pid" ]; then
         holder_pid=$(head -n 1 "$want_lock/pid" 2>/dev/null || true)
+        holder_start=$(sed -n '2p' "$want_lock/pid" 2>/dev/null || true)
       fi
       steal=0
       if [ -n "$holder_pid" ]; then
-        missing_pid_ticks=0
         case "$holder_pid" in
           *[!0-9]*) steal=1 ;;
-          *) kill -0 "$holder_pid" 2>/dev/null || steal=1 ;;
+          *)
+            if ! kill -0 "$holder_pid" 2>/dev/null; then
+              steal=1
+            elif proc_state_start "$holder_pid"; then
+              if [ "$proc_state" = "Z" ] || [ "$proc_state" = "X" ]; then
+                steal=1
+              elif [ -n "$holder_start" ] && [ "$proc_start" != "$holder_start" ]; then
+                steal=1
+              fi
+            fi
+            ;;
         esac
       else
-        # The holder writes its pid immediately after mkdir; allow a short
-        # grace for that write, then treat a pid-less lock as abandoned.
-        missing_pid_ticks=$((missing_pid_ticks + 1))
-        if [ "$missing_pid_ticks" -ge 20 ]; then
-          steal=1
+        # The holder writes its pid immediately after mkdir. Treat a pid-less
+        # lock as abandoned only once it is older than the grace window (lock
+        # age, not poll count, so slow iterations cannot shorten the grace).
+        lock_mtime=$(stat_mtime_seconds "$want_lock" || true)
+        lock_now=$(date +%s 2>/dev/null || true)
+        if [ -n "$lock_mtime" ] && [ -n "$lock_now" ]; then
+          case "$lock_mtime:$lock_now" in
+            *[!0-9:]*) ;;
+            *)
+              if [ "$lock_now" -ge "$((lock_mtime + lock_grace_seconds))" ]; then
+                steal=1
+              fi
+              ;;
+          esac
         fi
       fi
       if [ "$steal" -eq 1 ]; then
@@ -657,7 +703,11 @@ main() {
           rm -rf -- "$stale_lock" 2>/dev/null || :
           say "removed stale install lock $want_lock"
           lock_ticks=0
-          missing_pid_ticks=0
+          continue
+        fi
+        # Another waiter may have already removed or released the lock;
+        # retry mkdir immediately instead of sleeping on a lock that is gone.
+        if [ ! -e "$want_lock" ] && [ ! -L "$want_lock" ]; then
           continue
         fi
       fi
@@ -669,7 +719,12 @@ main() {
     done
     lock_dir=$want_lock
     _pl_tmp="$lock_dir/.pid.$$"
-    printf '%s\n' "$$" > "$_pl_tmp" 2>/dev/null || :
+    _pl_start=$(proc_start_time "$$" || true)
+    if [ -n "$_pl_start" ]; then
+      printf '%s\n%s\n' "$$" "$_pl_start" > "$_pl_tmp" 2>/dev/null || :
+    else
+      printf '%s\n' "$$" > "$_pl_tmp" 2>/dev/null || :
+    fi
     mv -f -- "$_pl_tmp" "$lock_dir/pid" 2>/dev/null || rm -f -- "$_pl_tmp" 2>/dev/null || :
 
     published_concurrent=0
