@@ -2246,7 +2246,7 @@ pub fn with_fast_guards(move m: Module) -> Module {
                     let inner: Vec<Value> = []
                     inner.push(Value.Str(gvar, 0))
                     inner.push(Value.Int(0))
-                    inner.push(make_func(pairs))
+                    inner.push(Value.Func(pairs))
                     dplans.push(("$$gd:${i}", Value.Tuple(inner)))
                 }
             }
@@ -4248,6 +4248,28 @@ priv fn contains_value(m: Module, items: Vec<Value>, v: Value) -> bool fails { E
     false
 }
 
+priv fn value_has_token(v: view Value) -> bool {
+    match v {
+        Value.Str(_, _) | Value.Model(_, _) => true,
+        Value.Set(xs) | Value.Seq(xs) | Value.Tuple(xs) => {
+            let found = false
+            for x in xs {
+                if value_has_token(x) { found = true }
+            }
+            found
+        },
+        Value.Func(ps) => {
+            let found = false
+            for p in ps {
+                if value_has_token(p.0) || value_has_token(p.1) { found = true }
+            }
+            found
+        },
+        Value.Rec(fs) => true,
+        _ => false,
+    }
+}
+
 priv fn set_member(m: view Module, elem: view Value, setv: view Value) -> bool fails { EvalError } {
     match setv {
         Value.Set(items) => {
@@ -4275,7 +4297,7 @@ priv fn set_member(m: view Module, elem: view Value, setv: view Value) -> bool f
                         _ => (),
                     }
                 }
-                if !any_lazy { return false }
+                if !any_lazy && !value_has_token(elem) { return false }
             }
             let need_force = match elem {
                 Value.Func(_) | Value.ConstFunc(_, _) | Value.Seq(_) | Value.Tuple(_) => true,

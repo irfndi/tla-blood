@@ -2622,6 +2622,14 @@ def string_token_set_member():
 
 
 @case
+def domain_set_membership():
+    r, d = check_counts(SPEC_DIR / 'DomainSetMembership.tla',
+                        {'status': 'ok', 'generated': 4, 'distinct': 2},
+                        ['--cfg', str(SPEC_DIR / 'DomainSetMembership.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
+@case
 def property_spec_single_graph_invariant_gate():
     r, d = check_counts(SPEC_DIR / 'PropertyInvariantBase.tla',
                         {'status': 'invariant', 'name': 'Inv', 'generated': 3, 'distinct': 3, 'queue': 2, 'depth': 2},
