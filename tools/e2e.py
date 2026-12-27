@@ -2612,6 +2612,14 @@ def streamed_set_enumeration():
 
 
 @case
+def string_token_set_member():
+    r, d = check_counts(SPEC_DIR / 'StringTokenSetMember.tla',
+                        {'status': 'ok', 'generated': 31, 'distinct': 6},
+                        ['--cfg', str(SPEC_DIR / 'StringTokenSetMember.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
+@case
 def property_spec_single_graph_invariant_gate():
     r, d = check_counts(SPEC_DIR / 'PropertyInvariantBase.tla',
                         {'status': 'invariant', 'name': 'Inv', 'generated': 3, 'distinct': 3, 'queue': 2, 'depth': 2},
