@@ -2538,6 +2538,19 @@ def issue_227_228_robustness_regressions():
 
 
 
+@case
+def choose_and_set_intern_order_regressions():
+    r, d = check_counts(SPEC_DIR / 'InternOrder.tla', {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'InternOrder.cfg')])
+    assert r.returncode == 0
+    r, d = check_counts(SPEC_DIR / 'ChooseRuntimeOrder.tla', {'status': 'ok', 'generated': 3, 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'ChooseRuntimeOrder.cfg')])
+    assert r.returncode == 0
+    r, d = check_counts(SPEC_DIR / 'ChooseRecordOrder.tla', {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'ChooseRecordOrder.cfg')])
+    assert r.returncode == 0
+
+
 if __name__ == '__main__':
     sys.exit(main())
 
