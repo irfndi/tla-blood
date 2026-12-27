@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/assets/badges.svg" alt="tla-blood badges: version v0.3.0, language Blood 0.0.22, license MIT, status pre-alpha" width="598">
+<img src="docs/assets/badges.svg" alt="tla-blood badges: version v0.3.0, language Blood 0.0.23, license MIT, status pre-alpha" width="598">
 
 # tla-blood
 
@@ -53,7 +53,7 @@ TLA+ the checker covers (see [Benchmark corpus](#benchmark-corpus)).
 
 ## Install
 
-Requires the [Blood](https://github.com/anomalyco/blood) toolchain (v0.0.22 at the time of
+Requires the [Blood](https://github.com/anomalyco/blood) toolchain (v0.0.23 at the time of
 writing).
 
 ```sh
