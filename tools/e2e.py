@@ -2620,6 +2620,43 @@ def guarded_action_dispatch_regressions():
     assert d['vars'] == ['pc', 'x']
 
 
+@case
+def liveness_fairness_semantics_regressions():
+    r, d = check_counts(SPEC_DIR / 'FairnessSubscriptHold.tla',
+                        {'status': 'ok', 'generated': 11, 'distinct': 6},
+                        ['--cfg', str(SPEC_DIR / 'FairnessSubscriptHold.cfg')])
+    assert r.returncode == 0
+    r, d = check_counts(SPEC_DIR / 'FairnessSubscriptViol.tla',
+                        {'status': 'liveness', 'name': 'Live2', 'distinct': 6},
+                        ['--cfg', str(SPEC_DIR / 'FairnessSubscriptViol.cfg')])
+    assert r.returncode == 13, r.returncode
+    r, d = check_counts(SPEC_DIR / 'ConstraintEnabled.tla',
+                        {'status': 'ok', 'generated': 3, 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'ConstraintEnabled.cfg')])
+    assert r.returncode == 0
+    r, d = check_counts(SPEC_DIR / 'FairnessOutsideNext.tla',
+                        {'status': 'ok', 'generated': 4, 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'FairnessOutsideNext.cfg')])
+    assert r.returncode == 0
+
+
+@case
+def except_non_integer_key_on_sequence_is_noop():
+    r, d = check_counts(SPEC_DIR / 'ExceptNonIntKey.tla',
+                        {'status': 'deadlock', 'generated': 3, 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'ExceptNonIntKey.cfg')])
+    assert r.returncode == 11, r.returncode
+    assert d['trace'][2]['state']['f'] == '<<1, 0>>', d['trace']
+
+
+@case
+def user_defined_symbol_alias_operators_are_not_canonicalized():
+    r, d = check_counts(SPEC_DIR / 'AliasOperator.tla',
+                        {'status': 'deadlock', 'generated': 9, 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'AliasOperator.cfg')])
+    assert r.returncode == 11, r.returncode
+
+
 if __name__ == '__main__':
     sys.exit(main())
 
