@@ -1337,6 +1337,17 @@ priv fn capture_names(m: Module, env: Env, bound: Vec<str>, e: view Expr, mut ou
         },
         Expr.Int(_) | Expr.Bool(_) | Expr.Str(_) | Expr.At => (),
         Expr.OpCall(n, args) => {
+            if n == "!" && args.len() == 2 {
+                match flatten_qual_call(e.clone()) {
+                    .Some((qname, qargs)) => {
+                        if qname.contains("!") {
+                            capture_qual_name(m, env, bound.clone(), qname, qargs, mut out, depth, mut seen)
+                            return
+                        }
+                    },
+                    .None => (),
+                }
+            }
             if !cap_has(bound, n) { cap_name_add(mut out, n.clone()) }
             for i in 0..args.len() {
                 capture_names(m, env, bound.clone(), args[i], mut out, depth, mut seen)
@@ -1374,6 +1385,15 @@ priv fn capture_names(m: Module, env: Env, bound: Vec<str>, e: view Expr, mut ou
             }
         },
         Expr.Apply(f, args) => {
+            match flatten_qual_call(e.clone()) {
+                .Some((qname, qargs)) => {
+                    if qname.contains("!") {
+                        capture_qual_name(m, env, bound.clone(), qname, qargs, mut out, depth, mut seen)
+                        return
+                    }
+                },
+                .None => (),
+            }
             capture_names(m, env, bound.clone(), f, mut out, depth, mut seen)
             for i in 0..args.len() {
                 capture_names(m, env, bound.clone(), args[i], mut out, depth, mut seen)
@@ -1547,6 +1567,25 @@ priv fn capture_names(m: Module, env: Env, bound: Vec<str>, e: view Expr, mut ou
                 capture_names(m, env, bound.clone(), fs[i].1, mut out, depth, mut seen)
             }
         },
+    }
+}
+
+priv fn capture_qual_name(m: Module, env: Env, bound: Vec<str>, qname: str, qargs: Vec<Expr>, mut out: Vec<str>, depth: u64, mut seen: Vec<str>) {
+    if depth > 24 { return }
+    if !cap_has(bound, qname.clone()) { cap_name_add(mut out, qname.clone()) }
+    for i in 0..qargs.len() {
+        capture_names(m, env, bound.clone(), qargs[i], mut out, depth, mut seen)
+    }
+    match m.find(qname.clone()) {
+        .Some(d) => {
+            if d.params.len() == qargs.len() && !d.stdlib && !cap_has(seen, qname.clone()) {
+                seen.push(qname.clone())
+                let nb = add_bound(bound.clone(), "$".clone())
+                for pn in d.params { nb = add_bound(nb, pn.clone()) }
+                capture_names(m, env, nb, d.body, mut out, depth + 1, mut seen)
+            }
+        },
+        .None => (),
     }
 }
 
@@ -3350,10 +3389,7 @@ pub fn apply_operator(m: Module, op: Expr, values: Vec<Value>, env: Env) -> Valu
             } else {
                 let found: Option<Def> = match m.find(name.clone()) {
                     .Some(d) => .Some(d),
-                    .None => match m.find("infix:${name}") {
-                        .Some(d) => .Some(d),
-                        .None => m.find("infix:(${name})"),
-                    },
+                    .None => find_infix_alias_def(m, name.clone()),
                 }
                 match found {
                     .Some(d) => {
@@ -4965,6 +5001,53 @@ priv fn eval_qualified_call(m: Module, head: view Expr, field: str, args: view V
     .None
 }
 
+priv fn op_sym_variants(name: str) -> Vec<str> {
+    let v: Vec<str> = []
+    v.push(name.clone())
+    if name == "\\leq" || name == "\\le" || name == "<=" || name == "=<" {
+        for x in ["\\leq", "\\le", "<=", "=<"] { if x != name { v.push(x.clone()) } }
+    } else if name == "\\geq" || name == "\\ge" || name == ">=" {
+        for x in ["\\geq", "\\ge", ">="] { if x != name { v.push(x.clone()) } }
+    } else if name == "\\neq" || name == "\\ne" || name == "/=" || name == "#" {
+        for x in ["\\neq", "\\ne", "/=", "#"] { if x != name { v.push(x.clone()) } }
+    } else if name == "\\circ" || name == "\\o" {
+        for x in ["\\circ", "\\o"] { if x != name { v.push(x.clone()) } }
+    } else if name == "\\oplus" || name == "(+)" || name == "+" {
+        for x in ["\\oplus", "(+)", "+"] { if x != name { v.push(x.clone()) } }
+    } else if name == "\\ominus" || name == "(-)" || name == "-" {
+        for x in ["\\ominus", "(-)", "-"] { if x != name { v.push(x.clone()) } }
+    } else if name == "\\otimes" || name == "(\\X)" || name == "\\X" {
+        for x in ["\\otimes", "(\\X)", "\\X"] { if x != name { v.push(x.clone()) } }
+    } else if name == "\\oslash" || name == "(/)" || name == "/" {
+        for x in ["\\oslash", "(/)", "/"] { if x != name { v.push(x.clone()) } }
+    } else if name == "\\odot" || name == "(.)" || name == "." {
+        for x in ["\\odot", "(.)", "."] { if x != name { v.push(x.clone()) } }
+    } else if name == "\\land" || name == "/\\" {
+        for x in ["\\land", "/\\"] { if x != name { v.push(x.clone()) } }
+    } else if name == "\\lor" || name == "\\/" {
+        for x in ["\\lor", "\\/"] { if x != name { v.push(x.clone()) } }
+    } else if name == "\\equiv" || name == "<=>" {
+        for x in ["\\equiv", "<=>"] { if x != name { v.push(x.clone()) } }
+    }
+    v
+}
+
+priv fn find_infix_alias_def(m: view Module, name: str) -> Option<Def> {
+    let variants = op_sym_variants(name)
+    for i in 0..variants.len() {
+        let nm = variants[i].clone()
+        match m.find("infix:${nm}") {
+            .Some(d) => return .Some(d),
+            .None => (),
+        }
+        match m.find("infix:(${nm})") {
+            .Some(d) => return .Some(d),
+            .None => (),
+        }
+    }
+    .None
+}
+
 priv fn op_arg_expr(m: view Module, env: view Env, a: view Expr) -> Option<Expr> {
     match a {
         Expr.Lambda(_, _) => .Some(a.to_owned()),
@@ -4992,10 +5075,7 @@ priv fn op_arg_expr(m: view Module, env: view Env, a: view Expr) -> Option<Expr>
             } else if local_lookup(env, v.clone()) is .None && env.vars.lookup(v.clone()) is .None {
                 let found: Option<Def> = match m.find(v.clone()) {
                     .Some(d) => .Some(d),
-                    .None => match m.find("infix:${v}") {
-                        .Some(d) => .Some(d),
-                        .None => m.find("infix:(${v})"),
-                    },
+                    .None => find_infix_alias_def(m, v.clone()),
                 }
                 match found {
                     .Some(d) => if d.params.len() > 0 { .Some(Expr.Var(v.clone())) } else { .None },
@@ -11409,7 +11489,7 @@ priv fn eval_eq(m: Module, left: view Expr, right: view Expr, move env: Env) -> 
         Expr.Prime(pname) => {
             let target = canonical_name(env, resolve_prime_env(m, env, pname.clone()))
             let ro = eval_single(m, right, move env)?
-            return bind_next(ro.env, target, ro.value)
+            return bind_next(m, ro.env, target, ro.value)?
         },
         Expr.Var(vname) => {
             if m.index.lookup(vname.clone()) is .None && is_unbound_var(m, env, vname.clone()) {
@@ -11423,7 +11503,7 @@ priv fn eval_eq(m: Module, left: view Expr, right: view Expr, move env: Env) -> 
         Expr.Prime(pname) => {
             let target = canonical_name(env, resolve_prime_env(m, env, pname.clone()))
             let lo = eval_single(m, left, move env)?
-            return bind_next(lo.env, target, lo.value)
+            return bind_next(m, lo.env, target, lo.value)?
         },
         Expr.Var(vname) => {
             if m.index.lookup(vname.clone()) is .None && is_unbound_var(m, env, vname.clone()) {
@@ -11439,7 +11519,7 @@ priv fn eval_eq(m: Module, left: view Expr, right: view Expr, move env: Env) -> 
         .Some(pn) => {
             let target = canonical_name(env, resolve_prime_env(m, env, pn.clone()))
             let ro = eval_single(m, right, move env)?
-            return bind_next(ro.env, target, ro.value)
+            return bind_next(m, ro.env, target, ro.value)?
         },
         .None => (),
     }
@@ -11456,7 +11536,7 @@ priv fn eval_eq(m: Module, left: view Expr, right: view Expr, move env: Env) -> 
         .Some(pn2) => {
             let target = canonical_name(env, resolve_prime_env(m, env, pn2.clone()))
             let lo = eval_single(m, left, move env)?
-            return bind_next(lo.env, target, lo.value)
+            return bind_next(m, lo.env, target, lo.value)?
         },
         .None => (),
     }
@@ -11472,9 +11552,13 @@ priv fn eval_eq(m: Module, left: view Expr, right: view Expr, move env: Env) -> 
     eval_eq_plain(m, left, right, move env)?
 }
 
-fn bind_next(move env: Env, name: str, value: Value) -> Vec<Outcome> {
+fn bind_next(m: Module, move env: Env, name: str, value: Value) -> Vec<Outcome> fails { EvalError } {
     match env.next.lookup(name) {
-        .Some(old) => outcome(Value.Bool(value_eq(old, value)), env),
+        .Some(old) => {
+            let ov = force_value(m, old)?
+            let nv = force_value(m, value.clone())?
+            outcome(Value.Bool(value_eq(ov, nv)), env)
+        },
         .None => {
             env.next.insert(name.clone(), value.clone())
             outcome(Value.Bool(true), env)
@@ -13284,7 +13368,7 @@ priv fn unchanged_var(m: Module, move env: Env, name: str) -> Vec<Outcome> fails
         .Some(v) => v,
         .None => fail EvalError { message: "UNCHANGED '$name' is not bound in the current state" },
     }
-    bind_next(move env, real, current)
+    bind_next(m, move env, real, current)?
 }
 
 fn eval_action_op(m: Module, inner: view Expr, subscript: view Vec<str>, move env: Env) -> Vec<Outcome> fails { EvalError } {
@@ -13425,7 +13509,9 @@ priv fn eval_unchanged(m: Module, inner: view Expr, env: Env) -> Vec<Outcome> fa
         }
         match e2.next.lookup(real.clone()) {
             .Some(old) => {
-                if !value_eq(old, cur) {
+                let ov = force_value(m, old.clone())?
+                let cv = force_value(m, cur.clone())?
+                if !value_eq(ov, cv) {
                     conflict = true
                 }
             },

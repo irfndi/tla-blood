@@ -2666,6 +2666,22 @@ def user_defined_symbol_alias_operators_are_not_canonicalized():
     assert r.returncode == 11, r.returncode
 
 
+@case
+def operator_argument_symbol_aliases_resolve():
+    r, d = check_counts(SPEC_DIR / 'OperatorArgAliases.tla',
+                        {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'OperatorArgAliases.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
+@case
+def lazy_function_captures_instance_variables():
+    r, d = check_counts(SPEC_DIR / 'InstanceLazyCapture.tla',
+                        {'status': 'deadlock', 'generated': 2, 'distinct': 2},
+                        ['--cfg', str(SPEC_DIR / 'InstanceLazyCapture.cfg')])
+    assert r.returncode == 11, (r.returncode, d)
+
+
 if __name__ == '__main__':
     sys.exit(main())
 
