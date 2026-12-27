@@ -17,7 +17,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 ASSETS = ROOT / "docs" / "assets"
-BLOOD_VERSION = "0.0.22"
+BLOOD_VERSION = "0.0.23"
 
 
 def package_version() -> str:
@@ -341,7 +341,7 @@ def architecture_svg() -> str:
     parts.append(arrow(577, 193, 577, 230))
     parts.append(arrow(577, 230, 577, 288))
     parts.append('<text x="26" y="428" class="planned">v0.3.0 ships all top-10 frontends (TS/JS, Python, Go, Java, C#, C++, Rust, PHP, Ruby): source → finite-state model → TLA+ → the same engine.</text>')
-    parts.append('<text x="26" y="448" class="boxline">Every .blood file compiles together into one native binary with the Blood 0.0.22 toolchain; no Java, no TLC.</text>')
+    parts.append(f'<text x="26" y="448" class="boxline">Every .blood file compiles together into one native binary with the Blood {BLOOD_VERSION} toolchain; no Java, no TLC.</text>')
     parts.append("</svg>")
     return "\n".join(parts) + "\n"
 
