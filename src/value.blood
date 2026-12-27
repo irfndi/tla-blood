@@ -135,7 +135,7 @@ priv fn cmp_values(xs: view Vec<Value>, ys: view Vec<Value>) -> std.Ordering {
     let result: std.Ordering = .Equal
     let done = false
     while i < xs.len() && i < ys.len() && !done {
-        match value_cmp(xs[i].clone(), ys[i].clone()) {
+        match value_cmp(xs[i], ys[i]) {
             .Equal => { i += 1 },
             other => {
                 result = other
@@ -231,7 +231,7 @@ pub fn value_cmp(a: Value, b: Value) -> std.Ordering {
                         let result: std.Ordering = .Equal
                         let done = false
                         while i < xs.len() && i < ys.len() && !done {
-                            match value_cmp(xs[i].0.clone(), ys[i].0.clone()) {
+                            match value_cmp(xs[i].0, ys[i].0) {
                                 .Equal => { i += 1 },
                                 other => { result = other; done = true },
                             }
@@ -241,7 +241,7 @@ pub fn value_cmp(a: Value, b: Value) -> std.Ordering {
                         } else {
                             let j = 0
                             while j < xs.len() && j < ys.len() && !done {
-                                match value_cmp(xs[j].1.clone(), ys[j].1.clone()) {
+                                match value_cmp(xs[j].1, ys[j].1) {
                                     .Equal => { j += 1 },
                                     other => { result = other; done = true },
                                 }
@@ -392,7 +392,7 @@ pub fn value_cmp(a: Value, b: Value) -> std.Ordering {
                         if done { result } else {
                             let j = 0
                             while j < xs.len() && j < ys.len() && !done {
-                                match value_cmp(xs[j].1.clone(), ys[j].1.clone()) {
+                                match value_cmp(xs[j].1, ys[j].1) {
                                     .Equal => { j += 1 },
                                     other => { result = other; done = true },
                                 }
@@ -418,7 +418,7 @@ pub fn value_cmp(a: Value, b: Value) -> std.Ordering {
                             if done { result } else {
                                 let j = 0
                                 while j < xs.len() && j < mut2.len() && !done {
-                                    match value_cmp(xs[j].1.clone(), mut2[j].1.clone()) {
+                                    match value_cmp(xs[j].1, mut2[j].1) {
                                         .Equal => { j += 1 },
                                         other => { result = other; done = true },
                                     }
@@ -436,34 +436,39 @@ pub fn value_cmp(a: Value, b: Value) -> std.Ordering {
 }
 
 pub fn value_key(v: Value) -> str {
+    let out: str = ""
+    value_key_into(v, mut out)
+    out
+}
+
+priv fn value_key_into(v: view Value, mut out: str) {
     match v {
-        Value.Int(n) => "i$n;",
-        Value.Bool(b) => if b { "b1;" } else { "b0;" },
-        Value.Model(s, _) => "m${s.len()}:$s;",
-        Value.Str(s, _) => "s${s.len()}:$s;",
+        Value.Int(n) => out.push("i$n;"),
+        Value.Bool(b) => if b { out.push("b1;") } else { out.push("b0;") },
+        Value.Model(s, _) => {
+            out.push("m${s.len()}:")
+            out.push(s)
+            out.push(";")
+        },
+        Value.Str(s, _) => {
+            out.push("s${s.len()}:")
+            out.push(s)
+            out.push(";")
+        },
         Value.Set(items) => {
-            let out: str = "set{"
-            for x in items {
-                out.push(value_key(x))
-            }
+            out.push("set{")
+            for x in items { value_key_into(x, mut out) }
             out.push("}")
-            out
         },
         Value.Seq(items) => {
-            let out: str = "seq<"
-            for x in items {
-                out.push(value_key(x))
-            }
+            out.push("seq<")
+            for x in items { value_key_into(x, mut out) }
             out.push(">")
-            out
         },
         Value.Tuple(items) => {
-            let out: str = "seq<"
-            for x in items {
-                out.push(value_key(x))
-            }
+            out.push("seq<")
+            for x in items { value_key_into(x, mut out) }
             out.push(">")
-            out
         },
         Value.Func(pairs) => {
             let seq_ok = true
@@ -479,73 +484,112 @@ pub fn value_key(v: Value) -> str {
                 }
             }
             if seq_ok {
-                let out: str = "seq<"
-                for i in 0..pairs.len() {
-                    out.push(value_key(pairs[i].1))
-                }
+                out.push("seq<")
+                for i in 0..pairs.len() { value_key_into(pairs[i].1, mut out) }
                 out.push(">")
-                out
             } else if rec_ok {
-                let out: str = "rec{"
+                out.push("rec{")
                 for i in 0..pairs.len() {
                     let p = pairs[i]
                     match p.0 {
                         Value.Str(k, _) => {
-                            out.push("${k.len()}:${k}")
+                            out.push("${k.len()}:")
+                            out.push(k)
                             out.push("=>")
-                            out.push(value_key(p.1))
+                            value_key_into(p.1, mut out)
                         },
                         _ => (),
                     }
                 }
                 out.push("}")
-                out
             } else {
-                let out: str = "fn{"
+                out.push("fn{")
                 for i in 0..pairs.len() {
                     let p = pairs[i]
-                    out.push(value_key(p.0))
+                    value_key_into(p.0, mut out)
                     out.push("=>")
-                    out.push(value_key(p.1))
+                    value_key_into(p.1, mut out)
                 }
                 out.push("}")
-                out
             }
         },
         Value.Rec(fields) => {
             let fs = fields.clone()
             fs.sort_by { a, b => a.0.cmp(b.0) }
-            let out: str = "rec{"
+            out.push("rec{")
             for f in fs {
-                out.push("${f.0.len()}:${f.0}")
+                out.push("${f.0.len()}:")
+                out.push(f.0)
                 out.push("=>")
-                out.push(value_key(f.1))
+                value_key_into(f.1, mut out)
             }
             out.push("}")
-            out
         },
-        Value.NatSet => "nat;",
-        Value.IntSet => "int;",
-        Value.StrSet => "str;",
-        Value.Product(a, b) => "prod(${value_key(a)},${value_key(b)});",
-        Value.FuncSet(a, b) => "fset(${value_key(a)},${value_key(b)});",
+        Value.NatSet => out.push("nat;"),
+        Value.IntSet => out.push("int;"),
+        Value.StrSet => out.push("str;"),
+        Value.Product(a, b) => {
+            out.push("prod(")
+            value_key_into(a, mut out)
+            out.push(",")
+            value_key_into(b, mut out)
+            out.push(");")
+        },
+        Value.FuncSet(a, b) => {
+            out.push("fset(")
+            value_key_into(a, mut out)
+            out.push(",")
+            value_key_into(b, mut out)
+            out.push(");")
+        },
         Value.RecordSet(fs) => {
-            let out: str = "rset{"
+            out.push("rset{")
             for f in fs {
-                out.push("${f.0.len()}:${f.0}=>")
-                out.push(value_key(f.1))
+                out.push("${f.0.len()}:")
+                out.push(f.0)
+                out.push("=>")
+                value_key_into(f.1, mut out)
             }
             out.push("}")
-            out
         },
-        Value.Powerset(a) => "pow(${value_key(a)});",
-        Value.SeqSet(a) => "seqset(${value_key(a)});",
-        Value.UnionSet(a, b) => "union(${value_key(a)},${value_key(b)});",
-        Value.DiffSet(a, b) => "diff(${value_key(a)},${value_key(b)});",
-        Value.LazySet(_, _, _, _, k) => "lazy(${k});",
-        Value.LazyFunc(_, _, _, _, _, k) => "lfunc(${k});",
-        Value.ConstFunc(a, b) => "cfunc(${value_key(a)}=${value_key(b)});",
-        Value.Thunk(_) => "thunk;",
+        Value.Powerset(a) => {
+            out.push("pow(")
+            value_key_into(a, mut out)
+            out.push(");")
+        },
+        Value.SeqSet(a) => {
+            out.push("seqset(")
+            value_key_into(a, mut out)
+            out.push(");")
+        },
+        Value.UnionSet(a, b) => {
+            out.push("union(")
+            value_key_into(a, mut out)
+            out.push(",")
+            value_key_into(b, mut out)
+            out.push(");")
+        },
+        Value.DiffSet(a, b) => {
+            out.push("diff(")
+            value_key_into(a, mut out)
+            out.push(",")
+            value_key_into(b, mut out)
+            out.push(");")
+        },
+        Value.LazySet(_, _, _, _, k) => {
+            out.push("lazy($k);")
+        },
+        Value.LazyFunc(_, _, _, _, _, k) => {
+            out.push("lfunc($k);")
+        },
+        Value.ConstFunc(a, b) => {
+            out.push("cfunc(")
+            value_key_into(a, mut out)
+            out.push("=")
+            value_key_into(b, mut out)
+            out.push(");")
+        },
+        Value.Thunk(_) => out.push("thunk;"),
     }
 }
 
@@ -614,15 +658,15 @@ pub fn value_eq(a: Value, b: Value) -> bool {
                 .None => false,
             },
             Value.Rec(ys) => match func_rec_fields(xs) {
-                .Some(xf) => rec_fields_eq(xf.clone(), ys.clone()),
+                .Some(xf) => rec_fields_eq(xf, ys),
                 .None => false,
             },
             _ => false,
         },
         Value.Rec(xs) => match b {
-            Value.Rec(ys) => rec_fields_eq(xs.clone(), ys.clone()),
+            Value.Rec(ys) => rec_fields_eq(xs, ys),
             Value.Func(ypairs) => match func_rec_fields(ypairs) {
-                .Some(yf) => rec_fields_eq(xs.clone(), yf.clone()),
+                .Some(yf) => rec_fields_eq(xs, yf),
                 .None => false,
             },
             _ => false,
@@ -692,7 +736,7 @@ priv fn rec_fields_eq(xs: view Vec<(str, Value)>, ys: view Vec<(str, Value)>) ->
     for i in 0..xs.len() {
         let found = false
         for j in 0..ys.len() {
-            if xs[i].0 == ys[j].0 && value_eq(xs[i].1.clone(), ys[j].1.clone()) {
+            if xs[i].0 == ys[j].0 && value_eq(xs[i].1, ys[j].1) {
                 found = true
             }
         }
@@ -744,7 +788,7 @@ pub fn make_set(move items: Vec<Value>) -> Value {
         return Value.Set(items)
     }
     let sorted = items
-    sorted.sort_by { a, b => value_cmp(a.clone(), b.clone()) }
+    sorted.sort_by { a, b => value_cmp(a, b) }
     let out: Vec<Value> = []
     let has_last = false
     let last: Value = Value.Int(0)

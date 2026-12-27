@@ -2508,6 +2508,11 @@ def let_bound_index_and_quantifier_order():
                         ['--cfg', str(SPEC_DIR / 'QuantifierOrder.cfg')])
     assert r.returncode == 12
 
+    r, d = check_counts(SPEC_DIR / 'ChooseTupleOdd.tla',
+                        {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'ChooseTupleOdd.cfg')])
+    assert r.returncode == 0
+
 
 @case
 def cfg_tlc_directives_and_let_tuple_index():
