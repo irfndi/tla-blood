@@ -40,6 +40,7 @@ pub struct Env {
     pub model_dyn: Map<str, u64> = Map.new()
     pub model_next: u64 = 1
     pub intern_ready: bool = false
+    pub assume_eval: bool = false
 }
 
 const STACK_BUDGET_KEY: str = "$$stack_depth_limit"
@@ -686,7 +687,7 @@ priv fn local_lookup(env: Env, name: str) -> Option<Value> {
 }
 
 priv fn light_env(e: Env) -> Env {
-    Env { vars: e.vars.clone(), next: e.next.clone(), locals: [], aliases: e.aliases.clone(), oplocals: e.oplocals.clone(), depth: e.depth, prints: e.prints.clone(), capture_prints: e.capture_prints, intern_dyn: e.intern_dyn.clone(), intern_next: e.intern_next, model_dyn: e.model_dyn.clone(), model_next: e.model_next, intern_ready: e.intern_ready }
+    Env { vars: e.vars.clone(), next: e.next.clone(), locals: [], aliases: e.aliases.clone(), oplocals: e.oplocals.clone(), depth: e.depth, prints: e.prints.clone(), capture_prints: e.capture_prints, intern_dyn: e.intern_dyn.clone(), intern_next: e.intern_next, model_dyn: e.model_dyn.clone(), model_next: e.model_next, intern_ready: e.intern_ready, assume_eval: e.assume_eval }
 }
 
 priv fn expr_uses_name_local(e: view Expr, names: view Vec<str>) -> bool {
@@ -796,6 +797,7 @@ priv fn snapshot_env(e: Env) -> Env {
         model_dyn: e.model_dyn.clone(),
         model_next: e.model_next,
         intern_ready: e.intern_ready,
+        assume_eval: e.assume_eval,
     }
 }
 
@@ -1298,7 +1300,7 @@ priv fn capture_names(m: Module, env: Env, bound: Vec<str>, e: view Expr, mut ou
                 let real = canonical_name(env, n.clone())
                 if real != n { cap_name_add(mut out, real.clone()) }
                 match m.find(n.clone()) {
-                    .Some(d) => if d.params.len() == 0 && !cap_has(seen, n.clone()) {
+                    .Some(d) => if d.params.len() == 0 && !d.stdlib && !cap_has(seen, n.clone()) {
                         seen.push(n.clone())
                         let nb = add_bound(bound.clone(), "$".clone())
                         capture_names(m, env, nb, d.body, mut out, depth + 1, mut seen)
@@ -1341,7 +1343,7 @@ priv fn capture_names(m: Module, env: Env, bound: Vec<str>, e: view Expr, mut ou
             }
             match m.find(n.clone()) {
                 .Some(d) => {
-                    if d.params.len() == args.len() && !cap_has(seen, n.clone()) {
+                    if d.params.len() == args.len() && !d.stdlib && !cap_has(seen, n.clone()) {
                         seen.push(n.clone())
                         let mut_nb = add_bound(bound.clone(), "$".clone())
                         for pn in d.params { mut_nb = add_bound(mut_nb, pn.clone()) }
@@ -3188,11 +3190,53 @@ priv fn apply_binop_value(op: str, a: Value, b: Value) -> Value fails { EvalErro
         }
         return make_set(out)
     }
-    if op == "/\\" {
+    if op == "/\\" || op == "\\land" || op == "&&" {
         return Value.Bool(match a { Value.Bool(x) => x, _ => false } && match b { Value.Bool(x) => x, _ => false })
     }
-    if op == "\\/" {
+    if op == "\\/" || op == "\\lor" || op == "||" {
         return Value.Bool(match a { Value.Bool(x) => x, _ => false } || match b { Value.Bool(x) => x, _ => false })
+    }
+    if op == "=>" {
+        let x = match a { Value.Bool(x) => x, _ => false }
+        let y = match b { Value.Bool(x) => x, _ => false }
+        return Value.Bool(!x || y)
+    }
+    if op == "<=>" || op == "\\equiv" {
+        let x = match a { Value.Bool(x) => x, _ => false }
+        let y = match b { Value.Bool(x) => x, _ => false }
+        return Value.Bool(x == y)
+    }
+    if op == "\\subseteq" {
+        let xs = match a { Value.Set(xs) => xs, _ => fail EvalError { message: "\\subseteq requires sets" } }
+        let ys = match b { Value.Set(ys) => ys, _ => fail EvalError { message: "\\subseteq requires sets" } }
+        for x in xs {
+            if !set_contains(ys.clone(), x) { return Value.Bool(false) }
+        }
+        return Value.Bool(true)
+    }
+    if op == "\\in" {
+        let ys = match b { Value.Set(ys) => ys, _ => fail EvalError { message: "\\in requires a set" } }
+        return Value.Bool(set_contains(ys, a))
+    }
+    if op == "\\notin" {
+        let ys = match b { Value.Set(ys) => ys, _ => fail EvalError { message: "\\notin requires a set" } }
+        return Value.Bool(!set_contains(ys, a))
+    }
+    if op == "\\" {
+        let xs = match a { Value.Set(xs) => xs, _ => fail EvalError { message: "set difference requires sets" } }
+        let ys = match b { Value.Set(ys) => ys, _ => fail EvalError { message: "set difference requires sets" } }
+        let out: Vec<Value> = []
+        for x in xs {
+            if !set_contains(ys.clone(), x.clone()) { out.push(x.clone()) }
+        }
+        return make_set(out)
+    }
+    if op == "\\X" {
+        let xs = match a { Value.Set(xs) => xs, _ => fail EvalError { message: "\\X requires sets" } }
+        let ys = match b { Value.Set(ys) => ys, _ => fail EvalError { message: "\\X requires sets" } }
+        let out: Vec<Value> = []
+        for x in xs.clone() { for y in ys.clone() { out.push(Value.Tuple([x.clone(), y.clone()])) } }
+        return make_set(out)
     }
     fail EvalError { message: "operator '$op' is not supported as an operator argument" }
 }
@@ -3259,6 +3303,20 @@ pub fn apply_operator(m: Module, op: Expr, values: Vec<Value>, env: Env) -> Valu
         Expr.Var(name) => {
             if op_local_lookup(env, name.clone()) is .Some(inner) {
                 apply_operator(m, inner, values, env)?
+            } else if name == ":>" && values.len() == 2 {
+                make_func([(values[0].clone(), values[1].clone())])
+            } else if name == "@@" && values.len() == 2 {
+                let fp = match value_as_pairs(values[0].clone()) { .Some(p) => p, .None => fail EvalError { message: "@@ requires functions" } }
+                let gp = match value_as_pairs(values[1].clone()) { .Some(p) => p, .None => fail EvalError { message: "@@ requires functions" } }
+                let merged: Vec<(Value, Value)> = []
+                for p in gp.clone() {
+                    match func_lookup(fp.clone(), p.0.clone()) {
+                        .Some(_) => (),
+                        .None => merged.push((p.0.clone(), p.1.clone())),
+                    }
+                }
+                for p in fp { merged.push((p.0.clone(), p.1.clone())) }
+                make_func(merged)
             } else if name == "SUBSET" && values.len() == 1 {
                 if values[0] is Value.Powerset(_) {
                     return values[0].clone()
@@ -3408,7 +3466,7 @@ priv fn eval_func_set(m: Module, domain: view Expr, codomain: view Expr, env: En
             }
             let items: Vec<Value> = []
             for p in partials {
-                items.push(make_func(p.clone()))
+                items.push(Value.Func(p.clone()))
             }
             outcome(make_set(items), co.env)
         },
@@ -3417,21 +3475,30 @@ priv fn eval_func_set(m: Module, domain: view Expr, codomain: view Expr, env: En
 }
 
 priv fn member_in_func_set(needle: Value, dom: Vec<Value>, cod: Vec<Value>) -> bool {
-    match needle {
-        Value.Func(pairs) => {
-            if pairs.len() != dom.len() {
-                return false
-            }
-            let ok = true
-            for p in pairs {
-                if !set_contains(dom.clone(), p.0.clone()) || !set_contains(cod.clone(), p.1.clone()) {
-                    ok = false
-                }
-            }
-            ok
+    let pairs = match needle {
+        Value.Func(pairs) => pairs,
+        Value.Seq(xs) => {
+            let out: Vec<(Value, Value)> = []
+            for i in 0..xs.len() { out.push((Value.Int((i + 1).to_i64()), xs[i].clone())) }
+            out
         },
-        _ => false,
+        Value.Tuple(xs) => {
+            let out: Vec<(Value, Value)> = []
+            for i in 0..xs.len() { out.push((Value.Int((i + 1).to_i64()), xs[i].clone())) }
+            out
+        },
+        _ => return false,
     }
+    if pairs.len() != dom.len() {
+        return false
+    }
+    let ok = true
+    for p in pairs {
+        if !set_contains(dom.clone(), p.0.clone()) || !set_contains(cod.clone(), p.1.clone()) {
+            ok = false
+        }
+    }
+    ok
 }
 
 /// Decide `needle \in right` without building `right` when it is a function set
@@ -4662,7 +4729,7 @@ priv fn eval_let_module(m: Module, defs: Vec<(str, Vec<str>, Expr)>, body: view 
 }
 
 priv fn is_builtin_op_arg(name: str) -> bool {
-    name == "+" || name == "-" || name == "*" || name == "/" || name == "%" || name == "^" || name == ".." || name == "\\o" || name == "\\cup" || name == "\\union" || name == "\\cap" || name == "\\intersect" || name == "\\" || name == "\\X" || name == "\\subseteq" || name == "=" || name == "/=" || name == "#" || name == "/\\" || name == "\\/" || name == "<=>" || name == "=>" || name == "~>" || name == "<" || name == ">" || name == "<=" || name == ">=" || name == "SUBSET" || name == "UNION" || name == "DOMAIN"
+    name == "+" || name == "-" || name == "*" || name == "/" || name == "%" || name == "^" || name == ".." || name == "\\o" || name == "\\cup" || name == "\\union" || name == "\\cap" || name == "\\intersect" || name == "\\" || name == "\\X" || name == "\\subseteq" || name == "=" || name == "/=" || name == "#" || name == "/\\" || name == "\\/" || name == "<=>" || name == "=>" || name == "~>" || name == "<" || name == ">" || name == "<=" || name == ">=" || name == "SUBSET" || name == "UNION" || name == "DOMAIN" || name == ":>" || name == "@@" || name == "\\equiv" || name == "\\land" || name == "\\lor" || name == "\\in" || name == "\\notin"
 }
 
 priv fn flatten_qual_call(e: view Expr) -> Option<(str, Vec<Expr>)> {
@@ -4820,7 +4887,14 @@ priv fn op_arg_expr(m: Module, env: Env, a: view Expr) -> Option<Expr> {
             } else if is_builtin_op_arg(v.clone()) || v == "--" || v == "++" || v == "**" || v == "//" || v == "%%" || v == "&&" || v == "||" || v == "^" || v == "^^" {
                 .Some(a.to_owned())
             } else if local_lookup(env, v.clone()) is .None && env.vars.lookup(v.clone()) is .None {
-                match m.find(v.clone()) {
+                let found: Option<Def> = match m.find(v.clone()) {
+                    .Some(d) => .Some(d),
+                    .None => match m.find("infix:${v}") {
+                        .Some(d) => .Some(d),
+                        .None => m.find("infix:(${v})"),
+                    },
+                }
+                match found {
                     .Some(d) => if d.params.len() > 0 { .Some(Expr.Var(v.clone())) } else { .None },
                     .None => .None,
                 }
@@ -5125,7 +5199,7 @@ priv fn tlc_io_csv_read(columns: Vec<str>, delim: str, env: Env, path: str) -> V
 }
 
 
-priv fn simple_arg_value(m: Module, env: Env, a: view Expr) -> Option<Value> {
+priv fn simple_arg_value(m: Module, env: Env, a: view Expr) -> Option<Value> fails { EvalError } {
     match a {
         Expr.Int(n) => .Some(Value.Int(n)),
         Expr.Bool(b) => .Some(Value.Bool(b)),
@@ -5141,11 +5215,71 @@ priv fn simple_arg_value(m: Module, env: Env, a: view Expr) -> Option<Value> {
                 .None => .None,
             }
         },
+        Expr.Tuple(items) => {
+            let vals: Vec<Value> = []
+            for it in items {
+                match simple_arg_value(m, env.clone(), it)? {
+                    .Some(v) => vals.push(v),
+                    .None => return .None,
+                }
+            }
+            .Some(Value.Tuple(vals))
+        },
+        Expr.SetEnum(items) => {
+            let vals: Vec<Value> = []
+            for it in items {
+                match simple_arg_value(m, env.clone(), it)? {
+                    .Some(v) => vals.push(v),
+                    .None => return .None,
+                }
+            }
+            .Some(make_set(vals))
+        },
+        Expr.FuncCtor(binders, body) => {
+            if binders.len() == 1 {
+                let outs = eval_func_ctor(m, binders.clone(), body, env.clone())?
+                if outs.len() == 1 { return .Some(outs[0].value.clone()) }
+            }
+            .None
+        },
+        Expr.OpCall(n, args) => {
+            let pure = n == "Head" || n == "Tail" || n == "Len" || n == "Append" || n == "SubSeq" || n == "DOMAIN" || n == "Cardinality" || n == "SetToSortSeq"
+            if pure {
+                for it in args.clone() {
+                    match simple_arg_value(m, env.clone(), it)? {
+                        .Some(_) => (),
+                        .None => return .None,
+                    }
+                }
+                let o = eval_single(m, a.to_owned(), env.clone())?
+                return .Some(o.value)
+            }
+            .None
+        },
         _ => .None,
     }
 }
 
 priv fn eval_op_call_generic(m: Module, name: str, args: view Vec<Expr>, move env: Env) -> Vec<Outcome> fails { EvalError } {
+    if (name == "\\land" || name == "/\\") && args.len() == 2 {
+        let lo = eval_single(m, args[0], env)?
+        if lo.value is Value.Bool(false) { return outcome(Value.Bool(false), lo.env) }
+        let ro = eval_single(m, args[1], lo.env)?
+        return outcome(Value.Bool(ro.value is Value.Bool(true)), ro.env)
+    }
+    if (name == "\\lor" || name == "\\/") && args.len() == 2 {
+        let lo = eval_single(m, args[0], env)?
+        if lo.value is Value.Bool(true) { return outcome(Value.Bool(true), lo.env) }
+        let ro = eval_single(m, args[1], lo.env)?
+        return outcome(Value.Bool(ro.value is Value.Bool(true)), ro.env)
+    }
+    if (name == "\\equiv" || name == "<=>") && args.len() == 2 {
+        let lo = eval_single(m, args[0], env)?
+        let ro = eval_single(m, args[1], lo.env)?
+        let x = lo.value is Value.Bool(true)
+        let y = ro.value is Value.Bool(true)
+        return outcome(Value.Bool(x == y), ro.env)
+    }
     if args.len() == 0 && m.cached.lookup(name.clone()) is .Some(v) {
         return outcome(v, env)
     }
@@ -5184,7 +5318,7 @@ priv fn eval_op_call_generic(m: Module, name: str, args: view Vec<Expr>, move en
             let fast_simple = true
             let fast_vals: Vec<Value> = []
             for i in 0..args.len() {
-                match simple_arg_value(m, env, args[i]) {
+                match simple_arg_value(m, env, args[i])? {
                     .Some(v) => fast_vals.push(v),
                     .None => { fast_simple = false },
                 }
@@ -5211,7 +5345,16 @@ priv fn eval_op_call_generic(m: Module, name: str, args: view Vec<Expr>, move en
                 }
                 let saved = e2.depth
                 let e3 = bump_depth(m, e2)?
-                let outs = eval_expr(m, m.defs[idx].body, e3)?
+                let fv: Option<Value> = if contains_prime(m.defs[idx].body) { .None } else {
+                    try { .Some(eval_value(m, m.defs[idx].body, e3.clone())?) } catch {
+                        EvalError { .. } => .None,
+                        NotPure { .. } => .None,
+                    }
+                }
+                let outs: Vec<Outcome> = match fv {
+                    .Some(v) => outcome(v, e3),
+                    .None => eval_expr(m, m.defs[idx].body, e3)?,
+                }
                 let restored: Vec<Outcome> = []
                 for o in move outs {
                     let eo = o.env
@@ -5286,13 +5429,13 @@ priv fn is_builtin_op_name(name: str) -> bool {
         return name == "BagIn" || name == "Front" || name == "IOEnv" || name == "Print" || name == "Range" || name == "SeqOf" || name == "Seq_n" || name == "ToSet" || name == "UNION" || name == "\\circ"
     }
     if n == 6 {
-        return name == "Append" || name == "Assert" || name == "choose" || name == "IsABag" || name == "SubBag" || name == "DOMAIN" || name == "IOExec" || name == "PrintT" || name == "SUBSET" || name == "SubSeq" || name == "SumBag" || name == "SumSet" || name == "TLCGet" || name == "TLCSet" || name == "\\equiv" || name == "\\oplus"
+        return name == "Append" || name == "Assert" || name == "choose" || name == "IsABag" || name == "SubBag" || name == "DOMAIN" || name == "IOExec" || name == "PrintT" || name == "SUBSET" || name == "SubSeq" || name == "SumBag" || name == "SumSet" || name == "TLCGet" || name == "TLCSet" || name == "ToJson" || name == "ToCBOR" || name == "\\equiv" || name == "\\oplus"
     }
     if n == 7 {
         return name == "AssertT" || name == "CSVRead" || name == "ENABLED" || name == "Flatten" || name == "FoldBag" || name == "FoldSeq" || name == "FoldSet" || name == "Reverse" || name == "SortSeq" || name == "TLCEval" || name == "kSubset" || name == "\\ominus"
     }
     if n == 8 {
-        return name == "BagOfAll" || name == "BagToSet" || name == "CSVWrite" || name == "Contains" || name == "FoldLeft" || name == "FunAsSeq" || name == "IsPrefix" || name == "Quantify" || name == "RemoveAt" || name == "Restrict" || name == "SetToBag" || name == "SetToSeq" || name == "TLCCache" || name == "TLCDefer" || name == "ToString"
+        return name == "BagOfAll" || name == "BagToSet" || name == "CSVWrite" || name == "Contains" || name == "FoldLeft" || name == "FunAsSeq" || name == "IsPrefix" || name == "Quantify" || name == "RemoveAt" || name == "Restrict" || name == "SetToBag" || name == "SetToSeq" || name == "TLCCache" || name == "TLCDefer" || name == "ToString" || name == "FromCBOR"
     }
     if n == 9 {
         return name == "BitwiseOr" || name == "ChiSquare" || name == "FoldRight" || name == "ReduceSeq" || name == "ReduceSet" || name == "SelectSeq" || name == "ShiftLeft"
@@ -5301,19 +5444,19 @@ priv fn is_builtin_op_name(name: str) -> bool {
         return name == "BitwiseAnd" || name == "BitwiseXor" || name == "BoundedSeq" || name == "CSVRecords" || name == "ProductSet" || name == "ShiftRight" || name == "SimplePath"
     }
     if n == 11 {
-        return name == "Cardinality" || name == "IOSerialize" || name == "IsFiniteSet" || name == "IsInjective" || name == "\\sqsubseteq"
+        return name == "Cardinality" || name == "IOSerialize" || name == "IsFiniteSet" || name == "IsInjective" || name == "ToJsonArray" || name == "\\sqsubseteq"
     }
     if n == 12 {
-        return name == "Permutations" || name == "RandomSubset" || name == "SetToSortSeq" || name == "TLCGetAndSet" || name == "FoldFunction"
+        return name == "Permutations" || name == "RandomSubset" || name == "SetToSortSeq" || name == "TLCGetAndSet" || name == "FoldFunction" || name == "ToJsonObject"
     }
     if n == 13 {
-        return name == "IODeserialize" || name == "JsonSerialize" || name == "PickSuccessor" || name == "RandomElement" || name == "TLCModelValue"
+        return name == "IODeserialize" || name == "JsonSerialize" || name == "PickSuccessor" || name == "RandomElement" || name == "TLCModelValue" || name == "CBORSerialize"
     }
     if n == 14 {
         return name == "CSVWriteRecord" || name == "MapThenFoldSet" || name == "AreConnectedIn"
     }
     if n == 15 {
-        return name == "JsonDeserialize" || name == "TLCGetOrDefault" || name == "ndJsonSerialize"
+        return name == "JsonDeserialize" || name == "TLCGetOrDefault" || name == "ndJsonSerialize" || name == "CBORDeserialize"
     }
     if n == 17 {
         return name == "ndJsonDeserialize" || name == "FoldFunctionOnSet" || name == "ReplaceAllSubSeqs"
@@ -5336,7 +5479,8 @@ priv fn eval_op_call(m: Module, name: str, args: view Vec<Expr>, move env: Env) 
     }
     let local_op = op_local_lookup(env, name.clone())
     let local_present = local_op.is_some()
-    if is_builtin_op_name(name) && !local_present && !module_def_is_user(m, name.clone(), args.len()) {
+    let forced_native = name == "ToCBOR" || name == "FromCBOR" || name == "CBORSerialize" || name == "CBORDeserialize" || name == "ToJson" || name == "ToJsonArray" || name == "ToJsonObject"
+    if is_builtin_op_name(name) && !local_present && (forced_native || !module_def_is_user(m, name.clone(), args.len())) {
         return eval_builtin_op_call(m, name, args, env)?
     }
     if local_op is .Some(opexpr) {
@@ -5637,6 +5781,501 @@ priv fn decode_tlc_reg(v: Value) -> Value {
     }
 }
 
+priv fn json_escape_text(s: str) -> str {
+    let out = ""
+    for ch in s.chars() {
+        if ch == 34u32 { out.push("\\\"") }
+        else if ch == 92u32 { out.push("\\\\") }
+        else if ch == 10u32 { out.push("\\n") }
+        else if ch == 9u32 { out.push("\\t") }
+        else if ch == 13u32 { out.push("\\r") }
+        else if ch == 12u32 { out.push("\\f") }
+        else if ch == 8u32 { out.push("\\b") }
+        else { out.push(std.text.from_scalar(ch)) }
+    }
+    out
+}
+
+priv fn json_key_text(v: Value) -> str {
+    match v {
+        Value.Str(s, _) => s.clone(),
+        Value.Int(n) => "$n",
+        Value.Bool(b) => if b { "true".clone() } else { "false".clone() },
+        Value.Model(s, _) => s.clone(),
+        _ => value_to_string(v),
+    }
+}
+
+priv fn json_encode(v: Value) -> str {
+    let out = ""
+    match v {
+        Value.Int(n) => out = "$n",
+        Value.Bool(b) => out = if b { "true".clone() } else { "false".clone() },
+        Value.Model(s, _) => out = "\"${json_escape_text(s.clone())}\"",
+        Value.Str(s, _) => out = "\"${json_escape_text(s.clone())}\"",
+        Value.Set(xs) => {
+            let sorted = sort_values(xs)
+            out.push("[")
+            for i in 0..sorted.len() {
+                if i > 0 { out.push(",") }
+                out.push(json_encode(sorted[i].clone()))
+            }
+            out.push("]")
+        },
+        Value.Seq(xs) | Value.Tuple(xs) => {
+            out.push("[")
+            for i in 0..xs.len() {
+                if i > 0 { out.push(",") }
+                out.push(json_encode(xs[i].clone()))
+            }
+            out.push("]")
+        },
+        Value.Func(pairs) => {
+            match func_seq_values(pairs.clone()) {
+                .Some(items) => {
+                    out.push("[")
+                    for i in 0..items.len() {
+                        if i > 0 { out.push(",") }
+                        out.push(json_encode(items[i].clone()))
+                    }
+                    out.push("]")
+                },
+                .None => {
+                    out.push("{")
+                    for i in 0..pairs.len() {
+                        if i > 0 { out.push(",") }
+                        out.push("\"${json_escape_text(json_key_text(pairs[i].0.clone()))}\"")
+                        out.push(":")
+                        out.push(json_encode(pairs[i].1.clone()))
+                    }
+                    out.push("}")
+                },
+            }
+        },
+        Value.Rec(fields) => {
+            out.push("{")
+            for i in 0..fields.len() {
+                if i > 0 { out.push(",") }
+                out.push("\"${json_escape_text(fields[i].0.clone())}\"")
+                out.push(":")
+                out.push(json_encode(fields[i].1.clone()))
+            }
+            out.push("}")
+        },
+        _ => out = "\"\"",
+    }
+    out
+}
+
+priv fn utf8_push(cp: u32, mut out: Vec<u8>) {
+    if cp < 128u32 {
+        out.push(cp.to_u8())
+    } else if cp < 2048u32 {
+        out.push((192u32 | (cp >> 6u32)).to_u8())
+        out.push((128u32 | (cp & 63u32)).to_u8())
+    } else if cp < 65536u32 {
+        out.push((224u32 | (cp >> 12u32)).to_u8())
+        out.push((128u32 | ((cp >> 6u32) & 63u32)).to_u8())
+        out.push((128u32 | (cp & 63u32)).to_u8())
+    } else {
+        out.push((240u32 | (cp >> 18u32)).to_u8())
+        out.push((128u32 | ((cp >> 12u32) & 63u32)).to_u8())
+        out.push((128u32 | ((cp >> 6u32) & 63u32)).to_u8())
+        out.push((128u32 | (cp & 63u32)).to_u8())
+    }
+}
+
+priv fn utf8_of(s: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for ch in s.chars() {
+        utf8_push(ch, mut out)
+    }
+    out
+}
+
+priv fn utf8_decode(bytes: view Vec<u8>, start: u64, n: u64) -> str {
+    let out = ""
+    let i = start
+    let end = start + n
+    while i < end {
+        let b = bytes[i].to_u32()
+        if b < 128u32 {
+            out.push(std.text.from_scalar(b))
+            i += 1
+        } else if b < 224u32 && i + 1 < end {
+            let cp = ((b & 31u32) << 6u32) | (bytes[i + 1].to_u32() & 63u32)
+            out.push(std.text.from_scalar(cp))
+            i += 2
+        } else if b < 240u32 && i + 2 < end {
+            let cp = ((b & 15u32) << 12u32) | ((bytes[i + 1].to_u32() & 63u32) << 6u32) | (bytes[i + 2].to_u32() & 63u32)
+            out.push(std.text.from_scalar(cp))
+            i += 3
+        } else if i + 3 < end {
+            let cp = ((b & 7u32) << 18u32) | ((bytes[i + 1].to_u32() & 63u32) << 12u32) | ((bytes[i + 2].to_u32() & 63u32) << 6u32) | (bytes[i + 3].to_u32() & 63u32)
+            out.push(std.text.from_scalar(cp))
+            i += 4
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
+priv fn cbor_head(major: u8, val: u64, mut out: Vec<u8>) {
+    let m = major << 5u8
+    if val < 24u64 {
+        out.push(m | val.to_u8())
+    } else if val < 256u64 {
+        out.push(m | 24u8)
+        out.push(val.to_u8())
+    } else if val < 65536u64 {
+        out.push(m | 25u8)
+        out.push((val >> 8u64).to_u8())
+        out.push((val & 255u64).to_u8())
+    } else if val < 4294967296u64 {
+        out.push(m | 26u8)
+        out.push((val >> 24u64).to_u8())
+        out.push(((val >> 16u64) & 255u64).to_u8())
+        out.push(((val >> 8u64) & 255u64).to_u8())
+        out.push((val & 255u64).to_u8())
+    } else {
+        out.push(m | 27u8)
+        out.push((val >> 56u64).to_u8())
+        out.push(((val >> 48u64) & 255u64).to_u8())
+        out.push(((val >> 40u64) & 255u64).to_u8())
+        out.push(((val >> 32u64) & 255u64).to_u8())
+        out.push(((val >> 24u64) & 255u64).to_u8())
+        out.push(((val >> 16u64) & 255u64).to_u8())
+        out.push(((val >> 8u64) & 255u64).to_u8())
+        out.push((val & 255u64).to_u8())
+    }
+}
+
+priv fn cbor_head_bytes(major: u8, val: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    cbor_head(major, val, mut out)
+    out
+}
+
+priv fn bytes_compare(a: view Vec<u8>, b: view Vec<u8>) -> std.Ordering {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    let i = 0
+    let res: std.Ordering = .Equal
+    while i < n && res is .Equal {
+        if a[i] < b[i] { res = .Less }
+        else if a[i] > b[i] { res = .Greater }
+        i += 1
+    }
+    if res is .Equal {
+        if a.len() < b.len() { res = .Less }
+        else if a.len() > b.len() { res = .Greater }
+    }
+    res
+}
+
+priv fn cbor_encode_text(s: str) -> Vec<u8> {
+    let bs = utf8_of(s)
+    let out: Vec<u8> = []
+    cbor_head(3u8, bs.len(), mut out)
+    for b in bs { out.push(b) }
+    out
+}
+
+priv fn cbor_encode_into(v: Value, mut out: Vec<u8>) {
+    match v {
+        Value.Int(n) => {
+            if n >= 0 {
+                cbor_head(0u8, n.to_u64(), mut out)
+            } else {
+                let mag = (-1 - n).to_u64()
+                cbor_head(1u8, mag, mut out)
+            }
+        },
+        Value.Bool(b) => {
+            if b { out.push(245u8) } else { out.push(244u8) }
+        },
+        Value.Str(s, _) => {
+            let bs = cbor_encode_text(s)
+            for b in bs { out.push(b) }
+        },
+        Value.Model(s, _) => {
+            out.push(216u8)
+            out.push(39u8)
+            let bs = cbor_encode_text(s)
+            for b in bs { out.push(b) }
+        },
+        Value.Set(xs) => {
+            out.push(217u8)
+            out.push(1u8)
+            out.push(2u8)
+            let encs: Vec<Vec<u8>> = []
+            for x in xs {
+                let eb: Vec<u8> = []
+                cbor_encode_into(x, mut eb)
+                encs.push(eb)
+            }
+            encs.sort_by { a, b => bytes_compare(a, b) }
+            cbor_head(4u8, encs.len(), mut out)
+            for e in encs {
+                for b in e { out.push(b) }
+            }
+        },
+        Value.Seq(xs) | Value.Tuple(xs) => {
+            cbor_head(4u8, xs.len(), mut out)
+            for x in xs { cbor_encode_into(x, mut out) }
+        },
+        Value.Rec(fields) => {
+            let pair_bytes: Vec<(Vec<u8>, Vec<u8>)> = []
+            for f in fields {
+                let kb = cbor_encode_text(f.0.clone())
+                let vb: Vec<u8> = []
+                cbor_encode_into(f.1.clone(), mut vb)
+                pair_bytes.push((kb, vb))
+            }
+            pair_bytes.sort_by { a, b => bytes_compare(a.0, b.0) }
+            cbor_head(5u8, pair_bytes.len(), mut out)
+            for p in pair_bytes {
+                for b in p.0 { out.push(b) }
+                for b in p.1 { out.push(b) }
+            }
+        },
+        Value.Func(pairs) => {
+            match func_seq_values(pairs.clone()) {
+                .Some(items) => {
+                    cbor_head(4u8, items.len(), mut out)
+                    for x in items { cbor_encode_into(x, mut out) }
+                },
+                .None => {
+                    let all_str = true
+                    for p in pairs.clone() {
+                        match p.0 {
+                            Value.Str(_, _) => (),
+                            _ => { all_str = false },
+                        }
+                    }
+                    if all_str {
+                        let pair_bytes: Vec<(Vec<u8>, Vec<u8>)> = []
+                        for p in pairs.clone() {
+                            let kb: Vec<u8> = []
+                            cbor_encode_into(p.0.clone(), mut kb)
+                            let vb: Vec<u8> = []
+                            cbor_encode_into(p.1.clone(), mut vb)
+                            pair_bytes.push((kb, vb))
+                        }
+                        pair_bytes.sort_by { a, b => bytes_compare(a.0, b.0) }
+                        cbor_head(5u8, pair_bytes.len(), mut out)
+                        for p in pair_bytes {
+                            for b in p.0 { out.push(b) }
+                            for b in p.1 { out.push(b) }
+                        }
+                    } else {
+                        out.push(217u8)
+                        out.push(128u8)
+                        out.push(232u8)
+                        let pair_bytes: Vec<(Vec<u8>, Vec<u8>)> = []
+                        for p in pairs.clone() {
+                            let kb: Vec<u8> = []
+                            cbor_encode_into(p.0.clone(), mut kb)
+                            let vb: Vec<u8> = []
+                            cbor_encode_into(p.1.clone(), mut vb)
+                            pair_bytes.push((kb, vb))
+                        }
+                        pair_bytes.sort_by { a, b => bytes_compare(a.0, b.0) }
+                        cbor_head(4u8, pair_bytes.len(), mut out)
+                        for p in pair_bytes {
+                            cbor_head(4u8, 2u64, mut out)
+                            for b in p.0 { out.push(b) }
+                            for b in p.1 { out.push(b) }
+                        }
+                    }
+                },
+            }
+        },
+        _ => (),
+    }
+}
+
+priv fn cbor_encode_value(v: Value) -> Vec<u8> {
+    let out: Vec<u8> = []
+    cbor_encode_into(v, mut out)
+    out
+}
+
+priv fn cbor_read_uint(bytes: view Vec<u8>, ai: u8, start: u64) -> (u64, u64) fails { EvalError } {
+    if ai < 24u8 {
+        return (ai.to_u64(), start)
+    }
+    if ai == 24u8 {
+        if start + 1 > bytes.len() { fail EvalError { message: "CBOR: truncated input" } }
+        return (bytes[start].to_u64(), start + 1)
+    }
+    if ai == 25u8 {
+        if start + 2 > bytes.len() { fail EvalError { message: "CBOR: truncated input" } }
+        return (bytes[start].to_u64() * 256u64 + bytes[start + 1].to_u64(), start + 2)
+    }
+    if ai == 26u8 {
+        if start + 4 > bytes.len() { fail EvalError { message: "CBOR: truncated input" } }
+        let v1 = bytes[start].to_u64() * 16777216u64 + bytes[start + 1].to_u64() * 65536u64 + bytes[start + 2].to_u64() * 256u64 + bytes[start + 3].to_u64()
+        return (v1, start + 4)
+    }
+    if ai == 27u8 {
+        if start + 8 > bytes.len() { fail EvalError { message: "CBOR: truncated input" } }
+        let v2 = bytes[start].to_u64() * 72057594037927936u64 + bytes[start + 1].to_u64() * 281474976710656u64 + bytes[start + 2].to_u64() * 1099511627776u64 + bytes[start + 3].to_u64() * 4294967296u64 + bytes[start + 4].to_u64() * 16777216u64 + bytes[start + 5].to_u64() * 65536u64 + bytes[start + 6].to_u64() * 256u64 + bytes[start + 7].to_u64()
+        return (v2, start + 8)
+    }
+    fail EvalError { message: "CBOR: unsupported additional information" }
+}
+
+priv fn cbor_decode_at(bytes: view Vec<u8>, start: u64) -> (Value, u64) fails { EvalError } {
+    if start >= bytes.len() { fail EvalError { message: "CBOR: truncated input" } }
+    let b = bytes[start]
+    let major = b >> 5u8
+    let ai = b & 31u8
+    if major == 0u8 {
+        let (val, p) = cbor_read_uint(bytes, ai, start + 1)?
+        return (Value.Int(val.to_i64()), p)
+    }
+    if major == 1u8 {
+        let (val, p) = cbor_read_uint(bytes, ai, start + 1)?
+        return (Value.Int((-1i64) - val.to_i64()), p)
+    }
+    if major == 2u8 {
+        let (n, p) = cbor_read_uint(bytes, ai, start + 1)?
+        let items: Vec<Value> = []
+        for i in 0..n {
+            items.push(Value.Int(bytes[p + i].to_i64()))
+        }
+        return (Value.Seq(items), p + n)
+    }
+    if major == 3u8 {
+        let (n, p) = cbor_read_uint(bytes, ai, start + 1)?
+        if p + n > bytes.len() { fail EvalError { message: "CBOR: truncated string" } }
+        let s = utf8_decode(bytes, p, n)
+        return (Value.Str(s, 0), p + n)
+    }
+    if major == 4u8 {
+        let (n, p) = cbor_read_uint(bytes, ai, start + 1)?
+        let items: Vec<Value> = []
+        let cur = p
+        for i in 0..n {
+            let (v, np) = cbor_decode_at(bytes, cur)?
+            items.push(v)
+            cur = np
+        }
+        return (Value.Seq(items), cur)
+    }
+    if major == 5u8 {
+        let (n, p) = cbor_read_uint(bytes, ai, start + 1)?
+        let keys: Vec<Value> = []
+        let vals: Vec<Value> = []
+        let cur = p
+        for i in 0..n {
+            let (k, np) = cbor_decode_at(bytes, cur)?
+            let (v, np2) = cbor_decode_at(bytes, np)?
+            keys.push(k)
+            vals.push(v)
+            cur = np2
+        }
+        if n == 0 {
+            return (Value.Seq([]), cur)
+        }
+        let seq_like = true
+        for i in 0..keys.len() {
+            match keys[i] {
+                Value.Int(k) => if k != (i + 1).to_i64() { seq_like = false },
+                _ => { seq_like = false },
+            }
+        }
+        if seq_like {
+            return (Value.Seq(vals), cur)
+        }
+        let all_str = true
+        for k in keys.clone() {
+            match k { Value.Str(_, _) => (), _ => { all_str = false } }
+        }
+        if all_str {
+            let fields: Vec<(str, Value)> = []
+            for i in 0..keys.len() {
+                match keys[i] {
+                    Value.Str(s, _) => fields.push((s.clone(), vals[i].clone())),
+                    _ => (),
+                }
+            }
+            return (make_rec(fields), cur)
+        }
+        let pairs: Vec<(Value, Value)> = []
+        for i in 0..keys.len() {
+            pairs.push((keys[i].clone(), vals[i].clone()))
+        }
+        return (make_func(pairs), cur)
+    }
+    if major == 6u8 {
+        let (tag, p) = cbor_read_uint(bytes, ai, start + 1)?
+        let (inner, np) = cbor_decode_at(bytes, p)?
+        if tag == 258u64 {
+            let items = match inner { Value.Seq(xs) => xs, _ => fail EvalError { message: "CBOR: tag 258 requires an array" } }
+            return (make_set(items), np)
+        }
+        if tag == 39u64 {
+            match inner {
+                Value.Str(s, _) => return (Value.Model(s, 0), np),
+                _ => fail EvalError { message: "CBOR: tag 39 requires a string" },
+            }
+        }
+        if tag == 33000u64 {
+            let items = match inner { Value.Seq(xs) => xs, _ => fail EvalError { message: "CBOR: tag 33000 requires an array" } }
+            let pairs: Vec<(Value, Value)> = []
+            for it in items {
+                match it {
+                    Value.Seq(pair) => if pair.len() == 2 { pairs.push((pair[0].clone(), pair[1].clone())) },
+                    Value.Tuple(pair) => if pair.len() == 2 { pairs.push((pair[0].clone(), pair[1].clone())) },
+                    _ => fail EvalError { message: "CBOR: tag 33000 requires key-value pairs" },
+                }
+            }
+            return (make_func(pairs), np)
+        }
+        return (inner, np)
+    }
+    if major == 7u8 {
+        if ai == 20u8 || ai == 244u8 { return (Value.Bool(false), start + 1) }
+        if ai == 21u8 || ai == 245u8 { return (Value.Bool(true), start + 1) }
+        fail EvalError { message: "CBOR: unsupported simple value" }
+    }
+    fail EvalError { message: "CBOR: unsupported major type" }
+}
+
+priv fn cbor_decode_bytes(bytes: Vec<u8>) -> Value fails { EvalError } {
+    let (v, p) = cbor_decode_at(bytes, 0)?
+    v
+}
+
+priv fn bytes_of_value_seq(v: Value) -> Vec<u8> fails { EvalError } {
+    let out: Vec<u8> = []
+    match v.clone() {
+        Value.Seq(xs) | Value.Tuple(xs) => {
+            for x in xs {
+                match x {
+                    Value.Int(n) => { out.push(n.to_u8()) },
+                    _ => fail EvalError { message: "CBOR: bytes must be integers" },
+                }
+            }
+        },
+        Value.Func(pairs) => match func_seq_values(pairs) {
+            .Some(xs) => {
+                for x in xs {
+                    match x {
+                        Value.Int(n) => { out.push(n.to_u8()) },
+                        _ => fail EvalError { message: "CBOR: bytes must be integers" },
+                    }
+                }
+            },
+            .None => fail EvalError { message: "CBOR: expected a sequence of bytes" },
+        },
+        _ => fail EvalError { message: "CBOR: expected a sequence of bytes" },
+    }
+    out
+}
+
 priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move env: Env) -> Vec<Outcome> fails { EvalError } {
     if name == "Len" && args.len() == 1 {
         let o = eval_single(m, args[0], env)?
@@ -5862,7 +6501,7 @@ priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move en
         return outcome(Value.Bool(true), env)
     }
     if name == "ENABLED" && args.len() == 1 {
-        let env2 = Env { vars: env.vars.clone(), next: Map.new(), locals: env.locals.clone(), aliases: env.aliases.clone(), oplocals: env.oplocals.clone(), intern_dyn: env.intern_dyn.clone(), intern_next: env.intern_next, model_dyn: env.model_dyn.clone(), model_next: env.model_next, intern_ready: env.intern_ready }
+        let env2 = Env { vars: env.vars.clone(), next: Map.new(), locals: env.locals.clone(), aliases: env.aliases.clone(), oplocals: env.oplocals.clone(), intern_dyn: env.intern_dyn.clone(), intern_next: env.intern_next, model_dyn: env.model_dyn.clone(), model_next: env.model_next, intern_ready: env.intern_ready, assume_eval: env.assume_eval }
         let outs = eval_expr(m, args[0], env2)?
         let any = false
         for o in outs {
@@ -5941,6 +6580,60 @@ priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move en
         let o = eval_single(m, args[0], env)?
         return outcome(Value.Bool(o.value is Value.Set(_)), o.env)
     }
+    if (name == "ToJson" || name == "ToJsonArray" || name == "ToJsonObject") && args.len() == 1 {
+        let o = eval_single(m, args[0], env)?
+        let fv = try { force_value(m, o.value.clone())? } catch { EvalError { .. } => o.value.clone() }
+        let (sv, se) = make_str(m, o.env, json_encode(fv))
+        return outcome(sv, se)
+    }
+    if name == "ToCBOR" && args.len() == 1 {
+        let o = eval_single(m, args[0], env)?
+        let fv = try { force_value(m, o.value.clone())? } catch { EvalError { .. } => o.value.clone() }
+        let bytes = cbor_encode_value(fv)
+        let items: Vec<Value> = []
+        for b in bytes { items.push(Value.Int(b.to_i64())) }
+        return outcome(Value.Seq(items), o.env)
+    }
+    if name == "FromCBOR" && args.len() == 1 {
+        let o = eval_single(m, args[0], env)?
+        let bytes = bytes_of_value_seq(o.value.clone())?
+        let v = cbor_decode_bytes(bytes)?
+        return outcome(v, o.env)
+    }
+    if name == "CBORSerialize" && args.len() == 2 {
+        let po = eval_single(m, args[0], env)?
+        let path = match po.value.clone() { Value.Str(s, _) => s.clone(), _ => fail EvalError { message: "CBORSerialize requires a filename" } }
+        let vo = eval_single(m, args[1], po.env.clone())?
+        let fv = try { force_value(m, vo.value.clone())? } catch { EvalError { .. } => vo.value.clone() }
+        let bytes = cbor_encode_value(fv)
+        let items: Vec<Value> = []
+        for b in bytes { items.push(Value.Int(b.to_i64())) }
+        let stored = Value.Seq(items)
+        let lname = "__tlc_cbor:${path}"
+        let ne = vo.env.clone()
+        let replaced = false
+        for i in 0..ne.locals.len() {
+            if ne.locals[i].0 == lname {
+                ne.locals[i].1 = stored.clone()
+                replaced = true
+            }
+        }
+        if !replaced { ne.locals.push((lname, stored.clone())) }
+        return outcome(Value.Bool(true), ne)
+    }
+    if name == "CBORDeserialize" && args.len() == 1 {
+        let po = eval_single(m, args[0], env)?
+        let path = match po.value.clone() { Value.Str(s, _) => s.clone(), _ => fail EvalError { message: "CBORDeserialize requires a filename" } }
+        let lname = "__tlc_cbor:${path}"
+        match local_lookup(po.env, lname) {
+            .Some(v) => {
+                let bytes = bytes_of_value_seq(v)?
+                let dv = cbor_decode_bytes(bytes)?
+                return outcome(dv, po.env)
+            },
+            .None => fail EvalError { message: "CBORDeserialize: file not found: $path" },
+        }
+    }
     if name == "ToString" && args.len() == 1 {
         let o = eval_single(m, args[0], env)?
         let fv = try { force_value(m, o.value.clone())? } catch { EvalError { .. } => o.value.clone() }
@@ -5994,13 +6687,26 @@ priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move en
             return outcome(make_rec(rec), a.env)
         }
         if key == "config" {
-            let rec: Vec<(str, Value)> = []
-            rec.push(("worker", Value.Int(1)))
-            rec.push(("workers", Value.Int(1)))
-            rec.push(("fp", Value.Int(0)))
-            rec.push(("seed", Value.Int(0)))
-            rec.push(("deadlock", Value.Bool(true)))
-            return outcome(make_rec(rec), a.env)
+            match local_lookup(a.env, "__tlc_config") {
+                .Some(v) => return outcome(v.clone(), a.env),
+                .None => (),
+            }
+            let (rec, e2) = tlc_config_record(m, a.env.clone(), true, "bfs".clone(), 1)
+            return outcome(rec, e2)
+        }
+        if key == "spec" {
+            match local_lookup(a.env, "__tlc_spec") {
+                .Some(v) => return outcome(v.clone(), a.env),
+                .None => (),
+            }
+            return outcome(tlc_spec_record(), a.env)
+        }
+        if key == "revision" {
+            match local_lookup(a.env, "__tlc_revision") {
+                .Some(v) => return outcome(v.clone(), a.env),
+                .None => (),
+            }
+            return outcome(tlc_revision_record(), a.env)
         }
         if key == "all" || key == "all:named" {
             let named_mode = key == "all:named"
@@ -6008,7 +6714,7 @@ priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move en
             for loc in a.env.locals.clone() {
                 if loc.0.starts_with("__tlc_") {
                     let k = loc.0[6..loc.0.len()].clone()
-                    let reserved = k == "level" || k == "stats" || k == "generated" || k == "distinct" || k == "queue" || k == "diameter" || k == "config"
+                    let reserved = k == "level" || k == "stats" || k == "generated" || k == "distinct" || k == "queue" || k == "diameter" || k == "config" || k == "spec" || k == "revision"
                     if !reserved {
                         let is_named = k.starts_with("s:")
                         if is_named == named_mode {
@@ -6610,10 +7316,28 @@ priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move en
     }
     if name == "FoldSeq" && args.len() == 3 {
         let bo = eval_single(m, args[1], env)?
-        let so = eval_single(m, args[2], bo.env)?
-        let items = match so.value {
+        let so = eval_single(m, args[2], bo.env.clone())?
+        let items = match so.value.clone() {
             Value.Tuple(xs) => xs,
             Value.Seq(xs) => xs,
+            Value.Func(pairs) => {
+                let keys: Vec<Value> = []
+                for p in pairs.clone() { keys.push(p.0.clone()) }
+                let sorted = sort_values(keys)
+                let vals: Vec<Value> = []
+                for k in sorted {
+                    match func_lookup(pairs.clone(), k) {
+                        .Some(v) => vals.push(v),
+                        .None => (),
+                    }
+                }
+                vals
+            },
+            Value.Rec(fields) => {
+                let vals: Vec<Value> = []
+                for f in fields.clone() { vals.push(f.1.clone()) }
+                vals
+            },
             _ => fail EvalError { message: "FoldSeq requires a sequence" },
         }
         let acc = bo.value.clone()
@@ -7207,12 +7931,32 @@ priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move en
         let (sv, se) = make_str(m, o.env, value_show(o.value.clone()))
         return outcome(sv, se)
     }
+    if (name == "TLCModelValue") && args.len() == 1 {
+        let o = eval_single(m, args[0], env)?
+        let nm = match o.value.clone() {
+            Value.Str(text, _) => text.clone(),
+            _ => value_show(o.value.clone()),
+        }
+        let (v, e2) = make_model(m, o.env, nm)
+        return outcome(v, e2)
+    }
     if (name == "TLCCache" || name == "TLCDefer") && args.len() == 1 {
         let o = eval_single(m, args[0], env)?
         return outcome(o.value.clone(), o.env)
     }
     if name == "TLCGetOrDefault" && args.len() == 2 {
-        let o = eval_single(m, args[1], env)?
+        let ko = eval_single(m, args[0], env)?
+        match ko.value.clone() {
+            Value.Int(n) => {
+                match local_lookup(ko.env, "__tlc_${n}") {
+                    .Some(v) => return outcome(decode_tlc_reg(v), ko.env),
+                    .None => (),
+                }
+            },
+            Value.Str(text, _) => fail EvalError { message: "The first argument of TLCGetOrDefault should be an integer, but instead it is:\n\"$text\"" },
+            other => fail EvalError { message: "The first argument of TLCGetOrDefault should be an integer, but instead it is:\n${value_show(other)}" },
+        }
+        let o = eval_single(m, args[1], ko.env)?
         return outcome(o.value.clone(), o.env)
     }
     if name == "atoi" && args.len() == 1 {
@@ -7950,7 +8694,7 @@ priv fn expr_writes_next(m: Module, e: view Expr, depth: u64) -> bool {
 
 
 priv fn expr_binds_next(m: Module, e: view Expr, depth: u64) -> bool {
-    if depth > 8 { return true }
+    if depth > 16 { return false }
     match e {
         Expr.Int(_) | Expr.Bool(_) | Expr.Str(_) | Expr.At => false,
         Expr.Prime(_) => false,
@@ -7959,6 +8703,7 @@ priv fn expr_binds_next(m: Module, e: view Expr, depth: u64) -> bool {
             .None => false,
         },
         Expr.OpCall(n, args) => {
+            if n == "Print" || n == "PrintT" || n == "Assert" || n == "AssertT" || n == "AssertError" || n == "TLCSet" || n == "TLCGet" || n == "TLCGetAndSet" || n == "TLCGetOrDefault" || n == "TLCModelValue" || n == "ToString" { return false }
             for a in args.clone() { if expr_binds_next(m, a, depth + 1) { return true } }
             match find_with_arity_idx(m, n, args.len()) {
                 .Some(i) => if i < m.defs.len() && m.defs[i].params.len() == args.len() { expr_binds_next(m, m.defs[i].body, depth + 1) } else { false },
@@ -8538,8 +9283,8 @@ priv fn eval_apply(m: Module, f: view Expr, args: view Vec<Expr>, move env: Env)
             }
             let bound = has_local(env, name.clone()) || env.vars.contains(name.clone());
             if !bound {
-                match m.find(name.clone()) {
-                    .Some(d) => if d.params.len() == args.len() && d.params.len() > 0 {
+                match find_with_arity_idx(m, name.clone(), args.len()) {
+                    .Some(di) => if m.defs[di].params.len() == args.len() && m.defs[di].params.len() > 0 {
                         return eval_op_call(m, name, args, move env)?
                     },
                     .None => (),
@@ -9042,7 +9787,7 @@ pub fn eval_value(m: Module, e: view Expr, env: Env) -> Value fails { EvalError,
             apply_func_value(m, fval, key, env)?
         },
         Expr.OpCall(name, args) => {
-            if name == "TLCGet" || name == "TLCSet" || name == "TLCGetOrDefault" || name == "TLCGetAndSet" || name == "Print" || name == "PrintT" || name == "Assert" {
+            if name == "TLCGet" || name == "TLCSet" || name == "TLCGetOrDefault" || name == "TLCGetAndSet" || name == "Print" || name == "PrintT" || name == "Assert" || name == "ToCBOR" || name == "FromCBOR" || name == "CBORSerialize" || name == "CBORDeserialize" || name == "ToJson" || name == "ToJsonArray" || name == "ToJsonObject" {
                 fail NotPure {}
             }
             if name == "Len" && args.len() == 1 {
@@ -9514,7 +10259,7 @@ pub fn eval_value(m: Module, e: view Expr, env: Env) -> Value fails { EvalError,
                         partials = next
                     }
                     let out: Vec<Value> = []
-                    for p in partials { out.push(make_func(p.clone())) }
+                    for p in partials { out.push(Value.Func(p.clone())) }
                     make_set(out)
                 },
                 _ => Value.FuncSet(dv, cv),
@@ -10096,16 +10841,10 @@ priv fn eval_binary(m: Module, op: BinOp, left: view Expr, right: view Expr, mov
                     }
                 }
                 let left_true = outs.len() > 0
-                let rights: Vec<Outcome> = if left_true {
-                    try { eval_expr(m, right, move env)? } catch {
-                        EvalError { .. } => {
-                            let empty: Vec<Outcome> = []
-                            empty
-                        },
-                    }
-                } else {
-                    eval_expr(m, right, move env)?
+                if left_true && env.assume_eval {
+                    return outs
                 }
+                let rights: Vec<Outcome> = eval_expr(m, right, move env)?
                 for ro in move rights {
                     match ro.value {
                         Value.Bool(true) => {
@@ -10851,7 +11590,7 @@ priv fn enumerable_set(m: Module, v: Value) -> Option<Vec<Value>> fails { EvalEr
                             partials = next
                         }
                         let out: Vec<Value> = []
-                        for p in partials { out.push(make_func(p.clone())) }
+                        for p in partials { out.push(Value.Func(p.clone())) }
                         .Some(out)
                     }
                 },
@@ -11648,6 +12387,8 @@ priv fn eval_quant(m: Module, kind: QuantKind, binders: view Vec<Binder>, body: 
                     let saved_next = cur.next.clone()
                     let need_vars_save = expr_may_assign_unbound(m, env, body, 0)
                     let saved_vars = if need_vars_save { cur.vars.clone() } else { Map.new() }
+                    let bind_next = expr_binds_next(m, body, 0)
+                    let assume_eval = cur.assume_eval
                     let saved_var_len = cur.vars.len()
                     let saved_oplocals = cur.oplocals.len()
                     let saved_aliases = cur.aliases.len()
@@ -11659,6 +12400,7 @@ priv fn eval_quant(m: Module, kind: QuantKind, binders: view Vec<Binder>, body: 
                         cur.aliases.truncate(saved_aliases)
                         cur.next = saved_next.clone()
                         push_bound_item(mut cur, bname.clone(), item)
+                        {
                         let body_res = if outs.len() > 0 {
                             try { eval_expr(m, body, move cur)? } catch {
                                 EvalError { .. } => {
@@ -11676,6 +12418,7 @@ priv fn eval_quant(m: Module, kind: QuantKind, binders: view Vec<Binder>, body: 
                                 Value.Bool(true) => {
                                     outs.push(Outcome { value: Value.Bool(true), env: o.env })
                                     outcome_limit(outs.len())?
+                                    if !bind_next && assume_eval { return outs }
                                 },
                                 Value.Bool(false) => {
                                     reuse = .Some(o.env)
@@ -11686,6 +12429,7 @@ priv fn eval_quant(m: Module, kind: QuantKind, binders: view Vec<Binder>, body: 
                         match reuse {
                             .Some(re) => { cur = re },
                             .None => { cur = env.clone() },
+                        }
                         }
                     }
                     if outs.len() == 0 {
@@ -11710,6 +12454,7 @@ priv fn eval_quant(m: Module, kind: QuantKind, binders: view Vec<Binder>, body: 
                         cur.next = saved_next.clone()
                         cur.locals.truncate(base_locals)
                         push_bound_item(mut cur, bname.clone(), item)
+                        {
                         let body_res = try { eval_expr(m, body, move cur)? } catch {
                             EvalError { .. } => {
                                 cur = env.clone()
@@ -11728,6 +12473,7 @@ priv fn eval_quant(m: Module, kind: QuantKind, binders: view Vec<Binder>, body: 
                         match reuse {
                             .Some(re) => { cur = re },
                             .None => { cur = env.clone() },
+                        }
                         }
                     }
                 }
@@ -11954,10 +12700,45 @@ priv fn eval_set_map(m: Module, body: view Expr, binders: view Vec<Binder>, move
 
 priv fn eval_func_ctor(m: Module, binders: view Vec<Binder>, body: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     if binders.len() == 1 {
-        let b = binders[0]
-        let dom = eval_single(m, b.domain, env.clone())?
-        let key = "fn:${b.name}:${value_digest(dom.value)}:${expr_fingerprint(body)}"
+        let b = binders[0].clone()
+        let dom = eval_single(m, b.domain.clone(), env.clone())?
+        let from_one = match b.domain.clone() {
+            Expr.Binary(BinOp.Range, lo, _) => match lo { Expr.Int(1) => true, _ => false },
+            _ => false,
+        }
+        if from_one {
+            match dom.value.clone() {
+                Value.Set(items) => {
+                    if items.len() <= 64 {
+                        let out: Vec<Value> = []
+                        let cur = dom.env.clone()
+                        let base_locals = cur.locals.len()
+                        let failed = false
+                        for i in 0..items.len() {
+                            cur.locals.truncate(base_locals)
+                            push_bound_item(mut cur, b.name.clone(), items[i].clone())
+                            let bo = try { eval_single(m, body, cur.clone())? } catch {
+                                EvalError { .. } => { failed = true; Outcome { value: Value.Int(0), env: cur.clone() } },
+                            }
+                            if failed { break }
+                            if bo.env.next.len() > 0 { failed = true; break }
+                            out.push(bo.value)
+                            cur = bo.env
+                        }
+                        if !failed {
+                            return outcome(Value.Seq(out), cur)
+                        }
+                    }
+                },
+                _ => (),
+            }
+        }
+        match dom.value.clone() {
+            Value.Set(_) => (),
+            _ => (),
+        }
         let cap = capture_env(m, env.clone(), split_names(b.name.clone()), body)
+        let key = "fn:${b.name}:${value_digest(dom.value)}:${expr_fingerprint(body)}"
         return outcome(Value.LazyFunc(dom.value.clone(), b.name.clone(), body.to_owned(), cap, [], key), dom.env)
     }
     let names: Vec<str> = []
@@ -12834,19 +13615,68 @@ priv fn expr_refs_runtime_builtin(m: Module, e: view Expr, depth: u64) -> bool {
     }
 }
 
-/// Evaluate the module's top-level ASSUME clauses in an empty state. Returns the
-/// TLC-style message for the first assumption that evaluates to FALSE, or None.
-pub fn check_assumptions(m: Module) -> Option<str> needs { std.sys.Stdio } {
+priv fn tlc_spec_record() -> Value {
+    let rec: Vec<(str, Value)> = []
+    rec.push(("actions", Value.Set([])))
+    rec.push(("actionconstraints", Value.Set([])))
+    rec.push(("constraints", Value.Set([])))
+    rec.push(("impliedactions", Value.Set([])))
+    rec.push(("impliedinits", Value.Set([])))
+    rec.push(("impliedtemporals", Value.Set([])))
+    rec.push(("invariants", Value.Set([])))
+    rec.push(("temporals", Value.Set([])))
+    rec.push(("inits", Value.Set([])))
+    rec.push(("variables", Value.Set([])))
+    make_rec(rec)
+}
+
+priv fn tlc_revision_record() -> Value {
+    let rec: Vec<(str, Value)> = []
+    rec.push(("tag", Value.Str("development".clone(), 0)))
+    rec.push(("count", Value.Int(0)))
+    rec.push(("timestamp", Value.Int(0)))
+    rec.push(("date", Value.Str("".clone(), 0)))
+    rec.push(("calver", Value.Str("development".clone(), 0)))
+    make_rec(rec)
+}
+
+priv fn tlc_config_record(m: Module, move env: Env, deadlock: bool, mode: str, workers: u64) -> (Value, Env) {
+    let e1 = ensure_intern(m, env)
+    let (mode_v, e2) = make_str(m, e1, mode.clone())
+    let (fp_v, e3) = make_str(m, e2, "default".clone())
+    let (seed_v, e4) = make_str(m, e3, "0".clone())
+    let rec: Vec<(str, Value)> = []
+    rec.push(("mode", mode_v))
+    rec.push(("deadlock", Value.Bool(deadlock)))
+    rec.push(("worker", Value.Int(1)))
+    rec.push(("workers", Value.Int(workers.to_i64())))
+    rec.push(("fingerprint", fp_v))
+    rec.push(("seed", seed_v))
+    rec.push(("fp", Value.Int(0)))
+    (make_rec(rec), e4)
+}
+
+/// Evaluate the module's top-level ASSUME clauses in an empty state. All
+/// assumptions share one evaluation environment so TLC registers set by an
+/// earlier ASSUME are visible to later ones, as in TLC. Returns the TLC-style
+/// message for the first assumption that evaluates to FALSE, or None.
+pub fn check_assumptions(m: Module, deadlock: bool, mode: str, workers: u64) -> Option<str> needs { std.sys.Stdio } {
+    let env0 = Env.new()
+    env0.capture_prints = true
+    env0.assume_eval = true
+    let (cfg_v, env1) = tlc_config_record(m, env0, deadlock, mode, workers)
+    env1.locals.push(("__tlc_config", cfg_v))
+    env1.locals.push(("__tlc_spec", tlc_spec_record()))
+    env1.locals.push(("__tlc_revision", tlc_revision_record()))
     for a in m.assumes.clone() {
-        let env = Env.new()
-        env.capture_prints = true
-        let outs = try { eval_expr(m, a.4.clone(), env)? } catch {
+        env1.prints = []
+        let outs = try { eval_expr(m, a.4.clone(), env1.clone())? } catch {
             EvalError { message } => {
                 return .Some("Assumption line ${a.0}, col ${a.1} to line ${a.2}, col ${a.3} of module ${m.name} could not be evaluated: $message.")
             },
         }
         let false_seen = false
-        for o in outs {
+        for o in move outs {
             for line in o.env.prints.clone() {
                 std.sys.Stdio.write_out("${line}\n") ?? ()
             }
@@ -12854,6 +13684,7 @@ pub fn check_assumptions(m: Module) -> Option<str> needs { std.sys.Stdio } {
                 Value.Bool(false) => { false_seen = true },
                 _ => (),
             }
+            env1 = o.env
         }
         if false_seen {
             return .Some("Assumption line ${a.0}, col ${a.1} to line ${a.2}, col ${a.3} of module ${m.name} is false.")
