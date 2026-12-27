@@ -2795,6 +2795,14 @@ def deep_expression_nesting_fails_cleanly():
 
 
 @case
+def wave5_shared_property_caches_keep_liveness_semantics():
+    r, d = check_counts(SPEC_DIR / 'Wave5SharedProps.tla',
+                        {'status': 'liveness', 'name': 'PropBad', 'generated': 3, 'distinct': 2},
+                        ['--cfg', str(SPEC_DIR / 'Wave5SharedProps.cfg')])
+    assert r.returncode == 13, (r.returncode, d)
+
+
+@case
 def non_enumerable_state_function_set_errors_like_tlc():
     r, d = json_case(SPEC_DIR / 'StateEnumerationError.tla',
                      ['--cfg', str(SPEC_DIR / 'StateEnumerationError.cfg')])
