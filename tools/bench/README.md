@@ -20,7 +20,15 @@ npm install -g everystate   # optional differential oracle
 
 ## Run
 
+Run benches with an uncapped hard stack limit (`ulimit -s unlimited`). The binary
+raises its soft limit to 512 MB (or the hard limit when lower), and the
+evaluator's recursion budget is derived from that: 1000 levels at 512 MB, but a
+hard 16 MB cap such as `ulimit -s 16384` collapses it to 30 levels and breaks
+legitimate recursive specs.
+
 ```sh
+ulimit -s unlimited
+
 # full corpus (6,623 configs), writes tools/bench/results.md + results.json
 python3 tools/bench/run_bench.py --bin ./tla-blood --timeout 2 --workers 4 \
   --lock ~/.capy/work/bench.lock

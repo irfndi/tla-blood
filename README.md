@@ -363,7 +363,7 @@ tla-blood check <source> [--lang ts|js|py|go|java|cs|cpp|rust|php|rb] [--bound N
 | `-json` | Emit one JSON object with `status`, `name` (violated invariant), `message`, `generated`, `distinct`, `queue`, `depth`, `vars` and `trace`. |
 | `--invariant NAME` | Add an invariant on top of the `.cfg` entries. Repeatable. |
 | `--max-states N` | Stop after `N` distinct states and report status `incomplete` (exit `124`). |
-| `--recursion-limit N` | Set the evaluator's recursion budget to `N` levels explicitly; overrides the default 256-level cap (lowered only when the process stack limit is smaller, so small-stack hosts still fail cleanly). |
+| `--recursion-limit N` | Set the evaluator's recursion budget to `N` levels explicitly; overrides the default 1000-level cap. Without the flag the budget is lowered when the hard process stack limit is too small to support 1000 levels (512 KB budgeted per level), so small-stack hosts still fail cleanly. Keep the hard stack limit at `unlimited` or at least 512 MB for deep-recursion specs. |
 | `--report DIR` | Write the reproducible report bundle to `DIR` on failure/incomplete results. |
 | `--github-issue` | File the report bundle as a GitHub issue via `gh`, with a printed fallback command and URL. |
 | `--repo owner/repo` | Repository to use with `--github-issue` (otherwise inferred from the git remote). |
@@ -441,6 +441,10 @@ or TLC is used anywhere.
 export PATH="$HOME/.blood/bin:$PATH"
 blood build tla_blood.main -o ./tla-blood
 npm install -g everystate            # optional differential oracle
+
+# do not cap the hard stack limit: a 16 MB cap (ulimit -s 16384) lowers the
+# evaluator recursion budget to 30 levels; unlimited gives the full 1000-level default
+ulimit -s unlimited
 
 # one source, tla-blood only (fast)
 python3 tools/bench/run_bench.py --bin ./tla-blood --source everystate --no-everystate

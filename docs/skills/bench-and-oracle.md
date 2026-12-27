@@ -3,9 +3,13 @@
 Use when your brief asks for bench numbers.
 
 - Command:
-  `python3 tools/bench/run_bench.py --bin ./tla-blood --workers 4 --lock ~/.capy/work/bench.lock --timeout 2 --max-states 20000 --out <path>`
+  `ulimit -s unlimited && python3 tools/bench/run_bench.py --bin ./tla-blood --workers 4 --lock ~/.capy/work/bench.lock --timeout 2 --max-states 20000 --out <path>`
   Do not use `--workers 1` (serial, ~8× slower) or more than 4 workers; the device is shared by
   the whole crew. One full bench at a time — the `--lock` file serializes concurrent benches.
+  Never run the bench under `ulimit -s 16384`: that caps the hard stack limit, so `tla-blood`
+  cannot raise its own stack and its evaluator recursion budget collapses to 30 levels.
+  `ulimit -s unlimited` lets the binary raise its soft limit to 512 MB and use the full
+  1000-level default.
 - Start the bench in the background and wait for the operation to finish. Do not poll it with
   `sleep` loops.
 - The oracle is `everystate`. `run_bench.py` only uses it when `which everystate` succeeds, and
