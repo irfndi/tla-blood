@@ -363,7 +363,7 @@ tla-blood check <source> [--lang ts|js|py|go|java|cs|cpp|rust|php|rb] [--bound N
 | `-json` | Emit one JSON object with `status`, `name` (violated invariant), `message`, `generated`, `distinct`, `queue`, `depth`, `vars` and `trace`. |
 | `--invariant NAME` | Add an invariant on top of the `.cfg` entries. Repeatable. |
 | `--max-states N` | Stop after `N` distinct states and report status `incomplete` (exit `124`). |
-| `--recursion-limit N` | Set the evaluator's recursion budget to `N` levels explicitly; overrides the default budget derived from the process stack limit (`RLIMIT_STACK`). |
+| `--recursion-limit N` | Set the evaluator's recursion budget to `N` levels explicitly; overrides the default 256-level cap (lowered only when the process stack limit is smaller, so small-stack hosts still fail cleanly). |
 | `--report DIR` | Write the reproducible report bundle to `DIR` on failure/incomplete results. |
 | `--github-issue` | File the report bundle as a GitHub issue via `gh`, with a printed fallback command and URL. |
 | `--repo owner/repo` | Repository to use with `--github-issue` (otherwise inferred from the git remote). |

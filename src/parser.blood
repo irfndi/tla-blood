@@ -8,7 +8,11 @@ pub struct Parser {
     pub stop_col: u64 = 0
     pub stop_inclusive: bool = false
     pub stop_op_prec: u8 = 0
+    pub depth: u64 = 0
 }
+
+const MAX_EXPR_NESTING: u64 = 256
+const MAX_PARSE_DEPTH: u64 = 256
 
 priv fn Parser.peek(p: Parser) -> Token {
     p.toks[p.pos].clone()
@@ -176,6 +180,16 @@ priv fn parse_plain_expr(mut p: Parser) -> Expr fails { SyntaxError } {
 }
 
 pub fn parse_expr(mut p: Parser, min_prec: u8) -> Expr fails { SyntaxError } {
+    if p.depth >= MAX_PARSE_DEPTH {
+        fail SyntaxError { line: p.peek().line, message: "expression nesting exceeds $MAX_EXPR_NESTING levels" }
+    }
+    p.depth = p.depth + 1
+    let result = parse_expr_inner(mut p, min_prec)?
+    p.depth = p.depth - 1
+    result
+}
+
+priv fn parse_expr_inner(mut p: Parser, min_prec: u8) -> Expr fails { SyntaxError } {
     let left = parse_unary(mut p)?
     let result = loop {
         let t = p.peek()
@@ -260,6 +274,16 @@ priv fn parse_branch_expr(mut p: Parser) -> Expr fails { SyntaxError } {
 }
 
 priv fn parse_unary(mut p: Parser) -> Expr fails { SyntaxError } {
+    if p.depth >= MAX_PARSE_DEPTH {
+        fail SyntaxError { line: p.peek().line, message: "expression nesting exceeds $MAX_EXPR_NESTING levels" }
+    }
+    p.depth = p.depth + 1
+    let result = parse_unary_inner(mut p)?
+    p.depth = p.depth - 1
+    result
+}
+
+priv fn parse_unary_inner(mut p: Parser) -> Expr fails { SyntaxError } {
     let t = p.peek()
     if t.kind is .Symbol && (t.text == "/\\" || t.text == "\\/") {
         let nxt = peek_at(p, 1)
@@ -1589,6 +1613,104 @@ priv fn intern_marker_payload(name: str, extends: Vec<str>, instances: Vec<Insta
     out
 }
 
+
+priv fn exprs_depth_exceeds(xs: view Vec<Expr>, depth: u64) -> bool {
+    for x in xs {
+        if expr_depth_exceeds(x, depth) { return true }
+    }
+    false
+}
+
+priv fn binders_depth_exceeds(bs: view Vec<Binder>, depth: u64) -> bool {
+    for b in bs {
+        if expr_depth_exceeds(b.domain, depth) { return true }
+    }
+    false
+}
+
+priv fn fields_depth_exceeds(fs: view Vec<(str, Expr)>, depth: u64) -> bool {
+    for f in fs {
+        if expr_depth_exceeds(f.1, depth) { return true }
+    }
+    false
+}
+
+priv fn except_depth_exceeds(ups: view Vec<ExceptUpdate>, depth: u64) -> bool {
+    for u in ups {
+        if expr_depth_exceeds(u.value, depth) { return true }
+        for pth in u.path {
+            match pth {
+                ExceptPath.Index(ix) => if expr_depth_exceeds(ix, depth) { return true },
+                ExceptPath.Field(_) => (),
+            }
+        }
+    }
+    false
+}
+
+priv fn let_depth_exceeds(defs: view Vec<(str, Vec<str>, Expr)>, depth: u64) -> bool {
+    for d in defs {
+        if expr_depth_exceeds(d.2, depth) { return true }
+    }
+    false
+}
+
+priv fn case_depth_exceeds(arms: view Vec<(Expr, Expr)>, default: view Option<Expr>, depth: u64) -> bool {
+    for a in arms {
+        if expr_depth_exceeds(a.0, depth) || expr_depth_exceeds(a.1, depth) { return true }
+    }
+    match default {
+        .Some(e) => expr_depth_exceeds(e, depth),
+        .None => false,
+    }
+}
+
+priv fn expr_depth_exceeds(e: view Expr, depth: u64) -> bool {
+    if depth > MAX_EXPR_NESTING { return true }
+    let d = depth + 1
+    match e {
+        Expr.Int(_) | Expr.Bool(_) | Expr.Str(_) | Expr.At | Expr.Var(_) | Expr.Prime(_) => false,
+        Expr.OpCall(_, xs) => exprs_depth_exceeds(xs, d),
+        Expr.Apply(f, xs) => expr_depth_exceeds(f, d) || exprs_depth_exceeds(xs, d),
+        Expr.Field(b, _) => expr_depth_exceeds(b, d),
+        Expr.Unary(_, inner) => expr_depth_exceeds(inner, d),
+        Expr.Binary(_, l, r) => expr_depth_exceeds(l, d) || expr_depth_exceeds(r, d),
+        Expr.Quant(_, bs, body) => binders_depth_exceeds(bs, d) || expr_depth_exceeds(body, d),
+        Expr.If(c, t, f) => expr_depth_exceeds(c, d) || expr_depth_exceeds(t, d) || expr_depth_exceeds(f, d),
+        Expr.SetEnum(xs) | Expr.Tuple(xs) => exprs_depth_exceeds(xs, d),
+        Expr.SetFilter(bs, body) => binders_depth_exceeds(bs, d) || expr_depth_exceeds(body, d),
+        Expr.SetMap(dom, bs) => expr_depth_exceeds(dom, d) || binders_depth_exceeds(bs, d),
+        Expr.Record(fs) | Expr.RecordSet(fs) => fields_depth_exceeds(fs, d),
+        Expr.FuncCtor(bs, body) => binders_depth_exceeds(bs, d) || expr_depth_exceeds(body, d),
+        Expr.Except(base, ups) => expr_depth_exceeds(base, d) || except_depth_exceeds(ups, d),
+        Expr.Unchanged(x) | Expr.Always(x) | Expr.Eventually(x) | Expr.PrimeExpr(x) | Expr.ChooseAny(_, x) => expr_depth_exceeds(x, d),
+        Expr.ActionOp(x, _) => expr_depth_exceeds(x, d),
+        Expr.Let(defs, body) => let_depth_exceeds(defs, d) || expr_depth_exceeds(body, d),
+        Expr.Case(arms, default) => case_depth_exceeds(arms, default, d),
+        Expr.FuncSet(a, b) => expr_depth_exceeds(a, d) || expr_depth_exceeds(b, d),
+        Expr.Lambda(_, body) => expr_depth_exceeds(body, d),
+        Expr.Choose(bs, body) => binders_depth_exceeds(bs, d) || expr_depth_exceeds(body, d),
+    }
+}
+
+priv fn module_depth_exceeds(m: view Module) -> bool {
+    for d in m.defs {
+        if expr_depth_exceeds(d.body, 0) { return true }
+    }
+    for inst in m.instances {
+        for s in inst.subs {
+            if expr_depth_exceeds(s.1, 0) { return true }
+        }
+    }
+    for a in m.assumes {
+        if expr_depth_exceeds(a.4, 0) { return true }
+    }
+    for nm in m.nested {
+        if module_depth_exceeds(nm) { return true }
+    }
+    false
+}
+
 pub fn parse_module(move toks: Vec<Token>) -> Module fails { SyntaxError } {
     let p = Parser { toks, pos: 0 }
     while !(p.peek().kind is .Eof) && !(p.peek().kind is .ModuleStart) {
@@ -1605,6 +1727,9 @@ pub fn parse_module(move toks: Vec<Token>) -> Module fails { SyntaxError } {
         } else {
             p.advance()
         }
+    }
+    if module_depth_exceeds(root) {
+        fail SyntaxError { line: 1, message: "expression nesting exceeds $MAX_EXPR_NESTING levels" }
     }
     root
 }

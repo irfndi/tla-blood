@@ -134,14 +134,24 @@ VERDICT_MAP = {
 }
 
 
+PRLIMIT = shutil.which("prlimit")
+
+
 def spawn_limited(cmd, mem_mb, **kwargs):
-    p = subprocess.Popen(cmd, **kwargs)
+    limit = int(mem_mb) * 1024 * 1024
+    if PRLIMIT:
+        # Apply RLIMIT_AS before exec. Blood reserves a 16 GiB PROT_NONE arena at
+        # startup; a limit lowered after that reservation makes the kernel refuse
+        # even a single page of stack growth, crashing healthy specs with SIGSEGV.
+        cmd = [PRLIMIT, f"--as={limit}", "--"] + list(cmd)
+        return subprocess.Popen(cmd, **kwargs)
     try:
-        b = int(mem_mb) * 1024 * 1024
-        resource.prlimit(p.pid, resource.RLIMIT_AS, (b, b))
-    except (AttributeError, OSError, ValueError):
-        pass
-    return p
+        return subprocess.Popen(
+            cmd,
+            preexec_fn=lambda: resource.setrlimit(resource.RLIMIT_AS, (limit, limit)),
+            **kwargs)
+    except (AttributeError, OSError, ValueError, subprocess.SubprocessError):
+        return subprocess.Popen(cmd, **kwargs)
 
 
 def run_checker(cmd, timeout, mem_mb=1200):

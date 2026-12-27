@@ -47,7 +47,9 @@ pub struct Env {
 const STACK_BUDGET_KEY: str = "$$stack_depth_limit"
 const STACK_BYTES_DEFAULT: u64 = 8388608
 const STACK_BYTES_PER_LEVEL: u64 = 524288
-const DEPTH_LIMIT_DEFAULT: u64 = 1000
+/// Deterministic default caps the evaluator recursion budget; the host stack
+/// limit can only lower it, so a small-stack host still fails cleanly.
+const DEPTH_LIMIT_DEFAULT: u64 = 256
 
 /// Largest set the evaluator will materialise while enumerating a range,
 /// product or record set. Bigger sets fail with a clean evaluability error
@@ -63,8 +65,8 @@ pub fn with_stack_budget(move m: Module, stack_bytes: u64) -> Module {
     let bytes = if stack_bytes == 0 { STACK_BYTES_DEFAULT } else { stack_bytes }
     let usable = if bytes > 1048576 { bytes - 1048576 } else { bytes }
     let cap = usable / STACK_BYTES_PER_LEVEL
-    let limit = if cap < 2 { 2u64 } else if cap > DEPTH_LIMIT_DEFAULT { DEPTH_LIMIT_DEFAULT } else { cap }
-    m.index.insert(STACK_BUDGET_KEY.clone(), limit)
+    let stack_bound = if cap < 2 { 2u64 } else if cap > DEPTH_LIMIT_DEFAULT { DEPTH_LIMIT_DEFAULT } else { cap }
+    m.index.insert(STACK_BUDGET_KEY.clone(), stack_bound)
     m
 }
 
@@ -12473,6 +12475,90 @@ priv fn enumerable_set(m: Module, v: Value) -> Option<Vec<Value>> fails { EvalEr
                 .Some(out)
             },
             .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn value_has_infinite_set(v: view Value) -> bool {
+    match v {
+        Value.IntSet | Value.NatSet | Value.StrSet => true,
+        Value.Set(xs) | Value.Tuple(xs) | Value.Seq(xs) => {
+            for x in xs { if value_has_infinite_set(x) { return true } }
+            false
+        },
+        Value.Product(a, b) | Value.FuncSet(a, b) | Value.UnionSet(a, b) | Value.DiffSet(a, b) | Value.ConstFunc(a, b) => {
+            value_has_infinite_set(a) || value_has_infinite_set(b)
+        },
+        Value.Powerset(a) | Value.SeqSet(a) => value_has_infinite_set(a),
+        Value.Rec(fs) => {
+            for f in fs { if value_has_infinite_set(f.1) { return true } }
+            false
+        },
+        Value.Func(pairs) => {
+            for p in pairs {
+                if value_has_infinite_set(p.0) || value_has_infinite_set(p.1) { return true }
+            }
+            false
+        },
+        Value.RecordSet(fs) => {
+            for f in fs { if value_has_infinite_set(f.1) { return true } }
+            false
+        },
+        _ => false,
+    }
+}
+
+pub fn state_value_enum_error(v: view Value) -> Option<str> {
+    match v {
+        Value.FuncSet(dom, cod) => {
+            if value_has_infinite_set(dom) {
+                return .Some("Attempted to enumerate a set of the form [D -> R], but the domain D: ${value_show(dom.clone())} cannot be enumerated.")
+            }
+            if value_has_infinite_set(cod) {
+                return .Some("Attempted to enumerate a set of the form [D -> R], but the range R: ${value_show(cod.clone())} cannot be enumerated.")
+            }
+            .None
+        },
+        Value.Set(xs) | Value.Tuple(xs) | Value.Seq(xs) => {
+            for x in xs {
+                match state_value_enum_error(x) {
+                    .Some(e) => return .Some(e),
+                    .None => (),
+                }
+            }
+            .None
+        },
+        Value.Rec(fs) => {
+            for f in fs {
+                match state_value_enum_error(f.1) {
+                    .Some(e) => return .Some(e),
+                    .None => (),
+                }
+            }
+            .None
+        },
+        Value.Func(pairs) => {
+            for p in pairs {
+                match state_value_enum_error(p.0) {
+                    .Some(e) => return .Some(e),
+                    .None => (),
+                }
+                match state_value_enum_error(p.1) {
+                    .Some(e) => return .Some(e),
+                    .None => (),
+                }
+            }
+            .None
+        },
+        Value.RecordSet(fs) => {
+            for f in fs {
+                match state_value_enum_error(f.1) {
+                    .Some(e) => return .Some(e),
+                    .None => (),
+                }
+            }
+            .None
         },
         _ => .None,
     }

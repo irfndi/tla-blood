@@ -2776,6 +2776,23 @@ def mixed_union_membership_and_lazy_function_equality():
     assert r.returncode == 0, (r.returncode, d)
 
 
+@case
+def deep_expression_nesting_fails_cleanly():
+    for name in ('DeepExpressionGuard', 'DeepChainGuard'):
+        r, d = json_case(SPEC_DIR / f'{name}.tla',
+                         ['--cfg', str(SPEC_DIR / f'{name}.cfg')])
+        assert r.returncode == 150, (name, r.returncode, d)
+        assert d.get('status') == 'setup-error' and 'nesting' in d.get('message', ''), (name, d)
+
+
+@case
+def non_enumerable_state_function_set_errors_like_tlc():
+    r, d = json_case(SPEC_DIR / 'StateEnumerationError.tla',
+                     ['--cfg', str(SPEC_DIR / 'StateEnumerationError.cfg')])
+    assert r.returncode == 75, (r.returncode, d)
+    assert d.get('status') == 'error' and 'cannot be enumerated' in d.get('message', ''), d
+
+
 if __name__ == '__main__':
     sys.exit(main())
 
