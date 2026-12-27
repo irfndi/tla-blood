@@ -2760,6 +2760,15 @@ def tlc_cache_scoping_and_keying():
 
 
 @case
+def quantifier_error_propagates_through_lazy_next():
+    r, d = check_counts(SPEC_DIR / 'QuantifierErrorPropagation.tla',
+                        {'status': 'error'},
+                        ['--cfg', str(SPEC_DIR / 'QuantifierErrorPropagation.cfg')])
+    assert r.returncode == 75, (r.returncode, d)
+    assert d['message'] == 'quantifier domain must be a set', d
+
+
+@case
 def mixed_union_membership_and_lazy_function_equality():
     r, d = check_counts(SPEC_DIR / 'UnionMixedTypes.tla',
                         {'status': 'ok', 'generated': 2, 'distinct': 1},
