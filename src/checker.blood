@@ -1120,15 +1120,22 @@ fn states_trace_value(m: Module, states: Vec<State>) -> Value {
 }
 
 fn eval_expr_try(m: Module, e: view Expr, env: Env) -> Option<Vec<Outcome>> fails { EvalError } {
+    let (r, _) = eval_expr_try_msg(m, e, env)?
+    r
+}
+
+fn eval_expr_try_msg(m: Module, e: view Expr, env: Env) -> (Option<Vec<Outcome>>, str) fails { EvalError } {
+    let err = ""
     let r: Option<Vec<Outcome>> = try {
         .Some(eval_expr(m, e, env.clone())?)
     } catch {
         EvalError { message } => {
             if is_assert_failure(message.clone()) { fail EvalError { message } }
+            err = message
             .None
         },
     }
-    r
+    (r, err)
 }
 
 fn append_outcomes(a: Vec<Outcome>, b: Vec<Outcome>) -> Vec<Outcome> {
@@ -1171,13 +1178,17 @@ fn lazy_binder_combos(m: Module, binders: Vec<Binder>, idx: u64, base: Env, acc:
 fn lazy_next_outcomes(m: Module, e: view Expr, env: Env) -> Vec<Outcome> fails { EvalError } {
     match e.clone() {
         Expr.Binary(BinOp.Or, l, r) => {
-            let a = eval_expr_try(m, l, env.clone())?
-            let b = eval_expr_try(m, r, env.clone())?
+            let (a, ea) = eval_expr_try_msg(m, l, env.clone())?
+            let (b, eb) = eval_expr_try_msg(m, r, env.clone())?
             match (a, b) {
                 (Option.Some(x), Option.Some(y)) => append_outcomes(x, y),
                 (Option.Some(x), Option.None) => x,
                 (Option.None, Option.Some(y)) => y,
-                (Option.None, Option.None) => fail EvalError { message: "undefined expression in disjunction" },
+                (Option.None, Option.None) => {
+                    if ea.len() > 0 { fail EvalError { message: ea } }
+                    if eb.len() > 0 { fail EvalError { message: eb } }
+                    fail EvalError { message: "undefined expression in disjunction" }
+                },
             }
         },
         Expr.Quant(kind, binders, body) => {
@@ -1186,18 +1197,22 @@ fn lazy_next_outcomes(m: Module, e: view Expr, env: Env) -> Vec<Outcome> fails {
                     let combos = lazy_binder_combos(m, binders.clone(), 0, env.clone(), [])?
                     let out: Vec<Outcome> = []
                     let any_ok = false
+                    let first_err = ""
                     for combo in combos {
                         let env2 = env.clone()
                         for c in combo { env2.locals.push(c.clone()) }
-                        match eval_expr_try(m, body, env2)? {
-                            .Some(os) => {
+                        match eval_expr_try_msg(m, body, env2)? {
+                            (Option.Some(os), _) => {
                                 any_ok = true
                                 for o in os { out.push(o.clone()) }
                             },
-                            .None => (),
+                            (Option.None, em) => {
+                                if first_err.len() == 0 { first_err = em }
+                            },
                         }
                     }
                     if !any_ok {
+                        if first_err.len() > 0 { fail EvalError { message: first_err } }
                         fail EvalError { message: "undefined expression in quantifier" }
                     }
                     out
