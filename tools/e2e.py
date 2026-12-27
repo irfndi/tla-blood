@@ -2803,6 +2803,22 @@ def wave5_shared_property_caches_keep_liveness_semantics():
 
 
 @case
+def wave6_let_definitions_stay_lazy_and_memoized():
+    r, d = check_counts(SPEC_DIR / 'Wave6LetDefs.tla',
+                        {'status': 'ok', 'generated': 3, 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'Wave6LetDefs.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
+@case
+def wave6_temporal_recursive_definitions_terminate():
+    r, d = check_counts(SPEC_DIR / 'Wave6TemporalRec.tla',
+                        {'status': 'ok', 'generated': 3, 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'Wave6TemporalRec.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
+@case
 def non_enumerable_state_function_set_errors_like_tlc():
     r, d = json_case(SPEC_DIR / 'StateEnumerationError.tla',
                      ['--cfg', str(SPEC_DIR / 'StateEnumerationError.cfg')])

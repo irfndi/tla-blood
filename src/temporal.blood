@@ -557,6 +557,10 @@ fn resolve_expr_call(m: Module, e: Expr) -> Option<(Def, Vec<Expr>)> {
 }
 
 fn expr_is_temporal(m: Module, e: Expr, depth: u64) -> bool {
+    expr_is_temporal_v(m, e, depth, [])
+}
+
+fn expr_is_temporal_v(m: Module, e: Expr, depth: u64, vis: Vec<str>) -> bool {
     if depth > 20 {
         return false
     }
@@ -567,30 +571,40 @@ fn expr_is_temporal(m: Module, e: Expr, depth: u64) -> bool {
             if op is BinOp.LeadsTo {
                 true
             } else {
-                expr_is_temporal(m, l, depth) || expr_is_temporal(m, r, depth)
+                expr_is_temporal_v(m, l, depth, vis.clone()) || expr_is_temporal_v(m, r, depth, vis.clone())
             }
         },
-        Expr.Unary(_, x) => expr_is_temporal(m, x, depth),
-        Expr.Quant(_, _, body) => expr_is_temporal(m, body, depth),
-        Expr.If(c, a, b) => expr_is_temporal(m, c, depth) || expr_is_temporal(m, a, depth) || expr_is_temporal(m, b, depth),
-        Expr.Let(_, body) => expr_is_temporal(m, body, depth),
+        Expr.Unary(_, x) => expr_is_temporal_v(m, x, depth, vis.clone()),
+        Expr.Quant(_, _, body) => expr_is_temporal_v(m, body, depth, vis.clone()),
+        Expr.If(c, a, b) => expr_is_temporal_v(m, c, depth, vis.clone()) || expr_is_temporal_v(m, a, depth, vis.clone()) || expr_is_temporal_v(m, b, depth, vis.clone()),
+        Expr.Let(_, body) => expr_is_temporal_v(m, body, depth, vis.clone()),
         Expr.Var(name) => match find_def_exact(m, name.clone(), 0) {
-            .Some(d) => expr_is_temporal(m, d.body, depth + 1),
+            .Some(d) => if vis.contains(name.clone()) {
+                false
+            } else {
+                let v2 = vis.clone()
+                v2.push(name.clone())
+                expr_is_temporal_v(m, d.body, depth + 1, v2)
+            },
             .None => false,
         },
         Expr.OpCall(name, args) => {
             if name.starts_with("WF_") || name.starts_with("SF_") {
                 true
+            } else if vis.contains(name.clone()) {
+                false
             } else {
                 match resolve_expr_call(m, e.clone()) {
                     .Some((d, cargs)) => {
                         let body = apply_call_def(m, d.clone(), cargs)
-                        if expr_is_temporal(m, body, depth + 1) {
+                        let v2 = vis.clone()
+                        v2.push(name.clone())
+                        if expr_is_temporal_v(m, body, depth + 1, v2) {
                             true
                         } else {
                             let any_arg = false
                             for a in args {
-                                if expr_is_temporal(m, a.clone(), depth) {
+                                if expr_is_temporal_v(m, a.clone(), depth, vis.clone()) {
                                     any_arg = true
                                 }
                             }
@@ -600,7 +614,7 @@ fn expr_is_temporal(m: Module, e: Expr, depth: u64) -> bool {
                     .None => {
                         let found = false
                         for a in args {
-                            if expr_is_temporal(m, a.clone(), depth) {
+                            if expr_is_temporal_v(m, a.clone(), depth, vis.clone()) {
                                 found = true
                             }
                         }
@@ -611,8 +625,14 @@ fn expr_is_temporal(m: Module, e: Expr, depth: u64) -> bool {
         },
         Expr.Apply(_, _) => match resolve_expr_call(m, e.clone()) {
             .Some((d, cargs)) => {
-                let body = apply_call_def(m, d.clone(), cargs)
-                expr_is_temporal(m, body, depth + 1)
+                if vis.contains(d.name.clone()) {
+                    false
+                } else {
+                    let body = apply_call_def(m, d.clone(), cargs)
+                    let v2 = vis.clone()
+                    v2.push(d.name.clone())
+                    expr_is_temporal_v(m, body, depth + 1, v2)
+                }
             },
             .None => false,
         },
@@ -2115,6 +2135,10 @@ pub fn extract_fairness(m: Module, spec_name: str, graph: view StateGraph) -> Ve
 }
 
 fn expr_has_fairness(m: Module, e: Expr, depth: u64) -> bool {
+    expr_has_fairness_v(m, e, depth, [])
+}
+
+fn expr_has_fairness_v(m: Module, e: Expr, depth: u64, vis: Vec<str>) -> bool {
     if depth > 16 {
         return false
     }
@@ -2123,38 +2147,58 @@ fn expr_has_fairness(m: Module, e: Expr, depth: u64) -> bool {
             if name.starts_with("WF_") || name.starts_with("SF_") {
                 return true
             }
-            match resolve_expr_call(m, e.clone()) {
-                .Some((d, cargs)) => {
-                    if expr_has_fairness(m, apply_call_def(m, d, cargs), depth + 1) {
-                        return true
-                    }
-                },
-                .None => (),
+            if !vis.contains(name.clone()) {
+                match resolve_expr_call(m, e.clone()) {
+                    .Some((d, cargs)) => {
+                        let v2 = vis.clone()
+                        v2.push(name.clone())
+                        if expr_has_fairness_v(m, apply_call_def(m, d, cargs), depth + 1, v2) {
+                            return true
+                        }
+                    },
+                    .None => (),
+                }
             }
             for a in args {
-                if expr_has_fairness(m, a.clone(), depth + 1) {
+                if expr_has_fairness_v(m, a.clone(), depth + 1, vis.clone()) {
                     return true
                 }
             }
             false
         },
         Expr.Apply(_, _) => match resolve_expr_call(m, e.clone()) {
-            .Some((d, cargs)) => expr_has_fairness(m, apply_call_def(m, d, cargs), depth + 1),
+            .Some((d, cargs)) => {
+                if vis.contains(d.name.clone()) {
+                    false
+                } else {
+                    let v2 = vis.clone()
+                    v2.push(d.name.clone())
+                    expr_has_fairness_v(m, apply_call_def(m, d, cargs), depth + 1, v2)
+                }
+            },
             .None => false,
         },
         Expr.Var(name) => match find_def_exact(m, name.clone(), 0) {
-            .Some(d) => expr_has_fairness(m, apply_call_def(m, d, []), depth + 1),
+            .Some(d) => {
+                if vis.contains(name.clone()) {
+                    false
+                } else {
+                    let v2 = vis.clone()
+                    v2.push(name.clone())
+                    expr_has_fairness_v(m, apply_call_def(m, d, []), depth + 1, v2)
+                }
+            },
             .None => false,
         },
-        Expr.Binary(_, l, r) => expr_has_fairness(m, l.clone(), depth + 1) || expr_has_fairness(m, r.clone(), depth + 1),
-        Expr.Unary(_, x) => expr_has_fairness(m, x.clone(), depth + 1),
-        Expr.Quant(_, _, body) => expr_has_fairness(m, body.clone(), depth + 1),
-        Expr.Always(x) => expr_has_fairness(m, x.clone(), depth + 1),
-        Expr.Eventually(x) => expr_has_fairness(m, x.clone(), depth + 1),
-        Expr.ActionOp(x, _) => expr_has_fairness(m, x.clone(), depth + 1),
-        Expr.Unchanged(x) => expr_has_fairness(m, x.clone(), depth + 1),
-        Expr.If(c, a, b) => expr_has_fairness(m, c.clone(), depth + 1) || expr_has_fairness(m, a.clone(), depth + 1) || expr_has_fairness(m, b.clone(), depth + 1),
-        Expr.Let(_, body) => expr_has_fairness(m, body.clone(), depth + 1),
+        Expr.Binary(_, l, r) => expr_has_fairness_v(m, l.clone(), depth + 1, vis.clone()) || expr_has_fairness_v(m, r.clone(), depth + 1, vis.clone()),
+        Expr.Unary(_, x) => expr_has_fairness_v(m, x.clone(), depth + 1, vis.clone()),
+        Expr.Quant(_, _, body) => expr_has_fairness_v(m, body.clone(), depth + 1, vis.clone()),
+        Expr.Always(x) => expr_has_fairness_v(m, x.clone(), depth + 1, vis.clone()),
+        Expr.Eventually(x) => expr_has_fairness_v(m, x.clone(), depth + 1, vis.clone()),
+        Expr.ActionOp(x, _) => expr_has_fairness_v(m, x.clone(), depth + 1, vis.clone()),
+        Expr.Unchanged(x) => expr_has_fairness_v(m, x.clone(), depth + 1, vis.clone()),
+        Expr.If(c, a, b) => expr_has_fairness_v(m, c.clone(), depth + 1, vis.clone()) || expr_has_fairness_v(m, a.clone(), depth + 1, vis.clone()) || expr_has_fairness_v(m, b.clone(), depth + 1, vis.clone()),
+        Expr.Let(_, body) => expr_has_fairness_v(m, body.clone(), depth + 1, vis.clone()),
         _ => false,
     }
 }
@@ -2192,13 +2236,13 @@ fn collect_spec_temporal_conjuncts(m: Module, body: Expr, out: Vec<Expr>, depth:
     }
     let conjs = split_conjuncts(m, body, [], 0)
     for c in conjs {
-        if expr_has_fairness(m, c.clone(), 0) {
-            continue
-        }
         if !expr_is_temporal(m, c.clone(), 0) {
             continue
         }
         if is_next_constraint(m, c.clone(), 0) {
+            continue
+        }
+        if expr_has_fairness(m, c.clone(), 0) {
             continue
         }
         res.push(c.clone())

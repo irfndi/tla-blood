@@ -2326,6 +2326,7 @@ pub fn with_fast_guards(move m: Module) -> Module {
     m.plan_fg = fg_flags
     m.plan_gd = gd_flags
     m.def_has_prime = cp_flags
+    m.def_writes_next = compute_writes_next_flags(m)
     m
 }
 
@@ -3942,12 +3943,28 @@ priv fn eval_var(m: Module, name: str, move env: Env) -> Vec<Outcome> fails { Ev
         }
     }
     if op_local_arity(env, name.clone(), 0) is .Some(op) {
-        return eval_expr(m, op, env)?
+        let outs = eval_expr(m, op, env)?
+        if !expr_writes_next_flag(m, op) {
+            for i in 0..outs.len() {
+                let v = outs[i].value.clone()
+                outs[i].env.locals.push((name.clone(), v))
+            }
+        }
+        return outs
     }
     if op_local_lookup(env, name.clone()) is .Some(op) {
         match op {
             Expr.Lambda(ps, _) => fail EvalError { message: "'$name' takes ${ps.len()} arguments, got 0" },
-            _ => return eval_expr(m, op, env)?,
+            _ => {
+                let outs = eval_expr(m, op, env)?
+                if !expr_writes_next_flag(m, op) {
+                    for i in 0..outs.len() {
+                        let v = outs[i].value.clone()
+                        outs[i].env.locals.push((name.clone(), v))
+                    }
+                }
+                return outs
+            },
         }
     }
     if env.vars.lookup(name) is .Some(v) {
@@ -4946,6 +4963,7 @@ priv fn op_local_arity(env: view Env, name: str, n: u64) -> Option<Expr> {
 priv fn eval_local_let(m: Module, defs: view Vec<(str, Vec<str>, Expr)>, body: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     let base = env.oplocals.len()
     let base_aliases = env.aliases.len()
+    let base_locals = env.locals.len()
     for di in 0..defs.len() {
         let d = defs[di]
         let inst_mod: Option<str> = match d.2 {
@@ -4981,6 +4999,7 @@ priv fn eval_local_let(m: Module, defs: view Vec<(str, Vec<str>, Expr)>, body: v
         let oo = o
         oo.env.oplocals.truncate(base)
         oo.env.aliases.truncate(base_aliases)
+        oo.env.locals.truncate(base_locals)
         out.push(oo)
     }
     out
@@ -5004,6 +5023,7 @@ priv fn eval_let_module(m: Module, defs: Vec<(str, Vec<str>, Expr)>, body: view 
         }
     }
     let extended = Module { name: m.name.clone(), vars: m.vars.clone(), defs: local_defs, extends: [], instances: [], constants: m.constants.clone(), intern_marks: m.intern_marks.clone(), index: idx, assumes: m.assumes.clone(), binop_aliases: m.binop_aliases.clone(), plan_fg: m.plan_fg.clone(), plan_gd: m.plan_gd.clone(), def_has_prime: m.def_has_prime.clone() }
+    extended.def_writes_next = compute_writes_next_flags(extended)
     match m.index.lookup(STACK_BUDGET_KEY.clone()) {
         .Some(n) => extended.index.insert(STACK_BUDGET_KEY.clone(), n),
         .None => (),
@@ -8850,6 +8870,9 @@ fn eval_single(m: Module, e: view Expr, move env: Env) -> Outcome fails { EvalEr
             }
             if op_local_arity(env, nm.clone(), 0) is .Some(op) {
                 let o = eval_single(m, op, env)?
+                if !expr_writes_next_flag(m, op) {
+                    o.env.locals.push((nm.clone(), o.value.clone()))
+                }
                 return Outcome { value: o.value, env: o.env }
             }
             if env.vars.lookup(nm) is .Some(v) {
@@ -9093,6 +9116,142 @@ fn eval_single(m: Module, e: view Expr, move env: Env) -> Outcome fails { EvalEr
         },
         other => eval_single_slow(m, other, move env)?,
     }
+}
+
+priv fn wn_collect(m: view Module, e: view Expr, mut direct: bool, mut callees: Vec<u64>) {
+    match e {
+        Expr.Prime(_) | Expr.PrimeExpr(_) => { direct = true },
+        Expr.Var(n) => match find_with_arity_idx(m, n.clone(), 0) {
+            .Some(i) => callees.push(i),
+            .None => (),
+        },
+        Expr.OpCall(n, args) => {
+            if n == "Print" || n == "PrintT" || n.starts_with("TLC") { direct = true }
+            for a in args { wn_collect(m, a, mut direct, mut callees) }
+            match find_with_arity_idx(m, n.clone(), args.len()) {
+                .Some(i) => callees.push(i),
+                .None => (),
+            }
+        },
+        Expr.Apply(f, args) => {
+            match f {
+                Expr.Var(n) => match find_with_arity_idx(m, n.clone(), args.len()) {
+                    .Some(i) => callees.push(i),
+                    .None => (),
+                },
+                _ => wn_collect(m, f, mut direct, mut callees),
+            }
+            for a in args { wn_collect(m, a, mut direct, mut callees) }
+        },
+        Expr.Field(b, _) => wn_collect(m, b, mut direct, mut callees),
+        Expr.Unary(_, inner) => wn_collect(m, inner, mut direct, mut callees),
+        Expr.Binary(_, l, r) => {
+            wn_collect(m, l, mut direct, mut callees)
+            wn_collect(m, r, mut direct, mut callees)
+        },
+        Expr.If(c, a, b) => {
+            wn_collect(m, c, mut direct, mut callees)
+            wn_collect(m, a, mut direct, mut callees)
+            wn_collect(m, b, mut direct, mut callees)
+        },
+        Expr.Tuple(items) | Expr.SetEnum(items) => {
+            for x in items { wn_collect(m, x, mut direct, mut callees) }
+        },
+        Expr.Record(fields) => {
+            for f in fields { wn_collect(m, f.1, mut direct, mut callees) }
+        },
+        Expr.Let(defs, body) => {
+            for d in defs { wn_collect(m, d.2, mut direct, mut callees) }
+            wn_collect(m, body, mut direct, mut callees)
+        },
+        Expr.Quant(_, binders, body) => {
+            for b in binders { wn_collect(m, b.domain, mut direct, mut callees) }
+            wn_collect(m, body, mut direct, mut callees)
+        },
+        Expr.SetFilter(binders, body) | Expr.SetMap(body, binders) => {
+            for b in binders { wn_collect(m, b.domain, mut direct, mut callees) }
+            wn_collect(m, body, mut direct, mut callees)
+        },
+        Expr.FuncCtor(binders, body) => {
+            for b in binders { wn_collect(m, b.domain, mut direct, mut callees) }
+            wn_collect(m, body, mut direct, mut callees)
+        },
+        Expr.Choose(binders, body) => {
+            for b in binders { wn_collect(m, b.domain, mut direct, mut callees) }
+            wn_collect(m, body, mut direct, mut callees)
+        },
+        Expr.ChooseAny(_, body) => wn_collect(m, body, mut direct, mut callees),
+        Expr.Except(base, updates) => {
+            wn_collect(m, base, mut direct, mut callees)
+            for u in updates { wn_collect(m, u.value, mut direct, mut callees) }
+        },
+        Expr.Case(arms, default) => {
+            for a in arms {
+                wn_collect(m, a.0, mut direct, mut callees)
+                wn_collect(m, a.1, mut direct, mut callees)
+            }
+            match default {
+                .Some(x) => wn_collect(m, x, mut direct, mut callees),
+                .None => (),
+            }
+        },
+        Expr.Always(inner) | Expr.Eventually(inner) | Expr.Lambda(_, inner) => wn_collect(m, inner, mut direct, mut callees),
+        Expr.FuncSet(a, b) => {
+            wn_collect(m, a, mut direct, mut callees)
+            wn_collect(m, b, mut direct, mut callees)
+        },
+        Expr.RecordSet(fields) => {
+            for f in fields { wn_collect(m, f.1, mut direct, mut callees) }
+        },
+        Expr.ActionOp(inner, _) => wn_collect(m, inner, mut direct, mut callees),
+        _ => (),
+    }
+}
+
+pub fn compute_writes_next_flags(m: view Module) -> Vec<bool> {
+    let n = m.defs.len()
+    let flags: Vec<bool> = []
+    let callees: Vec<Vec<u64>> = []
+    for i in 0..n {
+        flags.push(false)
+        callees.push([])
+    }
+    for i in 0..n {
+        let direct = false
+        let cs: Vec<u64> = []
+        wn_collect(m, m.defs[i].body, mut direct, mut cs)
+        flags[i] = direct
+        callees[i] = cs
+    }
+    let changed = true
+    let guard: u64 = 0
+    while changed && guard < 64 {
+        changed = false
+        guard += 1
+        for i in 0..n {
+            if !flags[i] {
+                for c in callees[i].clone() {
+                    if c < n && flags[c] {
+                        flags[i] = true
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+    flags
+}
+
+priv fn expr_writes_next_flag(m: view Module, e: view Expr) -> bool {
+    if m.def_writes_next.len() != m.defs.len() { return expr_writes_next(m, e, 0) }
+    let direct = false
+    let callees: Vec<u64> = []
+    wn_collect(m, e, mut direct, mut callees)
+    if direct { return true }
+    for c in callees {
+        if c < m.def_writes_next.len() && m.def_writes_next[c] { return true }
+    }
+    false
 }
 
 priv fn expr_writes_next(m: view Module, e: view Expr, depth: u64) -> bool {
@@ -14695,6 +14854,7 @@ pub fn with_const_cache_roots(move m: Module, roots: Vec<str>) -> Module {
         plan_fg: m.plan_fg.clone(),
         plan_gd: m.plan_gd.clone(),
         def_has_prime: m.def_has_prime.clone(),
+        def_writes_next: m.def_writes_next.clone(),
     }
     for idx in 0..m.defs.len() {
         let name = m.defs[idx].name.clone()
