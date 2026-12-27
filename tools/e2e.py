@@ -1065,11 +1065,16 @@ def extends_many_definitions_loads_quickly():
 
 @case
 def recursion_depth_nested_let_and_instance_resolution_tail():
+    cfg = ['--cfg', str(SPEC_DIR / 'RecursionDepth.cfg')]
     r, d = check_counts(SPEC_DIR / 'RecursionDepth.tla',
                         {'status': 'ok', 'generated': 5, 'distinct': 4, 'depth': 4},
-                        ['--cfg', str(SPEC_DIR / 'RecursionDepth.cfg')])
+                        cfg + ['--recursion-limit', '1000'])
     assert r.returncode == 0
     assert d['vars'] == ['n']
+    r, d = json_case(SPEC_DIR / 'RecursionDepth.tla',
+                     cfg + ['--recursion-limit', '10'])
+    assert r.returncode == 75, (r.returncode, d)
+    assert d['status'] == 'error' and 'recursion limit' in d['message'], d
 
     r, d = check_counts(SPEC_DIR / 'ResolutionTail.tla',
                         {'status': 'ok', 'generated': 4, 'distinct': 3, 'depth': 3},
