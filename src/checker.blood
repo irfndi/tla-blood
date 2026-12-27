@@ -144,14 +144,20 @@ priv fn eval_error_at(message: str, generated: u64, distinct: u64, queue: u64, d
     }
 }
 
+priv fn mix32(x: u64) -> u64 {
+    let m = 4294967296u64
+    let h0 = x % m
+    let h1 = h0 ^ (h0 >> 16)
+    let h2 = (h1 * 2246822507u64) % m
+    let h3 = h2 ^ (h2 >> 13)
+    let h4 = (h3 * 3266489909u64) % m
+    h4 ^ (h4 >> 16)
+}
+
 priv fn hmix(a: u64, b: u64) -> u64 {
     let m = 4294967296u64
-    let a1 = a / m
-    let a2 = a % m
-    let b1 = b / m
-    let b2 = b % m
-    let c1 = (a1 * 16777619u64 + b1 + 1u64) % m
-    let c2 = (a2 * 2166136261u64 + b2 + 17u64) % m
+    let c1 = mix32((a / m) ^ ((b / m) + 2654435769u64))
+    let c2 = mix32((a % m) ^ ((b % m) + 40503u64))
     c1 * m + c2
 }
 
@@ -161,8 +167,8 @@ priv fn hash_str64(s: str) -> u64 {
     let h2: u64 = 1099511u64
     for c in s.chars() {
         let v = c.to_u64() % m
-        h1 = (h1 * 16777619u64 + v) % m
-        h2 = (h2 * 2166136261u64 + v + 1u64) % m
+        h1 = mix32(h1 ^ v)
+        h2 = (mix32(h2 ^ (v + 1u64)) + h1) % m
     }
     h1 * m + h2
 }
@@ -534,71 +540,11 @@ priv fn identity_key(m: Module, st: State, view: str, sym: SymmetryCfg) -> str f
     best
 }
 
-priv fn perms_closed(sym: SymmetryCfg) -> bool {
-    let n = sym.perms.len()
-    if n <= 1 { return true }
-    if n > 32 { return false }
-    let atoms: Vec<Value> = []
-    for p in sym.perms {
-        for pair in p {
-            let exists = false
-            for a in atoms.clone() {
-                if value_eq(a.clone(), pair.0.clone()) { exists = true }
-            }
-            if !exists { atoms.push(pair.0.clone()) }
-        }
-    }
-    let id: Vec<(Value, Value)> = []
-    for a in atoms.clone() { id.push((a.clone(), a.clone())) }
-    let group: Vec<Vec<(Value, Value)>> = []
-    group.push(id.clone())
-    for p in sym.perms.clone() { group.push(p.clone()) }
-    let closed = true
-    for p in group.clone() {
-        for q in group.clone() {
-            let found = false
-            for r in group.clone() {
-                let ok = true
-                for a in atoms.clone() {
-                    let y = perm_atom_lookup(perm_atom_lookup(a.clone(), p.clone()), q.clone())
-                    let z = perm_atom_lookup(a.clone(), r.clone())
-                    if !value_eq(y, z) { ok = false }
-                }
-                if ok { found = true }
-            }
-            if !found { closed = false }
-        }
-    }
-    closed
-}
-
-pub fn state_hash_sym(values: Vec<Value>, sym: SymmetryCfg) -> u64 {
-    let nop: Vec<(Value, Value)> = []
-    let best = hash_values(values.clone(), nop, false)
-    for p in sym.perms {
-        let h = hash_values(values.clone(), p.clone(), true)
-        if h < best { best = h }
-    }
-    best
-}
-
 priv fn state_values_eq(a: Vec<Value>, b: Vec<Value>) -> bool {
     if a.len() != b.len() { return false }
     let same = true
     for i in 0..a.len() {
         if !value_eq(a[i].clone(), b[i].clone()) { same = false }
-    }
-    same
-}
-
-pub fn state_values_equiv(a: Vec<Value>, b: Vec<Value>, sym: SymmetryCfg) -> bool {
-    if state_values_eq(a.clone(), b.clone()) { return true }
-    if sym.perms.len() == 0 { return false }
-    let ta = Value.Tuple(a.clone())
-    let tb = Value.Tuple(b.clone())
-    let same = false
-    for p in sym.perms {
-        if value_eq(permute_value(ta.clone(), p.clone()), tb.clone()) { same = true }
     }
     same
 }
@@ -1539,17 +1485,17 @@ priv struct Node {
     depth: u64
 }
 
-priv fn lookup_fast_node(nodes: view Vec<Node>, ids: view Map<u64, u64>, extra: view Map<u64, Vec<u64>>, h: u64, vals: Vec<Value>, sym: SymmetryCfg) -> Option<u64> {
+priv fn lookup_fast_node(nodes: view Vec<Node>, ids: view Map<u64, u64>, extra: view Map<u64, Vec<u64>>, h: u64, vals: Vec<Value>) -> Option<u64> {
     match ids.lookup(h) {
         .Some(id) => {
-            if sym.perms.len() > 0 || state_values_equiv(nodes[id].state.values.clone(), vals.clone(), sym.clone()) {
+            if state_values_eq(nodes[id].state.values.clone(), vals.clone()) {
                 return .Some(id)
             }
             match extra.lookup(h) {
                 .Some(bucket) => {
                     for i in 0..bucket.len() {
                         let bid = bucket[i]
-                        if state_values_equiv(nodes[bid].state.values.clone(), vals.clone(), sym.clone()) {
+                        if state_values_eq(nodes[bid].state.values.clone(), vals.clone()) {
                             return .Some(bid)
                         }
                     }
@@ -1562,17 +1508,17 @@ priv fn lookup_fast_node(nodes: view Vec<Node>, ids: view Map<u64, u64>, extra: 
     .None
 }
 
-priv fn lookup_fast_state(states: view Vec<State>, ids: view Map<u64, u64>, extra: view Map<u64, Vec<u64>>, h: u64, vals: Vec<Value>, sym: SymmetryCfg) -> Option<u64> {
+priv fn lookup_fast_state(states: view Vec<State>, ids: view Map<u64, u64>, extra: view Map<u64, Vec<u64>>, h: u64, vals: Vec<Value>) -> Option<u64> {
     match ids.lookup(h) {
         .Some(id) => {
-            if sym.perms.len() > 0 || state_values_equiv(states[id].values.clone(), vals.clone(), sym.clone()) {
+            if state_values_eq(states[id].values.clone(), vals.clone()) {
                 return .Some(id)
             }
             match extra.lookup(h) {
                 .Some(bucket) => {
                     for i in 0..bucket.len() {
                         let bid = bucket[i]
-                        if state_values_equiv(states[bid].values.clone(), vals.clone(), sym.clone()) {
+                        if state_values_eq(states[bid].values.clone(), vals.clone()) {
                             return .Some(bid)
                         }
                     }
@@ -1931,10 +1877,9 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
     let nodes: Vec<Node> = []
     let queue: Vec<u64> = []
     let seen: Map<str, u64> = Map.new()
-    let fast_id = view.len() == 0 && (sym.perms.len() == 0 || perms_closed(sym))
+    let fast_id = view.len() == 0 && sym.perms.len() == 0
     let seen_hash: Map<u64, u64> = Map.new()
     let seen_extra: Map<u64, Vec<u64>> = Map.new()
-    let sym_cache: Map<u64, u64> = Map.new()
     let old_key_cache: Map<str, str> = Map.new()
     let generated: u64 = 0
     let head: u64 = 0
@@ -1955,21 +1900,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                 fail EvalError { message }
             },
         }
-        let h0: u64 = if cok && fast_id && sym.perms.len() > 0 {
-            let hr = st0.hash
-            match sym_cache.lookup(hr) {
-                .Some(hc) => hc,
-                .None => {
-                    let hc = state_hash_sym(st0.values.clone(), sym)
-                    sym_cache.insert(hr, hc)
-                    hc
-                },
-            }
-        } else if cok && fast_id {
-            st0.hash
-        } else {
-            0u64
-        }
+        let h0: u64 = if cok && fast_id { st0.hash } else { 0u64 }
         let st = if cok {
             if fast_id {
                 State { values: st0.values.clone(), key: "k${h0}", tlc: st0.tlc.clone(), hash: st0.hash }
@@ -1993,7 +1924,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
             generated += 1
             let id = nodes.len()
             let added = if fast_id {
-                match lookup_fast_node(nodes, seen_hash, seen_extra, h0, st.values.clone(), sym.clone()) {
+                match lookup_fast_node(nodes, seen_hash, seen_extra, h0, st.values.clone()) {
                     .Some(_) => false,
                     .None => !limit_hit,
                 }
@@ -2161,21 +2092,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
             } }
             let aok = if action_constraints.len() == 0 { true } else { action_constraint_holds(m, action_constraints.clone(), node.state.clone(), s0.clone())? }
             if cok && aok {
-                let h1: u64 = if fast_id && sym.perms.len() > 0 {
-                    let hr = s0.hash
-                    match sym_cache.lookup(hr) {
-                        .Some(hc) => hc,
-                        .None => {
-                            let hc = state_hash_sym(s0.values.clone(), sym)
-                            sym_cache.insert(hr, hc)
-                            hc
-                        },
-                    }
-                } else if fast_id {
-                    s0.hash
-                } else {
-                    0u64
-                }
+                let h1: u64 = if fast_id { s0.hash } else { 0u64 }
                 let s = if fast_id {
                     State { values: s0.values.clone(), key: "k${h1}", tlc: s0.tlc.clone(), hash: s0.hash }
                 } else if view.len() == 0 && sym.perms.len() == 0 {
@@ -2195,7 +2112,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                 generated += 1
                 let new_id = nodes.len()
                 let added = if fast_id {
-                    match lookup_fast_node(nodes, seen_hash, seen_extra, h1, s.values.clone(), sym.clone()) {
+                    match lookup_fast_node(nodes, seen_hash, seen_extra, h1, s.values.clone()) {
                         .Some(_) => false,
                         .None => !limit_hit,
                     }
@@ -2409,10 +2326,9 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
     let stop_exit = false
     let graph_trace = module_uses_trace(m)
     let sym = symmetry_cfg(m, cfg.symmetry.clone())?
-    let fast_id = view.len() == 0 && (sym.perms.len() == 0 || perms_closed(sym))
+    let fast_id = view.len() == 0 && sym.perms.len() == 0
     let seen_hash: Map<u64, u64> = Map.new()
     let seen_extra: Map<u64, Vec<u64>> = Map.new()
-    let sym_cache: Map<u64, u64> = Map.new()
     let old_key_cache: Map<str, str> = Map.new()
     let violation: str = ""
     let violation_trace: Vec<State> = []
@@ -2422,21 +2338,7 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
         regs = merge_tlc_regs(regs, st0.tlc.clone())
         if !constraint_holds(m, constraints.clone(), st0)? {
         } else {
-            let h0: u64 = if fast_id && sym.perms.len() > 0 {
-                let hr = st0.hash
-                match sym_cache.lookup(hr) {
-                    .Some(hc) => hc,
-                    .None => {
-                        let hc = state_hash_sym(st0.values.clone(), sym)
-                        sym_cache.insert(hr, hc)
-                        hc
-                    },
-                }
-            } else if fast_id {
-                st0.hash
-            } else {
-                0u64
-            }
+            let h0: u64 = if fast_id { st0.hash } else { 0u64 }
             let k = if fast_id { "k${h0}".clone() } else {
                 let rawk = raw_state_key(m, st0.values.clone())
                 match old_key_cache.lookup(rawk.clone()) {
@@ -2451,7 +2353,7 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
             let st = State { values: st0.values.clone(), key: k, tlc: st0.tlc.clone(), hash: st0.hash }
             generated += 1
             let init_existing: Option<u64> = if fast_id {
-                lookup_fast_state(states, seen_hash, seen_extra, h0, st.values.clone(), sym.clone())
+                lookup_fast_state(states, seen_hash, seen_extra, h0, st.values.clone())
             } else {
                 seen.lookup(st.key.clone())
             }
@@ -2525,21 +2427,7 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
             }
             if !constraint_holds(m, constraints.clone(), s0)? {
             } else {
-                let h1: u64 = if fast_id && sym.perms.len() > 0 {
-                    let hr = s0.hash
-                    match sym_cache.lookup(hr) {
-                        .Some(hc) => hc,
-                        .None => {
-                            let hc = state_hash_sym(s0.values.clone(), sym)
-                            sym_cache.insert(hr, hc)
-                            hc
-                        },
-                    }
-                } else if fast_id {
-                    s0.hash
-                } else {
-                    0u64
-                }
+                let h1: u64 = if fast_id { s0.hash } else { 0u64 }
                 let k = if fast_id { "k${h1}".clone() } else {
                     let rawk = raw_state_key(m, s0.values.clone())
                     match old_key_cache.lookup(rawk.clone()) {
@@ -2554,7 +2442,7 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
                 let s = State { values: s0.values.clone(), key: k, tlc: s0.tlc.clone(), hash: s0.hash }
                 generated += 1
                 let existing_id: Option<u64> = if fast_id {
-                    lookup_fast_state(states, seen_hash, seen_extra, h1, s.values.clone(), sym.clone())
+                    lookup_fast_state(states, seen_hash, seen_extra, h1, s.values.clone())
                 } else {
                     seen.lookup(s.key.clone())
                 }
