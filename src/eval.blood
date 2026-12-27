@@ -1900,6 +1900,9 @@ priv fn is_pure_guard(e: view Expr) -> bool {
 
 priv fn expr_mentions_any(e: view Expr, names: Vec<str>) -> bool {
     match e {
+        Expr.Int(_) => false,
+        Expr.Bool(_) => false,
+        Expr.Str(_) => false,
         Expr.Var(n) => {
             for nm in names {
                 if n == nm { return true }
@@ -1921,6 +1924,218 @@ priv fn expr_mentions_any(e: view Expr, names: Vec<str>) -> bool {
         Expr.Prime(_) => false,
         Expr.If(c, a, b) => expr_mentions_any(c, names) || expr_mentions_any(a, names) || expr_mentions_any(b, names),
         _ => true,
+    }
+}
+
+priv fn leading_conjunct(e: view Expr) -> Option<Expr> {
+    match e {
+        Expr.Binary(BinOp.And, l, _) => {
+            match leading_conjunct(l) {
+                .Some(g) => .Some(g),
+                .None => .Some(l.clone()),
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn fast_guard_lhs(e: view Expr, param: str) -> Option<str> {
+    match e {
+        Expr.Apply(f, args) => if args.len() == 1 {
+            match f {
+                Expr.Var(vn) => match args[0] {
+                    Expr.Var(pn) => if pn == param { .Some(vn.clone()) } else { .None },
+                    _ => .None,
+                },
+                _ => .None,
+            }
+        } else { .None },
+        _ => .None,
+    }
+}
+
+priv fn fast_guard_lit(e: view Expr) -> Option<Value> {
+    match e {
+        Expr.Str(x) => .Some(Value.Str(x.clone(), 0)),
+        Expr.Int(n) => .Some(Value.Int(n)),
+        Expr.Bool(b) => .Some(Value.Bool(b)),
+        _ => .None,
+    }
+}
+
+priv fn fast_guard_atom(e: view Expr, param: str) -> Option<(str, i64, Value)> {
+    match e {
+        Expr.Binary(BinOp.Eq, l, r) => {
+            match fast_guard_lhs(l, param.clone()) {
+                .Some(vn) => match fast_guard_lit(r) {
+                    .Some(lit) => .Some((vn, 0, lit)),
+                    .None => .None,
+                },
+                .None => .None,
+            }
+        },
+        Expr.Binary(BinOp.Neq, l, r) => {
+            match fast_guard_lhs(l, param.clone()) {
+                .Some(vn) => match fast_guard_lit(r) {
+                    .Some(lit) => .Some((vn, 1, lit)),
+                    .None => .None,
+                },
+                .None => .None,
+            }
+        },
+        Expr.Binary(BinOp.In, l, r) => {
+            match fast_guard_lhs(l, param.clone()) {
+                .Some(vn) => match r {
+                    Expr.SetEnum(items) => {
+                        let lits: Vec<Value> = []
+                        let ok = true
+                        for it in items {
+                            match fast_guard_lit(it) {
+                                .Some(v) => lits.push(v),
+                                .None => { ok = false },
+                            }
+                        }
+                        if ok { .Some((vn, 2, Value.Set(lits))) } else { .None }
+                    },
+                    _ => .None,
+                },
+                .None => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// If an operator body begins with a pure guard on a state function at the
+/// parameter (the common action-guard shape), return (var, kind, literal).
+priv fn analyze_fast_guard(m: Module, body: view Expr, param: str) -> Option<(str, i64, Value)> {
+    let cur = body.to_owned()
+    let names: Vec<str> = []
+    let more = true
+    while more {
+        match cur.clone() {
+            Expr.Let(defs, inner) => {
+                for d in defs {
+                    if d.1.len() > 0 || d.0.contains("!") || expr_refs_runtime_builtin(m, d.2, 0) {
+                        return .None
+                    }
+                    names.push(d.0.clone())
+                }
+                cur = inner.clone()
+            },
+            _ => { more = false },
+        }
+    }
+    let guard = match cur.clone() {
+        Expr.Binary(BinOp.And, _, _) => match leading_conjunct(cur) {
+            .Some(g) => g,
+            .None => return .None,
+        },
+        _ => cur.clone(),
+    }
+    if !is_pure_guard(guard.clone()) || expr_mentions_any(guard.clone(), names.clone()) {
+        return .None
+    }
+    let atom = fast_guard_atom(guard, param)?
+    let is_var = false
+    for i in 0..m.vars.len() {
+        if m.vars[i] == atom.0 { is_var = true }
+    }
+    if !is_var { return .None }
+    .Some(atom)
+}
+
+/// Build fast-guard tables for one-parameter operators whose leading conjunct
+/// is a pure equality/membership guard over a state function and the parameter.
+pub fn with_fast_guards(move m: Module) -> Module {
+    let plans: Vec<(str, Value)> = []
+    for i in 0..m.defs.len() {
+        let d = m.defs[i]
+        if d.params.len() == 1 {
+            match analyze_fast_guard(m, d.body.clone(), d.params[0].clone()) {
+                .Some((vn, kind, lit)) => {
+                    let tup: Vec<Value> = []
+                    tup.push(Value.Str(vn, 0))
+                    tup.push(Value.Int(kind))
+                    tup.push(lit)
+                    plans.push(("$$fg:${i}", Value.Tuple(tup)))
+                },
+                .None => (),
+            }
+        }
+    }
+    for pi in 0..plans.len() {
+        m.cached.insert(plans[pi].0.clone(), plans[pi].1.clone())
+    }
+    m
+}
+
+priv fn fast_guard_false_at(m: Module, env: Env, args: view Vec<Expr>, plan: Value) -> bool {
+    if args.len() != 1 { return false }
+    let arg_val: Value = match args[0].clone() {
+        Expr.Var(an) => {
+            match local_index(env, an.clone()) {
+                .Some(li) => match env.locals[li].1 {
+                    Value.Thunk(_) => return false,
+                    v => v.clone(),
+                },
+                .None => match env.vars.lookup(an.clone()) {
+                    .Some(v) => v,
+                    .None => match m.cached.lookup(an) {
+                        .Some(v) => v,
+                        .None => return false,
+                    },
+                },
+            }
+        },
+        _ => return false,
+    }
+    let vname = ""
+    let kind: i64 = 0
+    let lit = Value.Bool(false)
+    match plan {
+        Value.Tuple(items) => if items.len() == 3 {
+            match items[0] {
+                Value.Str(vn, _) => { vname = vn.clone() },
+                _ => return false,
+            }
+            match items[1] {
+                Value.Int(k) => { kind = k },
+                _ => return false,
+            }
+            lit = items[2].clone()
+        } else { return false },
+        _ => return false,
+    }
+    if local_index(env, vname.clone()) is .Some(_) || op_local_lookup(env, vname.clone()) is .Some(_) {
+        return false
+    }
+    let fv = match env.vars.lookup(vname.clone()) {
+        .Some(v) => v,
+        .None => return false,
+    }
+    let entry = match fv {
+        Value.Func(pairs) => match func_lookup(pairs, arg_val) {
+            .Some(v) => v,
+            .None => return false,
+        },
+        _ => return false,
+    }
+    if kind == 0 {
+        !value_eq(entry, lit)
+    } else if kind == 1 {
+        value_eq(entry, lit)
+    } else {
+        match lit {
+            Value.Set(xs) => {
+                let member = false
+                for x in xs {
+                    if value_eq(entry.clone(), x) { member = true }
+                }
+                !member
+            },
+            _ => false,
+        }
     }
 }
 
@@ -2060,15 +2275,15 @@ pub fn eval_expr(m: Module, e: view Expr, move env: Env) -> Vec<Outcome> fails {
             }
             if simple && names_ok {
                 let mut_guard: Option<Expr> = .None
-                match body {
-                    Expr.Binary(BinOp.And, l, _) => {
+                match leading_conjunct(body) {
+                    .Some(l) => {
                         let names: Vec<str> = []
                         for d in defs { names.push(d.0.clone()) }
                         if is_pure_guard(l) && !expr_mentions_any(l, names) {
                             mut_guard = .Some(l.clone())
                         }
                     },
-                    _ => (),
+                    .None => (),
                 }
                 match mut_guard {
                     .Some(g) => {
@@ -4781,6 +4996,23 @@ priv fn eval_op_call(m: Module, name: str, args: view Vec<Expr>, move env: Env) 
         }
         return outs
     }
+    if args.len() == 1 && !local_present {
+        match find_with_arity_idx(m, name.clone(), 1) {
+            .Some(fi) => {
+                if fi < m.defs.len() && m.defs[fi].params.len() == 1 {
+                    match m.cached.lookup("$$fg:${fi}") {
+                        .Some(plan) => {
+                            if fast_guard_false_at(m, env, args, plan) {
+                                return outcome(Value.Bool(false), env)
+                            }
+                        },
+                        .None => (),
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
     eval_op_call_generic(m, name, args, env)?
 }
 
@@ -7282,6 +7514,86 @@ priv fn expr_writes_next(m: Module, e: view Expr, depth: u64) -> bool {
     }
 }
 
+
+priv fn expr_binds_next(m: Module, e: view Expr, depth: u64) -> bool {
+    if depth > 8 { return true }
+    match e {
+        Expr.Int(_) | Expr.Bool(_) | Expr.Str(_) | Expr.At => false,
+        Expr.Prime(_) => false,
+        Expr.Var(n) => match m.index.lookup(n.clone()) {
+            .Some(i) => if m.defs[i].params.len() == 0 { expr_binds_next(m, m.defs[i].body, depth + 1) } else { false },
+            .None => false,
+        },
+        Expr.OpCall(n, args) => {
+            for a in args.clone() { if expr_binds_next(m, a, depth + 1) { return true } }
+            match find_with_arity_idx(m, n, args.len()) {
+                .Some(i) => if i < m.defs.len() && m.defs[i].params.len() == args.len() { expr_binds_next(m, m.defs[i].body, depth + 1) } else { false },
+                .None => false,
+            }
+        },
+        Expr.Apply(f, args) => {
+            if expr_binds_next(m, f, depth + 1) { return true }
+            for a in args.clone() { if expr_binds_next(m, a, depth + 1) { return true } }
+            false
+        },
+        Expr.Field(b, _) => expr_binds_next(m, b, depth + 1),
+        Expr.Unary(_, inner) => expr_binds_next(m, inner, depth + 1),
+        Expr.Binary(op, l, r) => {
+            if op is BinOp.Eq || op is BinOp.In {
+                if contains_prime(l) || contains_prime(r) { return true }
+            }
+            expr_binds_next(m, l, depth + 1) || expr_binds_next(m, r, depth + 1)
+        },
+        Expr.If(c, a, b) => expr_binds_next(m, c, depth + 1) || expr_binds_next(m, a, depth + 1) || expr_binds_next(m, b, depth + 1),
+        Expr.Tuple(items) | Expr.SetEnum(items) => {
+            for x in items.clone() { if expr_binds_next(m, x, depth + 1) { return true } }
+            false
+        },
+        Expr.Record(fields) => {
+            for f in fields.clone() { if expr_binds_next(m, f.1, depth + 1) { return true } }
+            false
+        },
+        Expr.Let(defs, body) => {
+            for d in defs.clone() { if expr_binds_next(m, d.2, depth + 1) { return true } }
+            expr_binds_next(m, body, depth + 1)
+        },
+        Expr.Quant(_, binders, body) => {
+            for b in binders.clone() { if expr_binds_next(m, b.domain, depth + 1) { return true } }
+            expr_binds_next(m, body, depth + 1)
+        },
+        Expr.SetFilter(binders, body) | Expr.SetMap(body, binders) => {
+            for b in binders.clone() { if expr_binds_next(m, b.domain, depth + 1) { return true } }
+            expr_binds_next(m, body, depth + 1)
+        },
+        Expr.FuncCtor(binders, body) => {
+            for b in binders.clone() { if expr_binds_next(m, b.domain, depth + 1) { return true } }
+            expr_binds_next(m, body, depth + 1)
+        },
+        Expr.Except(base, updates) => {
+            if expr_binds_next(m, base, depth + 1) { return true }
+            for u in updates.clone() { if expr_binds_next(m, u.value, depth + 1) { return true } }
+            false
+        },
+        Expr.Case(arms, other) => {
+            for a in arms.clone() {
+                if expr_binds_next(m, a.0, depth + 1) || expr_binds_next(m, a.1, depth + 1) { return true }
+            }
+            match other { .Some(o) => expr_binds_next(m, o, depth + 1), .None => false }
+        },
+        Expr.FuncSet(a, b) => expr_binds_next(m, a, depth + 1) || expr_binds_next(m, b, depth + 1),
+        Expr.Unchanged(_) | Expr.ActionOp(_, _) | Expr.Always(_) | Expr.Eventually(_) | Expr.Lambda(_, _) | Expr.PrimeExpr(_) => true,
+        Expr.Choose(binders, body) => {
+            for b in binders.clone() { if expr_binds_next(m, b.domain, depth + 1) { return true } }
+            expr_binds_next(m, body, depth + 1)
+        },
+        Expr.ChooseAny(_, body) => expr_binds_next(m, body, depth + 1),
+        Expr.RecordSet(fields) => {
+            for f in fields.clone() { if expr_binds_next(m, f.1, depth + 1) { return true } }
+            false
+        },
+    }
+}
+
 priv fn contains_prime(e: view Expr) -> bool {
     match e {
         Expr.Prime(_) => true,
@@ -7548,16 +7860,16 @@ priv fn apply_func_value(m: Module, fval: Value, key: Value, env: Env) -> Value 
         Value.LazyFunc(dom, name, body, cap, ovs, lk) => {
             let found: Option<Value> = .None
             for i in 0..ovs.len() {
-                if value_eq(ovs[i].0, key) { found = .Some(ovs[i].1.clone()) }
+                if value_eq(ovs[i].0.clone(), key.clone()) { found = .Some(ovs[i].1.clone()) }
             }
             match found {
                 .Some(v) => v,
                 .None => {
-                    if !set_member(m, key.clone(), dom.clone())? {
+                    if !set_member(m, key.clone(), dom)? {
                         fail EvalError { message: "function application: key not in domain" }
                     }
-                    let e2 = bind_binder(cap.clone(), name.clone(), key.clone())
-                    let o = eval_single(m, body.clone(), e2)?
+                    let e2 = bind_binder(cap, name, key)
+                    let o = eval_single(m, body, e2)?
                     o.value
                 },
             }
@@ -7996,9 +8308,22 @@ pub fn force_value(m: Module, move v: Value) -> Value fails { EvalError } {
             match enumerable_set(m, dom.clone())? {
                 .Some(items) => {
                     let pairs: Vec<(Value, Value)> = []
-                    let base = Value.LazyFunc(dom, name, body, cap.clone(), ovs, lk)
                     for key in items {
-                        let val = apply_func_value(m, base, key.clone(), cap.clone())?
+                        let found: Option<Value> = .None
+                        for i in 0..ovs.len() {
+                            if value_eq(ovs[i].0.clone(), key.clone()) { found = .Some(ovs[i].1.clone()) }
+                        }
+                        let val = match found {
+                            .Some(v) => v,
+                            .None => {
+                                if !set_member(m, key.clone(), dom.clone())? {
+                                    fail EvalError { message: "function application: key not in domain" }
+                                }
+                                let e2 = bind_binder(cap.clone(), name.clone(), key.clone())
+                                let o = eval_single(m, body.clone(), e2)?
+                                o.value
+                            },
+                        }
                         pairs.push((key.clone(), force_value(m, move val)?))
                     }
                     make_func(pairs)
@@ -9152,27 +9477,62 @@ priv fn fast_binop_value(op: BinOp, a: Value, b: Value) -> Option<Value> {
     }
 }
 
+priv fn eval_bool_rhs(m: Module, right: view Expr, move env: Env, msg: str) -> Vec<Outcome> fails { EvalError } {
+    let outs: Vec<Outcome> = []
+    let fallback: Option<Env> = .None
+    let rights = eval_expr(m, right, env)?
+    for ro in move rights {
+        match ro.value {
+            Value.Bool(true) => {
+                outs.push(ro)
+                outcome_limit(outs.len())?
+            },
+            Value.Bool(false) => {
+                fallback = .Some(ro.env)
+            },
+            _ => fail EvalError { message: msg.clone() },
+        }
+    }
+    if outs.len() == 0 {
+        match fallback {
+            .Some(fe) => outcome(Value.Bool(false), fe),
+            .None => outcome(Value.Bool(false), Env.new()),
+        }
+    } else {
+        outs
+    }
+}
+
 priv fn eval_binary(m: Module, op: BinOp, left: view Expr, right: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     if op is .And || op is .Or || op is .Implies {
         match fast_operand_value(m, env, left) {
             .Some(Value.Bool(lb)) => {
-                if op is .And && !lb {
-                    return outcome(Value.Bool(false), env)
-                }
-                if op is .Implies && !lb {
-                    return outcome(Value.Bool(true), env)
-                }
-                if op is .Or && lb {
-                    // fall through: the slow path preserves its multi-outcome semantics
-                } else if op is .And || op is .Implies || op is .Or {
+                if op is .And {
+                    if !lb {
+                        return outcome(Value.Bool(false), env)
+                    }
                     match fast_operand_value(m, env, right) {
-                        .Some(Value.Bool(rb)) => {
-                            if op is .Implies {
-                                return outcome(Value.Bool(rb), env)
-                            }
-                            return outcome(Value.Bool(rb), env)
-                        },
-                        _ => (),
+                        .Some(Value.Bool(rb)) => return outcome(Value.Bool(rb), env),
+                        _ => return eval_bool_rhs(m, right, env, "/\\ requires booleans")?,
+                    }
+                }
+                if op is .Implies {
+                    if !lb {
+                        return outcome(Value.Bool(true), env)
+                    }
+                    match fast_operand_value(m, env, right) {
+                        .Some(Value.Bool(rb)) => return outcome(Value.Bool(rb), env),
+                        _ => return eval_bool_rhs(m, right, env, "=> requires booleans")?,
+                    }
+                }
+                if op is .Or {
+                    if lb {
+                        // fall through: the slow path preserves its multi-outcome semantics
+                    } else {
+                        match fast_operand_value(m, env, right) {
+                            .Some(Value.Bool(rb)) => return outcome(Value.Bool(rb), env),
+                            _ => return eval_bool_rhs(m, right, env, "\\/ requires booleans")?,
+                        }
                     }
                 }
             },
@@ -10833,6 +11193,7 @@ priv fn eval_quant(m: Module, kind: QuantKind, binders: view Vec<Binder>, body: 
                     let err_env = dom.env.clone()
                     let cur = dom.env
                     let saved_next = cur.next.clone()
+                    let bind_next = expr_binds_next(m, body, 0)
                     let saved_vars = cur.vars.clone()
                     let saved_var_len = cur.vars.len()
                     let saved_oplocals = cur.oplocals.len()
@@ -10843,7 +11204,7 @@ priv fn eval_quant(m: Module, kind: QuantKind, binders: view Vec<Binder>, body: 
                         cur.locals.truncate(base_locals)
                         cur.oplocals.truncate(saved_oplocals)
                         cur.aliases.truncate(saved_aliases)
-                        cur.next = saved_next.clone()
+                        if bind_next { cur.next = saved_next.clone() }
                         push_bound_item(mut cur, bname.clone(), item)
                         let body_res = if outs.len() > 0 {
                             try { eval_expr(m, body, move cur)? } catch {
@@ -10883,6 +11244,7 @@ priv fn eval_quant(m: Module, kind: QuantKind, binders: view Vec<Binder>, body: 
                 let cur = dom.env
                 let err_env = cur.clone()
                 let saved_next = cur.next.clone()
+                let bind_next = expr_binds_next(m, body, 0)
                 let saved_vars = cur.vars.clone()
                 let saved_var_len = cur.vars.len()
                 let saved_oplocals = cur.oplocals.len()
@@ -10893,7 +11255,7 @@ priv fn eval_quant(m: Module, kind: QuantKind, binders: view Vec<Binder>, body: 
                         if cur.vars.len() != saved_var_len { cur.vars = saved_vars.clone() }
                         cur.oplocals.truncate(saved_oplocals)
                         cur.aliases.truncate(saved_aliases)
-                        cur.next = saved_next.clone()
+                        if bind_next { cur.next = saved_next.clone() }
                         cur.locals.truncate(base_locals)
                         push_bound_item(mut cur, bname.clone(), item)
                         let body_res = try { eval_expr(m, body, move cur)? } catch {
@@ -10956,6 +11318,7 @@ priv fn eval_set_filter(m: Module, binders: view Vec<Binder>, body: view Expr, m
                 let bnames = if bname.contains(",") { split_names(bname.clone()) } else { let one: Vec<str> = []; one.push(bname.clone()); one }
                 for nm in bnames { lnames.push(nm.clone()) }
                 let pure = expr_pure_local(body, lnames, 0)
+                let bind_next = if pure { false } else { expr_binds_next(m, body, 0) }
                 let err_env = dom.env.clone()
                 let cur = dom.env
                 let saved_next = cur.next.clone()
@@ -10969,7 +11332,7 @@ priv fn eval_set_filter(m: Module, binders: view Vec<Binder>, body: view Expr, m
                         if cur.vars.len() != saved_var_len { cur.vars = saved_vars.clone() }
                         cur.oplocals.truncate(saved_oplocals)
                         cur.aliases.truncate(saved_aliases)
-                        cur.next = saved_next.clone()
+                        if bind_next { cur.next = saved_next.clone() }
                     }
                     cur.locals.truncate(base_locals)
                     if comma {
