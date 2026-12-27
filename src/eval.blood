@@ -2046,20 +2046,23 @@ priv fn fast_guard_lhs(e: view Expr, param: str) -> Option<str> {
     }
 }
 
-priv fn fast_guard_lit(e: view Expr) -> Option<Value> {
+priv fn fast_guard_lit(m: Module, e: view Expr) -> Option<Value> {
     match e {
-        Expr.Str(x) => .Some(Value.Str(x.clone(), 0)),
+        Expr.Str(x) => match m.index.lookup("$$tok:${x}") {
+            .Some(t) => .Some(Value.Str(x.clone(), t)),
+            .None => .Some(Value.Str(x.clone(), 0)),
+        },
         Expr.Int(n) => .Some(Value.Int(n)),
         Expr.Bool(b) => .Some(Value.Bool(b)),
         _ => .None,
     }
 }
 
-priv fn fast_guard_atom(e: view Expr, param: str) -> Option<(str, i64, Value)> {
+priv fn fast_guard_atom(m: Module, e: view Expr, param: str) -> Option<(str, i64, Value)> {
     match e {
         Expr.Binary(BinOp.Eq, l, r) => {
             match fast_guard_lhs(l, param.clone()) {
-                .Some(vn) => match fast_guard_lit(r) {
+                .Some(vn) => match fast_guard_lit(m, r) {
                     .Some(lit) => .Some((vn, 0, lit)),
                     .None => .None,
                 },
@@ -2068,7 +2071,7 @@ priv fn fast_guard_atom(e: view Expr, param: str) -> Option<(str, i64, Value)> {
         },
         Expr.Binary(BinOp.Neq, l, r) => {
             match fast_guard_lhs(l, param.clone()) {
-                .Some(vn) => match fast_guard_lit(r) {
+                .Some(vn) => match fast_guard_lit(m, r) {
                     .Some(lit) => .Some((vn, 1, lit)),
                     .None => .None,
                 },
@@ -2082,7 +2085,7 @@ priv fn fast_guard_atom(e: view Expr, param: str) -> Option<(str, i64, Value)> {
                         let lits: Vec<Value> = []
                         let ok = true
                         for it in items {
-                            match fast_guard_lit(it) {
+                            match fast_guard_lit(m, it) {
                                 .Some(v) => lits.push(v),
                                 .None => { ok = false },
                             }
@@ -2125,7 +2128,7 @@ priv fn analyze_fast_guard(m: Module, body: view Expr, param: str) -> Option<(st
     if !is_pure_guard(guard.clone()) || expr_mentions_any(guard.clone(), names.clone()) {
         return .None
     }
-    let atom = fast_guard_atom(guard, param)?
+    let atom = fast_guard_atom(m, guard, param)?
     let is_var = false
     for i in 0..m.vars.len() {
         if m.vars[i] == atom.0 { is_var = true }
@@ -2825,7 +2828,10 @@ priv fn try_eval_value(m: Module, e: view Expr, env: Env) -> Option<Value> {
 priv fn collect_choose_cands(m: Module, e: view Expr, name: str, env: Env, mut cands: Vec<Value>) {
     match e {
         Expr.Int(n) => add_cand(mut cands, Value.Int(n)),
-        Expr.Str(s) => add_cand(mut cands, Value.Str(s.clone(), 0)),
+        Expr.Str(s) => match m.index.lookup("$$tok:${s}") {
+            .Some(t) => add_cand(mut cands, Value.Str(s.clone(), t)),
+            .None => add_cand(mut cands, Value.Str(s.clone(), 0)),
+        },
         Expr.Bool(b) => add_cand(mut cands, Value.Bool(b)),
         Expr.Var(v) => {
             if v.clone() != name {
@@ -4859,6 +4865,14 @@ priv fn eval_let_module(m: Module, defs: Vec<(str, Vec<str>, Expr)>, body: view 
         local_defs.push(d.clone())
     }
     let idx = def_index(local_defs)
+    for k in m.index.keys_view() {
+        if k.clone().starts_with("$$") {
+            match m.index.lookup(k.clone()) {
+                .Some(v) => idx.insert(k.clone(), v),
+                .None => (),
+            }
+        }
+    }
     let extended = Module { name: m.name.clone(), vars: m.vars.clone(), defs: local_defs, extends: [], instances: [], constants: m.constants.clone(), intern_marks: m.intern_marks.clone(), index: idx, assumes: m.assumes.clone() }
     match m.index.lookup(STACK_BUDGET_KEY.clone()) {
         .Some(n) => extended.index.insert(STACK_BUDGET_KEY.clone(), n),
@@ -8527,7 +8541,10 @@ priv fn bind_call_args(m: Module, idx: u64, args: view Vec<Expr>, move env: Env)
                 match args[i] {
                     Expr.Int(n) => vals.push(Value.Int(n)),
                     Expr.Bool(b) => vals.push(Value.Bool(b)),
-                    Expr.Str(st) => vals.push(Value.Str(st.clone(), 0)),
+                    Expr.Str(st) => match m.index.lookup("$$tok:${st}") {
+                        .Some(t) => vals.push(Value.Str(st.clone(), t)),
+                        .None => vals.push(Value.Str(st.clone(), 0)),
+                    },
                     _ => {
                         if thunk_flags[i] {
                             vals.push(make_thunk(args[i].clone(), light_env(base)))
@@ -10145,7 +10162,10 @@ pub fn eval_value(m: view Module, e: view Expr, env: view Env) -> Value fails { 
                                 match a {
                                     Expr.Int(n) => e2.locals.push((dparams[i].clone(), Value.Int(n))),
                                     Expr.Bool(b) => e2.locals.push((dparams[i].clone(), Value.Bool(b))),
-                                    Expr.Str(st) => e2.locals.push((dparams[i].clone(), Value.Str(st.clone(), 0))),
+                                    Expr.Str(st) => match m.index.lookup("$$tok:${st}") {
+                                        .Some(t) => e2.locals.push((dparams[i].clone(), Value.Str(st.clone(), t))),
+                                        .None => e2.locals.push((dparams[i].clone(), Value.Str(st.clone(), 0))),
+                                    },
                                     _ => {
                                         if arg_uses_locals(env, a.clone()) {
                                             let v = eval_value(m, a.clone(), env)?
