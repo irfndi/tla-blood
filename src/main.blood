@@ -1993,6 +1993,227 @@ priv fn with_counts(message: str, base: CheckResult) -> CheckResult {
     }
 }
 
+priv fn spec_uses_tlc_registers(spec_text: str) -> bool {
+    spec_text.contains("TLCGet") || spec_text.contains("TLCSet")
+}
+
+priv fn graph_real_targets(g: view StateGraph, i: u64) -> Vec<u64> {
+    let e = g.edges[i].clone()
+    if !g.real_self[i] && e.len() > 0 && e[e.len() - 1] == i {
+        let out: Vec<u64> = []
+        for k in 0..e.len() - 1 {
+            out.push(e[k].clone())
+        }
+        out
+    } else {
+        e
+    }
+}
+
+priv fn graph_parents(g: view StateGraph) -> Vec<Option<u64>> {
+    let n = g.states.len()
+    let parents: Vec<Option<u64>> = []
+    for i in 0..n {
+        parents.push(.None)
+    }
+    let seen: Map<u64, bool> = Map.new()
+    for id in g.inits.clone() {
+        seen.insert(id, true)
+    }
+    for p in 0..n {
+        for t in graph_real_targets(g, p) {
+            if !seen.contains(t.clone()) {
+                seen.insert(t.clone(), true)
+                parents[t] = .Some(p)
+            }
+        }
+    }
+    parents
+}
+
+priv fn graph_depths(g: view StateGraph, parents: Vec<Option<u64>>) -> Vec<u64> {
+    let n = g.states.len()
+    let init_set: Map<u64, bool> = Map.new()
+    for id in g.inits.clone() {
+        init_set.insert(id, true)
+    }
+    let depths: Vec<u64> = []
+    for i in 0..n {
+        if init_set.contains(i) {
+            depths.push(1u64)
+        } else {
+            match parents[i] {
+                .Some(p) => {
+                    let pd = if p < depths.len() { depths[p] } else { 1u64 }
+                    depths.push(pd + 1)
+                },
+                .None => depths.push(1u64),
+            }
+        }
+    }
+    depths
+}
+
+priv fn graph_trace_to(g: view StateGraph, parents: Vec<Option<u64>>, id: u64) -> Vec<State> {
+    let rev: Vec<State> = []
+    let cur: u64 = id
+    let more = true
+    while more {
+        rev.push(g.states[cur].clone())
+        match parents[cur] {
+            .Some(p) => {
+                cur = p
+            },
+            .None => {
+                more = false
+            },
+        }
+    }
+    let out: Vec<State> = []
+    let total = rev.len()
+    for i in 0..total {
+        out.push(rev[total - 1 - i].clone())
+    }
+    out
+}
+
+priv fn graph_index_by_key(g: view StateGraph, key: str) -> Option<u64> {
+    for i in 0..g.states.len() {
+        if g.states[i].key == key {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn check_result_from_graph(g: view StateGraph, check_deadlock: bool) -> CheckResult {
+    let n = g.states.len()
+    let parents = graph_parents(g)
+    let depths = graph_depths(g, parents.clone())
+    let real_counts: Vec<u64> = []
+    for i in 0..n {
+        real_counts.push(graph_real_targets(g, i).len())
+    }
+    let init_generated = g.inits.len()
+    let viol_idx: Option<u64> = if g.violation.len() > 0 && g.violation_trace.len() > 0 {
+        let vst = g.violation_trace[g.violation_trace.len() - 1].clone()
+        graph_index_by_key(g, vst.key)
+    } else {
+        .None
+    }
+    let dead_idx: Option<u64> = if check_deadlock {
+        let found: Option<u64> = .None
+        for i in 0..n {
+            if real_counts[i] == 0 && found is .None {
+                found = .Some(i)
+            }
+        }
+        found
+    } else {
+        .None
+    }
+    let viol_first = match (viol_idx.clone(), dead_idx.clone()) {
+        (.Some(vi), .Some(di)) => match parents[vi] {
+            .None => true,
+            .Some(p) => p < di,
+        },
+        (.Some(_), .None) => true,
+        _ => false,
+    }
+    if viol_idx is .Some(_) && viol_first {
+        let vi = match viol_idx { .Some(x) => x, .None => 0u64 }
+        let generated = init_generated
+        let distinct = vi + 1
+        let queue = 0u64
+        match parents[vi] {
+            .Some(p) => {
+                for q in 0..p {
+                    generated += real_counts[q]
+                }
+                let targets = graph_real_targets(g, p)
+                let pos = 0u64
+                let found = false
+                for k in 0..targets.len() {
+                    if !found && targets[k] == vi {
+                        pos = k
+                        found = true
+                    }
+                }
+                generated += pos + 1
+                distinct = vi + 1
+                queue = if distinct > p + 1 { distinct - (p + 1) } else { 0u64 }
+            },
+            .None => {
+                generated = vi + 1
+                distinct = vi + 1
+                queue = distinct
+            },
+        }
+        let trace = if g.violation_trace.len() > 0 { g.violation_trace.clone() } else { graph_trace_to(g, parents, vi) }
+        return CheckResult {
+            status: Status.Invariant,
+            invariant: g.violation.clone(),
+            message: "Invariant violation".clone(),
+            generated,
+            distinct,
+            queue,
+            depth: depths[vi],
+            trace,
+        }
+    }
+    if dead_idx is .Some(_) {
+        let di = match dead_idx { .Some(x) => x, .None => 0u64 }
+        let generated = init_generated
+        for q in 0..di {
+            generated += real_counts[q]
+        }
+        let distinct = 0u64
+        for j in 0..n {
+            match parents[j] {
+                .Some(p) => {
+                    if p < di {
+                        distinct += 1
+                    }
+                },
+                .None => {
+                    distinct += 1
+                },
+            }
+        }
+        let queue = if distinct > di + 1 { distinct - (di + 1) } else { 0u64 }
+        return CheckResult {
+            status: Status.Deadlock,
+            invariant: "",
+            message: "Deadlock reached".clone(),
+            generated,
+            distinct,
+            queue,
+            depth: depths[di],
+            trace: graph_trace_to(g, parents, di),
+        }
+    }
+    let max_depth = 0u64
+    for d in depths.clone() {
+        if d > max_depth {
+            max_depth = d
+        }
+    }
+    let generated = init_generated
+    for c in real_counts {
+        generated += c
+    }
+    CheckResult {
+        status: Status.Ok,
+        invariant: "",
+        message: "",
+        generated,
+        distinct: n,
+        queue: 0,
+        depth: max_depth,
+        trace: [],
+    }
+}
+
 pub fn final_exit_code(r: CheckResult) -> u8 {
     match r.status {
         Status.Error => {
@@ -4924,42 +5145,95 @@ priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs
                         invariants: invariants.clone(),
                         swallow_next_errors: true,
                     }
-                    let basecfg = CheckCfg {
-                        check_deadlock: deadlock_check,
-                        view: cfg.view.clone(),
-                        alias: cfg.alias.clone(),
-                        constraints: cfg.constraints.clone(),
-                        action_constraints: cfg.action_constraints.clone(),
-                        postconditions: [],
-                        symmetry: if cfg.symmetry.len() > 0 { cfg.symmetry[0].clone() } else { "" },
-                        max_depth: opts.depth,
-                        continue_on_violation: opts.continue_flag,
-                        workers: opts.workers,
-                    }
-                    let base = try {
-                        check_with_config_parallel(module.clone(), invariants.clone(), opts.max_states, init_name.clone(), next_name.clone(), basecfg)?
-                    } catch {
-                        EvalError { message } => eval_error_result(message),
-                    }
-                    let next_errored = base.status is .Error && !base.message.contains("Assert")
-                    if base.status is .Ok || next_errored {
-                        let props: Vec<(str, Expr)> = []
-                        for pname in cfg.properties.clone() {
-                            match module.find(pname.clone()) {
-                                .Some(d) => props.push((pname.clone(), d.body.clone())),
-                                .None => fail EvalError { message: "unknown property '$pname'" },
-                            }
+                    let use_single_graph = opts.depth == 0 && !opts.continue_flag && cfg.constraints.len() == 0 && cfg.action_constraints.len() == 0 && !spec_uses_tlc_registers(spec_text.clone())
+                    let single_graph: Option<StateGraph> = if use_single_graph {
+                        let gcfg = CheckCfg {
+                            check_deadlock: deadlock_check,
+                            view: cfg.view.clone(),
+                            alias: cfg.alias.clone(),
+                            constraints: cfg.constraints.clone(),
+                            action_constraints: cfg.action_constraints.clone(),
+                            postconditions: cfg.postcondition.clone(),
+                            symmetry: if cfg.symmetry.len() > 0 { cfg.symmetry[0].clone() } else { "" },
+                            max_depth: opts.depth,
+                            continue_on_violation: opts.continue_flag,
+                            workers: opts.workers,
+                            invariants: invariants.clone(),
+                            swallow_next_errors: false,
                         }
-                        let graph = build_graph(module.clone(), opts.max_states, init_name.clone(), next_name.clone(), ccfg)?
-                        let fairness = extract_fairness(module.clone(), cfg.spec.clone(), graph)?
-                        let plimit = match opts.max_states {
-                            .Some(lim) => lim * 4,
-                            .None => 200000u64,
+                        try {
+                            let g = build_graph(module.clone(), opts.max_states, init_name.clone(), next_name.clone(), gcfg)?
+                            if g.inits.len() == 1 && !g.limit_hit { .Some(g) } else { .None }
+                        } catch {
+                            EvalError { message } => {
+                                let _ = message
+                                .None
+                            },
                         }
-                        let lr = check_temporal_properties(module.clone(), graph, props, fairness, plimit)?
-                        if lr.status is .Ok { base } else { lr }
                     } else {
-                        base
+                        .None
+                    }
+                    match single_graph {
+                        .Some(graph) => {
+                            let base = check_result_from_graph(graph, deadlock_check)
+                            if base.status is .Ok {
+                                let props: Vec<(str, Expr)> = []
+                                for pname in cfg.properties.clone() {
+                                    match module.find(pname.clone()) {
+                                        .Some(d) => props.push((pname.clone(), d.body.clone())),
+                                        .None => fail EvalError { message: "unknown property '$pname'" },
+                                    }
+                                }
+                                let fairness = extract_fairness(module.clone(), cfg.spec.clone(), graph)?
+                                let plimit = match opts.max_states {
+                                    .Some(lim) => lim * 4,
+                                    .None => 200000u64,
+                                }
+                                let lr = check_temporal_properties(module.clone(), graph, props, fairness, plimit)?
+                                if lr.status is .Ok { base } else { lr }
+                            } else {
+                                base
+                            }
+                        },
+                        .None => {
+                            let basecfg = CheckCfg {
+                                check_deadlock: deadlock_check,
+                                view: cfg.view.clone(),
+                                alias: cfg.alias.clone(),
+                                constraints: cfg.constraints.clone(),
+                                action_constraints: cfg.action_constraints.clone(),
+                                postconditions: [],
+                                symmetry: if cfg.symmetry.len() > 0 { cfg.symmetry[0].clone() } else { "" },
+                                max_depth: opts.depth,
+                                continue_on_violation: opts.continue_flag,
+                                workers: opts.workers,
+                            }
+                            let base = try {
+                                check_with_config_parallel(module.clone(), invariants.clone(), opts.max_states, init_name.clone(), next_name.clone(), basecfg)?
+                            } catch {
+                                EvalError { message } => eval_error_result(message),
+                            }
+                            let next_errored = base.status is .Error && !base.message.contains("Assert")
+                            if base.status is .Ok || next_errored {
+                                let props: Vec<(str, Expr)> = []
+                                for pname in cfg.properties.clone() {
+                                    match module.find(pname.clone()) {
+                                        .Some(d) => props.push((pname.clone(), d.body.clone())),
+                                        .None => fail EvalError { message: "unknown property '$pname'" },
+                                    }
+                                }
+                                let graph = build_graph(module.clone(), opts.max_states, init_name.clone(), next_name.clone(), ccfg)?
+                                let fairness = extract_fairness(module.clone(), cfg.spec.clone(), graph)?
+                                let plimit = match opts.max_states {
+                                    .Some(lim) => lim * 4,
+                                    .None => 200000u64,
+                                }
+                                let lr = check_temporal_properties(module.clone(), graph, props, fairness, plimit)?
+                                if lr.status is .Ok { base } else { lr }
+                            } else {
+                                base
+                            }
+                        },
                     }
                 } catch {
                     EvalError { message } => eval_error_result(message),
