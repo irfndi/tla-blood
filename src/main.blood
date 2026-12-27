@@ -40,6 +40,7 @@ pub struct CliOptions {
     pub json: bool = false
     pub invariants: Vec<str>
     pub max_states: Option<u64> = .None
+    pub recursion_limit: u64 = 0
     pub report_dir: str = ""
     pub github_issue: bool = false
     pub repo: str = ""
@@ -91,7 +92,7 @@ pub struct ReportContext {
     pub repro: str
 }
 
-const USAGE: str = "Usage: tla-blood <spec.tla> [--cfg file] [-json] [--invariant NAME] [--max-states N]\n       [--report DIR] [--github-issue] [--repo owner/repo]\n       TLC/everystate compatibility:\n       [-workers N|auto] [-deadlock] [-continue] [-tool] [-depth N] [-seed N]\n       [-simulate [num=N]] [-generate [num=N]] [-dump [dot|projected:VAR] FILE]\n       [-XmxSIZE] [-DTLA-Library=DIR] [-postCondition OP] [-inv OP]\n       [-help] [-version] [--allow-import]\n"
+const USAGE: str = "Usage: tla-blood <spec.tla> [--cfg file] [-json] [--invariant NAME] [--max-states N]\n       [--recursion-limit N] [--report DIR] [--github-issue] [--repo owner/repo]\n       TLC/everystate compatibility:\n       [-workers N|auto] [-deadlock] [-continue] [-tool] [-depth N] [-seed N]\n       [-simulate [num=N]] [-generate [num=N]] [-dump [dot|projected:VAR] FILE]\n       [-XmxSIZE] [-DTLA-Library=DIR] [-postCondition OP] [-inv OP]\n       [-help] [-version] [--allow-import]\n"
 
 priv fn sim_value_arg(s: str) -> bool {
     if s.starts_with("-") || s.ends_with(".tla") || s.ends_with(".cfg") || s.ends_with(".ts") { return false }
@@ -165,6 +166,20 @@ priv fn parse_cli(args: Vec<str>) -> CliOptions fails { UsageError } {
                 std.Overflow { .. } => fail UsageError { message: "invalid --max-states value '$text'" },
             }
             opts.max_states = .Some(parsed)
+            i += 2
+        } else if a == "--recursion-limit" {
+            if i + 1 >= args.len() {
+                fail UsageError { message: "missing value for --recursion-limit" }
+            }
+            let text = args[i + 1].clone()
+            let parsed = try { std.num.parse_u64(text.clone())? } catch {
+                std.Malformed { .. } => fail UsageError { message: "invalid --recursion-limit value '$text'" },
+                std.Overflow { .. } => fail UsageError { message: "invalid --recursion-limit value '$text'" },
+            }
+            if parsed == 0 {
+                fail UsageError { message: "invalid --recursion-limit value '$text'" }
+            }
+            opts.recursion_limit = parsed
             i += 2
         } else if a == "-workers" || a == "--workers" {
             if i + 1 >= args.len() {
@@ -4861,7 +4876,11 @@ priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs
     let applied = apply_constants(module.clone(), cfg.constants.clone())
     module.defs = applied.0.defs
     module.index = applied.0.index
-    module = with_stack_budget(module, current_stack_bytes())
+    module = if opts.recursion_limit > 0 {
+        with_stack_depth_limit(module, opts.recursion_limit)
+    } else {
+        with_stack_budget(module, current_stack_bytes())
+    }
     let const_err = applied.1.clone()
     if const_err.len() > 0 {
         let msg = "config error: $const_err"
