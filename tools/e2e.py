@@ -1024,7 +1024,7 @@ def constant_operator_cache_and_property_constraint_deep():
                         ['--cfg', str(SPEC_DIR / 'ConstTable.cfg')])
     assert r.returncode == 0
     r, d = check_counts(SPEC_DIR / 'PropertyConstraintBase.tla',
-                        {'status': 'ok', 'generated': 3, 'distinct': 3},
+                        {'status': 'ok', 'generated': 4, 'distinct': 3},
                         ['--cfg', str(SPEC_DIR / 'PropertyConstraintBase.cfg')])
     assert r.returncode == 0
 
@@ -2658,7 +2658,7 @@ def liveness_fairness_semantics_regressions():
                         ['--cfg', str(SPEC_DIR / 'FairnessSubscriptViol.cfg')])
     assert r.returncode == 13, r.returncode
     r, d = check_counts(SPEC_DIR / 'ConstraintEnabled.tla',
-                        {'status': 'ok', 'generated': 3, 'distinct': 3},
+                        {'status': 'ok', 'generated': 4, 'distinct': 3},
                         ['--cfg', str(SPEC_DIR / 'ConstraintEnabled.cfg')])
     assert r.returncode == 0
     r, d = check_counts(SPEC_DIR / 'FairnessOutsideNext.tla',
@@ -2701,6 +2701,22 @@ def lazy_function_captures_instance_variables():
 
 
 @case
+def constraint_invariant_and_view_gf_semantics():
+    r, d = check_counts(SPEC_DIR / 'ConstraintInvariantOutside.tla',
+                        {'status': 'invariant', 'name': 'Safe', 'generated': 3, 'distinct': 2},
+                        ['--cfg', str(SPEC_DIR / 'ConstraintInvariantOutside.cfg')])
+    assert r.returncode == 12, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'ConstraintLevel.tla',
+                        {'status': 'invariant', 'name': 'Safe', 'generated': 3, 'distinct': 2},
+                        ['--cfg', str(SPEC_DIR / 'ConstraintLevel.cfg')])
+    assert r.returncode == 12, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'ViewTemporalGF.tla',
+                        {'status': 'liveness', 'name': 'Live', 'generated': 3, 'distinct': 2},
+                        ['--cfg', str(SPEC_DIR / 'ViewTemporalGF.cfg')])
+    assert r.returncode == 13, (r.returncode, d)
+
+
+@case
 def tlc_cache_scoping_and_keying():
     r, d = check_counts(SPEC_DIR / 'TlcCacheScoping.tla',
                         {'status': 'ok', 'generated': 4, 'distinct': 4},
@@ -2714,7 +2730,6 @@ def mixed_union_membership_and_lazy_function_equality():
                         {'status': 'ok', 'generated': 2, 'distinct': 1},
                         ['--cfg', str(SPEC_DIR / 'UnionMixedTypes.cfg')])
     assert r.returncode == 0, (r.returncode, d)
-
 
 
 if __name__ == '__main__':
