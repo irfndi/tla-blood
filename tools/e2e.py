@@ -1897,15 +1897,17 @@ def install_script_stale_lock_and_default_swap():
                                   env=env, cwd=str(t))
 
         def dead_pid():
-            p = subprocess.Popen([sh, '-c', 'exit 0'], env=env, cwd=str(t),
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                                 stderr=subprocess.DEVNULL)
-            p.wait()
-            try:
-                os.kill(p.pid, 0)
-            except ProcessLookupError:
-                return p.pid
-            raise AssertionError(f'reaped child pid {p.pid} is unexpectedly alive')
+            # A reaped child's pid can be reused by the next process started
+            # here (including the installer itself), which would make the lock
+            # look live; pick an unused pid far above the allocator instead.
+            for pid in range(1 << 20, (1 << 20) - 1000, -1):
+                try:
+                    os.kill(pid, 0)
+                except ProcessLookupError:
+                    return pid
+                except PermissionError:
+                    continue
+            raise AssertionError('could not find an unused high pid')
 
         root = t / 'blood-home'
         toolchains = root / 'toolchains'
