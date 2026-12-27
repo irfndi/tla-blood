@@ -572,9 +572,9 @@ priv fn symmetry_cfg(m: Module, name: str) -> SymmetryCfg fails { EvalError } {
     SymmetryCfg { perms }
 }
 
-priv fn identity_key(m: Module, st: State, view: str, sym: SymmetryCfg) -> str fails { EvalError } {
+priv fn identity_key(m: Module, st: State, view: str, sym: SymmetryCfg, level: u64) -> str fails { EvalError } {
     let base = if view.len() > 0 {
-        eval_cfg_operator(m, view.clone(), env_from_state(m, st.clone()))?
+        eval_cfg_operator(m, view.clone(), state_env_at(m, st.clone(), level))?
     } else {
         Value.Tuple(st.values.clone())
     }
@@ -1285,6 +1285,7 @@ priv fn inline_zero_arg_op(m: Module, e: view Expr, depth: u64) -> Expr {
 
 priv fn inline_named_body(m: Module, n: str, depth: u64) -> Expr {
     if n.contains("!") { return Expr.Var(n.clone()) }
+    if m.cached.lookup(n.clone()) is .Some(_) { return Expr.Var(n.clone()) }
     for i in 0..m.vars.len() {
         if m.vars[i] == n { return Expr.Var(n.clone()) }
     }
@@ -1428,7 +1429,25 @@ priv fn inject_regs(move env: Env, regs: Vec<(str, Value)>) -> Env {
 }
 
 priv fn merge_regs(base: Vec<(str, Value)>, env: Env) -> Vec<(str, Value)> {
-    merge_tlc_regs(base, env.locals.clone())
+    let out = merge_tlc_regs(base, env.locals.clone())
+    let ckeys = env.tlc_cache.keys_view()
+    for ci in 0..ckeys.len() {
+        let k = ckeys[ci].clone()
+        match env.tlc_cache.lookup(k.clone()) {
+            .Some(v) => {
+                let found = false
+                for i in 0..out.len() {
+                    if out[i].0 == k {
+                        out[i].1 = v.clone()
+                        found = true
+                    }
+                }
+                if !found { out.push((k.clone(), v)) }
+            },
+            .None => (),
+        }
+    }
+    out
 }
 
 priv fn merge_tlc_regs(base: Vec<(str, Value)>, tlc: Vec<(str, Value)>) -> Vec<(str, Value)> {
@@ -1752,7 +1771,7 @@ priv fn any_invariant_uses_trace(m: Module, invariants: Vec<str>) -> bool {
 priv fn expr_uses_registers(e: view Expr) -> bool {
     match e {
         Expr.OpCall(name, args) => {
-            if name == "TLCGet" || name == "TLCSet" || name == "TLCGetOrDefault" || name == "TLCGetAndSet" || name == "TLCSet" { return true }
+            if name == "TLCGet" || name == "TLCSet" || name == "TLCGetOrDefault" || name == "TLCGetAndSet" || name == "TLCCache" { return true }
             for a in args { if expr_uses_registers(a) { return true } }
             false
         },
@@ -1958,11 +1977,11 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                 sx.key = "k${h0}"
                 sx
             } else {
-                let rawk = raw_state_key(m, st0.values)
+                let rawk = "1:${raw_state_key(m, st0.values)}"
                 let k = match old_key_cache.lookup(rawk.clone()) {
                     .Some(x) => x,
                     .None => {
-                        let x = identity_key(m, st0.clone(), view.clone(), sym.clone())?
+                        let x = identity_key(m, st0.clone(), view.clone(), sym.clone(), 1u64)?
                         old_key_cache.insert(rawk, x.clone())
                         x
                     },
@@ -2161,11 +2180,11 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                 } else if view.len() == 0 && sym.perms.len() == 0 {
                     s0
                 } else {
-                    let rawk = raw_state_key(m, s0.values)
+                    let rawk = "${node.depth + 1}:${raw_state_key(m, s0.values)}"
                     let k = match old_key_cache.lookup(rawk.clone()) {
                         .Some(x) => x,
                         .None => {
-                            let x = identity_key(m, s0.clone(), view.clone(), sym.clone())?
+                            let x = identity_key(m, s0.clone(), view.clone(), sym.clone(), node.depth + 1)?
                             old_key_cache.insert(rawk, x.clone())
                             x
                         },
@@ -2406,11 +2425,11 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
         } else {
             let h0: u64 = if fast_id { st0.hash } else { 0u64 }
             let k = if fast_id { "k${h0}".clone() } else {
-                let rawk = raw_state_key(m, st0.values.clone())
+                let rawk = "1:${raw_state_key(m, st0.values.clone())}"
                 match old_key_cache.lookup(rawk.clone()) {
                     .Some(x) => x,
                     .None => {
-                        let x = identity_key(m, st0.clone(), view.clone(), sym.clone())?
+                        let x = identity_key(m, st0.clone(), view.clone(), sym.clone(), 1u64)?
                         old_key_cache.insert(rawk, x.clone())
                         x
                     },
@@ -2494,11 +2513,11 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
             } else {
                 let h1: u64 = if fast_id { s0.hash } else { 0u64 }
                 let k = if fast_id { "k${h1}".clone() } else {
-                    let rawk = raw_state_key(m, s0.values)
+                    let rawk = "${depths[id] + 1}:${raw_state_key(m, s0.values)}"
                     match old_key_cache.lookup(rawk.clone()) {
                         .Some(x) => x,
                         .None => {
-                            let x = identity_key(m, s0.clone(), view.clone(), sym.clone())?
+                            let x = identity_key(m, s0.clone(), view.clone(), sym.clone(), depths[id] + 1)?
                             old_key_cache.insert(rawk, x.clone())
                             x
                         },
