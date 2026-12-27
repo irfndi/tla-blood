@@ -1674,7 +1674,7 @@ fn fairness_formula(m: Module, name: str, args: Vec<Expr>) -> Expr fails { EvalE
     let sub = subscript_expr(m, name.clone())
     let act = args[0].clone()
     let changed = Expr.Unary(UnOp.Not, Expr.Unchanged(sub))
-    let act_changed = Expr.Binary(BinOp.And, act, changed)
+    let act_changed = Expr.Binary(BinOp.And, changed, act)
     let enabled = Expr.OpCall("ENABLED", [act_changed.clone()])
     let not_enabled = Expr.Unary(UnOp.Not, enabled)
     let weak = Expr.Binary(BinOp.Or,
@@ -2097,7 +2097,7 @@ pub fn extract_fairness(m: Module, spec_name: str, graph: view StateGraph) -> Ve
                 let sub = subscript_expr(m, name.clone())
                 let act = args[0].clone()
                 let changed = Expr.Unary(UnOp.Not, Expr.Unchanged(sub))
-                let act_changed = Expr.Binary(BinOp.And, act, changed)
+                let act_changed = Expr.Binary(BinOp.And, changed, act)
                 let enabled = Expr.OpCall("ENABLED", [act_changed.clone()])
                 let strong = name.starts_with("SF_")
                 let action_atom = make_atom(act_changed, false, true, locals.clone(), [])
@@ -2277,10 +2277,17 @@ fn atom_holds(m: Module, a: Atom, s: State, t: State) -> bool fails { EvalError 
     } else {
         state_env(m, s.clone(), a.locals.clone())
     }
+    let base_expr = a.expr.clone()
+    let skip_changed = a.action && a.lets.len() == 0 && atom_requires_change(a.clone()) && s.hash != t.hash
     let e = if a.lets.len() > 0 {
-        Expr.Let(a.lets.clone(), a.expr.clone())
+        Expr.Let(a.lets.clone(), base_expr.clone())
+    } else if skip_changed {
+        match base_expr.clone() {
+            Expr.Binary(BinOp.And, _, r) => r.clone(),
+            _ => base_expr.clone(),
+        }
     } else {
-        a.expr.clone()
+        base_expr.clone()
     }
     let v = if a.lax {
         let r = try {
@@ -2491,6 +2498,29 @@ fn eval_bool_atom(m: Module, a: Atom, s: State, t: State) -> Option<bool> {
     r
 }
 
+fn graph_enabled_at(m: Module, graph: view StateGraph, f: FairnessObligation, su: u64, mut scache: Map<str, bool>, mut acache: Map<str, bool>) -> bool fails { EvalError } {
+    let key = "E:${f.action.key}#${su}"
+    match scache.lookup(key.clone()) {
+        .Some(v) => v,
+        .None => {
+            let en = false
+            let ed = graph.edges[su].clone()
+            let es: Vec<State> = if su < graph.edge_states.len() { graph.edge_states[su].clone() } else { [] }
+            for k in 0..ed.len() {
+                if !en {
+                    if ed[k] == su && su < graph.real_self.len() && !graph.real_self[su] {
+                    } else {
+                        let ct = if k < es.len() { es[k].clone() } else { graph.states[ed[k]].clone() }
+                        if lit_action_holds(m, f.action.clone(), graph.states[su].clone(), ct, su, ed[k] * 1000000u64 + k, mut acache)? { en = true }
+                    }
+                }
+            }
+            scache.insert(key, en)
+            en
+        },
+    }
+}
+
 fn lit_state_holds(m: Module, a: Atom, st: State, sid: u64, mut cache: Map<str, bool>) -> bool fails { EvalError } {
     let key = "S:${a.key}#${sid}:${st.key}"
     match cache.lookup(key.clone()) {
@@ -2515,7 +2545,23 @@ fn lit_action_holds(m: Module, a: Atom, s: State, t: State, sid: u64, tid: u64, 
     }
 }
 
+fn atom_requires_change(a: Atom) -> bool {
+    match a.expr {
+        Expr.Binary(BinOp.And, l, _) => match l {
+            Expr.Unary(UnOp.Not, inner) => match inner {
+                Expr.Unchanged(_) => true,
+                _ => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 fn class_action_holds(m: Module, graph: view StateGraph, a: Atom, su: u64, sv: u64, mut cache: Map<str, bool>) -> bool fails { EvalError } {
+    if su == sv && su < graph.real_self.len() && !graph.real_self[su] && atom_requires_change(a.clone()) {
+        return false
+    }
     let es: Vec<State> = if su < graph.edge_states.len() { graph.edge_states[su].clone() } else { [] }
     let ed = graph.edges[su].clone()
     for k in 0..ed.len() {
@@ -2786,7 +2832,7 @@ for v in __pe {
     if !f.strong {
         for u in members.clone() {
             let su = p_states[u]
-            let en = lit_state_holds(m, f.enabled.clone(), graph.states[su].clone(), su, mut scache)?
+            let en = graph_enabled_at(m, graph, f.clone(), su, mut scache, mut acache)?
             if !en {
                 return true
             }
@@ -2796,7 +2842,7 @@ for v in __pe {
         let disabled: Map<u64, bool> = Map.new()
         for u in members.clone() {
             let su = p_states[u]
-            let en = lit_state_holds(m, f.enabled.clone(), graph.states[su].clone(), su, mut scache)?
+            let en = graph_enabled_at(m, graph, f.clone(), su, mut scache, mut acache)?
             if !en {
                 disabled.insert(u, true)
             }
@@ -2885,7 +2931,7 @@ for v in __pe {
                     for u in members.clone() {
                         if !found {
                             let su = p_states[u]
-                            let en = lit_state_holds(m, f.enabled.clone(), graph.states[su].clone(), su, mut scache)?
+                            let en = graph_enabled_at(m, graph, f.clone(), su, mut scache, mut acache)?
                             if !en {
                                 waypoints = push_unique(waypoints.clone(), u)
                                 found = true
@@ -2895,7 +2941,7 @@ for v in __pe {
                 } else {
                     for u in members.clone() {
                         let su = p_states[u]
-                        let en = lit_state_holds(m, f.enabled.clone(), graph.states[su].clone(), su, mut scache)?
+                        let en = graph_enabled_at(m, graph, f.clone(), su, mut scache, mut acache)?
                         if !en {
                             waypoints = push_unique(waypoints.clone(), u)
                         }
@@ -3162,7 +3208,7 @@ fn strong_fair_cycle(m: Module, graph: view StateGraph, cid: i64, members: Vec<u
             for i in 0..k {
                 if ((mask >> i) & 1u64) == 1u64 {
                     let f = fairness[i].clone()
-                    let en = lit_state_holds(m, f.enabled.clone(), graph.states[su].clone(), su, mut scache)?
+                    let en = graph_enabled_at(m, graph, f.clone(), su, mut scache, mut acache)?
                     if en {
                         ok = false
                     }
@@ -3246,7 +3292,7 @@ for v in __pe {
                         for u in c2.clone() {
                             if !found {
                                 let su = p_states[u]
-                                let en = lit_state_holds(m, f.enabled.clone(), graph.states[su].clone(), su, mut scache)?
+                                let en = graph_enabled_at(m, graph, f.clone(), su, mut scache, mut acache)?
                                 if !en {
                                     waypoints.push(u)
                                     found = true
@@ -3679,7 +3725,7 @@ fn pull_gf(f: LFormula, out: Vec<LFormula>) -> (LFormula, Vec<LFormula>) {
 }
 
 pub fn check_temporal_properties(m: Module, graph: view StateGraph, properties: Vec<(str, Expr)>, fairness: Vec<FairnessObligation>, product_limit: u64) -> CheckResult fails { EvalError } {
-    let m = with_const_cache(with_intern_tokens(m.clone()))
+    let m = with_fast_guards(with_const_cache(with_intern_tokens(m.clone())))
     if graph.limit_hit {
         return CheckResult {
             status: Status.Incomplete,
