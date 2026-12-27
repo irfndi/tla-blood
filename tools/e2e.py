@@ -600,6 +600,13 @@ def cfg_symmetry_reduces_the_state_space():
 
 
 @case
+def hash_collision_buckets_keep_distinct_states():
+    spec = SPEC_DIR / 'HashCollisionDedupe.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'distinct': 2}, ['--cfg', str(SPEC_DIR / 'HashCollisionDedupe.cfg')])
+    assert r.returncode == 0
+
+
+@case
 def standard_modules_evaluate_and_load_text():
     spec = SPEC_DIR / 'StdModules.tla'
     r, d = check_counts(spec, {'status': 'ok', 'distinct': 1})
