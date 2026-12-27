@@ -479,7 +479,11 @@ main() {
       _rel_lock=$lock_dir
       lock_dir=""
       if [ ! -L "$_rel_lock" ] && [ -d "$_rel_lock" ]; then
-        rm -f -- "$_rel_lock/pid" 2>/dev/null || :
+        _rel_owner=$(head -n 1 "$_rel_lock/pid" 2>/dev/null || true)
+        if [ "$_rel_owner" = "$$" ]; then
+          rm -f -- "$_rel_lock/pid" 2>/dev/null || :
+        fi
+        rm -f -- "$_rel_lock/.pid.$$" 2>/dev/null || :
         rmdir -- "$_rel_lock" 2>/dev/null || :
       fi
     fi
@@ -527,7 +531,8 @@ main() {
     # publish race with `blood update` / `blood toolchain install`. The holder
     # writes its pid so a lock left behind by a killed installer is stolen.
     want_lock="$root/toolchains/.install.lock.d"
-    tries=0
+    lock_ticks=0
+    missing_pid_ticks=0
 
   if is_install_complete "$target_dir" && is_provenance_match "$target_dir" "$repo"; then
     say "blood $ver is already installed at $target_dir"
@@ -633,13 +638,16 @@ main() {
       fi
       steal=0
       if [ -n "$holder_pid" ]; then
+        missing_pid_ticks=0
         case "$holder_pid" in
           *[!0-9]*) steal=1 ;;
           *) kill -0 "$holder_pid" 2>/dev/null || steal=1 ;;
         esac
       else
-        tries=$((tries + 1))
-        if [ "$tries" -ge 5 ]; then
+        # The holder writes its pid immediately after mkdir; allow a short
+        # grace for that write, then treat a pid-less lock as abandoned.
+        missing_pid_ticks=$((missing_pid_ticks + 1))
+        if [ "$missing_pid_ticks" -ge 20 ]; then
           steal=1
         fi
       fi
@@ -648,18 +656,21 @@ main() {
         if mv -- "$want_lock" "$stale_lock" 2>/dev/null; then
           rm -rf -- "$stale_lock" 2>/dev/null || :
           say "removed stale install lock $want_lock"
+          lock_ticks=0
+          missing_pid_ticks=0
           continue
         fi
       fi
-      tries=$((tries + 1))
-      if [ "$tries" -ge 300 ]; then
+      lock_ticks=$((lock_ticks + 1))
+      if [ "$lock_ticks" -ge 3000 ]; then
         die "timed out waiting for install lock $want_lock (remove if stale)"
       fi
-      sleep 1
+      sleep 0.1 2>/dev/null || sleep 1
     done
     lock_dir=$want_lock
-    printf '%s\n' "$$" > "$lock_dir/pid" 2>/dev/null || :
-    tries=0
+    _pl_tmp="$lock_dir/.pid.$$"
+    printf '%s\n' "$$" > "$_pl_tmp" 2>/dev/null || :
+    mv -f -- "$_pl_tmp" "$lock_dir/pid" 2>/dev/null || rm -f -- "$_pl_tmp" 2>/dev/null || :
 
     published_concurrent=0
     if [ -e "$target_dir" ] || [ -L "$target_dir" ]; then
