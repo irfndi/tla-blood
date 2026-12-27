@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/assets/badges.svg" alt="tla-blood badges: version v0.3.0, language Blood 0.0.22, license MIT, status pre-alpha" width="598">
+<img src="docs/assets/badges.svg" alt="tla-blood badges: version v0.3.0, language Blood 0.0.23, license MIT, status pre-alpha" width="598">
 
 # tla-blood
 
@@ -53,7 +53,7 @@ TLA+ the checker covers (see [Benchmark corpus](#benchmark-corpus)).
 
 ## Install
 
-Requires the [Blood](https://github.com/anomalyco/blood) toolchain (v0.0.22 at the time of
+Requires the [Blood](https://github.com/anomalyco/blood) toolchain (v0.0.23 at the time of
 writing).
 
 ```sh
@@ -348,7 +348,8 @@ to rendered value.
 
 ```text
 tla-blood <spec.tla> [--cfg file] [-json] [--invariant NAME] [--max-states N]
-                     [--report DIR] [--github-issue] [--repo owner/repo]
+                     [--recursion-limit N] [--report DIR] [--github-issue]
+                     [--repo owner/repo]
 
 tla-blood check <source> [--lang ts|js|py|go|java|cs|cpp|rust|php|rb] [--bound NAME=...] [-json]
                          [--invariant NAME] [--max-states N]
@@ -362,6 +363,7 @@ tla-blood check <source> [--lang ts|js|py|go|java|cs|cpp|rust|php|rb] [--bound N
 | `-json` | Emit one JSON object with `status`, `name` (violated invariant), `message`, `generated`, `distinct`, `queue`, `depth`, `vars` and `trace`. |
 | `--invariant NAME` | Add an invariant on top of the `.cfg` entries. Repeatable. |
 | `--max-states N` | Stop after `N` distinct states and report status `incomplete` (exit `124`). |
+| `--recursion-limit N` | Set the evaluator's recursion budget to `N` levels explicitly; overrides the default budget derived from the process stack limit (`RLIMIT_STACK`). |
 | `--report DIR` | Write the reproducible report bundle to `DIR` on failure/incomplete results. |
 | `--github-issue` | File the report bundle as a GitHub issue via `gh`, with a printed fallback command and URL. |
 | `--repo owner/repo` | Repository to use with `--github-issue` (otherwise inferred from the git remote). |

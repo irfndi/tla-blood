@@ -66,6 +66,14 @@ pub fn with_stack_budget(move m: Module, stack_bytes: u64) -> Module {
     m
 }
 
+/// Pin the evaluator's recursion budget explicitly instead of deriving it from
+/// the host stack limit, so evaluation depth does not depend on the ambient rlimit.
+pub fn with_stack_depth_limit(move m: Module, limit: u64) -> Module {
+    let n = if limit < 1 { 1u64 } else { limit }
+    m.index.insert(STACK_BUDGET_KEY.clone(), n)
+    m
+}
+
 /// Carry the stack budget over to a derived module whose index was rebuilt
 /// from a local-operator list (LET/LAMBDA scopes).
 pub fn inherit_stack_budget(from: Module, move to: Module) -> Module {
@@ -11910,11 +11918,27 @@ priv fn eval_set_map(m: Module, body: view Expr, binders: view Vec<Binder>, move
         for nm in split_names(b.name.clone()) { bnames.push(nm.clone()) }
     }
     if !expr_uses_name_local(body, bnames) {
-        let o = eval_single(m, body, env.clone())?
-        let items: Vec<Value> = []
-        let _ = binders
-        items.push(o.value)
-        return outcome(make_set(items), o.env)
+        let nonempty = true
+        let all_sets = true
+        let denv = env.clone()
+        for b in binders.clone() {
+            let o = eval_single(m, b.domain.clone(), denv.clone())?
+            denv = o.env
+            match o.value {
+                Value.Set(items) => if items.len() == 0 { nonempty = false },
+                _ => { all_sets = false },
+            }
+        }
+        if all_sets {
+            if !nonempty {
+                return outcome(make_set([]), denv)
+            }
+            let o = eval_single(m, body, denv)?
+            let items: Vec<Value> = []
+            let _ = binders
+            items.push(o.value)
+            return outcome(make_set(items), o.env)
+        }
     }
     let items: Vec<Value> = []
     let count: u64 = 0
