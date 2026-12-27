@@ -2474,6 +2474,7 @@ pub struct AutoNode {
     pub next: Vec<LFormula>
     pub pending: Vec<LFormula>
     pub key: str
+    pub pending_keys: Vec<str> = []
 }
 
 fn make_auto_node(p: Part) -> AutoNode {
@@ -2499,7 +2500,11 @@ fn make_auto_node(p: Part) -> AutoNode {
         key.push(";")
     }
     key.push("}")
-    AutoNode { lits, next, pending, key }
+    let pks: Vec<str> = []
+    for x in pending.clone() {
+        pks.push(ltl_key(x))
+    }
+    AutoNode { lits, next, pending, key, pending_keys: pks }
 }
 
 fn expand_nodes(formulas: Vec<LFormula>, pending: Vec<LFormula>) -> Vec<AutoNode> {
@@ -2689,8 +2694,8 @@ fn collect_untils(f: LFormula, out: Vec<str>) -> Vec<str> {
 }
 
 fn node_has_pending_key(node: view AutoNode, key: str) -> bool {
-    for x in node.pending {
-        if ltl_key(x) == key {
+    for x in node.pending_keys {
+        if x == key {
             return true
         }
     }
@@ -3384,13 +3389,11 @@ fn strong_fair_cycle(m: Module, graph: view StateGraph, cid: i64, members: Vec<u
     []
 }
 
-fn check_ltl(m: Module, graph: view StateGraph, phi: LFormula, until_keys: Vec<str>, fairness: Vec<FairnessObligation>, gf: Vec<LFormula>, product_limit: u64, rep_state: bool) -> PropertyResult fails { EvalError } {
+fn check_ltl(m: Module, graph: view StateGraph, phi: LFormula, until_keys: Vec<str>, fairness: Vec<FairnessObligation>, gf: Vec<LFormula>, product_limit: u64, rep_state: bool, mut s_cache: Map<str, bool>, mut a_cache: Map<str, bool>) -> PropertyResult fails { EvalError } {
     let auto_nodes: Vec<AutoNode> = []
     let auto_index: Map<str, u64> = Map.new()
     let auto_succs: Vec<Vec<u64>> = []
     let auto_done: Vec<bool> = []
-    let s_cache: Map<str, bool> = Map.new()
-    let a_cache: Map<str, bool> = Map.new()
 
     let init_parts = expand_nodes([phi.clone()], [])
     for n in init_parts {
@@ -3788,6 +3791,8 @@ pub fn check_temporal_properties(m: Module, graph: view StateGraph, properties: 
     }
     let fair: Vec<FairnessObligation> = []
     let extras: Vec<Expr> = []
+    let prop_scache: Map<str, bool> = Map.new()
+    let prop_acache: Map<str, bool> = Map.new()
     for f in fairness {
         if f.extra {
             extras.push(f.raw.clone())
@@ -3855,7 +3860,7 @@ pub fn check_temporal_properties(m: Module, graph: view StateGraph, properties: 
                 },
                 _ => false,
             }
-            let res = check_ltl(m, graph, phi2, untils, fair.clone(), gfs, product_limit, rep_state)?
+            let res = check_ltl(m, graph, phi2, untils, fair.clone(), gfs, product_limit, rep_state, mut prop_scache, mut prop_acache)?
             if res.incomplete {
                 return CheckResult {
                     status: Status.Incomplete,

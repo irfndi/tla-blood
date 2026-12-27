@@ -279,7 +279,8 @@ priv fn collect_cfg_expr(e: view Expr, mut strs: Vec<str>, mut models: Vec<str>)
 /// identifiers and model values into reserved `m.index` entries.
 pub fn with_intern_tokens(move m: Module) -> Module {
     if m.index.contains("$$tok_ready".clone()) {
-        return m
+        let m0 = m
+        return with_binop_aliases(m0)
     }
     let markers = intern_markers_of(m.clone())
     let root = m.name.clone()
@@ -322,7 +323,8 @@ pub fn with_intern_tokens(move m: Module) -> Module {
         }
     }
     work.index.insert("$$mtok_next".clone(), 1000)
-    work
+    let work2 = work
+    with_binop_aliases(work2)
 }
 
 pub fn ensure_intern(m: Module, move env: Env) -> Env {
@@ -2179,6 +2181,13 @@ priv fn analyze_fast_guard(m: Module, body: view Expr, param: str) -> Option<(st
 /// Build fast-guard tables for one-parameter operators whose leading conjunct
 /// is a pure equality/membership guard over a state function and the parameter.
 pub fn with_fast_guards(move m: Module) -> Module {
+    let m = with_binop_aliases(m)
+    let fg_flags: Vec<bool> = []
+    let gd_flags: Vec<bool> = []
+    for i in 0..m.defs.len() {
+        fg_flags.push(false)
+        gd_flags.push(false)
+    }
     let plans: Vec<(str, Value)> = []
     let atoms: Vec<Value> = []
     for i in 0..m.defs.len() {
@@ -2193,6 +2202,7 @@ pub fn with_fast_guards(move m: Module) -> Module {
                     tup.push(lit)
                     got = Value.Tuple(tup)
                     plans.push(("$$fg:${i}", got.clone()))
+                    fg_flags[i] = true
                 },
                 .None => (),
             }
@@ -2287,6 +2297,7 @@ pub fn with_fast_guards(move m: Module) -> Module {
                     inner.push(Value.Int(0))
                     inner.push(Value.Func(pairs))
                     dplans.push(("$$gd:${i}", Value.Tuple(inner)))
+                    gd_flags[i] = true
                 }
             }
         }
@@ -2297,13 +2308,24 @@ pub fn with_fast_guards(move m: Module) -> Module {
     for pi in 0..dplans.len() {
         m.cached.insert(dplans[pi].0.clone(), dplans[pi].1.clone())
     }
+    let cp_flags: Vec<bool> = []
     for i in 0..m.defs.len() {
         let cp_key = "$$cp:${i}"
-        if !m.cached.contains(cp_key.clone()) {
+        let hp = if m.cached.contains(cp_key.clone()) {
+            match m.cached.get_view_str(cp_key) {
+                .Some(Value.Bool(b)) => b,
+                _ => false,
+            }
+        } else {
             let has_prime = contains_prime(m.defs[i].body)
             m.cached.insert(cp_key, Value.Bool(has_prime))
+            has_prime
         }
+        cp_flags.push(hp)
     }
+    m.plan_fg = fg_flags
+    m.plan_gd = gd_flags
+    m.def_has_prime = cp_flags
     m
 }
 
@@ -4981,7 +5003,7 @@ priv fn eval_let_module(m: Module, defs: Vec<(str, Vec<str>, Expr)>, body: view 
             }
         }
     }
-    let extended = Module { name: m.name.clone(), vars: m.vars.clone(), defs: local_defs, extends: [], instances: [], constants: m.constants.clone(), intern_marks: m.intern_marks.clone(), index: idx, assumes: m.assumes.clone() }
+    let extended = Module { name: m.name.clone(), vars: m.vars.clone(), defs: local_defs, extends: [], instances: [], constants: m.constants.clone(), intern_marks: m.intern_marks.clone(), index: idx, assumes: m.assumes.clone(), binop_aliases: m.binop_aliases.clone(), plan_fg: m.plan_fg.clone(), plan_gd: m.plan_gd.clone(), def_has_prime: m.def_has_prime.clone() }
     match m.index.lookup(STACK_BUDGET_KEY.clone()) {
         .Some(n) => extended.index.insert(STACK_BUDGET_KEY.clone(), n),
         .None => (),
@@ -5650,10 +5672,14 @@ priv fn eval_op_call_generic(m: Module, name: str, args: view Vec<Expr>, move en
                 }
                 let saved = e2.depth
                 let e3 = bump_depth(m, e2)?
-                let has_prime = match m.cached.get_view_str("$$cp:${idx}") {
-                    .Some(Value.Bool(b)) => b,
-                    .Some(_) => false,
-                    .None => contains_prime(m.defs[idx].body),
+                let has_prime = if idx < m.def_has_prime.len() {
+                    m.def_has_prime[idx]
+                } else {
+                    match m.cached.get_view_str("$$cp:${idx}") {
+                        .Some(Value.Bool(b)) => b,
+                        .Some(_) => false,
+                        .None => contains_prime(m.defs[idx].body),
+                    }
                 }
                 let fv: Option<Value> = if has_prime { .None } else {
                     try { .Some(eval_value(m, m.defs[idx].body, e3.clone())?) } catch {
@@ -5961,20 +5987,26 @@ priv fn eval_op_call(m: Module, name: str, args: view Vec<Expr>, move env: Env) 
         match find_with_arity_idx(m, name.clone(), 1) {
             .Some(fi) => {
                 if fi < m.defs.len() && m.defs[fi].params.len() == 1 {
-                    match m.cached.get_view_str("$$gd:${fi}") {
-                        .Some(dplan) => match eval_disjunction_plan(m, dplan, name.clone(), args, env)? {
-                            .Some(outs) => return outs,
+                    let has_gd = fi < m.plan_gd.len() && m.plan_gd[fi]
+                    if has_gd {
+                        match m.cached.get_view_str("$$gd:${fi}") {
+                            .Some(dplan) => match eval_disjunction_plan(m, dplan, name.clone(), args, env)? {
+                                .Some(outs) => return outs,
+                                .None => (),
+                            },
                             .None => (),
-                        },
-                        .None => (),
+                        }
                     }
-                    match m.cached.get_view_str("$$fg:${fi}") {
-                        .Some(plan) => {
-                            if fast_guard_false_at(m, env, args, plan) {
-                                return outcome(Value.Bool(false), env)
-                            }
-                        },
-                        .None => (),
+                    let has_fg = fi < m.plan_fg.len() && m.plan_fg[fi]
+                    if has_fg {
+                        match m.cached.get_view_str("$$fg:${fi}") {
+                            .Some(plan) => {
+                                if fast_guard_false_at(m, env, args, plan) {
+                                    return outcome(Value.Bool(false), env)
+                                }
+                            },
+                            .None => (),
+                        }
                     }
                 }
             },
@@ -11232,18 +11264,94 @@ priv fn binop_alias_symbols(op: BinOp) -> Vec<str> {
     out
 }
 
-priv fn binop_alias_def(m: view Module, op: BinOp) -> Option<Def> {
+priv fn binop_code(op: BinOp) -> u64 {
+    match op {
+        BinOp.Eq => 0,
+        BinOp.Neq => 1,
+        BinOp.Lt => 2,
+        BinOp.Le => 3,
+        BinOp.Gt => 4,
+        BinOp.Ge => 5,
+        BinOp.And => 6,
+        BinOp.Or => 7,
+        BinOp.Implies => 8,
+        BinOp.Iff => 9,
+        BinOp.In => 10,
+        BinOp.NotIn => 11,
+        BinOp.Subseteq => 12,
+        BinOp.Union => 13,
+        BinOp.Inter => 14,
+        BinOp.Diff => 15,
+        BinOp.Cartesian => 16,
+        BinOp.SeqConcat => 17,
+        BinOp.LeadsTo => 18,
+        BinOp.Range => 19,
+        BinOp.Add => 20,
+        BinOp.Sub => 21,
+        BinOp.Mul => 22,
+        BinOp.Div => 23,
+        BinOp.Mod => 24,
+    }
+}
+
+priv fn binop_alias_idx_slow(m: view Module, op: BinOp) -> i64 {
     for sym in binop_alias_symbols(op) {
         let n1 = "infix:${sym}"
         match find_with_arity_idx(m, n1, 2) {
-            .Some(i) => if i < m.defs.len() { return .Some(m.defs[i].clone()) },
+            .Some(i) => if i < m.defs.len() { return i.to_i64() },
             .None => (),
         }
         let n2 = "infix:(${sym})"
         match find_with_arity_idx(m, n2, 2) {
-            .Some(i) => if i < m.defs.len() { return .Some(m.defs[i].clone()) },
+            .Some(i) => if i < m.defs.len() { return i.to_i64() },
             .None => (),
         }
+    }
+    -1
+}
+
+pub fn with_binop_aliases(move m: Module) -> Module {
+    if m.binop_aliases.len() > 0 || m.defs.len() == 0 {
+        return m
+    }
+    let has_alias = false
+    for d in m.defs {
+        if d.name.starts_with("infix:") {
+            has_alias = true
+        }
+    }
+    let tbl: Vec<i64> = []
+    for i in 0..25 {
+        tbl.push(-1)
+    }
+    if has_alias {
+        let ops: Vec<BinOp> = [
+            BinOp.Eq, BinOp.Neq, BinOp.Lt, BinOp.Le, BinOp.Gt, BinOp.Ge,
+            BinOp.And, BinOp.Or, BinOp.Implies, BinOp.Iff, BinOp.In, BinOp.NotIn,
+            BinOp.Subseteq, BinOp.Union, BinOp.Inter, BinOp.Diff, BinOp.Cartesian,
+            BinOp.SeqConcat, BinOp.LeadsTo, BinOp.Range, BinOp.Add, BinOp.Sub,
+            BinOp.Mul, BinOp.Div, BinOp.Mod
+        ]
+        for i in 0..ops.len() {
+            let c = binop_code(ops[i])
+            tbl[c] = binop_alias_idx_slow(m, ops[i])
+        }
+    }
+    m.binop_aliases = tbl
+    m
+}
+
+priv fn binop_alias_def(m: view Module, op: BinOp) -> Option<Def> {
+    if m.binop_aliases.len() > 0 {
+        let idx = m.binop_aliases[binop_code(op)]
+        if idx >= 0 {
+            return .Some(m.defs[idx.to_u64()].clone())
+        }
+        return .None
+    }
+    let sl = binop_alias_idx_slow(m, op)
+    if sl >= 0 {
+        return .Some(m.defs[sl.to_u64()].clone())
     }
     .None
 }
@@ -14583,6 +14691,10 @@ pub fn with_const_cache_roots(move m: Module, roots: Vec<str>) -> Module {
         index: m.index.clone(),
         cached: m.cached.clone(),
         assumes: m.assumes.clone(),
+        binop_aliases: m.binop_aliases.clone(),
+        plan_fg: m.plan_fg.clone(),
+        plan_gd: m.plan_gd.clone(),
+        def_has_prime: m.def_has_prime.clone(),
     }
     for idx in 0..m.defs.len() {
         let name = m.defs[idx].name.clone()
