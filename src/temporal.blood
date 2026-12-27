@@ -1361,7 +1361,7 @@ fn expand_atom_defs(m: Module, e: Expr, bound: Vec<str>, visiting: Vec<str>, dep
     }
     match e.clone() {
         Expr.Var(n) => {
-            if n.contains("!") || bound.contains(n.clone()) || m.vars.contains(n.clone()) || visiting.contains(n.clone()) {
+            if n.contains("!") || bound.contains(n.clone()) || m.vars.contains(n.clone()) || visiting.contains(n.clone()) || m.cached.lookup(n.clone()) is .Some(_) {
                 Expr.Var(n)
             } else {
                 match find_def_exact(m, n.clone(), 0) {
@@ -1583,7 +1583,7 @@ fn expand_bindings(m: Module, binders: Vec<Binder>, idx: u64, base_env: Env, ctx
         return out
     }
     let b = binders[idx].clone()
-    let env2 = Env { vars: base_env.vars.clone(), next: base_env.next.clone(), locals: build_locals(ctx_locals.clone(), acc.clone()), aliases: [], oplocals: base_env.oplocals.clone() }
+    let env2 = Env { vars: base_env.vars.clone(), next: base_env.next.clone(), locals: build_locals(ctx_locals.clone(), acc.clone()), aliases: [], oplocals: base_env.oplocals.clone(), tlc_cache: base_env.tlc_cache.clone() }
     let vals = quant_values(m, b.domain.clone(), env2)?
     let results: Vec<Vec<(str, Value)>> = []
     for v in vals {
@@ -2224,7 +2224,7 @@ fn state_env(m: Module, st: State, locals: Vec<(str, Value)>) -> Env {
     for x in st.tlc.clone() {
         l.push(x.clone())
     }
-    Env { vars: state_values_map(m, st), next: Map.new(), locals: l, aliases: [], oplocals: [] }
+    Env { vars: state_values_map(m, st), next: Map.new(), locals: l, aliases: [], oplocals: [], tlc_cache: Map.new() }
 }
 
 fn step_env(m: Module, s: State, t: State, locals: Vec<(str, Value)>) -> Env {
@@ -2235,7 +2235,7 @@ fn step_env(m: Module, s: State, t: State, locals: Vec<(str, Value)>) -> Env {
     for x in t.tlc.clone() {
         l.push(x.clone())
     }
-    Env { vars: state_values_map(m, s), next: state_values_map(m, t), locals: l, aliases: [], oplocals: [] }
+    Env { vars: state_values_map(m, s), next: state_values_map(m, t), locals: l, aliases: [], oplocals: [], tlc_cache: Map.new() }
 }
 
 fn eval_truth(m: Module, e: Expr, env: Env) -> bool fails { EvalError } {
@@ -2271,7 +2271,61 @@ fn mark_lax_formula(f: LFormula) -> LFormula {
     }
 }
 
-fn atom_holds(m: Module, a: Atom, s: State, t: State) -> bool fails { EvalError } {
+fn atom_holds(m: Module, a: Atom, s: State, t: State, graph: view StateGraph, gsid: u64) -> bool fails { EvalError } {
+    if !a.action {
+        let negated = a.neg
+        let e0 = a.expr.clone()
+        let peeling = true
+        while peeling {
+            match e0.clone() {
+                Expr.Unary(UnOp.Not, inner) => {
+                    negated = !negated
+                    e0 = inner.clone()
+                },
+                _ => { peeling = false },
+            }
+        }
+        match e0.clone() {
+            Expr.OpCall(nm, args) => if nm == "ENABLED" && args.len() == 1 {
+                let act = args[0].clone()
+                let e = if a.lets.len() > 0 {
+                    Expr.Let(a.lets.clone(), act.clone())
+                } else {
+                    act.clone()
+                }
+                let local_ok: Option<bool> = try {
+                    let lenv = state_env(m, s.clone(), a.locals.clone())
+                    .Some(eval_truth(m, e.clone(), lenv)?)
+                } catch {
+                    EvalError { .. } => .None,
+                }
+                match local_ok {
+                    .Some(true) => if negated { return false } else { return true },
+                    _ => (),
+                }
+                let any = false
+                if gsid < graph.edges.len() {
+                    let ed = graph.edges[gsid].clone()
+                    let es: Vec<State> = if gsid < graph.edge_states.len() { graph.edge_states[gsid].clone() } else { [] }
+                    for k in 0..ed.len() {
+                        if !any {
+                            let sv = ed[k]
+                            let ct = if k < es.len() { es[k].clone() } else if sv < graph.states.len() { graph.states[sv].clone() } else { s.clone() }
+                            let env = step_env(m, s.clone(), ct, a.locals.clone())
+                            let tv = if a.lax {
+                                try { eval_truth(m, e.clone(), env)? } catch { EvalError { .. } => false }
+                            } else {
+                                eval_truth(m, e.clone(), env)?
+                            }
+                            if tv { any = true }
+                        }
+                    }
+                }
+                if negated { return !any } else { return any }
+            },
+            _ => (),
+        }
+    }
     let env = if a.action {
         step_env(m, s.clone(), t.clone(), a.locals.clone())
     } else {
@@ -2478,33 +2532,33 @@ pub struct PropertyResult {
     pub message: str
 }
 
-fn eval_bool_atom(m: Module, a: Atom, s: State, t: State) -> Option<bool> {
+fn eval_bool_atom(m: Module, a: Atom, s: State, t: State, graph: view StateGraph, gsid: u64) -> Option<bool> {
     let r: Option<bool> = try {
-        .Some(atom_holds(m, a, s, t)?)
+        .Some(atom_holds(m, a, s, t, graph, gsid)?)
     } catch {
         EvalError { .. } => .None,
     }
     r
 }
 
-fn lit_state_holds(m: Module, a: Atom, st: State, sid: u64, mut cache: Map<str, bool>) -> bool fails { EvalError } {
+fn lit_state_holds(m: Module, a: Atom, st: State, sid: u64, graph: view StateGraph, mut cache: Map<str, bool>) -> bool fails { EvalError } {
     let key = "S:${a.key}#${sid}:${st.key}"
     match cache.lookup(key.clone()) {
         .Some(v) => v,
         .None => {
-            let v = atom_holds(m, a.clone(), st.clone(), st.clone())?
+            let v = atom_holds(m, a.clone(), st.clone(), st.clone(), graph, sid)?
             cache.insert(key, v)
             v
         },
     }
 }
 
-fn lit_action_holds(m: Module, a: Atom, s: State, t: State, sid: u64, tid: u64, mut cache: Map<str, bool>) -> bool fails { EvalError } {
+fn lit_action_holds(m: Module, a: Atom, s: State, t: State, sid: u64, tid: u64, graph: view StateGraph, mut cache: Map<str, bool>) -> bool fails { EvalError } {
     let key = "A:${a.key}#${sid}:${tid}"
     match cache.lookup(key.clone()) {
         .Some(v) => v,
         .None => {
-            let v = atom_holds(m, a.clone(), s.clone(), t.clone())?
+            let v = atom_holds(m, a.clone(), s.clone(), t.clone(), graph, sid)?
             cache.insert(key, v)
             v
         },
@@ -2533,7 +2587,7 @@ fn class_action_holds(m: Module, graph: view StateGraph, a: Atom, su: u64, sv: u
     for k in 0..ed.len() {
         if ed[k] == sv {
             let ct = if k < es.len() { es[k].clone() } else { graph.states[sv].clone() }
-            if lit_action_holds(m, a.clone(), graph.states[su].clone(), ct, su, sv * 1000000u64 + k, mut cache)? {
+            if lit_action_holds(m, a.clone(), graph.states[su].clone(), ct, su, sv * 1000000u64 + k, graph, mut cache)? {
                 return true
             }
         }
@@ -2557,10 +2611,10 @@ fn with_rep_stats(target: State, rep: State) -> State {
     out
 }
 
-fn node_state_ok(m: Module, node: AutoNode, st: State, sid: u64, mut cache: Map<str, bool>) -> bool fails { EvalError } {
+fn node_state_ok(m: Module, node: AutoNode, st: State, sid: u64, graph: view StateGraph, mut cache: Map<str, bool>) -> bool fails { EvalError } {
     for a in node.lits.clone() {
         if !a.action {
-            if !lit_state_holds(m, a.clone(), st.clone(), sid, mut cache)? {
+            if !lit_state_holds(m, a.clone(), st.clone(), sid, graph, mut cache)? {
                 return false
             }
         }
@@ -2568,10 +2622,10 @@ fn node_state_ok(m: Module, node: AutoNode, st: State, sid: u64, mut cache: Map<
     true
 }
 
-fn node_action_ok(m: Module, node: AutoNode, s: State, t: State, sid: u64, tid: u64, mut cache: Map<str, bool>) -> bool fails { EvalError } {
+fn node_action_ok(m: Module, node: AutoNode, s: State, t: State, sid: u64, tid: u64, graph: view StateGraph, mut cache: Map<str, bool>) -> bool fails { EvalError } {
     for a in node.lits.clone() {
         if a.action {
-            if !lit_action_holds(m, a.clone(), s.clone(), t.clone(), sid, tid, mut cache)? {
+            if !lit_action_holds(m, a.clone(), s.clone(), t.clone(), sid, tid, graph, mut cache)? {
                 return false
             }
         }
@@ -2798,7 +2852,7 @@ for v in __pe {
     if !f.strong {
         for u in members.clone() {
             let su = p_states[u]
-            let en = lit_state_holds(m, f.enabled.clone(), graph.states[su].clone(), su, mut scache)?
+            let en = lit_state_holds(m, f.enabled.clone(), graph.states[su].clone(), su, graph, mut scache)?
             if !en {
                 return true
             }
@@ -2808,7 +2862,7 @@ for v in __pe {
         let disabled: Map<u64, bool> = Map.new()
         for u in members.clone() {
             let su = p_states[u]
-            let en = lit_state_holds(m, f.enabled.clone(), graph.states[su].clone(), su, mut scache)?
+            let en = lit_state_holds(m, f.enabled.clone(), graph.states[su].clone(), su, graph, mut scache)?
             if !en {
                 disabled.insert(u, true)
             }
@@ -2897,7 +2951,7 @@ for v in __pe {
                     for u in members.clone() {
                         if !found {
                             let su = p_states[u]
-                            let en = lit_state_holds(m, f.enabled.clone(), graph.states[su].clone(), su, mut scache)?
+                            let en = lit_state_holds(m, f.enabled.clone(), graph.states[su].clone(), su, graph, mut scache)?
                             if !en {
                                 waypoints = push_unique(waypoints.clone(), u)
                                 found = true
@@ -2907,7 +2961,7 @@ for v in __pe {
                 } else {
                     for u in members.clone() {
                         let su = p_states[u]
-                        let en = lit_state_holds(m, f.enabled.clone(), graph.states[su].clone(), su, mut scache)?
+                        let en = lit_state_holds(m, f.enabled.clone(), graph.states[su].clone(), su, graph, mut scache)?
                         if !en {
                             waypoints = push_unique(waypoints.clone(), u)
                         }
@@ -3174,7 +3228,7 @@ fn strong_fair_cycle(m: Module, graph: view StateGraph, cid: i64, members: Vec<u
             for i in 0..k {
                 if ((mask >> i) & 1u64) == 1u64 {
                     let f = fairness[i].clone()
-                    let en = lit_state_holds(m, f.enabled.clone(), graph.states[su].clone(), su, mut scache)?
+                    let en = lit_state_holds(m, f.enabled.clone(), graph.states[su].clone(), su, graph, mut scache)?
                     if en {
                         ok = false
                     }
@@ -3258,7 +3312,7 @@ for v in __pe {
                         for u in c2.clone() {
                             if !found {
                                 let su = p_states[u]
-                                let en = lit_state_holds(m, f.enabled.clone(), graph.states[su].clone(), su, mut scache)?
+                                let en = lit_state_holds(m, f.enabled.clone(), graph.states[su].clone(), su, graph, mut scache)?
                                 if !en {
                                     waypoints.push(u)
                                     found = true
@@ -3350,7 +3404,7 @@ fn check_ltl(m: Module, graph: view StateGraph, phi: LFormula, until_keys: Vec<s
     for s0 in graph.inits.clone() {
         for aid in 0..auto_nodes.len() {
             let node = auto_nodes[aid].clone()
-            if node_state_ok(m, node, graph.states[s0].clone(), s0, mut s_cache)? {
+            if node_state_ok(m, node, graph.states[s0].clone(), s0, graph, mut s_cache)? {
                 let pkey = "${s0}:${aid}"
                 if !p_seen.contains(pkey.clone()) {
                     let pid = p_states.len()
@@ -3380,10 +3434,10 @@ fn check_ltl(m: Module, graph: view StateGraph, phi: LFormula, until_keys: Vec<s
             let t_state = graph.states[t].clone()
             let act_target = if ek < s_estates.len() { s_estates[ek].clone() } else { t_state.clone() }
             let check_state = if rep_state || !graph.view_merged { t_state.clone() } else { with_rep_stats(act_target.clone(), t_state.clone()) }
-            if node_action_ok(m, node.clone(), s_state.clone(), act_target, s, t * 1000000u64 + ek, mut a_cache)? {
+            if node_action_ok(m, node.clone(), s_state.clone(), act_target, s, t * 1000000u64 + ek, graph, mut a_cache)? {
                 for bid in asucc.clone() {
                     let bnode = auto_nodes[bid].clone()
-                    if node_state_ok(m, bnode, check_state.clone(), t, mut s_cache)? {
+                    if node_state_ok(m, bnode, check_state.clone(), t, graph, mut s_cache)? {
                         let pkey = "${t}:${bid}"
                         match p_seen.lookup(pkey.clone()) {
                             .Some(pid2) => {
@@ -3517,7 +3571,7 @@ for w in __pw {
                         LFormula.At(a0) => {
                             for v in members.clone() {
                                 let sv = p_states[v]
-                                if lit_state_holds(m, a0.clone(), graph.states[sv].clone(), sv, mut s_cache)? {
+                                if lit_state_holds(m, a0.clone(), graph.states[sv].clone(), sv, graph, mut s_cache)? {
                                     witness = true
                                 }
                             }

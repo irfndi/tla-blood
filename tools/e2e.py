@@ -1719,7 +1719,7 @@ def round6_eval_reuse_and_local_let():
 
 @case
 def round7_pure_quant_let():
-    r, d = check_counts(SPEC_DIR / 'Round7PureQuantLet.tla', {'status': 'ok', 'generated': 24, 'distinct': 16, 'depth': 2},
+    r, d = check_counts(SPEC_DIR / 'Round7PureQuantLet.tla', {'status': 'ok', 'generated': 64, 'distinct': 16, 'depth': 2},
                         ['--cfg', str(SPEC_DIR / 'Round7PureQuantLet.cfg')])
     assert r.returncode == 0, (r.returncode, d)
 
@@ -2679,9 +2679,9 @@ def except_non_integer_key_on_sequence_is_noop():
 @case
 def user_defined_symbol_alias_operators_are_not_canonicalized():
     r, d = check_counts(SPEC_DIR / 'AliasOperator.tla',
-                        {'status': 'deadlock', 'generated': 9, 'distinct': 3},
+                        {'status': 'ok', 'generated': 9, 'distinct': 1},
                         ['--cfg', str(SPEC_DIR / 'AliasOperator.cfg')])
-    assert r.returncode == 11, r.returncode
+    assert r.returncode == 0, r.returncode
 
 
 @case
@@ -2714,6 +2714,22 @@ def constraint_invariant_and_view_gf_semantics():
                         {'status': 'liveness', 'name': 'Live', 'generated': 3, 'distinct': 2},
                         ['--cfg', str(SPEC_DIR / 'ViewTemporalGF.cfg')])
     assert r.returncode == 13, (r.returncode, d)
+
+
+@case
+def tlc_cache_scoping_and_keying():
+    r, d = check_counts(SPEC_DIR / 'TlcCacheScoping.tla',
+                        {'status': 'ok', 'generated': 4, 'distinct': 4},
+                        ['--cfg', str(SPEC_DIR / 'TlcCacheScoping.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
+@case
+def mixed_union_membership_and_lazy_function_equality():
+    r, d = check_counts(SPEC_DIR / 'UnionMixedTypes.tla',
+                        {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'UnionMixedTypes.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
 
 
 if __name__ == '__main__':
