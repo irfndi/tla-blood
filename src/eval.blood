@@ -51,6 +51,7 @@ const DEPTH_LIMIT_DEFAULT: u64 = 1000
 /// product or record set. Bigger sets fail with a clean evaluability error
 /// instead of driving the arena out of memory.
 const MAX_ENUM_SET: u64 = 1000000
+const MAX_ENUM_RECORD: u64 = 4096
 const MAX_OUTCOMES: u64 = 100000
 
 /// Record the evaluator's recursion budget for the process's effective stack.
@@ -1223,6 +1224,346 @@ priv fn follow_op_aliases(env: Env, name: str) -> str {
     cur.clone()
 }
 
+priv fn cap_name_add(mut out: Vec<str>, name: str) {
+    for x in out {
+        if x == name { return }
+    }
+    out.push(name.clone())
+}
+
+priv fn cap_has(names: view Vec<str>, name: str) -> bool {
+    for i in 0..names.len() {
+        if names[i] == name { return true }
+    }
+    false
+}
+
+priv fn capture_names(m: Module, env: Env, bound: Vec<str>, e: view Expr, mut out: Vec<str>, depth: u64, mut seen: Vec<str>) {
+    if depth > 24 { return }
+    match e {
+        Expr.Var(n) => {
+            if !cap_has(bound, n) {
+                cap_name_add(mut out, n.clone())
+                let real = canonical_name(env, n.clone())
+                if real != n { cap_name_add(mut out, real.clone()) }
+                match m.find(n.clone()) {
+                    .Some(d) => if d.params.len() == 0 && !cap_has(seen, n.clone()) {
+                        seen.push(n.clone())
+                        let nb = add_bound(bound.clone(), "$".clone())
+                        capture_names(m, env, nb, d.body, mut out, depth + 1, mut seen)
+                    },
+                    .None => {
+                        let key = "@op:${n}"
+                        if !cap_has(seen, key.clone()) {
+                            match op_local_lookup(env, n.clone()) {
+                                .Some(op) => {
+                                    seen.push(key)
+                                    let nb = add_bound(bound.clone(), "$".clone())
+                                    match op {
+                                        Expr.Lambda(ps, body) => {
+                                            let mut_nb = nb.clone()
+                                            for pn in ps { mut_nb = add_bound(mut_nb, pn.clone()) }
+                                            capture_names(m, env, mut_nb, body, mut out, depth + 1, mut seen)
+                                        },
+                                        _ => capture_names(m, env, nb, op, mut out, depth + 1, mut seen),
+                                    }
+                                },
+                                .None => (),
+                            }
+                        }
+                    },
+                }
+            }
+        },
+        Expr.Prime(n) => {
+            if !cap_has(bound, n) {
+                cap_name_add(mut out, n.clone())
+                let real = canonical_name(env, n.clone())
+                if real != n { cap_name_add(mut out, real.clone()) }
+            }
+        },
+        Expr.Int(_) | Expr.Bool(_) | Expr.Str(_) | Expr.At => (),
+        Expr.OpCall(n, args) => {
+            if !cap_has(bound, n) { cap_name_add(mut out, n.clone()) }
+            for i in 0..args.len() {
+                capture_names(m, env, bound.clone(), args[i], mut out, depth, mut seen)
+            }
+            match m.find(n.clone()) {
+                .Some(d) => {
+                    if d.params.len() == args.len() && !cap_has(seen, n.clone()) {
+                        seen.push(n.clone())
+                        let mut_nb = add_bound(bound.clone(), "$".clone())
+                        for pn in d.params { mut_nb = add_bound(mut_nb, pn.clone()) }
+                        capture_names(m, env, mut_nb, d.body, mut out, depth + 1, mut seen)
+                    }
+                },
+                .None => {
+                    let key = "@op:${n}"
+                    if !cap_has(seen, key.clone()) {
+                        match op_local_lookup(env, n.clone()) {
+                            .Some(op) => {
+                                seen.push(key)
+                                let mut_nb = add_bound(bound.clone(), "$".clone())
+                                match op {
+                                    Expr.Lambda(ps, body) => {
+                                        if ps.len() == args.len() {
+                                            for pn in ps { mut_nb = add_bound(mut_nb, pn.clone()) }
+                                            capture_names(m, env, mut_nb, body, mut out, depth + 1, mut seen)
+                                        }
+                                    },
+                                    _ => capture_names(m, env, mut_nb, op, mut out, depth + 1, mut seen),
+                                }
+                            },
+                            .None => (),
+                        }
+                    }
+                },
+            }
+        },
+        Expr.Apply(f, args) => {
+            capture_names(m, env, bound.clone(), f, mut out, depth, mut seen)
+            for i in 0..args.len() {
+                capture_names(m, env, bound.clone(), args[i], mut out, depth, mut seen)
+            }
+            match f {
+                Expr.Var(n) => {
+                    let found = m.find(n.clone()) is .Some(_)
+                    match m.find(n) {
+                        .Some(d) => {
+                            if d.params.len() == args.len() && !cap_has(seen, n.clone()) {
+                                seen.push(n.clone())
+                                let mut_nb = add_bound(bound.clone(), "$".clone())
+                                for pn in d.params { mut_nb = add_bound(mut_nb, pn.clone()) }
+                                capture_names(m, env, mut_nb, d.body, mut out, depth + 1, mut seen)
+                            }
+                        },
+                        .None => (),
+                    }
+                    if !found {
+                        let key = "@op:${n}"
+                        if !cap_has(seen, key.clone()) {
+                            match op_local_lookup(env, n.clone()) {
+                                .Some(op) => match op {
+                                    Expr.Lambda(ps, body) => {
+                                        if ps.len() == args.len() {
+                                            seen.push(key)
+                                            let mut_nb = add_bound(bound.clone(), "$".clone())
+                                            for pn in ps { mut_nb = add_bound(mut_nb, pn.clone()) }
+                                            capture_names(m, env, mut_nb, body, mut out, depth + 1, mut seen)
+                                        }
+                                    },
+                                    _ => {
+                                        seen.push(key)
+                                        let nb = add_bound(bound.clone(), "$".clone())
+                                        capture_names(m, env, nb, op, mut out, depth + 1, mut seen)
+                                    },
+                                },
+                                .None => (),
+                            }
+                        }
+                    }
+                },
+                _ => (),
+            }
+        },
+        Expr.Field(b, _) => capture_names(m, env, bound, b, mut out, depth, mut seen),
+        Expr.Unary(_, x) => capture_names(m, env, bound, x, mut out, depth, mut seen),
+        Expr.Binary(_, l, r) => {
+            let bl = bound.clone()
+            capture_names(m, env, bl, l, mut out, depth, mut seen)
+            capture_names(m, env, bound, r, mut out, depth, mut seen)
+        },
+        Expr.Quant(_, bs, b) => {
+            let nb: Vec<str> = bound.clone()
+            for i in 0..bs.len() {
+                let bi = bs[i]
+                capture_names(m, env, nb.clone(), bi.domain, mut out, depth, mut seen)
+                nb = add_bound(nb, bi.name.clone())
+            }
+            capture_names(m, env, nb, b, mut out, depth, mut seen)
+        },
+        Expr.If(c, t, f) => {
+            capture_names(m, env, bound.clone(), c, mut out, depth, mut seen)
+            capture_names(m, env, bound.clone(), t, mut out, depth, mut seen)
+            capture_names(m, env, bound, f, mut out, depth, mut seen)
+        },
+        Expr.SetEnum(items) => {
+            for i in 0..items.len() {
+                capture_names(m, env, bound.clone(), items[i], mut out, depth, mut seen)
+            }
+        },
+        Expr.SetFilter(bs, b) => {
+            let nb: Vec<str> = bound.clone()
+            for i in 0..bs.len() {
+                let bi = bs[i]
+                capture_names(m, env, nb.clone(), bi.domain, mut out, depth, mut seen)
+                nb = add_bound(nb, bi.name.clone())
+            }
+            capture_names(m, env, nb, b, mut out, depth, mut seen)
+        },
+        Expr.SetMap(b, bs) => {
+            let nb: Vec<str> = bound.clone()
+            for i in 0..bs.len() {
+                let bi = bs[i]
+                capture_names(m, env, nb.clone(), bi.domain, mut out, depth, mut seen)
+                nb = add_bound(nb, bi.name.clone())
+            }
+            capture_names(m, env, nb, b, mut out, depth, mut seen)
+        },
+        Expr.Tuple(items) => {
+            for i in 0..items.len() {
+                capture_names(m, env, bound.clone(), items[i], mut out, depth, mut seen)
+            }
+        },
+        Expr.Record(fs) => {
+            for i in 0..fs.len() {
+                capture_names(m, env, bound.clone(), fs[i].1, mut out, depth, mut seen)
+            }
+        },
+        Expr.FuncCtor(bs, b) => {
+            let nb: Vec<str> = bound.clone()
+            for i in 0..bs.len() {
+                let bi = bs[i]
+                capture_names(m, env, nb.clone(), bi.domain, mut out, depth, mut seen)
+                nb = add_bound(nb, bi.name.clone())
+            }
+            capture_names(m, env, nb, b, mut out, depth, mut seen)
+        },
+        Expr.Except(base, updates) => {
+            capture_names(m, env, bound.clone(), base, mut out, depth, mut seen)
+            for i in 0..updates.len() {
+                let u = updates[i]
+                for pi in 0..u.path.len() {
+                    match u.path[pi] {
+                        ExceptPath.Index(ix) => capture_names(m, env, bound.clone(), ix, mut out, depth, mut seen),
+                        ExceptPath.Field(_) => (),
+                    }
+                }
+                capture_names(m, env, bound.clone(), u.value, mut out, depth, mut seen)
+            }
+        },
+        Expr.Unchanged(inner) => capture_names(m, env, bound, inner, mut out, depth, mut seen),
+        Expr.ActionOp(inner, _) => capture_names(m, env, bound, inner, mut out, depth, mut seen),
+        Expr.Let(defs, body) => {
+            let nb: Vec<str> = bound.clone()
+            for i in 0..defs.len() { nb = add_bound(nb, defs[i].0.clone()) }
+            for i in 0..defs.len() {
+                let mut_db = nb.clone()
+                for pn in defs[i].1.clone() { mut_db = add_bound(mut_db, pn.clone()) }
+                capture_names(m, env, mut_db, defs[i].2, mut out, depth, mut seen)
+            }
+            capture_names(m, env, nb, body, mut out, depth, mut seen)
+        },
+        Expr.Case(arms, default) => {
+            for i in 0..arms.len() {
+                capture_names(m, env, bound.clone(), arms[i].0, mut out, depth, mut seen)
+                capture_names(m, env, bound.clone(), arms[i].1, mut out, depth, mut seen)
+            }
+            match default {
+                .Some(d) => capture_names(m, env, bound, d, mut out, depth, mut seen),
+                .None => (),
+            }
+        },
+        Expr.FuncSet(d, c) => {
+            capture_names(m, env, bound.clone(), d, mut out, depth, mut seen)
+            capture_names(m, env, bound, c, mut out, depth, mut seen)
+        },
+        Expr.Always(x) => capture_names(m, env, bound, x, mut out, depth, mut seen),
+        Expr.Eventually(x) => capture_names(m, env, bound, x, mut out, depth, mut seen),
+        Expr.Lambda(ps, body) => {
+            let mut_nb = bound.clone()
+            for pn in ps { mut_nb = add_bound(mut_nb, pn.clone()) }
+            capture_names(m, env, mut_nb, body, mut out, depth, mut seen)
+        },
+        Expr.PrimeExpr(inner) => capture_names(m, env, bound, inner, mut out, depth, mut seen),
+        Expr.Choose(bs, b) => {
+            let nb: Vec<str> = bound.clone()
+            for i in 0..bs.len() {
+                let bi = bs[i]
+                capture_names(m, env, nb.clone(), bi.domain, mut out, depth, mut seen)
+                nb = add_bound(nb, bi.name.clone())
+            }
+            capture_names(m, env, nb, b, mut out, depth, mut seen)
+        },
+        Expr.ChooseAny(name, body) => {
+            let nb = add_bound(bound, name.clone())
+            capture_names(m, env, nb, body, mut out, depth, mut seen)
+        },
+        Expr.RecordSet(fs) => {
+            for i in 0..fs.len() {
+                capture_names(m, env, bound.clone(), fs[i].1, mut out, depth, mut seen)
+            }
+        },
+    }
+}
+
+/// Snapshot an environment for a captured LazyFunc/LazySet body, keeping only
+/// the bindings, aliases, operator locals and state variables the body can
+/// reach. Retaining the whole state environment inside every lazy value makes
+/// stored states enormous.
+priv fn capture_env(m: Module, env: Env, bound: Vec<str>, body: view Expr) -> Env {
+    let used: Vec<str> = []
+    let seen: Vec<str> = []
+    capture_names(m, env, bound, body, mut used, 0, mut seen)
+    let i = 0
+    while i < used.len() {
+        let nm = used[i].clone()
+        match op_local_lookup(env, nm.clone()) {
+            .Some(op) => {
+                let nb: Vec<str> = []
+                capture_names(m, env, nb, op, mut used, 16, mut seen)
+            },
+            .None => (),
+        }
+        match alias_target(env, nm.clone()) {
+            .Some(t) => cap_name_add(mut used, t),
+            .None => (),
+        }
+        i += 1
+    }
+    let out = Env.new()
+    out.depth = env.depth
+    out.prints = env.prints.clone()
+    out.capture_prints = env.capture_prints
+    out.intern_dyn = env.intern_dyn.clone()
+    out.intern_next = env.intern_next
+    out.model_dyn = env.model_dyn.clone()
+    out.model_next = env.model_next
+    out.intern_ready = env.intern_ready
+    for k in env.vars.keys_view() {
+        if cap_has(used, k) {
+            match env.vars.lookup(k.clone()) {
+                .Some(v) => out.vars.insert(k.clone(), v),
+                .None => (),
+            }
+        }
+    }
+    for k in env.next.keys_view() {
+        if cap_has(used, k) {
+            match env.next.lookup(k.clone()) {
+                .Some(v) => out.next.insert(k.clone(), v),
+                .None => (),
+            }
+        }
+    }
+    for i in 0..env.locals.len() {
+        if cap_has(used, env.locals[i].0) {
+            out.locals.push((env.locals[i].0.clone(), env.locals[i].1.clone()))
+        }
+    }
+    for i in 0..env.aliases.len() {
+        if cap_has(used, env.aliases[i].0) || cap_has(used, env.aliases[i].1) {
+            out.aliases.push((env.aliases[i].0.clone(), env.aliases[i].1.clone()))
+        }
+    }
+    for i in 0..env.oplocals.len() {
+        if cap_has(used, env.oplocals[i].0) {
+            out.oplocals.push((env.oplocals[i].0.clone(), env.oplocals[i].1.clone()))
+        }
+    }
+    out
+}
+
 priv fn collect_free_vars(m: Module, env: Env, bound: Vec<str>, e: view Expr, mut out: Vec<str>) {
     match e.clone() {
         Expr.Var(n) => {
@@ -1812,7 +2153,6 @@ pub fn eval_expr(m: Module, e: view Expr, move env: Env) -> Vec<Outcome> fails {
                     .None => fail EvalError { message: "CHOOSE found no satisfying value" },
                 }
             } else {
-                let envs = collect_bindings(m, binders.clone(), 0, env.clone())?
                 let names: Vec<str> = []
                 for b in binders.clone() {
                     for nm in split_names(b.name.clone()) {
@@ -1820,34 +2160,9 @@ pub fn eval_expr(m: Module, e: view Expr, move env: Env) -> Vec<Outcome> fails {
                     }
                 }
                 let picked: Option<Value> = .None
-                for e2 in envs {
-                    let o = eval_single(m, body, e2.clone())?
-                    match o.value {
-                        Value.Bool(true) => {
-                            if picked is .None {
-                                if names.len() == 1 {
-                                    match local_lookup(e2, names[0].clone()) {
-                                        .Some(v) => picked = .Some(v.clone()),
-                                        .None => (),
-                                    }
-                                } else {
-                                    let parts: Vec<Value> = []
-                                    let complete = true
-                                    for nm in names.clone() {
-                                        match local_lookup(e2, nm.clone()) {
-                                            .Some(v) => parts.push(v),
-                                            .None => complete = false,
-                                        }
-                                    }
-                                    if complete {
-                                        picked = .Some(Value.Tuple(parts))
-                                    }
-                                }
-                            }
-                        },
-                        _ => (),
-                    }
-                }
+                let count: u64 = 0
+                let rev = binders_reverse_order(binders)
+                choose_multi_rec(m, body, binders, rev, 0, env.clone(), names, mut picked, mut count)?
                 match picked {
                     .Some(v) => outcome(v, env),
                     .None => fail EvalError { message: "CHOOSE found no satisfying value" },
@@ -2469,11 +2784,14 @@ priv fn eval_record_set(m: Module, fields: Vec<(str, Expr)>, env: Env) -> Vec<Ou
     }
     let total: u64 = 1
     for f in field_vals.clone() {
-        let n = match f.1.clone() { Value.Set(xs) => xs.len(), _ => 0u64 }
+        let n = match f.1 { Value.Set(xs) => xs.len(), _ => 0u64 }
         if n > 0 && total > MAX_ENUM_SET / n {
-            fail EvalError { message: "record set has too many elements to enumerate" }
+            return outcome(Value.RecordSet(field_vals.clone()), cur_env)
         }
         total = total * n
+    }
+    if total > MAX_ENUM_RECORD {
+        return outcome(Value.RecordSet(field_vals), cur_env)
     }
     let partials: Vec<Vec<(str, Value)>> = []
     partials.push([])
@@ -2520,7 +2838,7 @@ priv fn eval_func_set(m: Module, domain: view Expr, codomain: view Expr, env: En
                 i += 1
             }
             if total > 1000000 && cod.len() > 0 {
-                fail EvalError { message: "function set has more than 1000000 elements; only membership can be evaluated" }
+                return outcome(Value.FuncSet(dom_v.clone(), cod_v.clone()), co.env)
             }
             let partials: Vec<Vec<(Value, Value)>> = []
             partials.push([])
@@ -3188,22 +3506,24 @@ priv fn split_names(name: str) -> Vec<str> {
 
 
 priv fn contains_value(m: Module, items: Vec<Value>, v: Value) -> bool fails { EvalError } {
-    let ev = match v.clone() {
+    let ev = match v {
         Value.LazyFunc(_, _, _, _, _, _) | Value.Thunk(_) => force_value(m, v.clone())?,
         _ => v.clone(),
     }
-    let need_force = match ev.clone() {
+    let need_force = match ev {
         Value.Func(_) | Value.ConstFunc(_, _) | Value.Seq(_) | Value.Tuple(_) => true,
         _ => false,
     }
-    for x in items {
-        let xv = if need_force {
-            match x.clone() {
-                Value.LazyFunc(_, _, _, _, _, _) | Value.Thunk(_) => force_value(m, x.clone())?,
-                _ => x.clone(),
+    for i in 0..items.len() {
+        if need_force {
+            let xv = match items[i] {
+                Value.LazyFunc(_, _, _, _, _, _) | Value.Thunk(_) => force_value(m, items[i].clone())?,
+                _ => items[i].clone(),
             }
-        } else { x.clone() }
-        if value_eq(xv, ev.clone()) { return true }
+            if value_eq(xv, ev) { return true }
+        } else if value_eq(items[i], ev) {
+            return true
+        }
     }
     false
 }
@@ -3211,23 +3531,26 @@ priv fn contains_value(m: Module, items: Vec<Value>, v: Value) -> bool fails { E
 priv fn set_member(m: Module, elem: Value, setv: Value) -> bool fails { EvalError } {
     match setv {
         Value.Set(items) => {
-            let ev = match elem.clone() {
+            let ev = match elem {
                 Value.LazyFunc(_, _, _, _, _, _) | Value.Thunk(_) => force_value(m, elem.clone())?,
                 _ => elem.clone(),
             }
-            let need_force = match ev.clone() {
+            let need_force = match ev {
                 Value.Func(_) | Value.ConstFunc(_, _) | Value.Seq(_) | Value.Tuple(_) => true,
                 _ => false,
             }
             let found = false
-            for x in items.clone() {
-                let xv = if need_force {
-                    match x.clone() {
-                        Value.LazyFunc(_, _, _, _, _, _) | Value.Thunk(_) => force_value(m, x.clone())?,
-                        _ => x.clone(),
+            for i in 0..items.len() {
+                if need_force {
+                    let xv = match items[i] {
+                        Value.LazyFunc(_, _, _, _, _, _) | Value.Thunk(_) => force_value(m, items[i].clone())?,
+                        _ => items[i].clone(),
                     }
-                } else { x.clone() }
-                if value_eq(xv, ev.clone()) { found = true; break }
+                    if value_eq(xv, ev) { found = true; break }
+                } else if value_eq(items[i], ev) {
+                    found = true
+                    break
+                }
             }
             found
         },
@@ -4592,6 +4915,87 @@ priv fn outcome_limit(n: u64) fails { EvalError } {
     }
 }
 
+priv fn encode_tlc_reg(v: Value) -> Value {
+    match v {
+        Value.Set(items) => {
+            if items.len() > 32 {
+                let all_int = true
+                for i in 0..items.len() {
+                    match items[i] {
+                        Value.Int(_) => (),
+                        _ => all_int = false,
+                    }
+                }
+                if all_int {
+                    let first = match items[0] { Value.Int(n) => n, _ => 0 }
+                    let last = match items[items.len() - 1] { Value.Int(n) => n, _ => 0 }
+                    if last >= first && last - first + 1 == items.len().to_i64() {
+                        return Value.Model("__tlcreg__R:${first}:${last}", 0)
+                    }
+                    let s = "__tlcreg__L:"
+                    for i in 0..items.len() {
+                        if i > 0 { s.push(",") }
+                        match items[i] {
+                            Value.Int(n) => s.push("$n"),
+                            _ => (),
+                        }
+                    }
+                    return Value.Model(s, 0)
+                }
+            }
+            v.clone()
+        },
+        _ => v.clone(),
+    }
+}
+
+priv fn decode_tlc_reg(v: Value) -> Value {
+    match v {
+        Value.Model(s, _) => {
+            if !s.starts_with("__tlcreg__") {
+                return v.clone()
+            }
+            let body = s[10..s.len()].clone()
+            if body.starts_with("R:") {
+                let rest = body[2..body.len()].clone()
+                let parts = rest.split(":")
+                if parts.len() == 2 {
+                    let a = parse_signed_int_text(parts[0].clone())
+                    let b = parse_signed_int_text(parts[1].clone())
+                    match (a, b) {
+                        (.Some(lo), .Some(hi)) => {
+                            let out: Vec<Value> = []
+                            let i = lo
+                            while i <= hi {
+                                out.push(Value.Int(i))
+                                i += 1
+                            }
+                            return Value.Set(out)
+                        },
+                        _ => (),
+                    }
+                }
+            } else if body.starts_with("L:") {
+                let rest = body[2..body.len()].clone()
+                let parts = rest.split(",")
+                let out: Vec<Value> = []
+                let ok = true
+                for i in 0..parts.len() {
+                    match parse_signed_int_text(parts[i].clone()) {
+                        .Some(n) => out.push(Value.Int(n)),
+                        .None => ok = false,
+                    }
+                }
+                if ok {
+                    return Value.Set(out)
+                }
+            }
+            v.clone()
+        },
+        _ => v.clone(),
+    }
+}
+
 priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move env: Env) -> Vec<Outcome> fails { EvalError } {
     if name == "Len" && args.len() == 1 {
         let o = eval_single(m, args[0], env)?
@@ -4936,7 +5340,7 @@ priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move en
         }
         if key.len() > 0 {
             match local_lookup(a.env, "__tlc_${key}") {
-                .Some(v) => return outcome(v, a.env),
+                .Some(v) => return outcome(decode_tlc_reg(v.clone()), a.env),
                 .None => (),
             }
         }
@@ -4968,7 +5372,7 @@ priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move en
                         let is_named = k.starts_with("s:")
                         if is_named == named_mode {
                             let vals: Vec<Value> = []
-                            vals.push(loc.1.clone())
+                            vals.push(decode_tlc_reg(loc.1.clone()))
                             let kk = if named_mode {
                                 Value.Str(k.clone(), 0)
                             } else {
@@ -4999,15 +5403,16 @@ priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move en
         }
         let lname = "__tlc_${key}"
         let ne = vo.env.clone()
+        let stored = encode_tlc_reg(vo.value.clone())
         let replaced = false
         for i in 0..ne.locals.len() {
             if ne.locals[i].0 == lname {
-                ne.locals[i].1 = vo.value.clone()
+                ne.locals[i].1 = stored.clone()
                 replaced = true
             }
         }
         if !replaced {
-            ne.locals.push((lname, vo.value.clone()))
+            ne.locals.push((lname, stored.clone()))
         }
         return outcome(Value.Bool(true), ne)
     }
@@ -5023,7 +5428,7 @@ priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move en
         let oldv: Option<Value> = if key.len() > 0 { local_lookup(cur0.clone(), lname.clone()) } else { Option.None }
         let cur1 = cur0.clone()
         let old = match oldv {
-            .Some(v) => v,
+            .Some(v) => decode_tlc_reg(v),
             .None => {
                 let do_ = eval_single(m, args[3], cur0)?
                 cur1 = do_.env
@@ -5035,14 +5440,15 @@ priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move en
         let newv = apply_operator(m, args[1].clone(), [old.clone(), vo.value.clone()], cur2.clone())?
         if key.len() > 0 {
             let replaced = false
+            let stored = encode_tlc_reg(newv.clone())
             for i in 0..cur2.locals.len() {
                 if cur2.locals[i].0 == lname {
-                    cur2.locals[i].1 = newv.clone()
+                    cur2.locals[i].1 = stored.clone()
                     replaced = true
                 }
             }
             if !replaced {
-                cur2.locals.push((lname, newv.clone()))
+                cur2.locals.push((lname, stored.clone()))
             }
         }
         return outcome(old, cur2)
@@ -5465,28 +5871,29 @@ priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move en
     }
     if name == "UNION" && args.len() == 1 {
         let o = eval_single(m, args[0], env)?
-        let outer = match o.value.clone() {
-            Value.Set(xs) => xs,
-            Value.Powerset(x) => return outcome(x, o.env),
+        let outer = match o.value {
+            Value.Set(xs) => xs.clone(),
+            Value.Powerset(x) => return outcome(x.clone(), o.env),
             _ => fail EvalError { message: "UNION requires a set of sets" },
         }
         let merged: Vec<Value> = []
         let has_inf = 0u64
         let symbolic: Vec<Value> = []
         let all_plain = true
-        for inner in outer.clone() {
-            match inner.clone() {
+        for oi in 0..outer.len() {
+            let inner = outer[oi]
+            match inner {
                 Value.Set(xs) => { for x in xs { merged.push(x.clone()) } },
                 Value.NatSet => { has_inf = 1u64; all_plain = false },
                 Value.IntSet => { has_inf = 2u64; all_plain = false },
-                Value.FuncSet(_, _) => { symbolic.push(inner.clone()); all_plain = false },
-                Value.RecordSet(_) => { symbolic.push(inner.clone()); all_plain = false },
-                Value.Powerset(_) => { symbolic.push(inner.clone()); all_plain = false },
-                Value.SeqSet(_) => { symbolic.push(inner.clone()); all_plain = false },
-                Value.Product(_, _) => { symbolic.push(inner.clone()); all_plain = false },
-                Value.UnionSet(_, _) => { symbolic.push(inner.clone()); all_plain = false },
-                Value.DiffSet(_, _) => { symbolic.push(inner.clone()); all_plain = false },
-                Value.LazySet(_, _, _, _, _) => { symbolic.push(inner.clone()); all_plain = false },
+                Value.FuncSet(_, _) => { symbolic.push(outer[oi].clone()); all_plain = false },
+                Value.RecordSet(_) => { symbolic.push(outer[oi].clone()); all_plain = false },
+                Value.Powerset(_) => { symbolic.push(outer[oi].clone()); all_plain = false },
+                Value.SeqSet(_) => { symbolic.push(outer[oi].clone()); all_plain = false },
+                Value.Product(_, _) => { symbolic.push(outer[oi].clone()); all_plain = false },
+                Value.UnionSet(_, _) => { symbolic.push(outer[oi].clone()); all_plain = false },
+                Value.DiffSet(_, _) => { symbolic.push(outer[oi].clone()); all_plain = false },
+                Value.LazySet(_, _, _, _, _) => { symbolic.push(outer[oi].clone()); all_plain = false },
                 _ => fail EvalError { message: "UNION requires a set of sets" },
             }
         }
@@ -7106,19 +7513,19 @@ priv fn find_with_arity_idx(m: Module, name: str, n: u64) -> Option<u64> {
 }
 
 priv fn apply_func_value(m: Module, fval: Value, key: Value, env: Env) -> Value fails { EvalError } {
-    match fval.clone() {
+    match fval {
         Value.Func(pairs) => match func_lookup(pairs, key.clone()) {
             .Some(v) => v,
             .None => fail EvalError { message: "function application: key not in domain" },
         },
-        Value.Rec(fields) => match key.clone() {
+        Value.Rec(fields) => match key {
             Value.Str(name, _) => match rec_lookup(fields, name) {
                 .Some(v) => v,
                 .None => fail EvalError { message: "record has no field '$name'" },
             },
             _ => fail EvalError { message: "record index must be a string" },
         },
-        Value.Seq(items) => match key.clone() {
+        Value.Seq(items) => match key {
             Value.Int(i) => {
                 if i >= 1 && i <= items.len().to_i64() {
                     items[(i - 1).to_u64()].clone()
@@ -7128,7 +7535,7 @@ priv fn apply_func_value(m: Module, fval: Value, key: Value, env: Env) -> Value 
             },
             _ => fail EvalError { message: "sequence index must be an integer" },
         },
-        Value.Tuple(items) => match key.clone() {
+        Value.Tuple(items) => match key {
             Value.Int(i) => {
                 if i >= 1 && i <= items.len().to_i64() {
                     items[(i - 1).to_u64()].clone()
@@ -7140,8 +7547,8 @@ priv fn apply_func_value(m: Module, fval: Value, key: Value, env: Env) -> Value 
         },
         Value.LazyFunc(dom, name, body, cap, ovs, lk) => {
             let found: Option<Value> = .None
-            for p in ovs.clone() {
-                if value_eq(p.0.clone(), key.clone()) { found = .Some(p.1.clone()) }
+            for i in 0..ovs.len() {
+                if value_eq(ovs[i].0, key) { found = .Some(ovs[i].1.clone()) }
             }
             match found {
                 .Some(v) => v,
@@ -7149,15 +7556,15 @@ priv fn apply_func_value(m: Module, fval: Value, key: Value, env: Env) -> Value 
                     if !set_member(m, key.clone(), dom.clone())? {
                         fail EvalError { message: "function application: key not in domain" }
                     }
-                    let e2 = bind_binder(cap, name, key.clone())
-                    let o = eval_single(m, body, e2)?
+                    let e2 = bind_binder(cap.clone(), name.clone(), key.clone())
+                    let o = eval_single(m, body.clone(), e2)?
                     o.value
                 },
             }
         },
         Value.ConstFunc(dom, v) => {
             if set_member(m, key.clone(), dom.clone())? {
-                v
+                v.clone()
             } else {
                 fail EvalError { message: "function application: key not in domain" }
             }
@@ -7584,69 +7991,60 @@ pub fn force_value(m: Module, move v: Value) -> Value fails { EvalError } {
     if !value_has_lazy(v) {
         return v
     }
-    match v.clone() {
+    match v {
         Value.LazyFunc(dom, name, body, cap, ovs, lk) => {
             match enumerable_set(m, dom.clone())? {
                 .Some(items) => {
                     let pairs: Vec<(Value, Value)> = []
+                    let base = Value.LazyFunc(dom, name, body, cap.clone(), ovs, lk)
                     for key in items {
-                        let val = apply_func_value(m, v.clone(), key.clone(), cap)?
+                        let val = apply_func_value(m, base, key.clone(), cap.clone())?
                         pairs.push((key.clone(), force_value(m, move val)?))
                     }
                     make_func(pairs)
                 },
-                .None => v,
+                .None => Value.LazyFunc(dom, name, body, cap, ovs, lk),
             }
         },
         Value.Tuple(items) => {
-            let changed = false
             let out: Vec<Value> = []
-            for x in items {
-                if value_has_lazy(x.clone()) { changed = true }
-                let fx = force_value(m, x.clone())?
+            for i in 0..items.len() {
+                let fx = if value_has_lazy(items[i]) { force_value(m, items[i].clone())? } else { items[i].clone() }
                 out.push(fx)
             }
-            if changed { Value.Tuple(out) } else { v }
+            Value.Tuple(out)
         },
         Value.Seq(items) => {
-            let changed = false
             let out: Vec<Value> = []
-            for x in items {
-                if value_has_lazy(x.clone()) { changed = true }
-                let fx = force_value(m, x.clone())?
+            for i in 0..items.len() {
+                let fx = if value_has_lazy(items[i]) { force_value(m, items[i].clone())? } else { items[i].clone() }
                 out.push(fx)
             }
-            if changed { Value.Seq(out) } else { v }
+            Value.Seq(out)
         },
         Value.Set(items) => {
-            let changed = false
             let out: Vec<Value> = []
-            for x in items {
-                if value_has_lazy(x.clone()) { changed = true }
-                let fx = force_value(m, x.clone())?
+            for i in 0..items.len() {
+                let fx = if value_has_lazy(items[i]) { force_value(m, items[i].clone())? } else { items[i].clone() }
                 out.push(fx)
             }
-            if changed { make_set(out) } else { v }
+            make_set(out)
         },
         Value.Rec(fields) => {
-            let changed = false
             let out: Vec<(str, Value)> = []
-            for f in fields {
-                if value_has_lazy(f.1.clone()) { changed = true }
-                let fx = force_value(m, f.1.clone())?
-                out.push((f.0.clone(), fx))
+            for i in 0..fields.len() {
+                let fx = if value_has_lazy(fields[i].1) { force_value(m, fields[i].1.clone())? } else { fields[i].1.clone() }
+                out.push((fields[i].0.clone(), fx))
             }
-            if changed { make_rec(out) } else { v }
+            make_rec(out)
         },
         Value.Func(pairs) => {
-            let changed = false
             let out: Vec<(Value, Value)> = []
-            for p in pairs {
-                if value_has_lazy(p.1.clone()) { changed = true }
-                let fx = force_value(m, p.1.clone())?
-                out.push((p.0.clone(), fx))
+            for i in 0..pairs.len() {
+                let fx = if value_has_lazy(pairs[i].1) { force_value(m, pairs[i].1.clone())? } else { pairs[i].1.clone() }
+                out.push((pairs[i].0.clone(), fx))
             }
-            if changed { make_func(out) } else { v }
+            make_func(out)
         },
         Value.Thunk(items) => {
             let te = items[0].0.clone()
@@ -7655,7 +8053,7 @@ pub fn force_value(m: Module, move v: Value) -> Value fails { EvalError } {
             let o = eval_single(m, te, ev)?
             force_value(m, move o.value)?
         },
-        _ => v,
+        other => other,
     }
 }
 
@@ -8418,35 +8816,17 @@ pub fn eval_value(m: Module, e: view Expr, env: Env) -> Value fails { EvalError,
                         make_set(out)
                     },
                     .None => {
-                        let key = "filt:${b.name}:${value_key(domv.clone())}:${expr_fingerprint(body.clone())}"
-                        Value.LazySet(domv, b.name.clone(), body.clone(), env.clone(), key)
+                        let key = "filt:${b.name}:${value_digest(domv)}:${expr_fingerprint(body)}"
+                        let cap = capture_env(m, env.clone(), split_names(b.name.clone()), body)
+                        Value.LazySet(domv, b.name.clone(), body.clone(), cap, key)
                     },
                 }
             } else {
-                let envs2 = collect_bindings(m, binders.clone(), 0, env.clone())?
-                let first_name = binders[0].name
+                let first_name = binders[0].name.clone()
                 let out: Vec<Value> = []
-                for e2 in envs2 {
-                    match eval_value(m, body.clone(), e2.clone())? {
-                        Value.Bool(true) => {
-                            if first_name.contains(",") {
-                                let names = first_name.split(",")
-                                let parts: Vec<Value> = []
-                                for nm in names {
-                                    match local_lookup(e2, nm.clone()) {
-                                        .Some(v) => parts.push(v),
-                                        .None => (),
-                                    }
-                                }
-                                out.push(Value.Tuple(parts))
-                            } else if local_lookup(e2, first_name.clone()) is .Some(v) {
-                                out.push(v)
-                            }
-                        },
-                        Value.Bool(false) => (),
-                        _ => fail NotPure {},
-                    }
-                }
+                let count: u64 = 0
+                let rev = binders_reverse_order(binders)
+                filter_multi_rec(m, body, binders, rev, 0, env.clone(), first_name, mut out, mut count)?
                 make_set(out)
             }
         },
@@ -9855,32 +10235,222 @@ priv fn binders_reverse_order(binders: view Vec<Binder>) -> bool {
     true
 }
 
-priv fn collect_bindings(m: Module, binders: view Vec<Binder>, idx: u64, move env: Env) -> Vec<Env> fails { EvalError } {
-    if idx >= binders.len() {
-        let out: Vec<Env> = []
-        out.push(env)
-        return out
-    }
-    let rev = binders_reverse_order(binders)
-    let bi = if rev { binders.len() - 1 - idx } else { idx }
-    let b = binders[bi]
+priv fn quant_bind_next(m: Module, b: Binder, env: Env) -> (Vec<Value>, Env) fails { EvalError } {
     let dom = eval_single(m, b.domain, env.clone())?
     let items = match enumerable_set(m, dom.value.clone())? {
         .Some(items) => items,
         .None => fail EvalError { message: "quantifier domain must be a set" },
     }
-    let out: Vec<Env> = []
-    for item in move items {
-        let e2 = bind_binder(dom.env, b.name.clone(), item)
-        let deeper = collect_bindings(m, binders, idx + 1, e2)?
-        if deeper.len() > MAX_ENUM_SET - out.len() {
+    (items, dom.env)
+}
+
+priv fn set_map_multi_rec(m: Module, body: view Expr, binders: view Vec<Binder>, rev: bool, idx: u64, env: Env, mut items: Vec<Value>, mut count: u64) fails { EvalError } {
+    if idx >= binders.len() {
+        count += 1
+        if count > MAX_ENUM_SET {
             fail EvalError { message: "quantifier bindings have too many combinations to enumerate" }
         }
-        for d in move deeper {
-            out.push(d)
-        }
+        let o = eval_single(m, body, env.clone())?
+        items.push(o.value)
+        return
     }
-    out
+    let bi = if rev { binders.len() - 1 - idx } else { idx }
+    let b = binders[bi].clone()
+    let (its, dom_env) = quant_bind_next(m, b, env)?
+    let cur = dom_env
+    let base_locals = cur.locals.len()
+    let base_oplocals = cur.oplocals.len()
+    let base_aliases = cur.aliases.len()
+    for item in its {
+        cur.locals.truncate(base_locals)
+        cur.oplocals.truncate(base_oplocals)
+        cur.aliases.truncate(base_aliases)
+        push_bound_item(mut cur, b.name.clone(), item)
+        set_map_multi_rec(m, body, binders, rev, idx + 1, cur, mut items, mut count)?
+    }
+}
+
+priv fn choose_multi_rec(m: Module, body: view Expr, binders: view Vec<Binder>, rev: bool, idx: u64, env: Env, names: view Vec<str>, mut picked: Option<Value>, mut count: u64) fails { EvalError } {
+    if idx >= binders.len() {
+        count += 1
+        if count > MAX_ENUM_SET {
+            fail EvalError { message: "quantifier bindings have too many combinations to enumerate" }
+        }
+        let o = eval_single(m, body, env.clone())?
+        match o.value {
+            Value.Bool(true) => {
+                if picked is .None {
+                    if names.len() == 1 {
+                        match local_lookup(env, names[0].clone()) {
+                            .Some(v) => picked = .Some(v.clone()),
+                            .None => (),
+                        }
+                    } else {
+                        let parts: Vec<Value> = []
+                        let complete = true
+                        for i in 0..names.len() {
+                            match local_lookup(env, names[i].clone()) {
+                                .Some(v) => parts.push(v),
+                                .None => complete = false,
+                            }
+                        }
+                        if complete {
+                            picked = .Some(Value.Tuple(parts))
+                        }
+                    }
+                }
+            },
+            _ => (),
+        }
+        return
+    }
+    let bi = if rev { binders.len() - 1 - idx } else { idx }
+    let b = binders[bi].clone()
+    let (its, dom_env) = quant_bind_next(m, b, env)?
+    let cur = dom_env
+    let base_locals = cur.locals.len()
+    let base_oplocals = cur.oplocals.len()
+    let base_aliases = cur.aliases.len()
+    for item in its {
+        cur.locals.truncate(base_locals)
+        cur.oplocals.truncate(base_oplocals)
+        cur.aliases.truncate(base_aliases)
+        push_bound_item(mut cur, b.name.clone(), item)
+        choose_multi_rec(m, body, binders, rev, idx + 1, cur, names, mut picked, mut count)?
+    }
+}
+
+priv fn filter_multi_rec(m: Module, body: view Expr, binders: view Vec<Binder>, rev: bool, idx: u64, env: Env, first_name: str, mut out: Vec<Value>, mut count: u64) fails { EvalError, NotPure } {
+    if idx >= binders.len() {
+        count += 1
+        if count > MAX_ENUM_SET {
+            fail EvalError { message: "quantifier bindings have too many combinations to enumerate" }
+        }
+        let bv = eval_value(m, body, env.clone())?
+        match bv {
+            Value.Bool(true) => {
+                if first_name.contains(",") {
+                    let names = first_name.split(",")
+                    let parts: Vec<Value> = []
+                    for nm in names {
+                        match local_lookup(env, nm.clone()) {
+                            .Some(v) => parts.push(v),
+                            .None => (),
+                        }
+                    }
+                    out.push(Value.Tuple(parts))
+                } else if local_lookup(env, first_name.clone()) is .Some(v) {
+                    out.push(v)
+                }
+            },
+            Value.Bool(false) => (),
+            _ => fail NotPure {},
+        }
+        return
+    }
+    let bi = if rev { binders.len() - 1 - idx } else { idx }
+    let b = binders[bi].clone()
+    let (its, dom_env) = quant_bind_next(m, b, env)?
+    let cur = dom_env
+    let base_locals = cur.locals.len()
+    let base_oplocals = cur.oplocals.len()
+    let base_aliases = cur.aliases.len()
+    for item in its {
+        cur.locals.truncate(base_locals)
+        cur.oplocals.truncate(base_oplocals)
+        cur.aliases.truncate(base_aliases)
+        push_bound_item(mut cur, b.name.clone(), item)
+        filter_multi_rec(m, body, binders, rev, idx + 1, cur, first_name.clone(), mut out, mut count)?
+    }
+}
+
+
+priv fn set_filter_multi_rec(m: Module, body: view Expr, binders: view Vec<Binder>, rev: bool, idx: u64, env: Env, first_name: str, mut items: Vec<Value>, mut count: u64) fails { EvalError } {
+    if idx >= binders.len() {
+        count += 1
+        if count > MAX_ENUM_SET {
+            fail EvalError { message: "quantifier bindings have too many combinations to enumerate" }
+        }
+        let ores = try { eval_single(m, body, env.clone())? } catch {
+            EvalError { .. } => Outcome { value: Value.Bool(false), env: env.clone() },
+        }
+        match ores.value {
+            Value.Bool(true) => {
+                if first_name.contains(",") {
+                    let names = first_name.split(",")
+                    let parts: Vec<Value> = []
+                    for nm in names {
+                        match local_lookup(env, nm.clone()) {
+                            .Some(v) => parts.push(v),
+                            .None => (),
+                        }
+                    }
+                    items.push(Value.Tuple(parts))
+                } else if local_lookup(env, first_name.clone()) is .Some(v) {
+                    items.push(v)
+                }
+            },
+            Value.Bool(false) => (),
+            _ => fail EvalError { message: "set filter body must be a boolean" },
+        }
+        return
+    }
+    let bi = if rev { binders.len() - 1 - idx } else { idx }
+    let b = binders[bi].clone()
+    let (its, dom_env) = quant_bind_next(m, b, env)?
+    let cur = dom_env
+    let base_locals = cur.locals.len()
+    let base_oplocals = cur.oplocals.len()
+    let base_aliases = cur.aliases.len()
+    for item in its {
+        cur.locals.truncate(base_locals)
+        cur.oplocals.truncate(base_oplocals)
+        cur.aliases.truncate(base_aliases)
+        push_bound_item(mut cur, b.name.clone(), item)
+        set_filter_multi_rec(m, body, binders, rev, idx + 1, cur, first_name.clone(), mut items, mut count)?
+    }
+}
+
+priv fn func_ctor_multi_rec(m: Module, body: view Expr, binders: view Vec<Binder>, rev: bool, idx: u64, env: Env, names: view Vec<str>, mut pairs: Vec<(Value, Value)>, mut updated: Env, mut count: u64) fails { EvalError } {
+    if idx >= binders.len() {
+        count += 1
+        if count > MAX_ENUM_SET {
+            fail EvalError { message: "quantifier bindings have too many combinations to enumerate" }
+        }
+        let o = eval_single(m, body, env.clone())?
+        if o.env.next.len() > 0 {
+            updated.next = o.env.next.clone()
+        }
+        if names.len() == 1 {
+            if local_lookup(env, names[0].clone()) is .Some(k) {
+                pairs.push((k, o.value))
+            }
+        } else {
+            let parts: Vec<Value> = []
+            for i in 0..names.len() {
+                match local_lookup(env, names[i].clone()) {
+                    .Some(v) => parts.push(v),
+                    .None => (),
+                }
+            }
+            pairs.push((Value.Tuple(parts), o.value))
+        }
+        return
+    }
+    let bi = if rev { binders.len() - 1 - idx } else { idx }
+    let b = binders[bi].clone()
+    let (its, dom_env) = quant_bind_next(m, b, env)?
+    let cur = dom_env
+    let base_locals = cur.locals.len()
+    let base_oplocals = cur.oplocals.len()
+    let base_aliases = cur.aliases.len()
+    for item in its {
+        cur.locals.truncate(base_locals)
+        cur.oplocals.truncate(base_oplocals)
+        cur.aliases.truncate(base_aliases)
+        push_bound_item(mut cur, b.name.clone(), item)
+        func_ctor_multi_rec(m, body, binders, rev, idx + 1, cur, names, mut pairs, mut updated, mut count)?
+    }
 }
 
 priv fn expr_uses_name(e: view Expr, name: str) -> bool {
@@ -10459,39 +11029,17 @@ priv fn eval_set_filter(m: Module, binders: view Vec<Binder>, body: view Expr, m
                 return outcome(make_set(items_out), env)
             },
             .None => {
-                let key = "filt:${bname}:${value_key(dom.value.clone())}:${expr_fingerprint(body.clone())}"
-                return outcome(Value.LazySet(dom.value.clone(), bname.clone(), body.to_owned(), env.clone(), key), dom.env)
+                let key = "filt:${bname}:${value_digest(dom.value)}:${expr_fingerprint(body)}"
+                let cap = capture_env(m, env.clone(), split_names(bname.clone()), body)
+                return outcome(Value.LazySet(dom.value.clone(), bname.clone(), body.to_owned(), cap, key), dom.env)
             },
         }
     }
-    let envs = collect_bindings(m, binders.clone(), 0, env.clone())?
-    let first_name = binders[0].name
+    let first_name = binders[0].name.clone()
     let items: Vec<Value> = []
-    for e2 in envs {
-        let ores = try { eval_single(m, body, e2.clone())? } catch {
-            EvalError { .. } => Outcome { value: Value.Bool(false), env: e2.clone() },
-        }
-        let o = ores
-        match o.value {
-            Value.Bool(true) => {
-                if first_name.contains(",") {
-                    let names = first_name.split(",")
-                    let parts: Vec<Value> = []
-                    for nm in names {
-                        match local_lookup(e2, nm.clone()) {
-                            .Some(v) => parts.push(v),
-                            .None => (),
-                        }
-                    }
-                    items.push(Value.Tuple(parts))
-                } else if local_lookup(e2, first_name) is .Some(v) {
-                    items.push(v)
-                }
-            },
-            Value.Bool(false) => (),
-            _ => fail EvalError { message: "set filter body must be a boolean" },
-        }
-    }
+    let count: u64 = 0
+    let rev = binders_reverse_order(binders)
+    set_filter_multi_rec(m, body, binders, rev, 0, env.clone(), first_name, mut items, mut count)?
     outcome(make_set(items), env)
 }
 
@@ -10507,12 +11055,10 @@ priv fn eval_set_map(m: Module, body: view Expr, binders: Vec<Binder>, move env:
         items.push(o.value)
         return outcome(make_set(items), o.env)
     }
-    let envs = collect_bindings(m, binders, 0, env.clone())?
     let items: Vec<Value> = []
-    for e2 in envs {
-        let o = eval_single(m, body, e2.clone())?
-        items.push(o.value)
-    }
+    let count: u64 = 0
+    let rev = binders_reverse_order(binders)
+    set_map_multi_rec(m, body, binders, rev, 0, env.clone(), mut items, mut count)?
     outcome(make_set(items), env)
 }
 
@@ -10520,10 +11066,10 @@ priv fn eval_func_ctor(m: Module, binders: Vec<Binder>, body: view Expr, move en
     if binders.len() == 1 {
         let b = binders[0].clone()
         let dom = eval_single(m, b.domain.clone(), env.clone())?
-        let key = "fn:${b.name}:${value_key(dom.value.clone())}:${expr_fingerprint(body.clone())}"
-        return outcome(Value.LazyFunc(dom.value.clone(), b.name.clone(), body.to_owned(), env.clone(), [], key), dom.env)
+        let key = "fn:${b.name}:${value_digest(dom.value)}:${expr_fingerprint(body)}"
+        let cap = capture_env(m, env.clone(), split_names(b.name.clone()), body)
+        return outcome(Value.LazyFunc(dom.value.clone(), b.name.clone(), body.to_owned(), cap, [], key), dom.env)
     }
-    let envs = collect_bindings(m, binders.clone(), 0, env.clone())?
     let names: Vec<str> = []
     for b in binders.clone() {
         for nm in split_names(b.name.clone()) {
@@ -10532,26 +11078,9 @@ priv fn eval_func_ctor(m: Module, binders: Vec<Binder>, body: view Expr, move en
     }
     let pairs: Vec<(Value, Value)> = []
     let updated = env.clone()
-    for e2 in envs {
-        let o = eval_single(m, body, e2.clone())?
-        if o.env.next.len() > 0 {
-            updated.next = o.env.next.clone()
-        }
-        if names.len() == 1 {
-            if local_lookup(e2, names[0].clone()) is .Some(k) {
-                pairs.push((k, o.value))
-            }
-        } else {
-            let parts: Vec<Value> = []
-            for nm in names.clone() {
-                match local_lookup(e2, nm.clone()) {
-                    .Some(v) => parts.push(v),
-                    .None => (),
-                }
-            }
-            pairs.push((Value.Tuple(parts), o.value))
-        }
-    }
+    let count: u64 = 0
+    let rev = binders_reverse_order(binders)
+    func_ctor_multi_rec(m, body, binders, rev, 0, env.clone(), names, mut pairs, mut updated, mut count)?
     outcome(make_func(pairs), updated)
 }
 

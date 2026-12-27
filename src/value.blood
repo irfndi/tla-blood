@@ -435,6 +435,98 @@ pub fn value_cmp(a: Value, b: Value) -> std.Ordering {
     }
 }
 
+priv fn dg_rotl(x: u64, n: u64) -> u64 {
+    let m = n % 64
+    if m == 0 { x } else { (x << m) | (x >> (64 - m)) }
+}
+
+priv fn dg_u64(h: u64, x: u64) -> u64 {
+    let a = dg_rotl(h, 13) ^ x
+    a ^ (a >> 29)
+}
+
+priv fn dg_str(h: u64, s: str) -> u64 {
+    let x = dg_u64(h, s.len())
+    for c in s.chars() {
+        x = dg_u64(x, c.to_u64())
+    }
+    x
+}
+
+priv fn digest_into(v: view Value, h: u64) -> u64 {
+    let x = h
+    match v {
+        Value.Int(n) => dg_u64(dg_u64(x, 1), n.to_u64()),
+        Value.Bool(b) => dg_u64(x, if b { 3 } else { 2 }),
+        Value.Model(s, _) => dg_str(dg_u64(x, 4), s),
+        Value.Str(s, _) => dg_str(dg_u64(x, 5), s),
+        Value.Set(items) => {
+            x = dg_u64(dg_u64(x, 6), items.len())
+            for i in 0..items.len() { x = digest_into(items[i], x) }
+            x
+        },
+        Value.Seq(items) => {
+            x = dg_u64(dg_u64(x, 7), items.len())
+            for i in 0..items.len() { x = digest_into(items[i], x) }
+            x
+        },
+        Value.Tuple(items) => {
+            x = dg_u64(dg_u64(x, 8), items.len())
+            for i in 0..items.len() { x = digest_into(items[i], x) }
+            x
+        },
+        Value.Func(pairs) => {
+            x = dg_u64(dg_u64(x, 9), pairs.len())
+            for i in 0..pairs.len() {
+                x = digest_into(pairs[i].0, x)
+                x = digest_into(pairs[i].1, x)
+            }
+            x
+        },
+        Value.Rec(fields) => {
+            let base = dg_u64(dg_u64(x, 10), fields.len())
+            let acc1: u64 = 0
+            let acc2: u64 = 0
+            for i in 0..fields.len() {
+                let fh = dg_str(1469598103934665603u64, fields[i].0)
+                let fv = digest_into(fields[i].1, fh)
+                acc1 = acc1 ^ dg_rotl(fv, 17)
+                acc2 = acc2 + (fv ^ 0x9e3779b97f4a7c15u64)
+            }
+            dg_u64(dg_u64(base, acc1), acc2)
+        },
+        Value.NatSet => dg_u64(x, 11),
+        Value.IntSet => dg_u64(x, 12),
+        Value.StrSet => dg_u64(x, 13),
+        Value.Product(a, b) => digest_into(b, digest_into(a, dg_u64(x, 14))),
+        Value.FuncSet(a, b) => digest_into(b, digest_into(a, dg_u64(x, 15))),
+        Value.RecordSet(fs) => {
+            x = dg_u64(dg_u64(x, 16), fs.len())
+            for i in 0..fs.len() {
+                x = dg_str(x, fs[i].0)
+                x = digest_into(fs[i].1, x)
+            }
+            x
+        },
+        Value.Powerset(a) => digest_into(a, dg_u64(x, 17)),
+        Value.SeqSet(a) => digest_into(a, dg_u64(x, 18)),
+        Value.UnionSet(a, b) => digest_into(b, digest_into(a, dg_u64(x, 19))),
+        Value.DiffSet(a, b) => digest_into(b, digest_into(a, dg_u64(x, 20))),
+        Value.LazySet(_, _, _, _, k) => dg_str(dg_u64(x, 21), k),
+        Value.LazyFunc(_, _, _, _, _, k) => dg_str(dg_u64(x, 22), k),
+        Value.ConstFunc(a, b) => digest_into(b, digest_into(a, dg_u64(x, 23))),
+        Value.Thunk(_) => dg_u64(x, 24),
+    }
+}
+
+/// Compact structural digest (two accumulated 64-bit lanes) used for lazy
+/// value cache keys instead of materialising a full value_key string.
+pub fn value_digest(v: view Value) -> str {
+    let h = digest_into(v, 1469598103934665603u64)
+    let g = digest_into(v, 0x9e3779b97f4a7c15u64)
+    "d$h:$g"
+}
+
 pub fn value_key(v: Value) -> str {
     let out: str = ""
     value_key_into(v, mut out)
@@ -514,14 +606,16 @@ priv fn value_key_into(v: view Value, mut out: str) {
             }
         },
         Value.Rec(fields) => {
-            let fs = fields.clone()
-            fs.sort_by { a, b => a.0.cmp(b.0) }
+            let order: Vec<u64> = []
+            for i in 0..fields.len() { order.push(i) }
+            order.sort_by { a, b => fields[a].0.cmp(fields[b].0) }
             out.push("rec{")
-            for f in fs {
-                out.push("${f.0.len()}:")
-                out.push(f.0)
+            for j in 0..order.len() {
+                let k = order[j]
+                out.push("${fields[k].0.len()}:")
+                out.push(fields[k].0)
                 out.push("=>")
-                value_key_into(f.1, mut out)
+                value_key_into(fields[k].1, mut out)
             }
             out.push("}")
         },
@@ -714,13 +808,13 @@ pub fn value_eq(a: Value, b: Value) -> bool {
             Value.DiffSet(x2, y2) => value_eq(x, x2) && value_eq(y, y2),
             _ => false,
         },
-        Value.LazySet(_, _, _, _, k) => match b {
-            Value.LazySet(_, _, _, _, k2) => k == k2,
+        Value.LazySet(d, n, bd, _, k) => match b {
+            Value.LazySet(d2, n2, bd2, _, k2) => k == k2 && n == n2 && value_eq(d, d2) && expr_fingerprint(bd.clone()) == expr_fingerprint(bd2.clone()),
             _ => false,
         },
         Value.Thunk(_) => false,
-        Value.LazyFunc(_, _, _, _, _, k) => match b {
-            Value.LazyFunc(_, _, _, _, _, k2) => k == k2,
+        Value.LazyFunc(d, n, bd, _, _, k) => match b {
+            Value.LazyFunc(d2, n2, bd2, _, _, k2) => k == k2 && n == n2 && value_eq(d, d2) && expr_fingerprint(bd.clone()) == expr_fingerprint(bd2.clone()),
             _ => false,
         },
         Value.ConstFunc(x, y) => match b {
