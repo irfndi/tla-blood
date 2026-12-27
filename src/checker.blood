@@ -317,15 +317,15 @@ priv fn value_hash_perm(v: view Value, p: view Vec<(Value, Value)>, has_p: bool)
     }
 }
 
-priv fn hash_values(values: Vec<Value>, p: view Vec<(Value, Value)>, has_p: bool) -> u64 {
+priv fn hash_values(values: view Vec<Value>, p: view Vec<(Value, Value)>, has_p: bool) -> u64 {
     let acc = hmix(7u64, values.len())
-    for v in values {
-        acc = hmix(acc, value_hash_perm(v, p, has_p))
+    for i in 0..values.len() {
+        acc = hmix(acc, value_hash_perm(values[i], p, has_p))
     }
     acc
 }
 
-priv fn raw_state_key(m: Module, values: Vec<Value>) -> str {
+priv fn raw_state_key(m: Module, values: view Vec<Value>) -> str {
     let out: str = ""
     for i in 0..m.vars.len() {
         out.push(m.vars[i])
@@ -342,7 +342,7 @@ priv fn make_state(m: Module, values: Vec<Value>) -> State fails { EvalError } {
         forced.push(force_value(m, values[i].clone())?)
     }
     let nop: Vec<(Value, Value)> = []
-    let h = hash_values(forced.clone(), nop, false)
+    let h = hash_values(forced, nop, false)
     let key = "k${h}"
     State { values: forced, key, hash: h }
 }
@@ -591,7 +591,7 @@ priv fn identity_key(m: Module, st: State, view: str, sym: SymmetryCfg) -> str f
     best
 }
 
-priv fn state_values_eq(a: Vec<Value>, b: Vec<Value>) -> bool {
+priv fn state_values_eq(a: view Vec<Value>, b: view Vec<Value>) -> bool {
     if a.len() != b.len() { return false }
     let same = true
     for i in 0..a.len() {
@@ -1496,7 +1496,7 @@ priv fn invariant_eval_regs(m: Module, inv_name: str, env: Env, regs: Vec<(str, 
     invariant_eval_body_regs(m, m.defs[idx].body, env, regs)?
 }
 
-priv fn invariant_eval_body_regs(m: Module, body: Expr, env: Env, regs: Vec<(str, Value)>) -> (bool, Vec<(str, Value)>) fails { EvalError } {
+priv fn invariant_eval_body_regs(m: Module, body: view Expr, env: Env, regs: Vec<(str, Value)>) -> (bool, Vec<(str, Value)>) fails { EvalError } {
     let injected: Option<Env> = if regs.len() > 0 { .Some(inject_regs(env.clone(), regs.clone())) } else { .None }
     let pure: Option<Value> = try {
         match injected {
@@ -1536,17 +1536,17 @@ priv struct Node {
     depth: u64
 }
 
-priv fn lookup_fast_node(nodes: view Vec<Node>, ids: view Map<u64, u64>, extra: view Map<u64, Vec<u64>>, h: u64, vals: Vec<Value>) -> Option<u64> {
+priv fn lookup_fast_node(nodes: view Vec<Node>, ids: view Map<u64, u64>, extra: view Map<u64, Vec<u64>>, h: u64, vals: view Vec<Value>) -> Option<u64> {
     match ids.lookup(h) {
         .Some(id) => {
-            if state_values_eq(nodes[id].state.values.clone(), vals.clone()) {
+            if state_values_eq(nodes[id].state.values, vals) {
                 return .Some(id)
             }
             match extra.lookup(h) {
                 .Some(bucket) => {
                     for i in 0..bucket.len() {
                         let bid = bucket[i]
-                        if state_values_eq(nodes[bid].state.values.clone(), vals.clone()) {
+                        if state_values_eq(nodes[bid].state.values, vals) {
                             return .Some(bid)
                         }
                     }
@@ -1559,17 +1559,17 @@ priv fn lookup_fast_node(nodes: view Vec<Node>, ids: view Map<u64, u64>, extra: 
     .None
 }
 
-priv fn lookup_fast_state(states: view Vec<State>, ids: view Map<u64, u64>, extra: view Map<u64, Vec<u64>>, h: u64, vals: Vec<Value>) -> Option<u64> {
+priv fn lookup_fast_state(states: view Vec<State>, ids: view Map<u64, u64>, extra: view Map<u64, Vec<u64>>, h: u64, vals: view Vec<Value>) -> Option<u64> {
     match ids.lookup(h) {
         .Some(id) => {
-            if state_values_eq(states[id].values.clone(), vals.clone()) {
+            if state_values_eq(states[id].values, vals) {
                 return .Some(id)
             }
             match extra.lookup(h) {
                 .Some(bucket) => {
                     for i in 0..bucket.len() {
                         let bid = bucket[i]
-                        if state_values_eq(states[bid].values.clone(), vals.clone()) {
+                        if state_values_eq(states[bid].values, vals) {
                             return .Some(bid)
                         }
                     }
@@ -2150,7 +2150,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                 } else if view.len() == 0 && sym.perms.len() == 0 {
                     s0
                 } else {
-                    let rawk = raw_state_key(m, s0.values.clone())
+                    let rawk = raw_state_key(m, s0.values)
                     let k = match old_key_cache.lookup(rawk.clone()) {
                         .Some(x) => x,
                         .None => {
@@ -2406,7 +2406,7 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
             let st = State { values: st0.values.clone(), key: k, tlc: st0.tlc.clone(), hash: st0.hash }
             generated += 1
             let init_existing: Option<u64> = if fast_id {
-                lookup_fast_state(states, seen_hash, seen_extra, h0, st.values.clone())
+                lookup_fast_state(states, seen_hash, seen_extra, h0, st.values)
             } else {
                 seen.lookup(st.key.clone())
             }
@@ -2428,7 +2428,7 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
                     for inv_i in 0..invs.len() {
                                 let inv = invs[inv_i].clone()
                         let ienv = inv_state_env(m, uses_regs, st.clone(), 1u64, generated, states.len(), queue.len())
-                        let (inv_ok, regs2) = invariant_eval_body_regs(m, inv_bodies[inv_i].clone(), ienv, regs)?
+                        let (inv_ok, regs2) = invariant_eval_body_regs(m, inv_bodies[inv_i], ienv, regs)?
                         if !inv_ok && violation.len() == 0 {
                             violation = inv.clone()
                             violation_trace = [st.clone()]
@@ -2454,12 +2454,11 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
     while head < queue.len() && !limit_hit && !stop_exit {
         let id = queue[head]
         head += 1
-        let cur = states[id].clone()
         let trace: Vec<State> = if graph_trace { graph_path(states, parents, id) } else { [] }
         let stats: Vec<(str, Value)> = if uses_regs { stats_locals(generated, states.len(), queue.len() - head, depths[id]) } else { [] }
         let succs: Vec<State> = if cfg.swallow_next_errors {
             try {
-                let sr = successors_with_idx_regs_stats(m, next_idx, inlined_next.clone(), cur.clone(), depths[id], trace.clone(), stats.clone())?
+                let sr = successors_with_idx_regs_stats(m, next_idx, inlined_next, states[id], depths[id], trace, stats)?
                 regs = merge_tlc_regs(regs, sr.regs.clone())
                 sr.states
             } catch {
@@ -2470,19 +2469,19 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
                 },
             }
         } else {
-            let sr = successors_with_idx_regs_stats(m, next_idx, inlined_next.clone(), cur.clone(), depths[id], trace.clone(), stats.clone())?
+            let sr = successors_with_idx_regs_stats(m, next_idx, inlined_next, states[id], depths[id], trace, stats)?
             regs = merge_tlc_regs(regs, sr.regs.clone())
             sr.states
         }
         for s0 in succs {
-            if state_requests_exit(s0.clone()) {
+            if state_requests_exit(s0) {
                 stop_exit = true
             }
             if !constraint_holds(m, constraints.clone(), s0)? {
             } else {
                 let h1: u64 = if fast_id { s0.hash } else { 0u64 }
                 let k = if fast_id { "k${h1}".clone() } else {
-                    let rawk = raw_state_key(m, s0.values.clone())
+                    let rawk = raw_state_key(m, s0.values)
                     match old_key_cache.lookup(rawk.clone()) {
                         .Some(x) => x,
                         .None => {
@@ -2495,7 +2494,7 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
                 let s = State { values: s0.values.clone(), key: k, tlc: s0.tlc.clone(), hash: s0.hash }
                 generated += 1
                 let existing_id: Option<u64> = if fast_id {
-                    lookup_fast_state(states, seen_hash, seen_extra, h1, s.values.clone())
+                    lookup_fast_state(states, seen_hash, seen_extra, h1, s.values)
                 } else {
                     seen.lookup(s.key.clone())
                 }
@@ -2524,7 +2523,7 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
                             for inv_i in 0..invs.len() {
                                 let inv = invs[inv_i].clone()
                                 let ienv = inv_state_env(m, uses_regs, s.clone(), depths[id] + 1, generated, states.len(), queue.len() - head)
-                                let (inv_ok, regs2) = invariant_eval_body_regs(m, inv_bodies[inv_i].clone(), ienv, regs)?
+                                let (inv_ok, regs2) = invariant_eval_body_regs(m, inv_bodies[inv_i], ienv, regs)?
                                 if !inv_ok && violation.len() == 0 {
                                     violation = inv.clone()
                                     violation_trace = graph_path(states, parents, sid)
