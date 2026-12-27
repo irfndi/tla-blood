@@ -2048,7 +2048,7 @@ priv fn fast_guard_atom(e: view Expr, param: str) -> Option<(str, i64, Value)> {
                                 .None => { ok = false },
                             }
                         }
-                        if ok { .Some((vn, 2, Value.Set(lits))) } else { .None }
+                        if ok { .Some((vn, 2, make_set(lits))) } else { .None }
                     },
                     _ => .None,
                 },
@@ -3444,11 +3444,11 @@ priv fn eval_func_set(m: Module, domain: view Expr, codomain: view Expr, env: En
         (Value.Set(dom), Value.Set(cod)) => {
             let total: u64 = 1
             let i: u64 = 0
-            while i < dom.len() && total <= 1000000 {
+            while i < dom.len() && total <= 4096 {
                 total = total * cod.len()
                 i += 1
             }
-            if total > 1000000 && cod.len() > 0 {
+            if total > 4096 && cod.len() > 0 {
                 return outcome(Value.FuncSet(dom_v.clone(), cod_v.clone()), co.env)
             }
             let partials: Vec<Vec<(Value, Value)>> = []
@@ -3471,6 +3471,56 @@ priv fn eval_func_set(m: Module, domain: view Expr, codomain: view Expr, env: En
             outcome(make_set(items), co.env)
         },
         _ => outcome(Value.FuncSet(dom_v, cod_v), co.env),
+    }
+}
+
+/// Evaluate one element of a set map: function sets stay symbolic once they grow
+/// past 64 elements so map results (e.g. `UNION {[1..n -> S] : n \in 1..m}`) do
+/// not materialise every intermediate function set.
+priv fn eval_set_map_elem(m: Module, body: view Expr, env: Env) -> Value fails { EvalError } {
+    match body {
+        Expr.FuncSet(d, c) => {
+            let do_ = eval_single(m, d.clone(), env.clone())?
+            let co = eval_single(m, c.clone(), do_.env.clone())?
+            let dom_v = do_.value.clone()
+            let cod_v = co.value.clone()
+            match (dom_v.clone(), cod_v.clone()) {
+                (Value.Set(dom), Value.Set(cod)) => {
+                    if dom.len() == 0 {
+                        return make_set([make_func([])])
+                    }
+                    if cod.len() == 0 {
+                        return make_set([])
+                    }
+                    if funcset_card_over(dom.len(), cod.len(), 64) {
+                        return Value.FuncSet(dom_v, cod_v)
+                    }
+                    let partials: Vec<Vec<(Value, Value)>> = []
+                    partials.push([])
+                    for x in dom {
+                        let next: Vec<Vec<(Value, Value)>> = []
+                        for p in partials {
+                            for y in cod.clone() {
+                                let q = p.clone()
+                                q.push((x.clone(), y.clone()))
+                                next.push(q)
+                            }
+                        }
+                        partials = next
+                    }
+                    let items: Vec<Value> = []
+                    for p in partials {
+                        items.push(make_func(p.clone()))
+                    }
+                    make_set(items)
+                },
+                _ => Value.FuncSet(dom_v, cod_v),
+            }
+        },
+        other => {
+            let o = eval_single(m, other.clone(), env.clone())?
+            o.value
+        },
     }
 }
 
@@ -4152,6 +4202,35 @@ priv fn contains_value(m: Module, items: Vec<Value>, v: Value) -> bool fails { E
 priv fn set_member(m: Module, elem: Value, setv: Value) -> bool fails { EvalError } {
     match setv {
         Value.Set(items) => {
+            let lazy_elem = match elem {
+                Value.LazyFunc(_, _, _, _, _, _) | Value.Thunk(_) => true,
+                _ => false,
+            }
+            if !lazy_elem {
+                let lo: u64 = 0
+                let hi: u64 = items.len()
+                let hit = false
+                while lo < hi {
+                    let mid = lo + (hi - lo) / 2
+                    match value_cmp(elem.clone(), items[mid].clone()) {
+                        .Equal => {
+                            hit = true
+                            lo = hi
+                        },
+                        .Less => { hi = mid },
+                        .Greater => { lo = mid + 1 },
+                    }
+                }
+                if hit { return true }
+                let any_lazy = false
+                for it in items {
+                    match it {
+                        Value.LazyFunc(_, _, _, _, _, _) | Value.Thunk(_) => { any_lazy = true },
+                        _ => (),
+                    }
+                }
+                if !any_lazy { return false }
+            }
             let ev = match elem {
                 Value.LazyFunc(_, _, _, _, _, _) | Value.Thunk(_) => force_value(m, elem.clone())?,
                 _ => elem.clone(),
@@ -4356,10 +4435,26 @@ priv fn set_member(m: Module, elem: Value, setv: Value) -> bool fails { EvalErro
         Value.LazySet(dom, name, body, captured, _) => {
             if set_member(m, elem.clone(), dom)? {
                 let e2 = bind_binder(captured, name, elem)
-                let o = eval_single(m, body, e2)?
-                match o.value {
-                    Value.Bool(b) => b,
-                    _ => fail EvalError { message: "set filter body must be a boolean" },
+                let fast: Option<bool> = .None
+                try {
+                    let v = eval_value(m, body.clone(), e2.clone())?
+                    match v {
+                        Value.Bool(b) => { fast = .Some(b) },
+                        _ => (),
+                    }
+                } catch {
+                    EvalError { .. } => (),
+                    NotPure { .. } => (),
+                }
+                match fast {
+                    .Some(b) => b,
+                    .None => {
+                        let o = eval_single(m, body, e2)?
+                        match o.value {
+                            Value.Bool(b) => b,
+                            _ => fail EvalError { message: "set filter body must be a boolean" },
+                        }
+                    },
                 }
             } else {
                 false
@@ -5755,7 +5850,7 @@ priv fn decode_tlc_reg(v: Value) -> Value {
                                 out.push(Value.Int(i))
                                 i += 1
                             }
-                            return Value.Set(out)
+                            return make_set(out)
                         },
                         _ => (),
                     }
@@ -5772,7 +5867,7 @@ priv fn decode_tlc_reg(v: Value) -> Value {
                     }
                 }
                 if ok {
-                    return Value.Set(out)
+                    return make_set(out)
                 }
             }
             v.clone()
@@ -10402,27 +10497,77 @@ priv fn push_binder_value(mut e2: Env, name: str, item: Value) {
     }
 }
 
-priv fn eval_value_quant(m: Module, kind: QuantKind, binders: view Vec<Binder>, idx: u64, body: view Expr, env: Env) -> Value fails { EvalError, NotPure } {
-    if idx >= binders.len() {
-        return eval_value(m, body, env)?
+priv fn quant_binders_independent(binders: view Vec<Binder>) -> bool {
+    for i in 0..binders.len() {
+        for j in 0..binders.len() {
+            if i != j {
+                for nm in split_names(binders[i].name.clone()) {
+                    if expr_uses_name(binders[j].domain, nm) { return false }
+                }
+            }
+        }
     }
-    let rev = binders_reverse_order(binders)
+    true
+}
+
+priv fn eval_value_quant_items(m: Module, kind: QuantKind, binders: view Vec<Binder>, all_items: view Vec<Vec<Value>>, idx: u64, body: view Expr, mut cur: Env) -> Value fails { EvalError, NotPure } {
+    if idx >= binders.len() {
+        match fast_operand_value(m, cur, body) {
+            .Some(Value.Bool(b)) => return Value.Bool(b),
+            _ => return eval_value(m, body, cur)?,
+        }
+    }
+    let bname = binders[idx].name.clone()
+    let base = cur.locals.len()
+    match kind {
+        QuantKind.Forall => {
+            for item in all_items[idx].clone() {
+                cur.locals.truncate(base)
+                push_binder_value(mut cur, bname.clone(), item)
+                match eval_value_quant_items(m, kind, binders, all_items, idx + 1, body, mut cur)? {
+                    Value.Bool(true) => (),
+                    Value.Bool(false) => return Value.Bool(false),
+                    _ => fail EvalError { message: "forall body must be a boolean" },
+                }
+            }
+            Value.Bool(true)
+        },
+        QuantKind.Exists => {
+            for item in all_items[idx].clone() {
+                cur.locals.truncate(base)
+                push_binder_value(mut cur, bname.clone(), item)
+                match eval_value_quant_items(m, kind, binders, all_items, idx + 1, body, mut cur)? {
+                    Value.Bool(true) => return Value.Bool(true),
+                    Value.Bool(false) => (),
+                    _ => fail EvalError { message: "exists body must be a boolean" },
+                }
+            }
+            Value.Bool(false)
+        },
+    }
+}
+
+priv fn eval_value_quant_rec(m: Module, kind: QuantKind, binders: view Vec<Binder>, rev: bool, idx: u64, body: view Expr, mut cur: Env) -> Value fails { EvalError, NotPure } {
+    if idx >= binders.len() {
+        match fast_operand_value(m, cur, body) {
+            .Some(Value.Bool(b)) => return Value.Bool(b),
+            _ => return eval_value(m, body, cur)?,
+        }
+    }
     let bi = if rev { binders.len() - 1 - idx } else { idx }
-    let b = binders[bi]
-    let bname = b.name.clone()
-    let domv = eval_value(m, b.domain, env)?
+    let bname = binders[bi].name.clone()
+    let domv = eval_value(m, binders[bi].domain, cur)?
     let items = match enumerable_set(m, domv)? {
         .Some(xs) => xs,
         .None => fail NotPure {},
     }
-    let cur = env.clone()
     let base = cur.locals.len()
     match kind {
         QuantKind.Forall => {
             for item in items {
                 cur.locals.truncate(base)
                 push_binder_value(mut cur, bname.clone(), item)
-                match eval_value_quant(m, kind, binders, idx + 1, body, cur)? {
+                match eval_value_quant_rec(m, kind, binders, rev, idx + 1, body, mut cur)? {
                     Value.Bool(true) => (),
                     Value.Bool(false) => return Value.Bool(false),
                     _ => fail EvalError { message: "forall body must be a boolean" },
@@ -10434,7 +10579,7 @@ priv fn eval_value_quant(m: Module, kind: QuantKind, binders: view Vec<Binder>, 
             for item in items {
                 cur.locals.truncate(base)
                 push_binder_value(mut cur, bname.clone(), item)
-                match eval_value_quant(m, kind, binders, idx + 1, body, cur)? {
+                match eval_value_quant_rec(m, kind, binders, rev, idx + 1, body, mut cur)? {
                     Value.Bool(true) => return Value.Bool(true),
                     Value.Bool(false) => (),
                     _ => fail EvalError { message: "exists body must be a boolean" },
@@ -10443,6 +10588,23 @@ priv fn eval_value_quant(m: Module, kind: QuantKind, binders: view Vec<Binder>, 
             Value.Bool(false)
         },
     }
+}
+
+priv fn eval_value_quant(m: Module, kind: QuantKind, binders: view Vec<Binder>, idx: u64, body: view Expr, env: Env) -> Value fails { EvalError, NotPure } {
+    let cur = env.clone()
+    if idx == 0 && quant_binders_independent(binders) {
+        let all_items: Vec<Vec<Value>> = []
+        for bi in 0..binders.len() {
+            let domv = eval_value(m, binders[bi].domain, cur)?
+            match enumerable_set(m, domv)? {
+                .Some(xs) => all_items.push(xs),
+                .None => fail NotPure {},
+            }
+        }
+        return eval_value_quant_items(m, kind, binders, all_items, idx, body, mut cur)?
+    }
+    let rev = binders_reverse_order(binders)
+    eval_value_quant_rec(m, kind, binders, rev, idx, body, mut cur)?
 }
 
 
@@ -11463,6 +11625,20 @@ priv fn eval_in(m: Module, left: view Expr, right: view Expr, move env: Env, neg
         _ => (),
     }
     let ro = eval_single(m, right, move env)?
+    let must_bind = match left {
+        Expr.Prime(name) => {
+            let real = canonical_name(ro.env, resolve_prime_env(m.clone(), ro.env.clone(), name.clone()))
+            ro.env.next.lookup(real) is .None
+        },
+        Expr.Var(name) => is_unbound_var(m, ro.env, name.clone()),
+        _ => false,
+    }
+    if !must_bind {
+        let lo = eval_single(m, left, ro.env)?
+        let inside = set_member(m, lo.value, ro.value)?
+        let res = if negated { !inside } else { inside }
+        return outcome(Value.Bool(res), lo.env)
+    }
     let items = match ro.value {
         Value.Set(items) => items,
         other => match enumerable_set(m, other.clone())? {
@@ -11531,6 +11707,146 @@ priv fn eval_in(m: Module, left: view Expr, right: view Expr, move env: Env, neg
     }
 }
 
+priv fn funcset_card_over(d: u64, c: u64, limit: u64) -> bool {
+    let total: u64 = 1
+    let i: u64 = 0
+    while i < d && total <= limit {
+        total = total * c
+        i += 1
+    }
+    total > limit
+}
+
+priv struct FilterCond {
+    name: str
+    body: Expr
+    cap: Env
+}
+
+priv fn filter_conds_pass(m: Module, item: Value, conds: Vec<FilterCond>) -> bool fails { EvalError } {
+    let ok = true
+    for c in conds {
+        let e2 = bind_binder(c.cap.clone(), c.name.clone(), item.clone())
+        let fast: Option<bool> = .None
+        try {
+            let v = eval_value(m, c.body.clone(), e2.clone())?
+            match v {
+                Value.Bool(b) => { fast = .Some(b) },
+                _ => (),
+            }
+        } catch {
+            EvalError { .. } => (),
+            NotPure { .. } => (),
+        }
+        let res = match fast {
+            .Some(b) => b,
+            .None => {
+                let o = eval_single(m, c.body.clone(), e2)?
+                match o.value {
+                    Value.Bool(b) => b,
+                    _ => fail EvalError { message: "set filter body must be a boolean" },
+                }
+            },
+        }
+        if !res {
+            ok = false
+        }
+    }
+    ok
+}
+
+priv fn collect_funcset_filtered(m: Module, ds: Vec<Value>, cs: Vec<Value>, idx: u64, partial: Vec<(Value, Value)>, conds: Vec<FilterCond>, mut out: Vec<Value>) -> bool fails { EvalError } {
+    if idx >= ds.len() {
+        let f = make_func(partial.clone())
+        if filter_conds_pass(m, f.clone(), conds)? {
+            out.push(f)
+        }
+        return true
+    }
+    let d = ds[idx].clone()
+    for c in cs.clone() {
+        let p2 = partial.clone()
+        p2.push((d.clone(), c.clone()))
+        let ok = collect_funcset_filtered(m, ds.clone(), cs.clone(), idx + 1, p2, conds.clone(), mut out)?
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Enumerate `v` and collect only the elements that satisfy every filter condition,
+/// without materialising intermediate sets (unions, function sets, nested filters).
+/// Returns false when `v` cannot be streamed.
+priv fn collect_filtered(m: Module, v: Value, conds: Vec<FilterCond>, mut out: Vec<Value>) -> bool fails { EvalError } {
+    match v {
+        Value.Set(items) => {
+            for item in items {
+                if filter_conds_pass(m, item.clone(), conds.clone())? {
+                    out.push(item.clone())
+                }
+            }
+            true
+        },
+        Value.UnionSet(a, b) => {
+            let ok = collect_filtered(m, a, conds.clone(), mut out)?
+            if ok {
+                ok = collect_filtered(m, b, conds, mut out)?
+            }
+            ok
+        },
+        Value.LazySet(dom, name, body, cap, _) => {
+            let c2 = conds.clone()
+            c2.push(FilterCond { name: name.clone(), body: body.clone(), cap: cap.clone() })
+            collect_filtered(m, dom.clone(), c2, mut out)?
+        },
+        Value.FuncSet(dom, cod) => {
+            let ds = match enumerable_set(m, dom)? {
+                .Some(xs) => xs,
+                .None => return false,
+            }
+            let cs = match enumerable_set(m, cod)? {
+                .Some(xs) => xs,
+                .None => return false,
+            }
+            if ds.len() == 0 {
+                let f = make_func([])
+                if filter_conds_pass(m, f.clone(), conds)? {
+                    out.push(f)
+                }
+                return true
+            }
+            if cs.len() == 0 {
+                return true
+            }
+            collect_funcset_filtered(m, ds, cs, 0, [], conds, mut out)?
+        },
+        Value.DiffSet(a, b) => {
+            let xs = match enumerable_set(m, a)? {
+                .Some(xs) => xs,
+                .None => return false,
+            }
+            for x in xs {
+                if !set_member(m, x.clone(), b.clone())? && filter_conds_pass(m, x.clone(), conds.clone())? {
+                    out.push(x.clone())
+                }
+            }
+            true
+        },
+        other => match enumerable_set(m, other)? {
+            .Some(xs) => {
+                for x in xs {
+                    if filter_conds_pass(m, x.clone(), conds.clone())? {
+                        out.push(x.clone())
+                    }
+                }
+                true
+            },
+            .None => false,
+        },
+    }
+}
+
 priv fn enumerable_set(m: Module, v: Value) -> Option<Vec<Value>> fails { EvalError } {
     match v.clone() {
         Value.Set(items) => .Some(items),
@@ -11573,7 +11889,7 @@ priv fn enumerable_set(m: Module, v: Value) -> Option<Vec<Value>> fails { EvalEr
                         .Some(one)
                     } else if cs1.len() == 0 {
                         .Some([])
-                    } else if ds1.len() > 8 || cs1.len() > 8 || ds1.len() * cs1.len() > 64 {
+                    } else if ds1.len() > 8 || cs1.len() > 8 || funcset_card_over(ds1.len(), cs1.len(), 1024) {
                         .None
                     } else {
                         let partials: Vec<Vec<(Value, Value)>> = []
@@ -11706,21 +12022,15 @@ priv fn enumerable_set(m: Module, v: Value) -> Option<Vec<Value>> fails { EvalEr
             },
             .None => .None,
         },
-        Value.LazySet(dom, name, body, cap, _) => match enumerable_set(m, dom)? {
-            .Some(items) => {
-                let out: Vec<Value> = []
-                for item in items {
-                    let e2 = bind_binder(cap, name.clone(), item.clone())
-                    let o = eval_single(m, body, e2)?
-                    match o.value {
-                        Value.Bool(true) => out.push(item.clone()),
-                        Value.Bool(false) => (),
-                        _ => fail EvalError { message: "set filter body must be a boolean" },
-                    }
-                }
+        Value.LazySet(dom, name, body, cap, _) => {
+            let conds: Vec<FilterCond> = []
+            conds.push(FilterCond { name, body, cap })
+            let out: Vec<Value> = []
+            if collect_filtered(m, dom, conds, mut out)? {
                 .Some(out)
-            },
-            .None => .None,
+            } else {
+                .None
+            }
         },
         Value.UnionSet(a, b) => match (enumerable_set(m, a)?, enumerable_set(m, b)?) {
             (.Some(xs), .Some(ys)) => {
@@ -11772,8 +12082,8 @@ priv fn set_map_multi_rec(m: Module, body: view Expr, binders: view Vec<Binder>,
         if count > MAX_ENUM_SET {
             fail EvalError { message: "quantifier bindings have too many combinations to enumerate" }
         }
-        let o = eval_single(m, body, env.clone())?
-        items.push(o.value)
+        let ev = eval_set_map_elem(m, body, env.clone())?
+        items.push(ev)
         return
     }
     let bi = if rev { binders.len() - 1 - idx } else { idx }
@@ -12165,6 +12475,7 @@ priv fn quant_exists_multi(m: Module, binders: view Vec<Binder>, rev: bool, idx:
 }
 
 priv fn quant_forall_multi(m: Module, binders: view Vec<Binder>, rev: bool, idx: u64, body: view Expr, env: Env, mut all: bool, mut count: u64) fails { EvalError } {
+    if !all { return }
     if idx >= binders.len() {
         count += 1
         if count > MAX_ENUM_SET {
@@ -12208,6 +12519,7 @@ priv fn quant_forall_multi(m: Module, binders: view Vec<Binder>, rev: bool, idx:
         cur.aliases.truncate(base_aliases)
         push_bound_item(mut cur, b.name.clone(), item)
         quant_forall_multi(m, binders, rev, idx + 1, body, cur, mut all, mut count)?
+        if !all { return }
     }
 }
 
