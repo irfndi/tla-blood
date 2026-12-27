@@ -2572,6 +2572,16 @@ def arena_oom_regressions():
     assert r.returncode == 0, (r.returncode, d)
 
 
+
+@case
+def property_spec_single_graph_invariant_gate():
+    r, d = check_counts(SPEC_DIR / 'PropertyInvariantBase.tla',
+                        {'status': 'invariant', 'name': 'Inv', 'generated': 3, 'distinct': 3, 'queue': 2, 'depth': 2},
+                        ['--cfg', str(SPEC_DIR / 'PropertyInvariantBase.cfg')])
+    assert r.returncode == 12
+    assert [s['state']['x'] for s in d['trace']] == ['0', '2'], d['trace']
+
+
 if __name__ == '__main__':
     sys.exit(main())
 
