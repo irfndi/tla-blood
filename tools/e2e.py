@@ -1746,7 +1746,7 @@ def bench_runner_safety_regressions():
         fast.write_text('#!/bin/sh\nprintf \'{"status":"ok","distinct":1}\\n\'\nexit 0\n')
         fast.chmod(0o755)
         slow = t / 'fake-slow.sh'
-        slow.write_text('#!/bin/sh\nsleep 0.4\nprintf \'{"status":"ok","distinct":1}\\n\'\nexit 0\n')
+        slow.write_text('#!/bin/sh\nsleep 1.5\nprintf \'{"status":"ok","distinct":1}\\n\'\nexit 0\n')
         slow.chmod(0o755)
         silent = t / 'fake-silent.sh'
         silent.write_text('#!/bin/sh\nexit 0\n')
@@ -2561,6 +2561,23 @@ def choose_and_set_intern_order_regressions():
     r, d = check_counts(SPEC_DIR / 'ChooseRecordOrder.tla', {'status': 'ok', 'generated': 2, 'distinct': 1},
                         ['--cfg', str(SPEC_DIR / 'ChooseRecordOrder.cfg')])
     assert r.returncode == 0
+
+
+
+@case
+def tlab110_bench_regression_cases():
+    r, d = check_counts(SPEC_DIR / 'EmptySetMap.tla', {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'EmptySetMap.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Digest.tla', {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'Digest.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'RetainedStringOrder.tla', {'status': 'ok', 'generated': 4, 'distinct': 4},
+                        ['--cfg', str(SPEC_DIR / 'RetainedStringOrder.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'DomainRecordEq.tla', {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'DomainRecordEq.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
 
 
 

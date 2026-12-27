@@ -365,6 +365,53 @@ priv fn state_env_at(m: Module, state: State, level: u64) -> Env {
     env
 }
 
+priv fn collect_state_tokens(v: view Value, mut strs: Vec<(str, u64)>, mut models: Vec<(str, u64)>) {
+    match v {
+        Value.Str(s, t) => if t > 0 { strs.push((s.clone(), t)) },
+        Value.Model(s, t) => if t > 0 { models.push((s.clone(), t)) },
+        Value.Set(xs) | Value.Seq(xs) | Value.Tuple(xs) => {
+            for x in xs { collect_state_tokens(x, mut strs, mut models) }
+        },
+        Value.Func(ps) => {
+            for p in ps {
+                collect_state_tokens(p.0, mut strs, mut models)
+                collect_state_tokens(p.1, mut strs, mut models)
+            }
+        },
+        Value.Rec(fs) => { for f in fs { collect_state_tokens(f.1, mut strs, mut models) } },
+        Value.Product(a, b) | Value.UnionSet(a, b) | Value.DiffSet(a, b) | Value.FuncSet(a, b) => {
+            collect_state_tokens(a, mut strs, mut models)
+            collect_state_tokens(b, mut strs, mut models)
+        },
+        Value.RecordSet(fs) => { for f in fs { collect_state_tokens(f.1, mut strs, mut models) } },
+        Value.Powerset(a) | Value.SeqSet(a) => collect_state_tokens(a, mut strs, mut models),
+        _ => (),
+    }
+}
+
+/// Keep runtime-interned string/model tokens visible across states so a
+/// value created in an earlier state keeps its creation-order identity.
+priv fn absorb_state_tokens(mut m: Module, values: view Vec<Value>) {
+    let strs: Vec<(str, u64)> = []
+    let models: Vec<(str, u64)> = []
+    for v in values { collect_state_tokens(v, mut strs, mut models) }
+    if strs.len() == 0 && models.len() == 0 { return }
+    let next_tok: u64 = match m.index.lookup("$$tok_next".clone()) { .Some(n) => n, .None => 1000 }
+    let next_model: u64 = match m.index.lookup("$$mtok_next".clone()) { .Some(n) => n, .None => 1000 }
+    for p in strs {
+        let key = "$$tok:${p.0}"
+        if m.index.lookup(key.clone()) is .None { m.index.insert(key, p.1) }
+        if p.1 >= next_tok { next_tok = p.1 + 1 }
+    }
+    for p in models {
+        let key = "$$mtok:${p.0}"
+        if m.index.lookup(key.clone()) is .None { m.index.insert(key, p.1) }
+        if p.1 >= next_model { next_model = p.1 + 1 }
+    }
+    m.index.insert("$$tok_next".clone(), next_tok)
+    m.index.insert("$$mtok_next".clone(), next_model)
+}
+
 pub struct CheckCfg {
     pub check_deadlock: bool
     pub view: str
@@ -1919,6 +1966,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
         } else {
             State { values: st0.values.clone(), key: "", tlc: st0.tlc.clone(), hash: st0.hash }
         }
+        if cok { absorb_state_tokens(mut m, st.values.clone()) }
         let env0 = state_env_at(m, st.clone(), 1u64)
         if cok {
             generated += 1
@@ -2128,6 +2176,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                         queue.push(new_id)
                     }
                 }
+                if added { absorb_state_tokens(mut m, s.values.clone()) }
                 if added && invariants.len() > 0 {
                     let env0 = inv_state_env(m, uses_regs, s, node.depth + 1, generated, nodes.len(), queue.len() - head)
                     if need_trace && added && nodes.len() > new_id {
