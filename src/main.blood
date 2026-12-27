@@ -1793,6 +1793,7 @@ priv fn load_extends(m: Module, dir: str, depth: u64, reg: Vec<Module>, libs: Ve
         return m.clone()
     }
     let defs = m.defs.clone()
+    let marks = m.intern_marks.clone()
     let own_def_count = m.defs.len()
     let vars = m.vars.clone()
     let instances: Vec<Instance> = []
@@ -1817,6 +1818,7 @@ priv fn load_extends(m: Module, dir: str, depth: u64, reg: Vec<Module>, libs: Ve
                 if child.name.len() > 0 && child.name != m.name {
                     let reg3 = add_registry(reg2.clone(), child.clone())
                     let loaded = load_extends(child.clone(), dir.clone(), depth + 1, reg3, libs.clone(), mut cache)
+                    for mk in loaded.intern_marks.clone() { if !marks.contains(mk.clone()) { marks.push(mk.clone()) } }
                     for d in loaded.defs {
                         let key = "${d.name}#${d.params.len()}"
                         if !seen_defs.contains(key.clone()) {
@@ -1855,6 +1857,7 @@ priv fn load_extends(m: Module, dir: str, depth: u64, reg: Vec<Module>, libs: Ve
             .Some(child) => {
                 let reg3 = add_registry(reg2.clone(), child.clone())
                 let loaded = load_extends(child.clone(), dir.clone(), depth + 1, reg3, libs.clone(), mut cache)
+                for mk in loaded.intern_marks.clone() { if !marks.contains(mk.clone()) { marks.push(mk.clone()) } }
                 let child_aliases: Vec<str> = []
                 for li in loaded.instances.clone() {
                     if li.alias.len() > 0 { child_aliases.push(li.alias.clone()) }
@@ -1935,13 +1938,13 @@ priv fn load_extends(m: Module, dir: str, depth: u64, reg: Vec<Module>, libs: Ve
         }
         i += 1
     }
-    inherit_stack_budget(m.clone(), Module { name: m.name.clone(), vars: vars.clone(), defs: defs.clone(), extends: m.extends.clone(), instances: instances.clone(), nested: m.nested.clone(), constants: m.constants.clone(), index: def_index(defs.clone()), assumes: m.assumes.clone() })
+    inherit_stack_budget(m.clone(), Module { name: m.name.clone(), vars: vars.clone(), defs: defs.clone(), extends: m.extends.clone(), instances: instances.clone(), nested: m.nested.clone(), constants: m.constants.clone(), intern_marks: marks.clone(), index: def_index(defs.clone()), assumes: m.assumes.clone() })
 }
 
 priv fn add_spec_action_def(m: Module, name: str, body: Expr) -> Module {
     let defs = m.defs.clone()
     defs.push(Def { name: name.clone(), params: [], body: body.clone() })
-    inherit_stack_budget(m.clone(), Module { name: m.name.clone(), vars: m.vars.clone(), defs: defs.clone(), extends: m.extends.clone(), instances: m.instances.clone(), nested: m.nested.clone(), index: def_index(defs), assumes: m.assumes.clone() })
+    inherit_stack_budget(m.clone(), Module { name: m.name.clone(), vars: m.vars.clone(), defs: defs.clone(), extends: m.extends.clone(), instances: m.instances.clone(), nested: m.nested.clone(), intern_marks: m.intern_marks.clone(), index: def_index(defs), assumes: m.assumes.clone() })
 }
 
 priv fn error_result(message: str) -> CheckResult {
@@ -2053,7 +2056,7 @@ priv fn model_value_expr(e: Expr, m: Module, local: Vec<str>) -> Expr {
                 }
             }
             if !bound && m.find(name.clone()) is .None && !is_builtin_name(name.clone()) {
-                Expr.Str(name.clone())
+                Expr.OpCall("$$model".clone(), [Expr.Str(name.clone())])
             } else {
                 Expr.Var(name.clone())
             }
@@ -2252,7 +2255,7 @@ priv fn apply_constants(m: Module, constants: Vec<(str, str)>) -> (Module, str) 
                 let chosen0 = match parsed0.clone() {
                     Expr.Var(v) => {
                         if v == cname {
-                            Expr.Str(v.clone())
+                            Expr.OpCall("$$model".clone(), [Expr.Str(v.clone())])
                         } else if m.find(v.clone()) is .Some(_) {
                             parsed0.clone()
                         } else {
@@ -2401,7 +2404,7 @@ priv fn apply_constants(m: Module, constants: Vec<(str, str)>) -> (Module, str) 
                 all_defs.push(Def { name: d.name.clone(), params: d.params.clone(), body: subst_expr(d.body.clone(), subs_ov, []), op_params: d.op_params.clone() })
             }
         }
-        (inherit_stack_budget(m.clone(), Module { name: m.name.clone(), vars: m.vars.clone(), defs: all_defs.clone(), extends: m.extends.clone(), instances: m.instances.clone(), constants: m.constants.clone(), index: def_index(all_defs), assumes: m.assumes.clone() }), "")
+        (inherit_stack_budget(m.clone(), Module { name: m.name.clone(), vars: m.vars.clone(), defs: all_defs.clone(), extends: m.extends.clone(), instances: m.instances.clone(), constants: m.constants.clone(), intern_marks: m.intern_marks.clone(), index: def_index(all_defs), assumes: m.assumes.clone() }), "")
     }
 }
 
