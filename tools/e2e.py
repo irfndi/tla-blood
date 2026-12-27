@@ -964,6 +964,11 @@ def wave3_soundness_regressions():
                         ['--cfg', str(SPEC_DIR / 'TlcRegisters.cfg')])
     assert r.returncode == 0
 
+    r, d = check_counts(SPEC_DIR / 'Wave4CachedSet.tla',
+                        {'status': 'ok', 'generated': 5, 'distinct': 4, 'depth': 4},
+                        ['--cfg', str(SPEC_DIR / 'Wave4CachedSet.cfg')])
+    assert r.returncode == 0
+
 
 @case
 def temporal_checker_regressions():
@@ -1508,6 +1513,10 @@ def temporal_soundness_regressions():
     assert r.returncode == 0, d
     r, d = check_counts(SPEC_DIR / 'TemporalUnchangedProp.tla', {'status': 'ok', 'generated': 3, 'distinct': 3})
     assert r.returncode == 0, d
+    r, d = check_counts(SPEC_DIR / 'Wave4StrongFairness.tla',
+                        {'status': 'liveness', 'name': 'Prop', 'generated': 7, 'distinct': 4},
+                        ['--cfg', str(SPEC_DIR / 'Wave4StrongFairness.cfg')])
+    assert r.returncode == 13, (r.returncode, d)
 
 
 @case

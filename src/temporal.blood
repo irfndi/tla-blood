@@ -2208,7 +2208,7 @@ fn collect_spec_temporal_conjuncts(m: Module, body: Expr, out: Vec<Expr>, depth:
 
 // ---------- literal evaluation ----------
 
-fn state_values_map(m: Module, st: State) -> Map<str, Value> {
+fn state_values_map(m: Module, st: view State) -> Map<str, Value> {
     let map: Map<str, Value> = Map.new()
     for i in 0..m.vars.len() {
         map.insert(m.vars[i].clone(), st.values[i].clone())
@@ -2216,7 +2216,7 @@ fn state_values_map(m: Module, st: State) -> Map<str, Value> {
     map
 }
 
-fn state_env(m: Module, st: State, locals: Vec<(str, Value)>) -> Env {
+fn state_env(m: Module, st: view State, locals: Vec<(str, Value)>) -> Env {
     let l: Vec<(str, Value)> = []
     for x in locals {
         l.push(x.clone())
@@ -2227,7 +2227,7 @@ fn state_env(m: Module, st: State, locals: Vec<(str, Value)>) -> Env {
     Env { vars: state_values_map(m, st), next: Map.new(), locals: l, aliases: [], oplocals: [], tlc_cache: Map.new() }
 }
 
-fn step_env(m: Module, s: State, t: State, locals: Vec<(str, Value)>) -> Env {
+fn step_env(m: Module, s: view State, t: view State, locals: Vec<(str, Value)>) -> Env {
     let l: Vec<(str, Value)> = []
     for x in locals {
         l.push(x.clone())
@@ -2238,8 +2238,8 @@ fn step_env(m: Module, s: State, t: State, locals: Vec<(str, Value)>) -> Env {
     Env { vars: state_values_map(m, s), next: state_values_map(m, t), locals: l, aliases: [], oplocals: [], tlc_cache: Map.new() }
 }
 
-fn eval_truth(m: Module, e: Expr, env: Env) -> bool fails { EvalError } {
-    let outs = eval_expr(m, e, env.clone())?
+fn eval_truth(m: Module, e: Expr, move env: Env) -> bool fails { EvalError } {
+    let outs = eval_expr(m, e, env)?
     let any = false
     for o in outs {
         match o.value {
@@ -2271,7 +2271,7 @@ fn mark_lax_formula(f: LFormula) -> LFormula {
     }
 }
 
-fn atom_holds(m: Module, a: Atom, s: State, t: State, graph: view StateGraph, gsid: u64) -> bool fails { EvalError } {
+fn atom_holds(m: Module, a: view Atom, s: view State, t: view State, graph: view StateGraph, gsid: u64) -> bool fails { EvalError } {
     if !a.action {
         let negated = a.neg
         let e0 = a.expr.clone()
@@ -2294,7 +2294,7 @@ fn atom_holds(m: Module, a: Atom, s: State, t: State, graph: view StateGraph, gs
                     act.clone()
                 }
                 let local_ok: Option<bool> = try {
-                    let lenv = state_env(m, s.clone(), a.locals.clone())
+                    let lenv = state_env(m, s, a.locals.clone())
                     .Some(eval_truth(m, e.clone(), lenv)?)
                 } catch {
                     EvalError { .. } => .None,
@@ -2310,8 +2310,8 @@ fn atom_holds(m: Module, a: Atom, s: State, t: State, graph: view StateGraph, gs
                     for k in 0..ed.len() {
                         if !any {
                             let sv = ed[k]
-                            let ct = if k < es.len() { es[k].clone() } else if sv < graph.states.len() { graph.states[sv].clone() } else { s.clone() }
-                            let env = step_env(m, s.clone(), ct, a.locals.clone())
+                            let ct: State = if k < es.len() { es[k].clone() } else if sv < graph.states.len() { graph.states[sv].clone() } else { s.to_owned() }
+                            let env = step_env(m, s, ct, a.locals.clone())
                             let tv = if a.lax {
                                 try { eval_truth(m, e.clone(), env)? } catch { EvalError { .. } => false }
                             } else {
@@ -2327,9 +2327,9 @@ fn atom_holds(m: Module, a: Atom, s: State, t: State, graph: view StateGraph, gs
         }
     }
     let env = if a.action {
-        step_env(m, s.clone(), t.clone(), a.locals.clone())
+        step_env(m, s, t, a.locals.clone())
     } else {
-        state_env(m, s.clone(), a.locals.clone())
+        state_env(m, s, a.locals.clone())
     }
     let base_expr = a.expr.clone()
     let e = if a.lets.len() > 0 {
@@ -2541,31 +2541,31 @@ fn eval_bool_atom(m: Module, a: Atom, s: State, t: State, graph: view StateGraph
     r
 }
 
-fn lit_state_holds(m: Module, a: Atom, st: State, sid: u64, graph: view StateGraph, mut cache: Map<str, bool>) -> bool fails { EvalError } {
+fn lit_state_holds(m: Module, a: view Atom, st: view State, sid: u64, graph: view StateGraph, mut cache: Map<str, bool>) -> bool fails { EvalError } {
     let key = "S:${a.key}#${sid}:${st.key}"
     match cache.lookup(key.clone()) {
         .Some(v) => v,
         .None => {
-            let v = atom_holds(m, a.clone(), st.clone(), st.clone(), graph, sid)?
+            let v = atom_holds(m, a, st, st, graph, sid)?
             cache.insert(key, v)
             v
         },
     }
 }
 
-fn lit_action_holds(m: Module, a: Atom, s: State, t: State, sid: u64, tid: u64, graph: view StateGraph, mut cache: Map<str, bool>) -> bool fails { EvalError } {
+fn lit_action_holds(m: Module, a: view Atom, s: view State, t: view State, sid: u64, tid: u64, graph: view StateGraph, mut cache: Map<str, bool>) -> bool fails { EvalError } {
     let key = "A:${a.key}#${sid}:${tid}"
     match cache.lookup(key.clone()) {
         .Some(v) => v,
         .None => {
-            let v = atom_holds(m, a.clone(), s.clone(), t.clone(), graph, sid)?
+            let v = atom_holds(m, a, s, t, graph, sid)?
             cache.insert(key, v)
             v
         },
     }
 }
 
-fn atom_requires_change(a: Atom) -> bool {
+fn atom_requires_change(a: view Atom) -> bool {
     match a.expr {
         Expr.Binary(BinOp.And, _, r) => match r {
             Expr.Unary(UnOp.Not, inner) => match inner {
@@ -2578,21 +2578,33 @@ fn atom_requires_change(a: Atom) -> bool {
     }
 }
 
-fn class_action_holds(m: Module, graph: view StateGraph, a: Atom, su: u64, sv: u64, mut cache: Map<str, bool>) -> bool fails { EvalError } {
-    if su == sv && su < graph.real_self.len() && !graph.real_self[su] && atom_requires_change(a.clone()) {
+fn class_action_holds(m: Module, graph: view StateGraph, a: view Atom, su: u64, sv: u64, mut cache: Map<str, bool>) -> bool fails { EvalError } {
+    let ckey = "C:${a.key}#${su}:${sv}"
+    match cache.lookup(ckey.clone()) {
+        .Some(v) => return v,
+        .None => (),
+    }
+    if su == sv && su < graph.real_self.len() && !graph.real_self[su] && atom_requires_change(a) {
+        cache.insert(ckey, false)
         return false
     }
-    let es: Vec<State> = if su < graph.edge_states.len() { graph.edge_states[su].clone() } else { [] }
-    let ed = graph.edges[su].clone()
+    let ed = graph.edges[su]
+    let found = false
     for k in 0..ed.len() {
-        if ed[k] == sv {
-            let ct = if k < es.len() { es[k].clone() } else { graph.states[sv].clone() }
-            if lit_action_holds(m, a.clone(), graph.states[su].clone(), ct, su, sv * 1000000u64 + k, graph, mut cache)? {
-                return true
+        if ed[k] == sv && !found {
+            let has_es = su < graph.edge_states.len() && k < graph.edge_states[su].len()
+            let taken = if has_es {
+                lit_action_holds(m, a, graph.states[su], graph.edge_states[su][k], su, sv * 1000000u64 + k, graph, mut cache)?
+            } else {
+                lit_action_holds(m, a, graph.states[su], graph.states[sv], su, sv * 1000000u64 + k, graph, mut cache)?
+            }
+            if taken {
+                found = true
             }
         }
     }
-    false
+    cache.insert(ckey, found)
+    found
 }
 
 fn with_rep_stats(target: State, rep: State) -> State {
@@ -2611,10 +2623,10 @@ fn with_rep_stats(target: State, rep: State) -> State {
     out
 }
 
-fn node_state_ok(m: Module, node: AutoNode, st: State, sid: u64, graph: view StateGraph, mut cache: Map<str, bool>) -> bool fails { EvalError } {
-    for a in node.lits.clone() {
+fn node_state_ok(m: Module, node: view AutoNode, st: view State, sid: u64, graph: view StateGraph, mut cache: Map<str, bool>) -> bool fails { EvalError } {
+    for a in node.lits {
         if !a.action {
-            if !lit_state_holds(m, a.clone(), st.clone(), sid, graph, mut cache)? {
+            if !lit_state_holds(m, a, st, sid, graph, mut cache)? {
                 return false
             }
         }
@@ -2622,10 +2634,10 @@ fn node_state_ok(m: Module, node: AutoNode, st: State, sid: u64, graph: view Sta
     true
 }
 
-fn node_action_ok(m: Module, node: AutoNode, s: State, t: State, sid: u64, tid: u64, graph: view StateGraph, mut cache: Map<str, bool>) -> bool fails { EvalError } {
-    for a in node.lits.clone() {
+fn node_action_ok(m: Module, node: view AutoNode, s: view State, t: view State, sid: u64, tid: u64, graph: view StateGraph, mut cache: Map<str, bool>) -> bool fails { EvalError } {
+    for a in node.lits {
         if a.action {
-            if !lit_action_holds(m, a.clone(), s.clone(), t.clone(), sid, tid, graph, mut cache)? {
+            if !lit_action_holds(m, a, s, t, sid, tid, graph, mut cache)? {
                 return false
             }
         }
@@ -2676,7 +2688,7 @@ fn collect_untils(f: LFormula, out: Vec<str>) -> Vec<str> {
     }
 }
 
-fn node_has_pending_key(node: AutoNode, key: str) -> bool {
+fn node_has_pending_key(node: view AutoNode, key: str) -> bool {
     for x in node.pending {
         if ltl_key(x) == key {
             return true
@@ -2840,7 +2852,7 @@ for v in __pe {
             if comp[v] == cid {
                 let su = p_states[u]
                 let sv = p_states[v]
-                if class_action_holds(m, graph, f.action.clone(), su, sv, mut acache)? {
+                if class_action_holds(m, graph, f.action, su, sv, mut acache)? {
                     taken = true
                 }
             }
@@ -2852,7 +2864,7 @@ for v in __pe {
     if !f.strong {
         for u in members.clone() {
             let su = p_states[u]
-            let en = lit_state_holds(m, f.enabled.clone(), graph.states[su].clone(), su, graph, mut scache)?
+            let en = lit_state_holds(m, f.enabled, graph.states[su], su, graph, mut scache)?
             if !en {
                 return true
             }
@@ -2862,7 +2874,7 @@ for v in __pe {
         let disabled: Map<u64, bool> = Map.new()
         for u in members.clone() {
             let su = p_states[u]
-            let en = lit_state_holds(m, f.enabled.clone(), graph.states[su].clone(), su, graph, mut scache)?
+            let en = lit_state_holds(m, f.enabled, graph.states[su], su, graph, mut scache)?
             if !en {
                 disabled.insert(u, true)
             }
@@ -2928,7 +2940,7 @@ for v in __pe {
                 if comp[v] == cid && taken_u is .None {
                     let su = p_states[u]
                     let sv = p_states[v]
-                    if class_action_holds(m, graph, f.action.clone(), su, sv, mut acache)? {
+                    if class_action_holds(m, graph, f.action, su, sv, mut acache)? {
                         taken_u = .Some(u)
                         taken_v = .Some(v)
                     }
@@ -2951,7 +2963,7 @@ for v in __pe {
                     for u in members.clone() {
                         if !found {
                             let su = p_states[u]
-                            let en = lit_state_holds(m, f.enabled.clone(), graph.states[su].clone(), su, graph, mut scache)?
+                            let en = lit_state_holds(m, f.enabled, graph.states[su], su, graph, mut scache)?
                             if !en {
                                 waypoints = push_unique(waypoints.clone(), u)
                                 found = true
@@ -2961,7 +2973,7 @@ for v in __pe {
                 } else {
                     for u in members.clone() {
                         let su = p_states[u]
-                        let en = lit_state_holds(m, f.enabled.clone(), graph.states[su].clone(), su, graph, mut scache)?
+                        let en = lit_state_holds(m, f.enabled, graph.states[su], su, graph, mut scache)?
                         if !en {
                             waypoints = push_unique(waypoints.clone(), u)
                         }
@@ -3218,23 +3230,26 @@ fn strong_fair_cycle(m: Module, graph: view StateGraph, cid: i64, members: Vec<u
         return []
     }
     let masks = 1u64 << k
+    let en_by_id: Map<u64, u64> = Map.new()
+    let en_list: Vec<u64> = []
+    for vi in 0..members.len() {
+        let v = members[vi]
+        let su = p_states[v]
+        let em = 0u64
+        for i in 0..k {
+            let f = fairness[i]
+            let en = lit_state_holds(m, f.enabled, graph.states[su], su, graph, mut scache)?
+            if en { em = em | (1u64 << i) }
+        }
+        en_list.push(em)
+        en_by_id.insert(v, em)
+    }
     for mask in 0..masks {
-        // build restricted node set
         let rnodes: Vec<u64> = []
         let allowed: Map<u64, bool> = Map.new()
-        for v in members.clone() {
-            let su = p_states[v]
-            let ok = true
-            for i in 0..k {
-                if ((mask >> i) & 1u64) == 1u64 {
-                    let f = fairness[i].clone()
-                    let en = lit_state_holds(m, f.enabled.clone(), graph.states[su].clone(), su, graph, mut scache)?
-                    if en {
-                        ok = false
-                    }
-                }
-            }
-            if ok {
+        for vi in 0..members.len() {
+            if (en_list[vi] & mask) == 0u64 {
+                let v = members[vi]
                 rnodes.push(v)
                 allowed.insert(v, true)
             }
@@ -3244,21 +3259,20 @@ fn strong_fair_cycle(m: Module, graph: view StateGraph, cid: i64, members: Vec<u
         }
         let subs = subgraph_sccs(rnodes.clone(), p_edges, allowed)
         for c2 in subs.clone() {
-            // cyclic?
             let cyclic = c2.len() > 1 || has_self_edge(c2[0], p_edges)
+            if !cyclic {
+                continue
+            }
             let c2set: Map<u64, bool> = Map.new()
             for x in c2.clone() {
                 c2set.insert(x, true)
             }
-            let done = false
-            if cyclic {
-                let ok = true
-                // until witnesses
-                for uk in until_keys.clone() {
+            let ok = true
+            for uk in until_keys.clone() {
+                if ok {
                     let witness = false
                     for v in c2.clone() {
-                        let anode = auto_nodes[p_autos[v]].clone()
-                        if !node_has_pending_key(anode, uk.clone()) {
+                        if !witness && !node_has_pending_key(auto_nodes[p_autos[v]], uk.clone()) {
                             witness = true
                         }
                     }
@@ -3266,54 +3280,54 @@ fn strong_fair_cycle(m: Module, graph: view StateGraph, cid: i64, members: Vec<u
                         ok = false
                     }
                 }
-                let waypoints: Vec<u64> = []
-                let req_edges: Vec<(u64, u64)> = []
+            }
+            let waypoints: Vec<u64> = []
+            let req_edges: Vec<(u64, u64)> = []
+            if ok {
                 for i in 0..k {
-                    let f = fairness[i].clone()
-                    if ((mask >> i) & 1u64) == 1u64 {
-                        // disabled mode: all c2 nodes already disabled for f
-                    } else {
-                        // taken mode: need an internal action edge
+                    if ok && ((mask >> i) & 1u64) == 0u64 {
                         let found_u: Option<u64> = .None
                         let found_v: Option<u64> = .None
-                        for u in c2.clone() {
-                            let __pe: Vec<u64> = p_edges[u].clone()
-for v in __pe {
-                                if c2set.contains(v) && found_u is .None {
-                                    let su = p_states[u]
-                                    let sv = p_states[v]
-                                    if class_action_holds(m, graph, f.action.clone(), su, sv, mut acache)? {
-                                        found_u = .Some(u)
-                                        found_v = .Some(v)
+                        let f = fairness[i]
+                        for ui in 0..c2.len() {
+                            if found_u is .None {
+                                let u = c2[ui]
+                                let pe = p_edges[u]
+                                for j in 0..pe.len() {
+                                    if found_u is .None {
+                                        let v = pe[j]
+                                        if c2set.contains(v) {
+                                            let su = p_states[u]
+                                            let sv = p_states[v]
+                                            if class_action_holds(m, graph, f.action, su, sv, mut acache)? {
+                                                found_u = .Some(u)
+                                                found_v = .Some(v)
+                                            }
+                                        }
                                     }
                                 }
                             }
                         }
                         match found_u {
-                            .Some(u) => {
-                                match found_v {
-                                    .Some(v) => {
-                                        req_edges.push((u, v))
-                                    },
-                                    .None => (),
-                                }
+                            .Some(u) => match found_v {
+                                .Some(v) => { req_edges.push((u, v)) },
+                                .None => (),
                             },
-                            .None => {
-                                ok = false
-                            },
+                            .None => { ok = false },
                         }
                     }
                 }
-                // weak (WF) obligations: need either an A_v edge or a disabled node
+            }
+            if ok {
                 for i in 0..k {
-                    let f = fairness[i].clone()
+                    let f = fairness[i]
                     if !f.strong {
                         let found = false
-                        for u in c2.clone() {
+                        for ui in 0..c2.len() {
                             if !found {
-                                let su = p_states[u]
-                                let en = lit_state_holds(m, f.enabled.clone(), graph.states[su].clone(), su, graph, mut scache)?
-                                if !en {
+                                let u = c2[ui]
+                                let em = match en_by_id.lookup(u) { .Some(x) => x, .None => 0u64 }
+                                if ((em >> i) & 1u64) == 0u64 {
                                     waypoints.push(u)
                                     found = true
                                 }
@@ -3322,50 +3336,49 @@ for v in __pe {
                         if !found {
                             let found_u: Option<u64> = .None
                             let found_v: Option<u64> = .None
-                            for u in c2.clone() {
-                                let __pe: Vec<u64> = p_edges[u].clone()
-for v in __pe {
-                                    if c2set.contains(v) && found_u is .None {
-                                        let su = p_states[u]
-                                        let sv = p_states[v]
-                                        if class_action_holds(m, graph, f.action.clone(), su, sv, mut acache)? {
-                                            found_u = .Some(u)
-                                            found_v = .Some(v)
+                            for ui in 0..c2.len() {
+                                if found_u is .None {
+                                    let u = c2[ui]
+                                    let pe = p_edges[u]
+                                    for j in 0..pe.len() {
+                                        if found_u is .None {
+                                            let v = pe[j]
+                                            if c2set.contains(v) {
+                                                let su = p_states[u]
+                                                let sv = p_states[v]
+                                                if class_action_holds(m, graph, f.action, su, sv, mut acache)? {
+                                                    found_u = .Some(u)
+                                                    found_v = .Some(v)
+                                                }
+                                            }
                                         }
                                     }
                                 }
                             }
                             match found_u {
-                                .Some(u) => {
-                                    match found_v {
-                                        .Some(v) => {
-                                            req_edges.push((u, v))
-                                        },
-                                        .None => (),
-                                    }
+                                .Some(u) => match found_v {
+                                    .Some(v) => { req_edges.push((u, v)) },
+                                    .None => (),
                                 },
-                                .None => {
-                                    ok = false
-                                },
+                                .None => { ok = false },
                             }
                         }
                     }
                 }
-                // add until witness waypoints
+            }
+            if ok {
                 for uk in until_keys.clone() {
                     for v in c2.clone() {
-                        let anode = auto_nodes[p_autos[v]].clone()
-                        if !node_has_pending_key(anode, uk.clone()) {
+                        if !node_has_pending_key(auto_nodes[p_autos[v]], uk.clone()) {
                             waypoints.push(v)
                         }
                     }
                 }
-                if ok {
-                    let cyc = build_cycle_with_edges(c2[0], waypoints, req_edges, p_edges, c2set)
+                let cyc = build_cycle_with_edges(c2[0], waypoints, req_edges, p_edges, c2set)
+                if cyc.len() > 0 {
                     return cyc
                 }
             }
-            let _d = done
         }
     }
     []
@@ -3403,8 +3416,8 @@ fn check_ltl(m: Module, graph: view StateGraph, phi: LFormula, until_keys: Vec<s
 
     for s0 in graph.inits.clone() {
         for aid in 0..auto_nodes.len() {
-            let node = auto_nodes[aid].clone()
-            if node_state_ok(m, node, graph.states[s0].clone(), s0, graph, mut s_cache)? {
+            let node = auto_nodes[aid]
+            if node_state_ok(m, node, graph.states[s0], s0, graph, mut s_cache)? {
                 let pkey = "${s0}:${aid}"
                 if !p_seen.contains(pkey.clone()) {
                     let pid = p_states.len()
@@ -3424,20 +3437,30 @@ fn check_ltl(m: Module, graph: view StateGraph, phi: LFormula, until_keys: Vec<s
         head += 1
         let s = p_states[pid]
         let aid = p_autos[pid]
-        let node = auto_nodes[aid].clone()
         let asucc = compute_auto_succs(aid, mut auto_nodes, mut auto_index, mut auto_succs, mut auto_done)
-        let s_state = graph.states[s].clone()
-        let s_edges = graph.edges[s].clone()
-        let s_estates: Vec<State> = if s < graph.edge_states.len() { graph.edge_states[s].clone() } else { [] }
+        let node = auto_nodes[aid]
+        let s_state = graph.states[s]
+        let s_edges = graph.edges[s]
         for ek in 0..s_edges.len() {
             let t = s_edges[ek]
-            let t_state = graph.states[t].clone()
-            let act_target = if ek < s_estates.len() { s_estates[ek].clone() } else { t_state.clone() }
-            let check_state = if rep_state || !graph.view_merged { t_state.clone() } else { with_rep_stats(act_target.clone(), t_state.clone()) }
-            if node_action_ok(m, node.clone(), s_state.clone(), act_target, s, t * 1000000u64 + ek, graph, mut a_cache)? {
-                for bid in asucc.clone() {
-                    let bnode = auto_nodes[bid].clone()
-                    if node_state_ok(m, bnode, check_state.clone(), t, graph, mut s_cache)? {
+            let t_state = graph.states[t]
+            let has_target = s < graph.edge_states.len() && ek < graph.edge_states[s].len()
+            let aok = if has_target {
+                node_action_ok(m, node, s_state, graph.edge_states[s][ek], s, t * 1000000u64 + ek, graph, mut a_cache)?
+            } else {
+                node_action_ok(m, node, s_state, t_state, s, t * 1000000u64 + ek, graph, mut a_cache)?
+            }
+            if aok {
+                for bi in 0..asucc.len() {
+                    let bid = asucc[bi]
+                    let bnode = auto_nodes[bid]
+                    let sok = if rep_state || !graph.view_merged {
+                        node_state_ok(m, bnode, t_state, t, graph, mut s_cache)?
+                    } else {
+                        let cs = with_rep_stats(if has_target { graph.edge_states[s][ek].clone() } else { graph.states[t].clone() }, t_state.clone())
+                        node_state_ok(m, bnode, cs, t, graph, mut s_cache)?
+                    }
+                    if sok {
                         let pkey = "${t}:${bid}"
                         match p_seen.lookup(pkey.clone()) {
                             .Some(pid2) => {
@@ -3571,7 +3594,7 @@ for w in __pw {
                         LFormula.At(a0) => {
                             for v in members.clone() {
                                 let sv = p_states[v]
-                                if lit_state_holds(m, a0.clone(), graph.states[sv].clone(), sv, graph, mut s_cache)? {
+                                if lit_state_holds(m, a0, graph.states[sv], sv, graph, mut s_cache)? {
                                     witness = true
                                 }
                             }
