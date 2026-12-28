@@ -336,10 +336,10 @@ priv fn raw_state_key(m: Module, values: view Vec<Value>) -> str {
     out
 }
 
-priv fn make_state(m: Module, values: Vec<Value>) -> State fails { EvalError } {
+priv fn make_state(m: Module, move values: Vec<Value>) -> State fails { EvalError } {
     let forced: Vec<Value> = []
-    for i in 0..values.len() {
-        let fv = force_value(m, values[i].clone())?
+    for v in move values {
+        let fv = if value_has_lazy(v) { force_value(m, move v)? } else { v }
         match state_value_enum_error(fv) {
             .Some(e) => fail EvalError { message: e },
             .None => (),
@@ -1124,15 +1124,15 @@ fn states_trace_value(m: Module, states: Vec<State>) -> Value {
     Value.Seq(recs)
 }
 
-fn eval_expr_try(m: Module, e: view Expr, env: Env) -> Option<Vec<Outcome>> fails { EvalError } {
+fn eval_expr_try(m: Module, e: view Expr, move env: Env) -> Option<Vec<Outcome>> fails { EvalError } {
     let (r, _) = eval_expr_try_msg(m, e, env)?
     r
 }
 
-fn eval_expr_try_msg(m: Module, e: view Expr, env: Env) -> (Option<Vec<Outcome>>, str) fails { EvalError } {
+fn eval_expr_try_msg(m: Module, e: view Expr, move env: Env) -> (Option<Vec<Outcome>>, str) fails { EvalError } {
     let err = ""
     let r: Option<Vec<Outcome>> = try {
-        .Some(eval_expr(m, e, env.clone())?)
+        .Some(eval_expr(m, e, env)?)
     } catch {
         EvalError { message } => {
             if is_assert_failure(message.clone()) { fail EvalError { message } }
@@ -1357,9 +1357,18 @@ priv fn successors_with_idx_regs_stats(m: Module, next_idx: u64, next_body: view
     if trace.len() > 0 {
         env.locals.push(("Trace", states_trace_value(m, trace)))
     }
-    let outcomes = match eval_expr_try(m, next_body, env.clone())? {
+    let outcomes = match eval_expr_try(m, next_body, env)? {
         .Some(o) => o,
-        .None => lazy_next_outcomes(m, next_body, env.clone())?,
+        .None => {
+            let env2 = apply_stats(env_from_state(m, cur), stats)
+            if level > 0 {
+                env2.locals.push(("__tlc_level", Value.Int(level.to_i64())))
+            }
+            if trace.len() > 0 {
+                env2.locals.push(("Trace", states_trace_value(m, trace)))
+            }
+            lazy_next_outcomes(m, next_body, env2)?
+        },
     }
     let states: Vec<State> = []
     let regs: Vec<(str, Value)> = []
