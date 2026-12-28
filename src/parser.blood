@@ -585,6 +585,23 @@ priv fn parse_args(mut p: Parser) -> Vec<Expr> fails { SyntaxError } {
     args
 }
 
+priv fn parse_if_branch_expr(mut p: Parser) -> Expr fails { SyntaxError } {
+    let prev = p.stop_bullets
+    let prev_col = p.stop_col
+    let prev_inc = p.stop_inclusive
+    let prev_op = p.stop_op_prec
+    p.stop_bullets = true
+    p.stop_col = p.peek().col
+    p.stop_inclusive = false
+    p.stop_op_prec = 0
+    let e = parse_expr(mut p, 30)?
+    p.stop_bullets = prev
+    p.stop_col = prev_col
+    p.stop_inclusive = prev_inc
+    p.stop_op_prec = prev_op
+    e
+}
+
 priv fn parse_if(mut p: Parser) -> Expr fails { SyntaxError } {
     p.advance() // IF
     let prev_stop = p.stop_bullets
@@ -594,12 +611,12 @@ priv fn parse_if(mut p: Parser) -> Expr fails { SyntaxError } {
     if then_tok.text != "THEN" {
         fail SyntaxError { line: then_tok.line, message: "expected THEN, found '${then_tok.text}'" }
     }
-    let then_expr = parse_branch_expr(mut p)?
+    let then_expr = parse_if_branch_expr(mut p)?
     let else_tok = expect_ident(mut p)?
     if else_tok.text != "ELSE" {
         fail SyntaxError { line: else_tok.line, message: "expected ELSE, found '${else_tok.text}'" }
     }
-    let else_expr = parse_branch_expr(mut p)?
+    let else_expr = parse_if_branch_expr(mut p)?
     p.stop_bullets = prev_stop
     Expr.If(cond, then_expr, else_expr)
 }
@@ -696,9 +713,77 @@ priv fn parse_func_def_binders(mut p: Parser) -> Vec<Binder> fails { SyntaxError
     binders
 }
 
+priv fn expr_uses_bare_name(e: view Expr, name: str) -> bool {
+    match e.clone() {
+        Expr.Var(n) => n == name,
+        Expr.Apply(f, args) => {
+            let hit = false
+            match f {
+                Expr.Var(_) => (),
+                _ => if expr_uses_bare_name(f, name.clone()) { hit = true },
+            }
+            for a in args { if expr_uses_bare_name(a, name.clone()) { hit = true } }
+            hit
+        },
+        Expr.OpCall(_, args) => {
+            for a in args { if expr_uses_bare_name(a, name.clone()) { return true } }
+            false
+        },
+        Expr.Field(b, _) => expr_uses_bare_name(b, name),
+        Expr.Unary(_, inner) => expr_uses_bare_name(inner, name),
+        Expr.Binary(_, l, r) => expr_uses_bare_name(l, name.clone()) || expr_uses_bare_name(r, name),
+        Expr.If(c, a, b) => expr_uses_bare_name(c, name.clone()) || expr_uses_bare_name(a, name.clone()) || expr_uses_bare_name(b, name),
+        Expr.Tuple(items) | Expr.SetEnum(items) => {
+            for x in items { if expr_uses_bare_name(x, name.clone()) { return true } }
+            false
+        },
+        Expr.Record(fs) | Expr.RecordSet(fs) => {
+            for f in fs { if expr_uses_bare_name(f.1, name.clone()) { return true } }
+            false
+        },
+        Expr.Quant(_, bs, body) | Expr.SetFilter(bs, body) | Expr.SetMap(body, bs) | Expr.FuncCtor(bs, body) | Expr.Choose(bs, body) => {
+            let bound = false
+            for b in bs {
+                if expr_uses_bare_name(b.domain, name.clone()) { return true }
+                if b.name == name { bound = true }
+            }
+            if !bound { expr_uses_bare_name(body, name.clone()) } else { false }
+        },
+        Expr.Except(base, us) => {
+            if expr_uses_bare_name(base, name.clone()) { return true }
+            for u in us { if expr_uses_bare_name(u.value, name.clone()) { return true } }
+            false
+        },
+        Expr.Unchanged(inner) | Expr.Always(inner) | Expr.Eventually(inner) | Expr.PrimeExpr(inner) | Expr.ChooseAny(_, inner) | Expr.Lambda(_, inner) => expr_uses_bare_name(inner, name),
+        Expr.ActionOp(inner, _) => expr_uses_bare_name(inner, name),
+        Expr.Let(ds, body) => {
+            let shadow = false
+            for d in ds {
+                if d.0 == name { shadow = true }
+            }
+            if !shadow {
+                for d in ds { if expr_uses_bare_name(d.2, name.clone()) { return true } }
+                return expr_uses_bare_name(body, name)
+            }
+            for d in ds { if expr_uses_bare_name(d.2, name.clone()) { return true } }
+            false
+        },
+        Expr.Case(arms, default) => {
+            for a in arms { if expr_uses_bare_name(a.0, name.clone()) || expr_uses_bare_name(a.1, name.clone()) { return true } }
+            match default {
+                .Some(d) => expr_uses_bare_name(d, name),
+                .None => false,
+            }
+        },
+        Expr.FuncSet(a, b) => expr_uses_bare_name(a, name.clone()) || expr_uses_bare_name(b, name),
+        _ => false,
+    }
+}
+
 priv fn parse_let(mut p: Parser) -> Expr fails { SyntaxError } {
     p.advance() // LET
     let defs: Vec<(str, Vec<str>, Expr)> = []
+    let dom_defs: Vec<(u64, str, Expr)> = []
     let more = true
     while more {
         if p.peek().kind is .Ident && p.peek().text == "RECURSIVE" {
@@ -723,7 +808,21 @@ priv fn parse_let(mut p: Parser) -> Expr fails { SyntaxError } {
             defs.push(("infix:${op.text}", [a.text, b.text], body))
         } else {
             let name = expect_ident(mut p)?
-            let params = parse_def_params(mut p)?
+            let params: Vec<str> = []
+            let binders: Vec<Binder> = []
+            if is_sym(p, "[") {
+                let bs = parse_func_def_binders(mut p)?
+                if bs.len() == 1 && !bs[0].name.contains(",") {
+                    let b0 = bs[0].clone()
+                    params.push(b0.name.clone())
+                    binders.push(b0)
+                } else {
+                    for b in bs.clone() { params.push(b.name.clone()) }
+                }
+            } else {
+                let ps = parse_def_params(mut p)?
+                for x in ps { params.push(x.clone()) }
+            }
             expect_sym(mut p, "==")?
             let b0 = p.peek()
             if b0.kind is .Ident && b0.text == "INSTANCE" {
@@ -738,6 +837,9 @@ priv fn parse_let(mut p: Parser) -> Expr fails { SyntaxError } {
                 defs.push((name.text, params, Expr.OpCall("__INSTANCE__", iargs)))
             } else {
                 let body = parse_expr(mut p, 0)?
+                if binders.len() == 1 {
+                    dom_defs.push((defs.len(), name.text.clone(), Expr.FuncCtor(binders.clone(), body.clone())))
+                }
                 defs.push((name.text, params, body))
             }
         }
@@ -748,7 +850,29 @@ priv fn parse_let(mut p: Parser) -> Expr fails { SyntaxError } {
         }
     }
     let body = parse_expr(mut p, 0)?
-    Expr.Let(defs, body)
+    let out_defs: Vec<(str, Vec<str>, Expr)> = []
+    for i in 0..defs.len() {
+        let d = defs[i].clone()
+        let convert = false
+        let wrapped = Expr.Bool(false)
+        for q in dom_defs.clone() {
+            if q.0 == i {
+                let uses = expr_uses_bare_name(body.clone(), d.0.clone())
+                let uses2 = false
+                for j in 0..defs.len() {
+                    if j != i && expr_uses_bare_name(defs[j].2.clone(), d.0.clone()) { uses2 = true }
+                }
+                if uses || uses2 { convert = true }
+                if convert { wrapped = q.2.clone() }
+            }
+        }
+        if convert {
+            out_defs.push((d.0.clone(), [], wrapped.clone()))
+        } else {
+            out_defs.push(d.clone())
+        }
+    }
+    Expr.Let(out_defs, body)
 }
 
 priv fn parse_case(mut p: Parser) -> Expr fails { SyntaxError } {
