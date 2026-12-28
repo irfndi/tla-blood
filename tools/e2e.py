@@ -2883,6 +2883,22 @@ def wave11_guard_call_disjunction_keeps_state_counts():
 
 
 @case
+def wave9_10_builtin_and_except_field_regressions():
+    r, d = check_counts(SPEC_DIR / 'Wave9CombiChoose.tla',
+                        {'status': 'ok', 'generated': 0, 'distinct': 0},
+                        ['--cfg', str(SPEC_DIR / 'Wave9CombiChoose.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Wave10ExceptFieldShadow.tla',
+                        {'status': 'ok', 'generated': 4, 'distinct': 4},
+                        ['--cfg', str(SPEC_DIR / 'Wave10ExceptFieldShadow.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Wave9GraphQuantifier.tla',
+                        {'status': 'ok', 'generated': 0, 'distinct': 0},
+                        ['--cfg', str(SPEC_DIR / 'Wave9GraphQuantifier.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
+@case
 def non_enumerable_state_function_set_errors_like_tlc():
     r, d = json_case(SPEC_DIR / 'StateEnumerationError.tla',
                      ['--cfg', str(SPEC_DIR / 'StateEnumerationError.cfg')])
