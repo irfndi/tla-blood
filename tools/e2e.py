@@ -2883,6 +2883,22 @@ def wave11_guard_call_disjunction_keeps_state_counts():
 
 
 @case
+def wave12_single_outcome_or_and_keep_state_counts():
+    r, d = check_counts(SPEC_DIR / 'Wave12SingleOutcome.tla',
+                        {'status': 'ok', 'generated': 9, 'distinct': 8},
+                        ['--cfg', str(SPEC_DIR / 'Wave12SingleOutcome.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
+@case
+def wave12_single_outcome_or_error_still_propagates():
+    r, d = json_case(SPEC_DIR / 'Wave12SingleOutcomeError.tla',
+                     ['--cfg', str(SPEC_DIR / 'Wave12SingleOutcomeError.cfg')])
+    assert r.returncode == 75, (r.returncode, d)
+    assert d.get('status') == 'error' and 'requires booleans' in d.get('message', ''), d
+
+
+@case
 def wave9_10_builtin_and_except_field_regressions():
     r, d = check_counts(SPEC_DIR / 'Wave9CombiChoose.tla',
                         {'status': 'ok', 'generated': 0, 'distinct': 0},
@@ -2903,6 +2919,53 @@ def wave13_assume_selectors_and_theorem_resolution():
     r, d = check_counts(SPEC_DIR / 'Wave13AssumeSelectors.tla',
                         {'status': 'ok', 'generated': 4, 'distinct': 4},
                         ['--cfg', str(SPEC_DIR / 'Wave13AssumeSelectors.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
+def wave14_op_local_shadowing_and_mask_truncation():
+    r, d = check_counts(SPEC_DIR / 'Wave14OpLocalShadow.tla',
+                        {'status': 'ok', 'generated': 2, 'distinct': 2},
+                        ['--cfg', str(SPEC_DIR / 'Wave14OpLocalShadow.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
+@case
+def wave14_value_rank_and_function_key_ordering():
+    r, d = check_counts(SPEC_DIR / 'Wave14ValueOrder.tla',
+                        {'status': 'ok', 'generated': 3, 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'Wave14ValueOrder.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
+@case
+def wave14_quantifier_multi_binder_fast_path():
+    r, d = check_counts(SPEC_DIR / 'Wave14QuantMulti.tla',
+                        {'status': 'ok', 'generated': 209, 'distinct': 33},
+                        ['--cfg', str(SPEC_DIR / 'Wave14QuantMulti.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
+@case
+def wave15_lazy_multi_binder_function_constructor():
+    r, d = check_counts(SPEC_DIR / 'Wave15LazyFuncCtor.tla',
+                        {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'Wave15LazyFuncCtor.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
+@case
+def wave15_symbolic_cardinality_over_function_sets_and_powersets():
+    r, d = check_counts(SPEC_DIR / 'Wave15SymbolicCard.tla',
+                        {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'Wave15SymbolicCard.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
+@case
+def wave15_symbolic_choose_over_powerset():
+    r, d = check_counts(SPEC_DIR / 'Wave15ChoosePowerset.tla',
+                        {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'Wave15ChoosePowerset.cfg')])
     assert r.returncode == 0, (r.returncode, d)
 
 
