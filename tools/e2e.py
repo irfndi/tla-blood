@@ -3223,6 +3223,14 @@ def wave22_if_else_stops_at_enclosing_bullet_implies():
 
 
 @case
+def wave22_lookup_and_structural_equality():
+    r, d = check_counts(SPEC_DIR / 'Wave22LookupEquality.tla',
+                        {'status': 'ok', 'generated': 4, 'distinct': 2},
+                        ['--cfg', str(SPEC_DIR / 'Wave22LookupEquality.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
+@case
 def wave23_keyword_subscript_and_lockhs_alias():
     r, d = check_counts(SPEC_DIR / 'Wave23KeywordSubscript.tla',
                         {'status': 'deadlock', 'generated': 3, 'distinct': 3},
