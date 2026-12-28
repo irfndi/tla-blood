@@ -516,7 +516,7 @@ priv fn expr_mentions(e: Expr, name: str) -> bool {
         Expr.Field(b, _) => expr_mentions(b, name),
         Expr.If(c, a, b) => expr_mentions(c.clone(), name) || expr_mentions(a, name) || expr_mentions(b, name),
         Expr.Lambda(_, b) => expr_mentions(b, name),
-        Expr.Tuple(items) => {
+        Expr.Tuple(items) | Expr.SetEnum(items) => {
             for x in items { if expr_mentions(x, name) { return true } }
             false
         },
@@ -524,9 +524,50 @@ priv fn expr_mentions(e: Expr, name: str) -> bool {
             for f in fields { if expr_mentions(f.1, name) { return true } }
             false
         },
-        Expr.Except(b, _) => expr_mentions(b, name),
-        Expr.Quant(_, _, b) => expr_mentions(b, name),
-        Expr.Let(_, b) => expr_mentions(b, name),
+        Expr.RecordSet(fields) => {
+            for f in fields { if expr_mentions(f.1, name) { return true } }
+            false
+        },
+        Expr.Except(b, updates) => {
+            if expr_mentions(b, name) { return true }
+            for u in updates {
+                for step in u.path {
+                    match step {
+                        ExceptPath.Index(ix) => if expr_mentions(ix.clone(), name) { return true },
+                        ExceptPath.Field(_) => (),
+                    }
+                }
+                if expr_mentions(u.value, name) { return true }
+            }
+            false
+        },
+        Expr.Quant(_, binders, b) | Expr.SetFilter(binders, b) => {
+            for bd in binders { if expr_mentions(bd.domain, name) { return true } }
+            expr_mentions(b, name)
+        },
+        Expr.SetMap(b, binders) | Expr.FuncCtor(binders, b) => {
+            for bd in binders { if expr_mentions(bd.domain, name) { return true } }
+            expr_mentions(b, name)
+        },
+        Expr.Choose(binders, b) => {
+            for bd in binders { if expr_mentions(bd.domain, name) { return true } }
+            expr_mentions(b, name)
+        },
+        Expr.ChooseAny(_, b) | Expr.Always(b) | Expr.Eventually(b) | Expr.PrimeExpr(b) | Expr.Unchanged(b) | Expr.ActionOp(b, _) => expr_mentions(b, name),
+        Expr.Case(arms, default) => {
+            for a in arms {
+                if expr_mentions(a.0, name) || expr_mentions(a.1, name) { return true }
+            }
+            match default {
+                .Some(d) => expr_mentions(d, name),
+                .None => false,
+            }
+        },
+        Expr.FuncSet(a, b) => expr_mentions(a, name) || expr_mentions(b, name),
+        Expr.Let(defs, b) => {
+            for d in defs { if expr_mentions(d.2, name) { return true } }
+            expr_mentions(b, name)
+        },
         _ => false,
     }
 }
@@ -578,6 +619,30 @@ priv fn protect_enabled_primes(e: Expr) -> Expr {
     }
 }
 
+priv fn shadow_has_name(shadow: Vec<str>, name: str) -> bool {
+    for sh in shadow {
+        if sh == name { return true }
+    }
+    false
+}
+
+priv fn subs_has_key(subs: Vec<(str, Expr)>, name: str) -> bool {
+    for s in subs {
+        if s.0 == name { return true }
+    }
+    false
+}
+
+priv fn fresh_rename_name(name: str, subs: Vec<(str, Expr)>, shadow: Vec<str>) -> str {
+    let cand = "${name}_r"
+    let guard: u64 = 0
+    while guard < 12 && (subs_mention(subs.clone(), cand.clone()) || shadow_has_name(shadow.clone(), cand.clone()) || subs_has_key(subs.clone(), cand.clone())) {
+        cand = "${cand}_r"
+        guard = guard + 1
+    }
+    cand
+}
+
 priv fn subst_expr(e: Expr, subs: Vec<(str, Expr)>, shadow: Vec<str>) -> Expr {
     match e.clone() {
         Expr.Var(name) => match subst_lookup(subs.clone(), shadow.clone(), name.clone()) {
@@ -627,12 +692,11 @@ priv fn subst_expr(e: Expr, subs: Vec<(str, Expr)>, shadow: Vec<str>) -> Expr {
             let sh: Vec<str> = shadow.clone()
             let body_subs: Vec<(str, Expr)> = subs.clone()
             for b in binders {
-                let bname = if subs_mention(subs.clone(), b.name.clone()) { "${b.name}_r" } else { b.name.clone() }
+                let bname = if subs_mention(subs.clone(), b.name.clone()) { fresh_rename_name(b.name.clone(), subs.clone(), sh.clone()) } else { b.name.clone() }
                 out.push(Binder { name: bname.clone(), domain: subst_expr(b.domain.clone(), subs.clone(), shadow.clone()) })
-                if subs_mention(subs.clone(), b.name.clone()) {
-                    let fresh = "${b.name}_r"
-                    body_subs.push((b.name.clone(), Expr.Var(fresh.clone())))
-                    sh.push(fresh)
+                if bname != b.name {
+                    body_subs.push((b.name.clone(), Expr.Var(bname.clone())))
+                    sh.push(bname)
                 } else {
                     sh.push(b.name.clone())
                 }
@@ -644,12 +708,11 @@ priv fn subst_expr(e: Expr, subs: Vec<(str, Expr)>, shadow: Vec<str>) -> Expr {
             let sh: Vec<str> = shadow.clone()
             let body_subs: Vec<(str, Expr)> = subs.clone()
             for b in binders {
-                let bname = if subs_mention(subs.clone(), b.name.clone()) { "${b.name}_r" } else { b.name.clone() }
+                let bname = if subs_mention(subs.clone(), b.name.clone()) { fresh_rename_name(b.name.clone(), subs.clone(), sh.clone()) } else { b.name.clone() }
                 out.push(Binder { name: bname.clone(), domain: subst_expr(b.domain.clone(), subs.clone(), shadow.clone()) })
-                if subs_mention(subs.clone(), b.name.clone()) {
-                    let fresh = "${b.name}_r"
-                    body_subs.push((b.name.clone(), Expr.Var(fresh.clone())))
-                    sh.push(fresh)
+                if bname != b.name {
+                    body_subs.push((b.name.clone(), Expr.Var(bname.clone())))
+                    sh.push(bname)
                 } else {
                     sh.push(b.name.clone())
                 }
@@ -661,12 +724,11 @@ priv fn subst_expr(e: Expr, subs: Vec<(str, Expr)>, shadow: Vec<str>) -> Expr {
             let sh: Vec<str> = shadow.clone()
             let body_subs: Vec<(str, Expr)> = subs.clone()
             for b in binders {
-                let bname = if subs_mention(subs.clone(), b.name.clone()) { "${b.name}_r" } else { b.name.clone() }
+                let bname = if subs_mention(subs.clone(), b.name.clone()) { fresh_rename_name(b.name.clone(), subs.clone(), sh.clone()) } else { b.name.clone() }
                 out.push(Binder { name: bname.clone(), domain: subst_expr(b.domain.clone(), subs.clone(), shadow.clone()) })
-                if subs_mention(subs.clone(), b.name.clone()) {
-                    let fresh = "${b.name}_r"
-                    body_subs.push((b.name.clone(), Expr.Var(fresh.clone())))
-                    sh.push(fresh)
+                if bname != b.name {
+                    body_subs.push((b.name.clone(), Expr.Var(bname.clone())))
+                    sh.push(bname)
                 } else {
                     sh.push(b.name.clone())
                 }
@@ -678,12 +740,11 @@ priv fn subst_expr(e: Expr, subs: Vec<(str, Expr)>, shadow: Vec<str>) -> Expr {
             let sh: Vec<str> = shadow.clone()
             let body_subs: Vec<(str, Expr)> = subs.clone()
             for b in binders {
-                let bname = if subs_mention(subs.clone(), b.name.clone()) { "${b.name}_r" } else { b.name.clone() }
+                let bname = if subs_mention(subs.clone(), b.name.clone()) { fresh_rename_name(b.name.clone(), subs.clone(), sh.clone()) } else { b.name.clone() }
                 out.push(Binder { name: bname.clone(), domain: subst_expr(b.domain.clone(), subs.clone(), shadow.clone()) })
-                if subs_mention(subs.clone(), b.name.clone()) {
-                    let fresh = "${b.name}_r"
-                    body_subs.push((b.name.clone(), Expr.Var(fresh.clone())))
-                    sh.push(fresh)
+                if bname != b.name {
+                    body_subs.push((b.name.clone(), Expr.Var(bname.clone())))
+                    sh.push(bname)
                 } else {
                     sh.push(b.name.clone())
                 }
@@ -695,12 +756,11 @@ priv fn subst_expr(e: Expr, subs: Vec<(str, Expr)>, shadow: Vec<str>) -> Expr {
             let sh: Vec<str> = shadow.clone()
             let body_subs: Vec<(str, Expr)> = subs.clone()
             for b in binders {
-                let bname = if subs_mention(subs.clone(), b.name.clone()) { "${b.name}_r" } else { b.name.clone() }
+                let bname = if subs_mention(subs.clone(), b.name.clone()) { fresh_rename_name(b.name.clone(), subs.clone(), sh.clone()) } else { b.name.clone() }
                 out.push(Binder { name: bname.clone(), domain: subst_expr(b.domain.clone(), subs.clone(), shadow.clone()) })
-                if subs_mention(subs.clone(), b.name.clone()) {
-                    let fresh = "${b.name}_r"
-                    body_subs.push((b.name.clone(), Expr.Var(fresh.clone())))
-                    sh.push(fresh)
+                if bname != b.name {
+                    body_subs.push((b.name.clone(), Expr.Var(bname.clone())))
+                    sh.push(bname)
                 } else {
                     sh.push(b.name.clone())
                 }
@@ -718,7 +778,7 @@ priv fn subst_expr(e: Expr, subs: Vec<(str, Expr)>, shadow: Vec<str>) -> Expr {
             let new_params: Vec<str> = []
             for prm in params.clone() {
                 if subs_mention(subs.clone(), prm.clone()) {
-                    let fresh = "${prm}_r"
+                    let fresh = fresh_rename_name(prm.clone(), subs.clone(), sh.clone())
                     body_subs.push((prm.clone(), Expr.Var(fresh.clone())))
                     sh.push(fresh.clone())
                     new_params.push(fresh)
@@ -782,7 +842,7 @@ priv fn subst_expr(e: Expr, subs: Vec<(str, Expr)>, shadow: Vec<str>) -> Expr {
             let sh: Vec<str> = shadow.clone()
             let cur_subs: Vec<(str, Expr)> = subs.clone()
             for d in defs {
-                let def_nm = if subs_mention(subs.clone(), d.0.clone()) { "${d.0}_r" } else { d.0.clone() }
+                let def_nm = if subs_mention(subs.clone(), d.0.clone()) { fresh_rename_name(d.0.clone(), subs.clone(), sh.clone()) } else { d.0.clone() }
                 let pnames: Vec<str> = []
                 let body_subs: Vec<(str, Expr)> = cur_subs.clone()
                 let psh: Vec<str> = sh.clone()
@@ -791,7 +851,7 @@ priv fn subst_expr(e: Expr, subs: Vec<(str, Expr)>, shadow: Vec<str>) -> Expr {
                     body_subs.push((d.0.clone(), Expr.Var(def_nm.clone())))
                 }
                 for prm in d.1.clone() {
-                    let pnm = if subs_mention(subs.clone(), prm.clone()) { "${prm}_r" } else { prm.clone() }
+                    let pnm = if subs_mention(subs.clone(), prm.clone()) { fresh_rename_name(prm.clone(), subs.clone(), psh.clone()) } else { prm.clone() }
                     if pnm != prm {
                         body_subs.push((prm.clone(), Expr.Var(pnm.clone())))
                     }
