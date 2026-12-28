@@ -3210,6 +3210,18 @@ def wave21_if_branch_precedence_and_init_param_assumptions():
     assert r.returncode == 75, (r.returncode, d)
 
 
+@case
+def wave22_if_else_stops_at_enclosing_bullet_implies():
+    r, d = check_counts(SPEC_DIR / 'Wave22IfBulletImplies.tla',
+                        {'status': 'ok', 'generated': 4, 'distinct': 2},
+                        ['--cfg', str(SPEC_DIR / 'Wave22IfBulletImplies.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Wave22UnchangedAlias.tla',
+                        {'status': 'ok', 'generated': 3, 'distinct': 2},
+                        ['--cfg', str(SPEC_DIR / 'Wave22UnchangedAlias.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
 if __name__ == '__main__':
     sys.exit(main())
 
