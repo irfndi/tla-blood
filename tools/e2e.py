@@ -2970,6 +2970,38 @@ def non_enumerable_state_function_set_errors_like_tlc():
     assert d.get('status') == 'error' and 'cannot be enumerated' in d.get('message', ''), d
 
 
+@case
+def wave16_temporal_if_guard_and_primed_bindings():
+    r, d = check_counts(SPEC_DIR / 'Wave16TemporalIfGuard.tla',
+                        {'status': 'ok', 'generated': 4, 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'Wave16TemporalIfGuard.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Wave16TemporalIfGuardViolated.tla',
+                        {'status': 'liveness', 'name': 'ViolatedProp', 'generated': 4, 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'Wave16TemporalIfGuardViolated.cfg')])
+    assert r.returncode == 13, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Wave16PrimedLetEnabled.tla',
+                        {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'Wave16PrimedLetEnabled.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Wave16PrimedActionLet.tla',
+                        {'status': 'deadlock', 'generated': 3, 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'Wave16PrimedActionLet.cfg')])
+    assert r.returncode == 11, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Wave16OperatorArgPrime.tla',
+                        {'status': 'ok', 'generated': 4, 'distinct': 4},
+                        ['--cfg', str(SPEC_DIR / 'Wave16OperatorArgPrime.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Wave16InstanceActionPrime.tla',
+                        {'status': 'liveness', 'name': 'Both', 'generated': 4, 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'Wave16InstanceActionPrime.cfg')])
+    assert r.returncode == 13, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Wave16SubseteqInit.tla',
+                        {'status': 'ok', 'generated': 68, 'distinct': 8},
+                        ['--cfg', str(SPEC_DIR / 'Wave16SubseteqInit.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
 if __name__ == '__main__':
     sys.exit(main())
 
