@@ -17,7 +17,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 ASSETS = ROOT / "docs" / "assets"
-BLOOD_VERSION = "0.0.25"
+BLOOD_VERSION = "0.0.26"
 
 
 def package_version() -> str:

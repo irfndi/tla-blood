@@ -7,7 +7,7 @@ or `pr_create` with base `main`) and check with `gh pr view <n> --json baseRefNa
 ## Toolchain
 
 ```sh
-export PATH="$HOME/.blood/bin:$PATH"   # Blood 0.0.25
+export PATH="$HOME/.blood/bin:$PATH"   # Blood 0.0.26
 blood build tla_blood.main -o ./tla-blood
 ```
 
