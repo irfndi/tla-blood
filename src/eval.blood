@@ -1088,6 +1088,34 @@ priv fn fast_equal_exprs(m: view Module, env: view Env, l: view Expr, r: view Ex
     }
 }
 
+priv fn fast_bool_binary_view(m: view Module, env: view Env, op: BinOp, l: view Expr, r: view Expr) -> Option<bool> {
+    match op {
+        BinOp.And => match fast_bool_view(m, env, l) {
+            .Some(false) => .Some(false),
+            .Some(true) => fast_bool_view(m, env, r),
+            .None => .None,
+        },
+        BinOp.Or => match fast_bool_view(m, env, l) {
+            .Some(true) => .Some(true),
+            .Some(false) => fast_bool_view(m, env, r),
+            .None => .None,
+        },
+        BinOp.Implies => match fast_bool_view(m, env, l) {
+            .Some(false) => .Some(true),
+            .Some(true) => fast_bool_view(m, env, r),
+            .None => .None,
+        },
+        BinOp.Iff => match fast_bool_view(m, env, l) {
+            .Some(a) => match fast_bool_view(m, env, r) {
+                .Some(b) => .Some(a == b),
+                .None => .None,
+            },
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
 priv fn fast_bool_view(m: view Module, env: view Env, e: view Expr) -> Option<bool> {
     match e {
         Expr.Bool(b) => .Some(b),
@@ -1154,28 +1182,7 @@ priv fn fast_bool_view(m: view Module, env: view Env, e: view Expr) -> Option<bo
             .None => .None,
         },
         Expr.Binary(op, l, r) => match op {
-            BinOp.And => match fast_bool_view(m, env, l) {
-                .Some(false) => .Some(false),
-                .Some(true) => fast_bool_view(m, env, r),
-                .None => .None,
-            },
-            BinOp.Or => match fast_bool_view(m, env, l) {
-                .Some(true) => .Some(true),
-                .Some(false) => fast_bool_view(m, env, r),
-                .None => .None,
-            },
-            BinOp.Implies => match fast_bool_view(m, env, l) {
-                .Some(false) => .Some(true),
-                .Some(true) => fast_bool_view(m, env, r),
-                .None => .None,
-            },
-            BinOp.Iff => match fast_bool_view(m, env, l) {
-                .Some(a) => match fast_bool_view(m, env, r) {
-                    .Some(b) => .Some(a == b),
-                    .None => .None,
-                },
-                .None => .None,
-            },
+            BinOp.And | BinOp.Or | BinOp.Implies | BinOp.Iff => fast_bool_binary_view(m, env, op, l, r),
             BinOp.Eq => fast_equal_exprs(m, env, l, r),
             BinOp.Neq => match fast_equal_exprs(m, env, l, r) {
                 .Some(eq) => .Some(!eq),
@@ -4210,31 +4217,186 @@ priv fn eval_set_map_elem(m: Module, body: view Expr, env: Env) -> Value fails {
     }
 }
 
-priv fn member_in_func_set(needle: Value, dom: Vec<Value>, cod: Vec<Value>) -> bool {
-    let pairs = match needle {
-        Value.Func(pairs) => pairs,
-        Value.Seq(xs) => {
-            let out: Vec<(Value, Value)> = []
-            for i in 0..xs.len() { out.push((Value.Int((i + 1).to_i64()), xs[i].clone())) }
-            out
-        },
-        Value.Tuple(xs) => {
-            let out: Vec<(Value, Value)> = []
-            for i in 0..xs.len() { out.push((Value.Int((i + 1).to_i64()), xs[i].clone())) }
-            out
-        },
-        _ => return false,
-    }
-    if pairs.len() != dom.len() {
-        return false
-    }
-    let ok = true
-    for p in pairs {
-        if !set_contains(dom.clone(), p.0.clone()) || !set_contains(cod.clone(), p.1.clone()) {
-            ok = false
+priv fn set_has_view(items: view Vec<Value>, value: view Value) -> bool {
+    for i in 0..items.len() {
+        if value_eq(items[i], value) {
+            return true
         }
     }
-    ok
+    false
+}
+
+priv fn member_in_func_set(needle: view Value, dom: view Vec<Value>, cod: view Vec<Value>) -> bool {
+    match needle {
+        Value.Func(pairs) => {
+            if pairs.len() != dom.len() {
+                return false
+            }
+            let ok = true
+            for i in 0..pairs.len() {
+                let p = pairs[i]
+                if !set_has_view(dom, p.0) || !set_has_view(cod, p.1) {
+                    ok = false
+                }
+            }
+            ok
+        },
+        Value.Seq(xs) | Value.Tuple(xs) => {
+            if xs.len() != dom.len() {
+                return false
+            }
+            let ok = true
+            for i in 0..xs.len() {
+                if !set_has_view(dom, Value.Int((i + 1).to_i64())) || !set_has_view(cod, xs[i]) {
+                    ok = false
+                }
+            }
+            ok
+        },
+        _ => false,
+    }
+}
+
+priv fn fast_set_operand(m: view Module, env: view Env, e: view Expr, depth: u64) -> Option<Value> {
+    if depth > 6 {
+        return .None
+    }
+    match fast_operand_value(m, env, e) {
+        .Some(v) => return .Some(v),
+        .None => (),
+    }
+    match e {
+        Expr.SetEnum(items) => {
+            let vals: Vec<Value> = []
+            for i in 0..items.len() {
+                match fast_set_operand(m, env, items[i], depth + 1) {
+                    .Some(v) => vals.push(v),
+                    .None => return .None,
+                }
+            }
+            .Some(make_set(vals))
+        },
+        Expr.Binary(op, l, r) => {
+            if binop_alias_def(m, op) is .Some(_) {
+                return .None
+            }
+            match op {
+                BinOp.Union => match (fast_set_operand(m, env, l, depth + 1), fast_set_operand(m, env, r, depth + 1)) {
+                    (.Some(a), .Some(b)) => {
+                        let got: Option<Value> = .None
+                        try {
+                            got = .Some(set_union_value(m, a, b)?)
+                        } catch {
+                            EvalError { .. } => (),
+                        }
+                        got
+                    },
+                    _ => .None,
+                },
+                BinOp.Inter => match (fast_set_operand(m, env, l, depth + 1), fast_set_operand(m, env, r, depth + 1)) {
+                    (.Some(a), .Some(b)) => {
+                        let got: Option<Value> = .None
+                        try {
+                            got = .Some(set_intersect_symbolic(m, a, b)?)
+                        } catch {
+                            EvalError { .. } => (),
+                        }
+                        got
+                    },
+                    _ => .None,
+                },
+                BinOp.Diff => match (fast_set_operand(m, env, l, depth + 1), fast_set_operand(m, env, r, depth + 1)) {
+                    (.Some(a), .Some(b)) => {
+                        let got: Option<Value> = .None
+                        try {
+                            got = .Some(set_diff_value(m, a, b)?)
+                        } catch {
+                            EvalError { .. } => (),
+                        }
+                        got
+                    },
+                    _ => .None,
+                },
+                BinOp.Cartesian => match (fast_set_operand(m, env, l, depth + 1), fast_set_operand(m, env, r, depth + 1)) {
+                    (.Some(Value.Set(a)), .Some(Value.Set(b))) => {
+                        if b.len() > 0 && a.len() > MAX_ENUM_SET / b.len() {
+                            return .None
+                        }
+                        let flatten_left = match l { Expr.Binary(BinOp.Cartesian, _, _) => true, _ => false }
+                        let items: Vec<Value> = []
+                        for xi in 0..a.len() {
+                            for yi in 0..b.len() {
+                                let pair: Vec<Value> = []
+                                if flatten_left {
+                                    match a[xi] {
+                                        Value.Tuple(parts) => { for p in parts { pair.push(p.clone()) } },
+                                        _ => pair.push(a[xi].clone()),
+                                    }
+                                } else {
+                                    pair.push(a[xi].clone())
+                                }
+                                pair.push(b[yi].clone())
+                                items.push(Value.Tuple(pair))
+                            }
+                        }
+                        .Some(make_set(items))
+                    },
+                    _ => .None,
+                },
+                BinOp.Range => match (fast_operand_value(m, env, l), fast_operand_value(m, env, r)) {
+                    (.Some(Value.Int(a)), .Some(Value.Int(b))) => {
+                        if range_too_large(a, b) {
+                            return .None
+                        }
+                        let items: Vec<Value> = []
+                        let i = a
+                        while i <= b {
+                            items.push(Value.Int(i))
+                            i += 1
+                        }
+                        .Some(make_set(items))
+                    },
+                    _ => .None,
+                },
+                _ => .None,
+            }
+        },
+        Expr.OpCall(name, args) => {
+            if name == "SUBSET" && args.len() == 1 && !op_local_has(env, name) && find_with_arity_idx(m, name, 1) is .None {
+                match fast_set_operand(m, env, args[0], depth + 1) {
+                    .Some(v) => match v {
+                        Value.Powerset(_) => .Some(v),
+                        Value.NatSet | Value.IntSet | Value.StrSet => .Some(Value.Powerset(v)),
+                        Value.Set(xs) => {
+                            if xs.len() > 16 || is_symbolic_set(v.clone()) {
+                                .Some(Value.Powerset(v))
+                            } else {
+                                let out: Vec<Value> = []
+                                let total: u64 = 1u64 << xs.len()
+                                let mask: u64 = 0
+                                while mask < total {
+                                    let sub: Vec<Value> = []
+                                    for j in 0..xs.len() {
+                                        if (mask >> j) & 1u64 == 1u64 {
+                                            sub.push(xs[j].clone())
+                                        }
+                                    }
+                                    out.push(make_set(sub))
+                                    mask += 1
+                                }
+                                .Some(make_set(out))
+                            }
+                        },
+                        _ => .None,
+                    },
+                    .None => .None,
+                }
+            } else {
+                .None
+            }
+        },
+        _ => .None,
+    }
 }
 
 /// Decide `needle \in right` without building `right` when it is a function set
@@ -4275,7 +4437,7 @@ priv fn member_in_expr_depth(m: view Module, needle: view Value, right: view Exp
             .None
         },
         Expr.FuncSet(dom_e, cod_e) => {
-            let dom = match fast_operand_value(m, env, dom_e) {
+            let dom = match fast_set_operand(m, env, dom_e, 0) {
                 .Some(Value.Set(items)) => items,
                 .Some(_) => return .None,
                 .None => match eval_single(m, dom_e, env.to_owned())?.value {
@@ -4283,7 +4445,7 @@ priv fn member_in_expr_depth(m: view Module, needle: view Value, right: view Exp
                     _ => return .None,
                 },
             }
-            let cod = match fast_operand_value(m, env, cod_e) {
+            let cod = match fast_set_operand(m, env, cod_e, 0) {
                 .Some(Value.Set(items)) => items,
                 .Some(_) => return .None,
                 .None => match eval_single(m, cod_e, env.to_owned())?.value {
@@ -14111,8 +14273,7 @@ priv fn eval_binary(m: Module, op: BinOp, left: view Expr, right: view Expr, mov
         }
     }
     if op is .And || op is .Or || op is .Implies || op is .Iff {
-        let comp = Expr.Binary(op, left.to_owned(), right.to_owned())
-        match fast_bool_view(m, env, comp) {
+        match fast_bool_binary_view(m, env, op, left, right) {
             .Some(b) => return outcome(Value.Bool(b), env),
             .None => (),
         }
