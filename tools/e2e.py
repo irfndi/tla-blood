@@ -3188,6 +3188,28 @@ def wave20_regressions_property_split_and_interval_sets():
     assert r.returncode == 0, (r.returncode, d)
 
 
+@case
+def wave21_if_branch_precedence_and_init_param_assumptions():
+    r, d = check_counts(SPEC_DIR / 'Wave21IfBranchPrecedence.tla',
+                        {'status': 'ok', 'generated': 6, 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'Wave21IfBranchPrecedence.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Wave21InitParamQuant.tla',
+                        {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'Wave21InitParamQuant.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = json_case(SPEC_DIR / 'Wave21AssumeError.tla',
+                     ['--cfg', str(SPEC_DIR / 'Wave21AssumeError.cfg')])
+    assert d.get('status') == 'error' and 'could not be evaluated' in d.get('message', ''), d
+    assert 'CHOOSE' in d.get('message', ''), d
+    assert r.returncode == 75, (r.returncode, d)
+    r, d = json_case(SPEC_DIR / 'Wave21AssumeLetError.tla',
+                     ['--cfg', str(SPEC_DIR / 'Wave21AssumeLetError.cfg')])
+    assert d.get('status') == 'error' and 'could not be evaluated' in d.get('message', ''), d
+    assert "no field 'missing'" in d.get('message', ''), d
+    assert r.returncode == 75, (r.returncode, d)
+
+
 if __name__ == '__main__':
     sys.exit(main())
 
