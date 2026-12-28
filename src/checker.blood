@@ -1128,8 +1128,107 @@ priv fn spec_subst_expr(e: Expr, subs: Vec<(str, Expr)>) -> Expr {
             }
             Expr.Let(nd, spec_subst_expr(body, subs))
         },
+        Expr.Prime(n) => match spec_subst_lookup(subs.clone(), n.clone()) {
+            .Some(Expr.Var(real)) => Expr.Prime(real.clone()),
+            _ => Expr.Prime(n),
+        },
+        Expr.Field(b, f) => Expr.Field(spec_subst_expr(b, subs), f),
+        Expr.Quant(kind, binders, body) => {
+            let out: Vec<Binder> = []
+            let body_subs: Vec<(str, Expr)> = subs.clone()
+            for b in binders {
+                out.push(Binder { name: b.name.clone(), domain: spec_subst_expr(b.domain.clone(), subs.clone()) })
+                body_subs = spec_subst_without(body_subs, b.name.clone())
+            }
+            Expr.Quant(kind, out, spec_subst_expr(body, body_subs))
+        },
+        Expr.SetFilter(binders, body) => {
+            let out: Vec<Binder> = []
+            let body_subs: Vec<(str, Expr)> = subs.clone()
+            for b in binders {
+                out.push(Binder { name: b.name.clone(), domain: spec_subst_expr(b.domain.clone(), subs.clone()) })
+                body_subs = spec_subst_without(body_subs, b.name.clone())
+            }
+            Expr.SetFilter(out, spec_subst_expr(body, body_subs))
+        },
+        Expr.SetMap(body, binders) => {
+            let out: Vec<Binder> = []
+            let body_subs: Vec<(str, Expr)> = subs.clone()
+            for b in binders {
+                out.push(Binder { name: b.name.clone(), domain: spec_subst_expr(b.domain.clone(), subs.clone()) })
+                body_subs = spec_subst_without(body_subs, b.name.clone())
+            }
+            Expr.SetMap(spec_subst_expr(body, body_subs), out)
+        },
+        Expr.FuncCtor(binders, body) => {
+            let out: Vec<Binder> = []
+            let body_subs: Vec<(str, Expr)> = subs.clone()
+            for b in binders {
+                out.push(Binder { name: b.name.clone(), domain: spec_subst_expr(b.domain.clone(), subs.clone()) })
+                body_subs = spec_subst_without(body_subs, b.name.clone())
+            }
+            Expr.FuncCtor(out, spec_subst_expr(body, body_subs))
+        },
+        Expr.Choose(binders, body) => {
+            let out: Vec<Binder> = []
+            let body_subs: Vec<(str, Expr)> = subs.clone()
+            for b in binders {
+                out.push(Binder { name: b.name.clone(), domain: spec_subst_expr(b.domain.clone(), subs.clone()) })
+                body_subs = spec_subst_without(body_subs, b.name.clone())
+            }
+            Expr.Choose(out, spec_subst_expr(body, body_subs))
+        },
+        Expr.ChooseAny(name, body) => Expr.ChooseAny(name.clone(), spec_subst_expr(body, spec_subst_without(subs, name))),
+        Expr.Lambda(params, body) => {
+            let body_subs: Vec<(str, Expr)> = subs.clone()
+            for p in params { body_subs = spec_subst_without(body_subs, p.clone()) }
+            Expr.Lambda(params, spec_subst_expr(body, body_subs))
+        },
+        Expr.Record(fields) => {
+            let out: Vec<(str, Expr)> = []
+            for f in fields { out.push((f.0.clone(), spec_subst_expr(f.1.clone(), subs.clone()))) }
+            Expr.Record(out)
+        },
+        Expr.RecordSet(fields) => {
+            let out: Vec<(str, Expr)> = []
+            for f in fields { out.push((f.0.clone(), spec_subst_expr(f.1.clone(), subs.clone()))) }
+            Expr.RecordSet(out)
+        },
+        Expr.Except(base, updates) => {
+            let us: Vec<ExceptUpdate> = []
+            for u in updates.clone() {
+                let pth: Vec<ExceptPath> = []
+                for p in u.path.clone() {
+                    match p {
+                        ExceptPath.Index(ie) => pth.push(ExceptPath.Index(spec_subst_expr(ie, subs.clone()))),
+                        ExceptPath.Field(f) => pth.push(ExceptPath.Field(f.clone())),
+                    }
+                }
+                us.push(ExceptUpdate { path: pth, value: spec_subst_expr(u.value.clone(), subs.clone()) })
+            }
+            Expr.Except(spec_subst_expr(base, subs), us)
+        },
+        Expr.Case(arms, default) => {
+            let na: Vec<(Expr, Expr)> = []
+            for a in arms {
+                na.push((spec_subst_expr(a.0.clone(), subs.clone()), spec_subst_expr(a.1.clone(), subs.clone())))
+            }
+            let nd: Option<Expr> = match default {
+                .Some(d) => .Some(spec_subst_expr(d, subs)),
+                .None => .None,
+            }
+            Expr.Case(na, nd)
+        },
+        Expr.FuncSet(a, b) => Expr.FuncSet(spec_subst_expr(a, subs.clone()), spec_subst_expr(b, subs)),
+        Expr.PrimeExpr(inner) => Expr.PrimeExpr(spec_subst_expr(inner, subs)),
         other => other.clone(),
     }
+}
+
+priv fn spec_subst_without(subs: Vec<(str, Expr)>, name: str) -> Vec<(str, Expr)> {
+    let out: Vec<(str, Expr)> = []
+    for s in subs { if s.0 != name { out.push(s.clone()) } }
+    out
 }
 
 priv fn spec_local_def(lets: view Vec<(str, Vec<str>, Expr)>, name: str, arity: u64) -> Option<(Vec<str>, Expr)> {
