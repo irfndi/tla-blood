@@ -2843,6 +2843,14 @@ def wave8_state_scan_hashes_lazy_and_nested_values():
 
 
 @case
+def large_range_quantify_and_cardinality_do_not_enumerate():
+    r, d = check_counts(SPEC_DIR / 'LargeRangeQuantify.tla',
+                        {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'LargeRangeQuantify.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
+@case
 def non_enumerable_state_function_set_errors_like_tlc():
     r, d = json_case(SPEC_DIR / 'StateEnumerationError.tla',
                      ['--cfg', str(SPEC_DIR / 'StateEnumerationError.cfg')])
