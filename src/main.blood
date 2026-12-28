@@ -5025,7 +5025,9 @@ priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs
     let module = with_intern_tokens(module.clone())
     let assume_deadlock = cfg.check_deadlock && !opts.disable_deadlock
     let assume_mode = if opts.generate { "generate" } else if opts.simulate { "simulate" } else { "bfs" }
-    match check_assumptions(module.clone(), assume_deadlock, assume_mode, opts.workers) {
+    let assume_res = eval_assumptions(module.clone(), assume_deadlock, assume_mode, opts.workers)
+    let assume_regs: Vec<(str, Value)> = assume_res.1.clone()
+    match assume_res.0 {
         .Some(amsg) => {
             let astat = if amsg.contains("could not be evaluated") { Status.Error } else { Status.Assumption }
             let ar = CheckResult {
@@ -5305,6 +5307,7 @@ priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs
                         prop_action: split.action.clone(),
                         swallow_next_errors: true,
                         possible: cfg.possible.clone(),
+                        initial_regs: assume_regs.clone(),
                     }
                     let use_single_graph = opts.depth == 0 && !opts.continue_flag && cfg.constraints.len() == 0 && cfg.action_constraints.len() == 0 && !spec_uses_tlc_registers(spec_text.clone())
                     let early_result: Option<CheckResult> = .None
@@ -5325,6 +5328,7 @@ priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs
                             prop_action: split.action.clone(),
                             swallow_next_errors: false,
                             possible: cfg.possible.clone(),
+                            initial_regs: assume_regs.clone(),
                         }
                         try {
                             let g = build_graph(module.clone(), opts.max_states, init_name.clone(), next_name.clone(), gcfg)?
@@ -5388,6 +5392,7 @@ priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs
                                 prop_state: split.state.clone(),
                                 prop_action: split.action.clone(),
                                 possible: [],
+                                initial_regs: assume_regs.clone(),
                             }
                             let base = try {
                                 check_with_config_parallel(module.clone(), invariants.clone(), opts.max_states, init_name.clone(), next_name.clone(), basecfg)?
@@ -5450,6 +5455,7 @@ priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs
                         continue_on_violation: opts.continue_flag,
                         workers: opts.workers,
                         possible: cfg.possible.clone(),
+                        initial_regs: assume_regs.clone(),
                     }
                     check_with_config_parallel(module.clone(), invariants, opts.max_states, init_name, next_name, ccfg)?
                 } catch {
@@ -5472,6 +5478,7 @@ priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs
                         continue_on_violation: false,
                         workers: opts.workers,
                         possible: [],
+                        initial_regs: assume_regs.clone(),
                     }
                     let g = build_graph(module.clone(), opts.max_states, init_name.clone(), next_name.clone(), dcfg)?
                     graph_opt = .Some(g.clone())

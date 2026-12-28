@@ -451,6 +451,7 @@ pub struct CheckCfg {
     pub prop_action: Vec<(str, Expr)> = []
     pub swallow_next_errors: bool = false
     pub possible: Vec<str> = []
+    pub initial_regs: Vec<(str, Value)> = []
 }
 
 priv fn default_check_cfg(check_deadlock: bool) -> CheckCfg {
@@ -2364,7 +2365,8 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
     let max_depth = cfg.max_depth
     let cont = cfg.continue_on_violation
     let violations: Vec<Violation> = []
-    let regs: Vec<(str, Value)> = []
+    let init_regs: Vec<(str, Value)> = cfg.initial_regs.clone()
+    let regs: Vec<(str, Value)> = cfg.initial_regs.clone()
     let nodes: Vec<Node> = []
     let queue: Vec<u64> = []
     let seen: Map<str, u64> = Map.new()
@@ -2384,38 +2386,40 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
         },
     }
     for st0 in inits {
-        regs = merge_tlc_regs(regs, st0.tlc.clone())
-        let cok = try { constraint_holds(m, constraints.clone(), st0, 1u64)? } catch {
+        let stt = st0.clone()
+        stt.tlc = merge_tlc_regs(init_regs.clone(), stt.tlc.clone())
+        regs = merge_tlc_regs(regs, stt.tlc.clone())
+        let cok = try { constraint_holds(m, constraints.clone(), stt, 1u64)? } catch {
             EvalError { message } => {
-                if is_assert_failure(message.clone()) { return eval_error_at(message, generated, nodes.len(), queue.len() - head, 1, [st0.clone()]) }
+                if is_assert_failure(message.clone()) { return eval_error_at(message, generated, nodes.len(), queue.len() - head, 1, [stt.clone()]) }
                 fail EvalError { message }
             },
         }
         if cok && possible_state.len() > 0 {
-            poss_counts = track_state_possibles(m, possible_state, state_env_at(m, st0.clone(), 1u64), poss_counts)?
+            poss_counts = track_state_possibles(m, possible_state, state_env_at(m, stt.clone(), 1u64), poss_counts)?
         }
-        let h0: u64 = if cok && fast_id { st0.hash } else { 0u64 }
+        let h0: u64 = if cok && fast_id { stt.hash } else { 0u64 }
         let st = if cok {
             if fast_id {
-                let sx = st0
+                let sx = stt
                 sx.key = "k${h0}"
                 sx
             } else {
-                let rawk = "1:${raw_state_key(m, st0.values)}"
+                let rawk = "1:${raw_state_key(m, stt.values)}"
                 let k = match old_key_cache.lookup(rawk) {
                     .Some(x) => x,
                     .None => {
-                        let x = identity_key(m, st0.clone(), view.clone(), sym.clone(), 1u64)?
+                        let x = identity_key(m, stt.clone(), view.clone(), sym.clone(), 1u64)?
                         old_key_cache.insert(rawk, x.clone())
                         x
                     },
                 }
-                let sx = st0
+                let sx = stt
                 sx.key = k
                 sx
             }
         } else {
-            let sx = st0
+            let sx = stt
             sx.key = ""
             sx
         }

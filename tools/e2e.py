@@ -3246,6 +3246,34 @@ def wave23_keyword_subscript_and_lockhs_alias():
     assert r.returncode == 0, (r.returncode, d)
 
 
+@case
+def wave23_error_semantics():
+    r, d = check_counts(SPEC_DIR / 'Wave23EmptyChoose.tla',
+                        {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'Wave23EmptyChoose.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Wave23TupleBinderFunc.tla',
+                        {'status': 'deadlock', 'generated': 3, 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'Wave23TupleBinderFunc.cfg')])
+    assert r.returncode == 11, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Wave23LambdaClosure.tla',
+                        {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'Wave23LambdaClosure.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Wave23QualifiedOpProperty.tla',
+                        {'status': 'ok', 'generated': 4, 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'Wave23QualifiedOpProperty.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Wave23AssumeRegisters.tla',
+                        {'status': 'ok', 'generated': 3, 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'Wave23AssumeRegisters.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Wave23PossibleCounts.tla',
+                        {'status': 'ok', 'generated': 13, 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'Wave23PossibleCounts.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
 if __name__ == '__main__':
     sys.exit(main())
 
