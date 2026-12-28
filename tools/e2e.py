@@ -2883,6 +2883,22 @@ def wave11_guard_call_disjunction_keeps_state_counts():
 
 
 @case
+def wave12_single_outcome_or_and_keep_state_counts():
+    r, d = check_counts(SPEC_DIR / 'Wave12SingleOutcome.tla',
+                        {'status': 'ok', 'generated': 9, 'distinct': 8},
+                        ['--cfg', str(SPEC_DIR / 'Wave12SingleOutcome.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
+@case
+def wave12_single_outcome_or_error_still_propagates():
+    r, d = json_case(SPEC_DIR / 'Wave12SingleOutcomeError.tla',
+                     ['--cfg', str(SPEC_DIR / 'Wave12SingleOutcomeError.cfg')])
+    assert r.returncode == 75, (r.returncode, d)
+    assert d.get('status') == 'error' and 'requires booleans' in d.get('message', ''), d
+
+
+@case
 def wave9_10_builtin_and_except_field_regressions():
     r, d = check_counts(SPEC_DIR / 'Wave9CombiChoose.tla',
                         {'status': 'ok', 'generated': 0, 'distinct': 0},
