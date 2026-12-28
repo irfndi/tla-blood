@@ -1106,6 +1106,30 @@ priv fn fast_bool_view(m: view Module, env: view Env, e: view Expr) -> Option<bo
             .None => .None,
         },
         Expr.OpCall(name, args) => {
+            if (name == "__JUNC_AND__" || name == "__JUNC_OR__") && args.len() >= 1 {
+                if args.len() == 1 {
+                    return fast_bool_view(m, env, args[0])
+                }
+                if name == "__JUNC_AND__" {
+                    for a in args {
+                        match fast_bool_view(m, env, a) {
+                            .Some(false) => return .Some(false),
+                            .Some(true) => (),
+                            .None => return .None,
+                        }
+                    }
+                    return .Some(true)
+                } else {
+                    for a in args {
+                        match fast_bool_view(m, env, a) {
+                            .Some(true) => return .Some(true),
+                            .Some(false) => (),
+                            .None => return .None,
+                        }
+                    }
+                    return .Some(false)
+                }
+            }
             if args.len() == 1 && !op_local_has(env, name) {
                 match find_with_arity_idx(m, name, 1) {
                     .Some(fi) => {
@@ -4077,6 +4101,14 @@ priv fn eval_record_set(m: Module, fields: Vec<(str, Expr)>, env: Env) -> Vec<Ou
 }
 
 priv fn eval_func_set(m: Module, domain: view Expr, codomain: view Expr, env: Env) -> Vec<Outcome> fails { EvalError } {
+    match codomain {
+        Expr.SetEnum(items) => if items.len() == 0 {
+            let dom_empty = match domain { Expr.SetEnum(ds) => ds.len() == 0, _ => false }
+            if dom_empty { return outcome(make_set([make_func([])]), env.clone()) }
+            return outcome(make_set([]), env.clone())
+        },
+        _ => (),
+    }
     let do_ = eval_single(m, domain, env.clone())?
     let co = eval_single(m, codomain, do_.env.clone())?
     let dom_v = do_.value.clone()
@@ -4128,6 +4160,12 @@ priv fn eval_func_set(m: Module, domain: view Expr, codomain: view Expr, env: En
 priv fn eval_set_map_elem(m: Module, body: view Expr, env: Env) -> Value fails { EvalError } {
     match body {
         Expr.FuncSet(d, c) => {
+            match c.clone() {
+                Expr.SetEnum(items) => if items.len() == 0 {
+                    return make_set([])
+                },
+                _ => (),
+            }
             let do_ = eval_single(m, d.clone(), env.clone())?
             let co = eval_single(m, c.clone(), do_.env.clone())?
             let dom_v = do_.value.clone()
@@ -5781,20 +5819,493 @@ priv fn find_infix_alias_def(m: view Module, name: str) -> Option<Def> {
     .None
 }
 
+priv fn find_local_op_lambda(e: view Expr, sel: str) -> Option<Expr> {
+    match e {
+        Expr.OpCall(n, a) => {
+            if n == "__LABEL__" && a.len() == 2 {
+                return find_local_op_lambda(a[1], sel)
+            }
+            if n == "__SCOPE__" && a.len() == 2 {
+                match find_local_op_lambda(a[1], sel.clone()) {
+                    .Some(x) => return .Some(x),
+                    .None => (),
+                }
+            }
+            for x in a {
+                match find_local_op_lambda(x, sel.clone()) { .Some(y) => return .Some(y), .None => () }
+            }
+            .None
+        },
+        Expr.Apply(f, a) => {
+            match find_local_op_lambda(f, sel.clone()) { .Some(y) => return .Some(y), .None => () }
+            for x in a {
+                match find_local_op_lambda(x, sel.clone()) { .Some(y) => return .Some(y), .None => () }
+            }
+            .None
+        },
+        Expr.Binary(_, l, r) => {
+            match find_local_op_lambda(l, sel.clone()) { .Some(y) => return .Some(y), .None => () }
+            find_local_op_lambda(r, sel)
+        },
+        Expr.Unary(_, x) | Expr.Always(x) | Expr.Eventually(x) | Expr.PrimeExpr(x) | Expr.Unchanged(x) | Expr.ActionOp(x, _) | Expr.Field(x, _) => find_local_op_lambda(x, sel),
+        Expr.If(c, t, f) => {
+            match find_local_op_lambda(c, sel.clone()) { .Some(y) => return .Some(y), .None => () }
+            match find_local_op_lambda(t, sel.clone()) { .Some(y) => return .Some(y), .None => () }
+            find_local_op_lambda(f, sel)
+        },
+        Expr.Tuple(items) | Expr.SetEnum(items) => {
+            for x in items {
+                match find_local_op_lambda(x, sel.clone()) { .Some(y) => return .Some(y), .None => () }
+            }
+            .None
+        },
+        Expr.Record(fields) | Expr.RecordSet(fields) => {
+            for f in fields {
+                match find_local_op_lambda(f.1, sel.clone()) { .Some(y) => return .Some(y), .None => () }
+            }
+            .None
+        },
+        Expr.Let(defs, body) => {
+            for d in defs {
+                let dn = d.0.clone()
+                let matches = dn == sel || dn == "infix:${sel}" || dn == "infix:(${sel})"
+                if matches {
+                    if d.1.len() > 0 {
+                        return .Some(Expr.Lambda(d.1.clone(), d.2.clone()))
+                    }
+                    return .Some(d.2.clone())
+                }
+            }
+            for d in defs {
+                match find_local_op_lambda(d.2, sel.clone()) { .Some(y) => return .Some(y), .None => () }
+            }
+            find_local_op_lambda(body, sel)
+        },
+        Expr.Quant(_, binders, body) | Expr.SetFilter(binders, body) | Expr.SetMap(body, binders) | Expr.FuncCtor(binders, body) | Expr.Choose(binders, body) => {
+            for b in binders {
+                match find_local_op_lambda(b.domain, sel.clone()) { .Some(y) => return .Some(y), .None => () }
+            }
+            find_local_op_lambda(body, sel)
+        },
+        Expr.ChooseAny(_, body) | Expr.Lambda(_, body) => find_local_op_lambda(body, sel),
+        Expr.Except(base, updates) => {
+            match find_local_op_lambda(base, sel.clone()) { .Some(y) => return .Some(y), .None => () }
+            for u in updates {
+                match find_local_op_lambda(u.value, sel.clone()) { .Some(y) => return .Some(y), .None => () }
+            }
+            .None
+        },
+        Expr.Case(arms, default) => {
+            for a in arms {
+                match find_local_op_lambda(a.0, sel.clone()) { .Some(y) => return .Some(y), .None => () }
+                match find_local_op_lambda(a.1, sel.clone()) { .Some(y) => return .Some(y), .None => () }
+            }
+            match default {
+                .Some(d) => find_local_op_lambda(d, sel),
+                .None => .None,
+            }
+        },
+        Expr.FuncSet(a, b) => {
+            match find_local_op_lambda(a, sel.clone()) { .Some(y) => return .Some(y), .None => () }
+            find_local_op_lambda(b, sel)
+        },
+        _ => .None,
+    }
+}
+
+priv fn lift_selector_operator(m: Module, x: Expr) -> Option<Expr> {
+    match x.clone() {
+        Expr.Lambda(_, _) => .Some(x.clone()),
+        Expr.FuncCtor(binders, body) => .Some(Expr.Lambda(binder_names(binders), body.clone())),
+        Expr.Quant(_, binders, body) | Expr.SetFilter(binders, body) | Expr.SetMap(body, binders) | Expr.Choose(binders, body) => .Some(Expr.Lambda(binder_names(binders), body.clone())),
+        Expr.Var(n) => .Some(Expr.Var(n.clone())),
+        _ => .None,
+    }
+}
+
+priv fn prefix_names(pre: Vec<str>, rest: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in pre { out.push(x.clone()) }
+    for x in rest { out.push(x.clone()) }
+    out
+}
+
+priv fn strip_to_lambda(m: Module, e: view Expr, depth: u64) -> (Vec<str>, Expr) {
+    if depth > 24 { return ([], e.to_owned()) }
+    match e {
+        Expr.OpCall(n, a) => {
+            if n == "__LABEL__" && a.len() == 2 {
+                return strip_to_lambda(m, a[1], depth + 1)
+            }
+            if n == "__SCOPE__" && a.len() == 2 {
+                return strip_to_lambda(m, a[1], depth + 1)
+            }
+            match m.find(n.clone()) {
+                .Some(d) => {
+                    if d.params.len() == a.len() {
+                        let subs: Vec<(str, Expr)> = []
+                        for i in 0..a.len() { subs.push((d.params[i].clone(), a[i].clone())) }
+                        let b = subst_expr(d.body.clone(), subs, [])
+                        strip_to_lambda(m, b, depth + 1)
+                    } else {
+                        ([], e.to_owned())
+                    }
+                },
+                .None => ([], e.to_owned()),
+            }
+        },
+        Expr.Var(n) => {
+            match m.find(n.clone()) {
+                .Some(d) => {
+                    let pre: Vec<str> = []
+                    for p in d.params.clone() { pre.push(p.clone()) }
+                    let (rest, body) = strip_to_lambda(m, d.body.clone(), depth + 1)
+                    (prefix_names(pre, rest), body)
+                },
+                .None => ([], e.to_owned()),
+            }
+        },
+        Expr.Apply(f, a) => {
+            match f.clone() {
+                Expr.Var(n) => match m.find(n.clone()) {
+                    .Some(d) => {
+                        if d.params.len() == a.len() {
+                            let subs: Vec<(str, Expr)> = []
+                            for i in 0..a.len() { subs.push((d.params[i].clone(), a[i].clone())) }
+                            let b = subst_expr(d.body.clone(), subs, [])
+                            strip_to_lambda(m, b, depth + 1)
+                        } else {
+                            ([], e.to_owned())
+                        }
+                    },
+                    .None => ([], e.to_owned()),
+                },
+                _ => ([], e.to_owned()),
+            }
+        },
+        Expr.FuncCtor(binders, body) | Expr.Quant(_, binders, body) | Expr.SetFilter(binders, body) | Expr.SetMap(body, binders) | Expr.Choose(binders, body) => {
+            let pre = binder_names(binders)
+            let (rest, b2) = strip_to_lambda(m, body, depth + 1)
+            (prefix_names(pre, rest), b2)
+        },
+        Expr.ChooseAny(nm, body) => {
+            let pre: Vec<str> = []
+            pre.push(nm.clone())
+            let (rest, b2) = strip_to_lambda(m, body, depth + 1)
+            (prefix_names(pre, rest), b2)
+        },
+        Expr.Lambda(ps, body) => {
+            let (rest, b2) = strip_to_lambda(m, body, depth + 1)
+            (prefix_names(ps.clone(), rest), b2)
+        },
+        _ => ([], e.to_owned()),
+    }
+}
+
+priv fn flatten_sel_chain(e: view Expr) -> Option<(Expr, Vec<str>)> {
+    match e {
+        Expr.OpCall(n, args) => {
+            if n == "!" && args.len() == 2 {
+                match args[1].clone() {
+                    Expr.Str(sv) => {
+                        let inner = flatten_sel_chain(args[0])?
+                        let (b, plist) = inner
+                        let out: Vec<str> = []
+                        for x in plist { out.push(x.clone()) }
+                        out.push(sv.clone())
+                        .Some((b, out))
+                    },
+                    _ => .Some((e.to_owned(), [])),
+                }
+            } else {
+                .Some((e.to_owned(), []))
+            }
+        },
+        _ => .Some((e.to_owned(), [])),
+    }
+}
+
+priv fn finish_lambda_expr(m: Module, e: view Expr, names: view Vec<str>, depth: u64) -> (Vec<str>, Expr) {
+    let out: Vec<str> = []
+    for x in names { out.push(x.clone()) }
+    let cur = e.to_owned()
+    let done = false
+    let d: u64 = depth
+    while !done && d < 32 {
+        match cur.clone() {
+            Expr.OpCall(nm, a) => {
+                if nm == "__LABEL__" && a.len() == 2 {
+                    cur = a[1].clone()
+                } else {
+                    done = true
+                }
+            },
+            Expr.Quant(_, binders, body) | Expr.SetFilter(binders, body) | Expr.SetMap(body, binders) | Expr.FuncCtor(binders, body) | Expr.Choose(binders, body) => {
+                for nm in binder_names(binders) { out.push(nm.clone()) }
+                cur = body.clone()
+            },
+            Expr.ChooseAny(nm, body) => {
+                out.push(nm.clone())
+                cur = body.clone()
+            },
+            Expr.Lambda(ps, body) => {
+                for p in ps.clone() { out.push(p.clone()) }
+                cur = body.clone()
+            },
+            _ => done = true,
+        }
+    }
+    (out, cur)
+}
+
+priv fn traverse_sel_lambda(m: Module, e: view Expr, sels: view Vec<str>, names: view Vec<str>, depth: u64) -> Option<(Vec<str>, Expr)> {
+    if depth > 32 { return .None }
+    if sels.len() == 0 {
+        let fin = finish_lambda_expr(m, e, names, 0)
+        return .Some(fin)
+    }
+    let sel = sels[0].clone()
+    let rest: Vec<str> = []
+    for i in 1..sels.len() { rest.push(sels[i].clone()) }
+    if sel == ":" || sel == "@" {
+        return traverse_sel_lambda(m, e, rest, names, depth + 1)
+    }
+    match e {
+        Expr.OpCall(nm, a) => {
+            if nm == "__LABEL__" && a.len() == 2 {
+                let lname = match a[0] { Expr.Str(s) => s.clone(), _ => "".clone() }
+                if lname == sel {
+                    return traverse_sel_lambda(m, a[1], rest, names, depth + 1)
+                }
+                return traverse_sel_lambda(m, a[1], sels, names, depth + 1)
+            }
+            if nm == "__SCOPE__" && a.len() == 2 {
+                return traverse_sel_lambda(m, a[1], sels, names, depth + 1)
+            }
+            match select_label_or_name(m, e, sel.clone()) {
+                .Some(x) => return traverse_sel_lambda(m, x, rest, names, depth + 1),
+                .None => (),
+            }
+            match select_pos_expr(m, e, sel) {
+                .Some(x) => return traverse_sel_lambda(m, x, rest, names, depth + 1),
+                .None => .None,
+            }
+        },
+        Expr.Let(defs, body) => {
+            let found_idx: i64 = -1
+            for i in 0..defs.len() {
+                let dn = defs[i].0.clone()
+                let matches = dn == sel || dn == "infix:${sel}" || dn == "infix:(${sel})"
+                if found_idx < 0 && matches { found_idx = i.to_i64() }
+            }
+            if found_idx >= 0 {
+                let d = defs[found_idx.to_u64()]
+                let n2: Vec<str> = []
+                for x in names { n2.push(x.clone()) }
+                for x in d.1.clone() { n2.push(x.clone()) }
+                let dbody = d.2.clone()
+                return traverse_sel_lambda(m, dbody, rest, n2, depth + 1)
+            }
+            traverse_sel_lambda(m, body, sels, names, depth + 1)
+        },
+        Expr.Quant(_, binders, body) | Expr.SetFilter(binders, body) | Expr.SetMap(body, binders) | Expr.FuncCtor(binders, body) | Expr.Choose(binders, body) => {
+            let n2: Vec<str> = []
+            for x in names { n2.push(x.clone()) }
+            for x in binder_names(binders) { n2.push(x.clone()) }
+            traverse_sel_lambda(m, body, sels, n2, depth + 1)
+        },
+        Expr.ChooseAny(nm, body) => {
+            let n2: Vec<str> = []
+            for x in names { n2.push(x.clone()) }
+            n2.push(nm.clone())
+            traverse_sel_lambda(m, body, sels, n2, depth + 1)
+        },
+        _ => {
+            match select_label_or_name(m, e, sel.clone()) {
+                .Some(x) => return traverse_sel_lambda(m, x, rest, names, depth + 1),
+                .None => (),
+            }
+            match select_pos_expr(m, e, sel) {
+                .Some(x) => traverse_sel_lambda(m, x, rest, names, depth + 1),
+                .None => .None,
+            }
+        },
+    }
+}
+
+priv fn expand_lambda_def(d: Def, bargs: view Vec<Expr>) -> (Vec<str>, Expr) {
+    let params: Vec<str> = []
+    if bargs.len() == 0 {
+        for p in d.params.clone() { params.push(p.clone()) }
+        return (params, d.body.clone())
+    }
+    let subs: Vec<(str, Expr)> = []
+    for i in 0..bargs.len() {
+        if i < d.params.len() { subs.push((d.params[i].clone(), bargs[i].clone())) }
+    }
+    let body = subst_expr(d.body.clone(), subs, [])
+    for i in bargs.len()..d.params.len() { params.push(d.params[i].clone()) }
+    (params, body)
+}
+
+priv fn chain_lambda(m: Module, a: view Expr) -> Option<Expr> {
+    let flat = flatten_sel_chain(a)?
+    let (base, sels) = flat
+    if sels.len() < 1 { return .None }
+    let bname = match base.clone() {
+        Expr.Var(n) => n.clone(),
+        Expr.OpCall(n, _) => n.clone(),
+        _ => "".clone(),
+    }
+    if bname.len() == 0 { return .None }
+    let base_args: Vec<Expr> = match base.clone() {
+        Expr.OpCall(_, bargs) => {
+            let out: Vec<Expr> = []
+            for x in bargs { out.push(x.clone()) }
+            out
+        },
+        _ => [],
+    }
+    let at_idx: i64 = -1
+    for i in 0..sels.len() {
+        if sels[i] == "@" && at_idx < 0 { at_idx = i.to_i64() }
+    }
+    if at_idx >= 0 && at_idx.to_u64() + 1 < sels.len() {
+        if sels.len() < 2 { return .None }
+        let ai = at_idx.to_u64()
+        let trail: Vec<str> = []
+        for i in ai + 1..sels.len() { trail.push(sels[i].clone()) }
+        let fullname = bname
+        for i in 0..ai { fullname = "${fullname}!${sels[i]}" }
+        let d = match find_qualified_variants(m, fullname) {
+            .Some(d) => d,
+            .None => return .None,
+        }
+        let ex = expand_lambda_def(d, base_args)
+        let (ns, body) = traverse_sel_lambda(m, ex.1.clone(), trail, ex.0, 0)?
+        if ns.len() == 0 { return .None }
+        return .Some(Expr.Lambda(ns, body))
+    }
+    let k: i64 = sels.len().to_i64()
+    while k >= 0 {
+        let ku = k.to_u64()
+        let fullname = bname.clone()
+        for i in 0..ku { fullname = "${fullname}!${sels[i]}" }
+        match find_qualified_variants(m, fullname) {
+            .Some(d) => {
+                if ku < sels.len() {
+                    let trail: Vec<str> = []
+                    for i in ku..sels.len() { trail.push(sels[i].clone()) }
+                    let ex = expand_lambda_def(d, base_args)
+                    match traverse_sel_lambda(m, ex.1.clone(), trail, ex.0, 0) {
+                        .Some(res) => {
+                            let (ns, body) = res
+                            if ns.len() > 0 { return .Some(Expr.Lambda(ns, body)) }
+                        },
+                        .None => (),
+                    }
+                }
+            },
+            .None => (),
+        }
+        k = k - 1
+    }
+    .None
+}
+
+priv fn selector_operator_arg(m: Module, a: view Expr) -> Option<Expr> {
+    match a {
+        Expr.OpCall(n, args) => {
+            if n == "!" && args.len() == 2 {
+                match chain_lambda(m, a) {
+                    .Some(op) => return .Some(op),
+                    .None => (),
+                }
+                let sel = match args[1].clone() { Expr.Str(sv) => sv.clone(), _ => "".clone() }
+                if sel == "@" {
+                    let (lnames, lb) = strip_to_lambda(m, args[0], 0)
+                    if lnames.len() > 0 { return .Some(Expr.Lambda(lnames, lb.clone())) }
+                    match resolve_selector_expr(m, args[0].clone(), 0) {
+                        .Some(hres) => match lift_selector_operator(m, hres.clone()) {
+                            .Some(op) => return .Some(op),
+                            .None => (),
+                        },
+                        .None => (),
+                    }
+                }
+                // Operator definition with formal parameters used as selector source.
+                match args[0].clone() {
+                    Expr.Var(vn) => {
+                        match m.find(vn.clone()) {
+                            .Some(d) => {
+                                if d.params.len() > 0 && sel.len() > 0 && sel != ":" && sel != "@" {
+                                    let chosen: Option<Expr> = match select_label_or_name(m, d.body.clone(), sel.clone()) {
+                                        .Some(x) => .Some(x),
+                                        .None => select_pos_expr(m, d.body.clone(), sel.clone()),
+                                    }
+                                    match chosen {
+                                        .Some(x) => return .Some(Expr.Lambda(d.params.clone(), x.clone())),
+                                        .None => (),
+                                    }
+                                }
+                            },
+                            .None => (),
+                        }
+                    },
+                    _ => (),
+                }
+                // Local operator selection like Opr!:!Twice
+                match resolve_selector_expr(m, Expr.OpCall(n.clone(), owned_exprs(args)), 0) {
+                    .Some(res) => match lift_selector_operator(m, res.clone()) {
+                        .Some(op) => return .Some(op),
+                        .None => (),
+                    },
+                    .None => (),
+                }
+                let head_res = match resolve_selector_expr(m, args[0].clone(), 0) {
+                    .Some(h) => h,
+                    .None => resolve_sel_target(m, args[0].clone(), 0),
+                };
+                match find_local_op_lambda(head_res, sel) {
+                    .Some(op) => return .Some(op),
+                    .None => (),
+                }
+            }
+            .None
+        },
+        Expr.Apply(f, args) => {
+            match resolve_selector_expr(m, a.clone(), 0) {
+                .Some(res) => return lift_selector_operator(m, res.clone()),
+                .None => (),
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
 priv fn op_arg_expr(m: view Module, env: view Env, a: view Expr) -> Option<Expr> {
     match a {
         Expr.Lambda(_, _) => .Some(a.to_owned()),
         Expr.OpCall(n, a) => {
             if n == "!" {
-                match flatten_qual_call(Expr.OpCall(n.clone(), a.clone())) {
-                    .Some((joined, _)) => {
-                        if m.find(joined.clone()) is .Some(_) || is_standard_base(one_segment(joined.clone())) {
-                            .Some(Expr.OpCall(n.clone(), a.clone()))
-                        } else {
-                            .None
+                match selector_operator_arg(m, Expr.OpCall(n.clone(), owned_exprs(a))) {
+                    .Some(op) => .Some(op.clone()),
+                    .None => {
+                        match flatten_qual_call(Expr.OpCall(n.clone(), a.clone())) {
+                            .Some((joined, _)) => {
+                                if m.find(joined.clone()) is .Some(_) || is_standard_base(one_segment(joined.clone())) {
+                                    .Some(Expr.OpCall(n.clone(), a.clone()))
+                                } else {
+                                    match find_qualified_variants(m, joined.clone()) {
+                                        .Some(_) => .Some(Expr.OpCall(n.clone(), a.clone())),
+                                        .None => .None,
+                                    }
+                                }
+                            },
+                            .None => .None,
                         }
                     },
-                    .None => .None,
                 }
             } else {
                 .None
@@ -6309,7 +6820,16 @@ priv fn eval_op_call_generic(m: Module, name: str, args: view Vec<Expr>, move en
                     if expr_arg_is_unbound(m, env, a) { sym_unbound = true }
                 }
             }
-            if sym_unbound && m.defs[idx].params.len() == args.len() && m.defs[idx].params.len() > 0 {
+            let call_has_oparg = false
+            for i in 0..args.len() {
+                if !call_has_oparg {
+                    match op_arg_expr(m, env, args[i]) {
+                        .Some(_) => call_has_oparg = true,
+                        .None => (),
+                    }
+                }
+            }
+            if sym_unbound && !call_has_oparg && m.defs[idx].params.len() == args.len() && m.defs[idx].params.len() > 0 {
                 let subs: Vec<(str, Expr)> = []
                 for i in 0..args.len() {
                     subs.push((m.defs[idx].params[i].clone(), args[i].clone()))
@@ -6489,7 +7009,949 @@ priv fn tlc_cache_const(m: Module, e: view Expr, env: view Env, depth: u64) -> b
     }
 }
 
+priv fn unwrap_label_expr(e: view Expr) -> Expr {
+    match e {
+        Expr.OpCall(n, a) => if n == "__LABEL__" && a.len() == 2 { unwrap_label_expr(a[1]) } else { e.to_owned() },
+        _ => e.to_owned(),
+    }
+}
+
+priv fn owned_exprs(a: view Vec<Expr>) -> Vec<Expr> {
+    let out: Vec<Expr> = []
+    for x in a { out.push(x.clone()) }
+    out
+}
+
+priv fn find_label_expr(e: view Expr, name: str) -> Option<Expr> {
+    match e {
+        Expr.OpCall(n, a) => {
+            if n == "__LABEL__" && a.len() == 2 {
+                match a[0] {
+                    Expr.Str(s) => if s == name { return .Some(a[1].clone()) },
+                    _ => (),
+                }
+            }
+            if n == "__SCOPE__" && a.len() == 2 {
+                match find_label_expr(a[1], name.clone()) {
+                    .Some(f) => return .Some(scope_wrap(a[0], f.clone())),
+                    .None => (),
+                }
+            }
+            for x in a {
+                match find_label_expr(x, name.clone()) {
+                    .Some(f) => return .Some(f),
+                    .None => (),
+                }
+            }
+            .None
+        },
+        Expr.Apply(f, a) => {
+            match find_label_expr(f, name.clone()) { .Some(x) => return .Some(x), .None => () }
+            for x in a {
+                match find_label_expr(x, name.clone()) { .Some(y) => return .Some(y), .None => () }
+            }
+            .None
+        },
+        Expr.Binary(_, l, r) => {
+            match find_label_expr(l, name.clone()) { .Some(x) => return .Some(x), .None => () }
+            find_label_expr(r, name)
+        },
+        Expr.Unary(_, x) => find_label_expr(x, name),
+        Expr.If(c, t, f) => {
+            match find_label_expr(c, name.clone()) { .Some(x) => return .Some(x), .None => () }
+            match find_label_expr(t, name.clone()) { .Some(x) => return .Some(x), .None => () }
+            find_label_expr(f, name)
+        },
+        Expr.Tuple(items) | Expr.SetEnum(items) => {
+            for x in items {
+                match find_label_expr(x, name.clone()) { .Some(f) => return .Some(f), .None => () }
+            }
+            .None
+        },
+        Expr.Record(fields) | Expr.RecordSet(fields) => {
+            for f in fields {
+                match find_label_expr(f.1, name.clone()) { .Some(x) => return .Some(x), .None => () }
+            }
+            .None
+        },
+        Expr.Let(defs, body) => {
+            for d in defs {
+                match find_label_expr(d.2, name.clone()) {
+                    .Some(x) => return .Some(scope_wrap(encode_scope_defs(defs), x.clone())),
+                    .None => (),
+                }
+            }
+            match find_label_expr(body, name) {
+                .Some(x) => .Some(scope_wrap(encode_scope_defs(defs), x.clone())),
+                .None => .None,
+            }
+        },
+        Expr.Quant(_, binders, body) | Expr.SetFilter(binders, body) => {
+            for b in binders {
+                match find_label_expr(b.domain, name.clone()) { .Some(x) => return .Some(x), .None => () }
+            }
+            find_label_expr(body, name)
+        },
+        Expr.SetMap(body, binders) | Expr.FuncCtor(binders, body) => {
+            for b in binders {
+                match find_label_expr(b.domain, name.clone()) { .Some(x) => return .Some(x), .None => () }
+            }
+            find_label_expr(body, name)
+        },
+        Expr.Choose(binders, body) => {
+            for b in binders {
+                match find_label_expr(b.domain, name.clone()) { .Some(x) => return .Some(x), .None => () }
+            }
+            find_label_expr(body, name)
+        },
+        Expr.ChooseAny(_, body) | Expr.Lambda(_, body) | Expr.Always(body) | Expr.Eventually(body) | Expr.PrimeExpr(body) | Expr.Unchanged(body) | Expr.ActionOp(body, _) | Expr.Field(body, _) => find_label_expr(body, name),
+        Expr.Except(base, updates) => {
+            match find_label_expr(base, name.clone()) { .Some(x) => return .Some(x), .None => () }
+            for u in updates {
+                match find_label_expr(u.value, name.clone()) { .Some(x) => return .Some(x), .None => () }
+            }
+            .None
+        },
+        Expr.Case(arms, default) => {
+            for a in arms {
+                match find_label_expr(a.0, name.clone()) { .Some(x) => return .Some(x), .None => () }
+                match find_label_expr(a.1, name.clone()) { .Some(x) => return .Some(x), .None => () }
+            }
+            match default {
+                .Some(d) => find_label_expr(d, name),
+                .None => .None,
+            }
+        },
+        Expr.FuncSet(a, b) => {
+            match find_label_expr(a, name.clone()) { .Some(x) => return .Some(x), .None => () }
+            find_label_expr(b, name)
+        },
+        _ => .None,
+    }
+}
+
+priv fn pick_sel_item(items: view Vec<Expr>, sel: str) -> Option<Expr> {
+    if sel == "<<" {
+        if items.len() > 0 { return .Some(items[0].clone()) } else { return .None }
+    }
+    if sel == ">>" {
+        if items.len() > 0 { return .Some(items[items.len() - 1].clone()) } else { return .None }
+    }
+    match parse_int_text(sel.clone()) {
+        .Some(n) => if n >= 1 && n <= items.len() { .Some(items[n - 1].clone()) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn sel_cartesian_operands(e: view Expr, mut out: Vec<Expr>) {
+    match e {
+        Expr.Binary(BinOp.Cartesian, l, r) => {
+            sel_cartesian_operands(l.clone(), mut out)
+            sel_cartesian_operands(r.clone(), mut out)
+        },
+        Expr.OpCall(n, a) => {
+            if n == "\\X" || n == "\\times" {
+                for x in a { sel_cartesian_operands(x.clone(), mut out) }
+            } else {
+                out.push(e.to_owned())
+            }
+        },
+        _ => out.push(e.to_owned()),
+    }
+}
+
+priv fn flatten_junc_operand(x: view Expr, mut out: Vec<Expr>) {
+    match x {
+        Expr.OpCall(n, a) => {
+            if (n == "__JUNC_AND__" || n == "__JUNC_OR__") && a.len() >= 1 {
+                if a.len() == 1 {
+                    match a[0] {
+                        Expr.OpCall(_, _) => out.push(x.to_owned()),
+                        _ => flatten_junc_operand(a[0], mut out),
+                    }
+                } else {
+                    for y in a { flatten_junc_operand(y, mut out) }
+                }
+            } else {
+                out.push(x.to_owned())
+            }
+        },
+        _ => out.push(x.to_owned()),
+    }
+}
+
+priv fn junc_operands(e: view Expr, mut out: Vec<Expr>) {
+    match e {
+        Expr.OpCall(n, a) => {
+            if (n == "__JUNC_AND__" || n == "__JUNC_OR__") && a.len() >= 1 {
+                if a.len() == 1 {
+                    junc_operands(a[0], mut out)
+                } else {
+                    for x in a { flatten_junc_operand(x, mut out) }
+                }
+            } else {
+                out.push(e.to_owned())
+            }
+        },
+        Expr.Binary(op, l, r) => {
+            if op is .And || op is .Or {
+                junc_operands(l, mut out)
+                junc_operands(r, mut out)
+            } else {
+                out.push(e.to_owned())
+            }
+        },
+        _ => out.push(e.to_owned()),
+    }
+}
+
+priv fn encode_scope_defs(defs: view Vec<(str, Vec<str>, Expr)>) -> Expr {
+    let items: Vec<Expr> = []
+    for d in defs {
+        let ps = ""
+        for p in d.1.clone() {
+            if ps.len() > 0 { ps = "${ps}," }
+            ps = "${ps}${p}"
+        }
+        let parts: Vec<Expr> = []
+        parts.push(Expr.Str(d.0.clone()))
+        parts.push(Expr.Str(ps))
+        parts.push(d.2.clone())
+        items.push(Expr.Tuple(parts))
+    }
+    Expr.Tuple(items)
+}
+
+priv fn decode_scope_defs(enc: view Expr) -> Vec<(str, Vec<str>, Expr)> {
+    let out: Vec<(str, Vec<str>, Expr)> = []
+    match enc {
+        Expr.Tuple(items) => {
+            for it in items {
+                match it {
+                    Expr.Tuple(parts) => {
+                        if parts.len() == 3 {
+                            let nm = match parts[0] { Expr.Str(sv) => sv.clone(), _ => "" }
+                            let ps: Vec<str> = []
+                            match parts[1] {
+                                Expr.Str(sv) => {
+                                    if sv.len() > 0 {
+                                        for p in sv.split(",") {
+                                            let t = p.trim().clone()
+                                            if t.len() > 0 { ps.push(t) }
+                                        }
+                                    }
+                                },
+                                _ => (),
+                            }
+                            out.push((nm, ps, parts[2].clone()))
+                        }
+                    },
+                    _ => (),
+                }
+            }
+        },
+        _ => (),
+    }
+    out
+}
+
+priv fn scope_wrap(enc: view Expr, move body: Expr) -> Expr {
+    Expr.OpCall("__SCOPE__", [enc.to_owned(), body])
+}
+
+priv fn select_pos_expr(m: Module, e: view Expr, sel: str) -> Option<Expr> {
+    match e {
+        Expr.OpCall(n, a) => {
+            if n == "__LABEL__" && a.len() == 2 {
+                return select_pos_expr(m, a[1], sel)
+            }
+            if n == "__SCOPE__" && a.len() == 2 {
+                match select_pos_expr(m, a[1], sel) {
+                    .Some(x) => return .Some(scope_wrap(a[0], x.clone())),
+                    .None => return .None,
+                }
+            }
+            if n == "__JUNC_AND__" || n == "__JUNC_OR__" {
+                let ops: Vec<Expr> = []
+                junc_operands(e, mut ops)
+                return pick_sel_item(ops, sel)
+            }
+            if n == "__ACTION_SUB__" && a.len() == 2 {
+                let ops: Vec<Expr> = []
+                match a[0].clone() {
+                    Expr.Tuple(items) => { for it in items.clone() { ops.push(it.clone()) } },
+                    _ => ops.push(a[0].clone()),
+                }
+                ops.push(a[1].clone())
+                return pick_sel_item(ops, sel)
+            }
+            if n == "\\X" || n == "\\times" {
+                let ops: Vec<Expr> = []
+                for x in a { sel_cartesian_operands(x, mut ops) }
+                return pick_sel_item(ops, sel)
+            }
+            if (n.starts_with("WF_") || n.starts_with("SF_")) && a.len() >= 1 {
+                let ops: Vec<Expr> = []
+                ops.push(Expr.Var(n[3..n.len()].clone()))
+                for x in a { ops.push(x.clone()) }
+                return pick_sel_item(ops, sel)
+            }
+            if a.len() > 0 {
+                return pick_sel_item(a, sel)
+            }
+            .None
+        },
+        Expr.Binary(BinOp.Cartesian, l, r) => {
+            let ops: Vec<Expr> = []
+            sel_cartesian_operands(e, mut ops)
+            pick_sel_item(ops, sel)
+        },
+        Expr.Binary(_, l, r) => {
+            let ops: Vec<Expr> = []
+            ops.push(l.clone())
+            ops.push(r.clone())
+            pick_sel_item(ops, sel)
+        },
+        Expr.Tuple(items) | Expr.SetEnum(items) => pick_sel_item(items, sel),
+        Expr.Record(fields) => {
+            let vals: Vec<Expr> = []
+            for f in fields { vals.push(f.1.clone()) }
+            pick_sel_item(vals, sel)
+        },
+        Expr.RecordSet(fields) => {
+            let vals: Vec<Expr> = []
+            for f in fields { vals.push(f.1.clone()) }
+            pick_sel_item(vals, sel)
+        },
+        Expr.If(c, t, f) => {
+            let ops: Vec<Expr> = []
+            ops.push(c.clone())
+            ops.push(t.clone())
+            ops.push(f.clone())
+            pick_sel_item(ops, sel)
+        },
+        Expr.Case(arms, default) => {
+            let chosen: Option<(Expr, Expr)> = .None
+            if sel == "<<" {
+                if arms.len() > 0 { chosen = .Some(arms[0].clone()) }
+            } else if sel == ">>" {
+                match default {
+                    .Some(d) => chosen = .Some((Expr.Bool(true), d.clone())),
+                    .None => if arms.len() > 0 { chosen = .Some(arms[arms.len() - 1].clone()) },
+                }
+            } else {
+                match parse_int_text(sel.clone()) {
+                    .Some(n) => {
+                        if n >= 1 && n <= arms.len() {
+                            chosen = .Some(arms[n - 1].clone())
+                        } else if n == arms.len() + 1 {
+                            match default {
+                                .Some(d) => chosen = .Some((Expr.Bool(true), d.clone())),
+                                .None => (),
+                            }
+                        }
+                    },
+                    .None => (),
+                }
+            }
+            match chosen {
+                .Some(a) => {
+                    let pair: Vec<Expr> = []
+                    pair.push(a.0.clone())
+                    pair.push(a.1.clone())
+                    .Some(Expr.Tuple(pair))
+                },
+                .None => .None,
+            }
+        },
+        Expr.Let(defs, body) => {
+            let ops: Vec<Expr> = []
+            ops.push(body.clone())
+            match pick_sel_item(ops, sel) {
+                .Some(x) => .Some(scope_wrap(encode_scope_defs(defs), x.clone())),
+                .None => .None,
+            }
+        },
+        Expr.Quant(_, binders, _) | Expr.SetFilter(binders, _) | Expr.SetMap(_, binders) | Expr.FuncCtor(binders, _) | Expr.Choose(binders, _) => {
+            let doms = binder_domains_grouped(binders)
+            pick_sel_item(doms, sel)
+        },
+        Expr.Field(base, name) => {
+            let ops: Vec<Expr> = []
+            ops.push(base.clone())
+            ops.push(Expr.Str(name.clone()))
+            pick_sel_item(ops, sel)
+        },
+        Expr.Unary(_, x) | Expr.Always(x) | Expr.Eventually(x) | Expr.PrimeExpr(x) | Expr.Unchanged(x) => {
+            let ops: Vec<Expr> = []
+            ops.push(x.clone())
+            pick_sel_item(ops, sel)
+        },
+        Expr.ActionOp(x, sub) => {
+            let ops: Vec<Expr> = []
+            match x {
+                Expr.Tuple(items) => {
+                    for it in items { ops.push(it.clone()) }
+                },
+                _ => ops.push(x.clone()),
+            }
+            if sub.len() == 1 { ops.push(Expr.Var(sub[0].clone())) }
+            if sub.len() > 1 {
+                let tup: Vec<Expr> = []
+                for nm in sub { tup.push(Expr.Var(nm.clone())) }
+                ops.push(Expr.Tuple(tup))
+            }
+            pick_sel_item(ops, sel)
+        },
+        Expr.Except(base, _) => {
+            let ops: Vec<Expr> = []
+            ops.push(base.clone())
+            pick_sel_item(ops, sel)
+        },
+        Expr.ChooseAny(_, body) | Expr.Lambda(_, body) => {
+            let ops: Vec<Expr> = []
+            ops.push(body.clone())
+            pick_sel_item(ops, sel)
+        },
+        Expr.Apply(f, a) => {
+            match f.clone() {
+                Expr.OpCall(onm, fa) => {
+                    if onm == "__ACTION_SUB__" && fa.len() == 2 {
+                        let ops: Vec<Expr> = []
+                        ops.push(fa[1].clone())
+                        for x in a { ops.push(x.clone()) }
+                        return pick_sel_item(ops, sel)
+                    }
+                },
+                _ => (),
+            }
+            let ops: Vec<Expr> = []
+            ops.push(f.clone())
+            if a.len() == 1 {
+                ops.push(a[0].clone())
+            } else {
+                let tup: Vec<Expr> = []
+                for x in a { tup.push(x.clone()) }
+                ops.push(Expr.Tuple(tup))
+            }
+            pick_sel_item(ops, sel)
+        },
+        _ => .None,
+    }
+}
+
+priv fn select_label_or_name(m: Module, e: view Expr, sel: str) -> Option<Expr> {
+    match e {
+        Expr.OpCall(n, a) => {
+            if n == "__SCOPE__" && a.len() == 2 {
+                match select_label_or_name(m, a[1], sel.clone()) {
+                    .Some(x) => return .Some(scope_wrap(a[0], x.clone())),
+                    .None => (),
+                }
+            }
+        },
+        _ => (),
+    }
+    match find_label_expr(e, sel.clone()) {
+        .Some(x) => return .Some(x),
+        .None => (),
+    }
+    match e {
+        Expr.Let(defs, _) => {
+            for d in defs {
+                let dn = d.0.clone()
+                let matches = dn == sel || dn == "infix:${sel}" || dn == "infix:(${sel})"
+                if matches && d.1.len() == 0 {
+                    return .Some(scope_wrap(encode_scope_defs(defs), d.2.clone()))
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn binder_domains_grouped(binders: view Vec<Binder>) -> Vec<Expr> {
+    let out: Vec<Expr> = []
+    let prev = ""
+    for b in binders {
+        let fp = expr_fingerprint(b.domain.clone())
+        if out.len() == 0 || fp != prev {
+            out.push(b.domain.clone())
+            prev = fp
+        }
+    }
+    out
+}
+
+priv fn binder_names(binders: view Vec<Binder>) -> Vec<str> {
+    let names: Vec<str> = []
+    for b in binders {
+        for nm in split_names(b.name.clone()) {
+            names.push(nm.clone())
+        }
+    }
+    names
+}
+
+priv fn select_with_args(m: Module, e: view Expr, args: view Vec<Expr>) -> Option<Expr> {
+    match e {
+        Expr.OpCall(n, a) => {
+            if n == "__LABEL__" && a.len() == 2 {
+                return select_with_args(m, a[1], args)
+            }
+            if n == "__SCOPE__" && a.len() == 2 {
+                match select_with_args(m, a[1], args) {
+                    .Some(x) => return .Some(scope_wrap(a[0], x.clone())),
+                    .None => return .None,
+                }
+            }
+        },
+        _ => (),
+    }
+    match e {
+        Expr.Quant(_, binders, body) | Expr.SetFilter(binders, body) | Expr.SetMap(body, binders) | Expr.FuncCtor(binders, body) | Expr.Choose(binders, body) => {
+            let names = binder_names(binders)
+            if names.len() == args.len() && names.len() > 0 {
+                let subs: Vec<(str, Expr)> = []
+                for i in 0..names.len() { subs.push((names[i].clone(), args[i].clone())) }
+                return .Some(subst_expr(body.clone(), subs, []))
+            }
+            .None
+        },
+        Expr.Lambda(ps, body) => {
+            if ps.len() == args.len() {
+                let subs: Vec<(str, Expr)> = []
+                for i in 0..ps.len() { subs.push((ps[i].clone(), args[i].clone())) }
+                return .Some(subst_expr(body.clone(), subs, []))
+            }
+            .None
+        },
+        Expr.ChooseAny(nm, body) => {
+            if args.len() == 1 {
+                let subs: Vec<(str, Expr)> = []
+                subs.push((nm.clone(), args[0].clone()))
+                return .Some(subst_expr(body.clone(), subs, []))
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
+priv fn match_local_def_args(defs: view Vec<(str, Vec<str>, Expr)>, sel: str, args: view Vec<Expr>) -> Option<Expr> {
+    for d in defs {
+        let dn = d.0.clone()
+        let matches = dn == sel || dn == "infix:${sel}" || dn == "infix:(${sel})"
+        if matches {
+            if d.1.len() == args.len() {
+                let subs: Vec<(str, Expr)> = []
+                for i in 0..args.len() { subs.push((d.1[i].clone(), args[i].clone())) }
+                return .Some(subst_expr(d.2.clone(), subs, []))
+            }
+            if d.1.len() == 0 && args.len() == 0 {
+                return .Some(d.2.clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn select_local_op_with_args(m: Module, e: view Expr, sel: str, args: view Vec<Expr>) -> Option<Expr> {
+    match e {
+        Expr.OpCall(n, a) => {
+            if n == "__LABEL__" && a.len() == 2 {
+                return select_local_op_with_args(m, a[1], sel, args)
+            }
+            if n == "__SCOPE__" && a.len() == 2 {
+                match select_local_op_with_args(m, a[1], sel.clone(), args) {
+                    .Some(x) => return .Some(scope_wrap(a[0], x.clone())),
+                    .None => (),
+                }
+            }
+            for x in a {
+                match select_local_op_with_args(m, x, sel.clone(), args) {
+                    .Some(f) => return .Some(f),
+                    .None => (),
+                }
+            }
+            .None
+        },
+        Expr.Let(defs, body) => {
+            match match_local_def_args(defs, sel.clone(), args) {
+                .Some(x) => return .Some(scope_wrap(encode_scope_defs(defs), x.clone())),
+                .None => (),
+            }
+            match select_local_op_with_args(m, body, sel.clone(), args) {
+                .Some(x) => return .Some(scope_wrap(encode_scope_defs(defs), x.clone())),
+                .None => (),
+            }
+            .None
+        },
+        Expr.Apply(f, a) => {
+            match select_local_op_with_args(m, f, sel.clone(), args) {
+                .Some(x) => return .Some(x),
+                .None => (),
+            }
+            for x in a {
+                match select_local_op_with_args(m, x, sel.clone(), args) {
+                    .Some(y) => return .Some(y),
+                    .None => (),
+                }
+            }
+            .None
+        },
+        Expr.Binary(_, l, r) => {
+            match select_local_op_with_args(m, l, sel.clone(), args) {
+                .Some(x) => return .Some(x),
+                .None => (),
+            }
+            select_local_op_with_args(m, r, sel, args)
+        },
+        Expr.Unary(_, x) | Expr.Always(x) | Expr.Eventually(x) | Expr.PrimeExpr(x) | Expr.Unchanged(x) | Expr.ActionOp(x, _) | Expr.Field(x, _) => select_local_op_with_args(m, x, sel, args),
+        Expr.If(c, t, f) => {
+            match select_local_op_with_args(m, c, sel.clone(), args) { .Some(x) => return .Some(x), .None => () }
+            match select_local_op_with_args(m, t, sel.clone(), args) { .Some(x) => return .Some(x), .None => () }
+            select_local_op_with_args(m, f, sel, args)
+        },
+        Expr.Tuple(items) | Expr.SetEnum(items) => {
+            for x in items {
+                match select_local_op_with_args(m, x, sel.clone(), args) { .Some(y) => return .Some(y), .None => () }
+            }
+            .None
+        },
+        Expr.Record(fields) | Expr.RecordSet(fields) => {
+            for f in fields {
+                match select_local_op_with_args(m, f.1, sel.clone(), args) { .Some(y) => return .Some(y), .None => () }
+            }
+            .None
+        },
+        Expr.Quant(_, binders, body) | Expr.SetFilter(binders, body) | Expr.SetMap(body, binders) | Expr.FuncCtor(binders, body) | Expr.Choose(binders, body) => {
+            for b in binders {
+                match select_local_op_with_args(m, b.domain, sel.clone(), args) { .Some(y) => return .Some(y), .None => () }
+            }
+            select_local_op_with_args(m, body, sel, args)
+        },
+        Expr.ChooseAny(_, body) | Expr.Lambda(_, body) => select_local_op_with_args(m, body, sel, args),
+        Expr.Except(base, updates) => {
+            match select_local_op_with_args(m, base, sel.clone(), args) { .Some(y) => return .Some(y), .None => () }
+            for u in updates {
+                match select_local_op_with_args(m, u.value, sel.clone(), args) { .Some(y) => return .Some(y), .None => () }
+            }
+            .None
+        },
+        Expr.Case(arms, default) => {
+            for a in arms {
+                match select_local_op_with_args(m, a.0, sel.clone(), args) { .Some(y) => return .Some(y), .None => () }
+                match select_local_op_with_args(m, a.1, sel.clone(), args) { .Some(y) => return .Some(y), .None => () }
+            }
+            match default {
+                .Some(d) => select_local_op_with_args(m, d, sel, args),
+                .None => .None,
+            }
+        },
+        Expr.FuncSet(a, b) => {
+            match select_local_op_with_args(m, a, sel.clone(), args) { .Some(y) => return .Some(y), .None => () }
+            select_local_op_with_args(m, b, sel, args)
+        },
+        _ => .None,
+    }
+}
+
+priv fn resolve_sel_target(m: Module, e: view Expr, depth: u64) -> Expr {
+    if depth > 24 { return e.to_owned() }
+    match e {
+        Expr.Var(n) => {
+            if is_module_var(m, n.clone()) { return e.to_owned() }
+            match m.find(n.clone()) {
+                .Some(d) => if d.params.len() == 0 {
+                    return resolve_sel_target(m, d.body.clone(), depth + 1)
+                },
+                .None => (),
+            }
+            e.to_owned()
+        },
+        Expr.OpCall(nm, a) => {
+            if nm == "__LABEL__" { return e.to_owned() }
+            if nm == "!" && a.len() == 2 {
+                match flatten_qual_call(e) {
+                    .Some((qname, qargs)) => {
+                        if qargs.len() == 0 {
+                            match m.find(qname.clone()) {
+                                .Some(d) => if d.params.len() == 0 {
+                                    return resolve_sel_target(m, d.body.clone(), depth + 1)
+                                },
+                                .None => (),
+                            }
+                        }
+                    },
+                    .None => (),
+                }
+                return e.to_owned()
+            }
+            match m.find(nm.clone()) {
+                .Some(d) => {
+                    if d.params.len() == a.len() && a.len() > 0 {
+                        let subs: Vec<(str, Expr)> = []
+                        for i in 0..a.len() { subs.push((d.params[i].clone(), a[i].clone())) }
+                        let b = subst_expr(d.body.clone(), subs, [])
+                        return resolve_sel_target(m, b, depth + 1)
+                    }
+                },
+                .None => {
+                    if a.len() == 2 {
+                        match find_infix_alias_def(m, nm.clone()) {
+                            .Some(d) => {
+                                if d.params.len() == 2 {
+                                    let subs: Vec<(str, Expr)> = []
+                                    subs.push((d.params[0].clone(), a[0].clone()))
+                                    subs.push((d.params[1].clone(), a[1].clone()))
+                                    let b = subst_expr(d.body.clone(), subs, [])
+                                    return resolve_sel_target(m, b, depth + 1)
+                                }
+                            },
+                            .None => (),
+                        }
+                    }
+                },
+            }
+            e.to_owned()
+        },
+        Expr.Apply(f, a) => {
+            match f {
+                Expr.Var(n) => {
+                    if !is_module_var(m, n.clone()) {
+                        match m.find(n.clone()) {
+                            .Some(d) => if d.params.len() == a.len() && a.len() > 0 {
+                                let subs: Vec<(str, Expr)> = []
+                                for i in 0..a.len() { subs.push((d.params[i].clone(), a[i].clone())) }
+                                let b = subst_expr(d.body.clone(), subs, [])
+                                return resolve_sel_target(m, b, depth + 1)
+                            },
+                            .None => (),
+                        }
+                    }
+                },
+                _ => (),
+            }
+            e.to_owned()
+        },
+        _ => e.to_owned(),
+    }
+}
+
+priv fn resolve_sel_head(m: Module, e: view Expr, depth: u64) -> Expr {
+    if depth > 24 { return e.to_owned() }
+    match e {
+        Expr.Var(n) => {
+            if !is_module_var(m, n.clone()) {
+                match m.find(n.clone()) {
+                    .Some(d) => {
+                        if d.params.len() == 0 {
+                            let b = d.body.clone()
+                            match b.clone() {
+                                Expr.Var(_) => return resolve_sel_head(m, b, depth + 1),
+                                _ => return b,
+                            }
+                        }
+                    },
+                    .None => (),
+                }
+            }
+            resolve_sel_target(m, e, depth)
+        },
+        _ => resolve_sel_target(m, e, depth),
+    }
+}
+
+priv fn find_qualified_variants(m: Module, name: str) -> Option<Def> {
+    match m.find(name.clone()) {
+        .Some(d) => return .Some(d),
+        .None => (),
+    }
+    let last: i64 = -1
+    for i in 0..name.len() {
+        if name[i..i + 1] == "!" { last = i.to_i64() }
+    }
+    if last > 0 {
+        let li = last.to_u64()
+        let prefix = name[0..li].clone()
+        let field = name[li + 1..name.len()].clone()
+        let cands: Vec<str> = []
+        for v in op_sym_variants(field.clone()) {
+            let cand = "${prefix}!${v}"
+            if !cands.contains(cand.clone()) { cands.push(cand.clone()) }
+        }
+        for cand in cands {
+            match m.find(cand.clone()) {
+                .Some(d) => return .Some(d),
+                .None => (),
+            }
+        }
+    }
+    .None
+}
+
+priv fn resolve_qualified_flat(m: Module, e: view Expr) -> Option<Expr> {
+    match flatten_qual_call(e) {
+        .Some((qname, qargs)) => match find_qualified_variants(m, qname.clone()) {
+            .Some(d) => {
+                if d.params.len() == qargs.len() {
+                    if qargs.len() == 0 {
+                        return .Some(resolve_sel_target(m, d.body.clone(), 0))
+                    }
+                    let subs: Vec<(str, Expr)> = []
+                    for i in 0..qargs.len() { subs.push((d.params[i].clone(), qargs[i].clone())) }
+                    let b = subst_expr(d.body.clone(), subs, [])
+                    return .Some(resolve_sel_target(m, b, 0))
+                }
+                .None
+            },
+            .None => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn resolve_selector_expr(m: Module, e: view Expr, depth: u64) -> Option<Expr> {
+    if depth > 32 { return .None }
+    match e {
+        Expr.OpCall(nm, a) => {
+            if nm == "!" && a.len() == 2 {
+                match resolve_qualified_flat(m, e) {
+                    .Some(q) => return .Some(q),
+                    .None => (),
+                }
+                let sel = match a[1] { Expr.Str(s) => s.clone(), _ => return .None }
+                let head = a[0].clone()
+                let head_res = match resolve_selector_expr(m, head.clone(), depth + 1) {
+                    .Some(h) => h,
+                    .None => head.clone(),
+                }
+                if sel == ":" || sel == "@" {
+                    return .Some(resolve_sel_target(m, head_res, 0))
+                }
+                let target = resolve_sel_head(m, head_res, 0)
+                match select_label_or_name(m, target.clone(), sel.clone()) {
+                    .Some(x) => return .Some(x),
+                    .None => (),
+                }
+                match select_pos_expr(m, target, sel) {
+                    .Some(x) => return .Some(x),
+                    .None => .None,
+                }
+            } else {
+                .None
+            }
+        },
+        Expr.Apply(f, args) => {
+            match chain_lambda(m, f) {
+                .Some(lam) => match lam {
+                    Expr.Lambda(ps, lbody) => {
+                        if ps.len() == args.len() {
+                            let subs: Vec<(str, Expr)> = []
+                            for i in 0..ps.len() { subs.push((ps[i].clone(), args[i].clone())) }
+                            return .Some(subst_expr(lbody.clone(), subs, []))
+                        }
+                    },
+                    _ => (),
+                },
+                .None => (),
+            }
+            match resolve_qualified_flat(m, e) {
+                .Some(q) => return .Some(q),
+                .None => (),
+            }
+            match f {
+                Expr.OpCall(nm, fa) => {
+                    if nm == "!" && fa.len() == 2 {
+                        let sel = match fa[1] { Expr.Str(s) => s.clone(), _ => return .None }
+                        let head = fa[0].clone()
+                        let head_res = match resolve_selector_expr(m, head.clone(), depth + 1) {
+                            .Some(h) => h,
+                            .None => head.clone(),
+                        }
+                        let target = resolve_sel_head(m, head_res, 0)
+                        if sel == "@" {
+                            return select_with_args(m, target, args)
+                        }
+                        match select_local_op_with_args(m, target.clone(), sel.clone(), args) {
+                            .Some(x) => return .Some(x),
+                            .None => (),
+                        }
+                        let bound = match select_with_args(m, target.clone(), args) {
+                            .Some(b) => b,
+                            .None => target.clone(),
+                        }
+                        match select_label_or_name(m, bound.clone(), sel.clone()) {
+                            .Some(x) => return .Some(x),
+                            .None => (),
+                        }
+                        match select_pos_expr(m, bound, sel) {
+                            .Some(x) => return .Some(x),
+                            .None => .None,
+                        }
+                    } else {
+                        match resolve_selector_expr(m, f, depth + 1) {
+                            .Some(fr) => .Some(Expr.Apply(fr, owned_exprs(args))),
+                            .None => .None,
+                        }
+                    }
+                },
+                _ => match resolve_selector_expr(m, f, depth + 1) {
+                    .Some(fr) => .Some(Expr.Apply(fr, owned_exprs(args))),
+                    .None => .None,
+                },
+            }
+        },
+        _ => .None,
+    }
+}
+
 priv fn eval_op_call(m: Module, name: str, args: view Vec<Expr>, move env: Env) -> Vec<Outcome> fails { EvalError } {
+    if name == "__LABEL__" && args.len() == 2 {
+        return eval_expr(m, args[1], move env)?
+    }
+    if name == "__SCOPE__" && args.len() == 2 {
+        let defs = decode_scope_defs(args[0])
+        let body = Expr.Let(defs, args[1].clone())
+        return eval_expr(m, body, move env)?
+    }
+    if name == "__JUNC_AND__" && args.len() == 1 {
+        return eval_expr(m, args[0], move env)?
+    }
+    if name == "__JUNC_OR__" && args.len() == 1 {
+        return eval_expr(m, args[0], move env)?
+    }
+    if name == "__JUNC_AND__" && args.len() == 2 {
+        return eval_binary(m, BinOp.And, args[0], args[1], move env)?
+    }
+    if name == "__JUNC_OR__" && args.len() == 2 {
+        return eval_binary(m, BinOp.Or, args[0], args[1], move env)?
+    }
+    if name == "!" && args.len() == 2 {
+        match resolve_selector_expr(m, Expr.OpCall(name.clone(), owned_exprs(args)), 0) {
+            .Some(resolved) => return eval_expr(m, resolved, move env)?,
+            .None => (),
+        }
+    }
+    if args.len() == 2 && !name.starts_with("__") {
+        match find_infix_alias_def(m, name.clone()) {
+            .Some(d) => {
+                if d.params.len() == 2 && d.name != name && !d.stdlib {
+                    return eval_op_call(m, d.name.clone(), args, move env)?
+                }
+            },
+            .None => (),
+        }
+        match infix_info(name.clone()) {
+            .Some(info) => {
+                let op = info.0
+                return eval_binary(m, op, args[0], args[1], move env)?
+            },
+            .None => (),
+        }
+    }
     if name == "__TLCCacheConst" && args.len() == 1 {
         let o = eval_single(m, args[0], env)?
         return outcome(o.value, o.env)
@@ -6536,6 +7998,19 @@ priv fn eval_op_call(m: Module, name: str, args: view Vec<Expr>, move env: Env) 
                 Expr.Lambda(ps, body) => {
                     if ps.len() != args.len() {
                         fail EvalError { message: "'$name' takes ${ps.len()} arguments, got ${args.len()}" }
+                    }
+                    let all_simple = true
+                    for i in 0..args.len() {
+                        match simple_arg_value(m, env.clone(), args[i])? {
+                            .Some(_) => (),
+                            .None => { all_simple = false },
+                        }
+                    }
+                    if !all_simple {
+                        let subs: Vec<(str, Expr)> = []
+                        for i in 0..ps.len() { subs.push((ps[i].clone(), args[i].clone())) }
+                        let inlined = subst_expr(body.clone(), subs, [])
+                        return eval_expr(m, inlined, move env)?
                     }
                     let vals: Vec<Value> = []
                     let cur = env
@@ -7322,6 +8797,66 @@ priv fn bytes_of_value_seq(v: Value) -> Vec<u8> fails { EvalError } {
     out
 }
 
+priv fn set_known_empty(v: view Value) -> bool {
+    match v {
+        Value.Set(xs) => xs.len() == 0,
+        Value.Product(a, b) => set_known_empty(a) || set_known_empty(b),
+        Value.FuncSet(dom, cod) => !set_known_empty(dom) && set_known_empty(cod),
+        Value.UnionSet(a, b) => set_known_empty(a) && set_known_empty(b),
+        Value.DiffSet(a, _) => set_known_empty(a),
+        Value.RecordSet(fields) => {
+            let any = false
+            for f in fields { if set_known_empty(f.1) { any = true } }
+            any
+        },
+        _ => false,
+    }
+}
+
+priv fn lambda_singleton_union(e: view Expr) -> Option<(str, str)> {
+    match e {
+        Expr.Lambda(ps, body) => {
+            if ps.len() == 2 {
+                let x = ps[0].clone()
+                let y = ps[1].clone()
+                let pair: Option<(Expr, Expr)> = match body {
+                    Expr.Binary(op, l, r) => if op is .Union { .Some((l.clone(), r.clone())) } else { .None },
+                    Expr.OpCall(n, a) => {
+                        if (n == "\\cup" || n == "\\union") && a.len() == 2 { .Some((a[0].clone(), a[1].clone())) } else { .None }
+                    },
+                    _ => .None,
+                }
+                match pair {
+                    .Some((l, r)) => {
+                        match (l.clone(), r.clone()) {
+                            (Expr.SetEnum(items), Expr.Var(v)) => {
+                                if items.len() == 1 {
+                                    match items[0] {
+                                        Expr.Var(sv) => if sv == x && v == y { return .Some((x, y)) },
+                                        _ => (),
+                                    }
+                                }
+                            },
+                            (Expr.Var(v), Expr.SetEnum(items)) => {
+                                if items.len() == 1 {
+                                    match items[0] {
+                                        Expr.Var(sv) => if sv == x && v == y { return .Some((x, y)) },
+                                        _ => (),
+                                    }
+                                }
+                            },
+                            _ => (),
+                        }
+                        .None
+                    },
+                    .None => .None,
+                }
+            } else { .None }
+        },
+        _ => .None,
+    }
+}
+
 priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move env: Env) -> Vec<Outcome> fails { EvalError } {
     if name == "Len" && args.len() == 1 {
         let o = eval_single(m, args[0], env)?
@@ -7606,9 +9141,22 @@ priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move en
         }
         let o = eval_single(m, args[0], env)?
         let ov = un_lazy(m, o.value.clone())?
-        let n = match value_card_opt(m, ov)? {
+        let n = match value_card_opt(m, ov.clone())? {
             .Some(n) => n,
-            .None => fail EvalError { message: "Cardinality requires a set" },
+            .None => match ov.clone() {
+                Value.FuncSet(dom, cod) => {
+                    if set_known_empty(dom) { 1 } else if set_known_empty(cod) { 0 } else { fail EvalError { message: "Cardinality requires a set" } }
+                },
+                Value.Product(a, b) => {
+                    if set_known_empty(a) || set_known_empty(b) { 0 } else { fail EvalError { message: "Cardinality requires a set" } }
+                },
+                Value.RecordSet(fields) => {
+                    let empty = false
+                    for f in fields { if set_known_empty(f.1) { empty = true } }
+                    if empty { 0 } else { fail EvalError { message: "Cardinality requires a set" } }
+                },
+                _ => fail EvalError { message: "Cardinality requires a set" },
+            },
         }
         return outcome(Value.Int(n), o.env)
     }
@@ -7888,8 +9436,19 @@ priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move en
         return outcome(make_func(merged), go.env)
     }
     if name == "\\X" && args.len() == 2 {
+        match args[1].clone() {
+            Expr.SetEnum(items) => if items.len() == 0 { return outcome(make_set([]), env) },
+            _ => (),
+        }
+        match args[0].clone() {
+            Expr.SetEnum(items) => if items.len() == 0 { return outcome(make_set([]), env) },
+            _ => (),
+        }
         let ao = eval_single(m, args[0], env)?
         let bo = eval_single(m, args[1], ao.env)?
+        if set_known_empty(ao.value.clone()) || set_known_empty(bo.value.clone()) {
+            return outcome(make_set([]), bo.env)
+        }
         let xs = match ao.value { Value.Set(xs) => xs, _ => fail EvalError { message: "\\X requires sets" } }
         let ys = match bo.value { Value.Set(ys) => ys, _ => fail EvalError { message: "\\X requires sets" } }
         let out: Vec<Value> = []
@@ -8142,11 +9701,35 @@ priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move en
     if name == "IsInjective" && args.len() >= 1 {
         let o = eval_single(m, args[0], env)?
         let ov = un_lazy(m, o.value.clone())?
+        let mut_ov = ov.clone()
+        match args[0] {
+            Expr.RecordSet(fields) => {
+                let fvals: Vec<(str, Value)> = []
+                let cur = o.env.clone()
+                for f in fields {
+                    let fo = eval_single(m, f.1.clone(), cur.clone())?
+                    fvals.push((f.0.clone(), fo.value.clone()))
+                }
+                mut_ov = Value.RecordSet(fvals)
+            },
+            _ => (),
+        }
         let vals: Vec<Value> = []
-        match ov.clone() {
+        match mut_ov.clone() {
             Value.Func(p) => { for q in p { vals.push(q.1.clone()) } },
             Value.Rec(fs) => { for f in fs { vals.push(f.1.clone()) } },
+            Value.RecordSet(fs) => { for f in fs { vals.push(f.1.clone()) } },
             Value.Seq(xs) | Value.Tuple(xs) => { for x in xs { vals.push(x.clone()) } },
+            Value.Set(xs) => {
+                if xs.len() > 0 {
+                    match xs[0].clone() {
+                        Value.Rec(fs) => { for f in fs { vals.push(f.1.clone()) } },
+                        _ => fail EvalError { message: "IsInjective requires a function" },
+                    }
+                } else {
+                    fail EvalError { message: "IsInjective requires a function" }
+                }
+            },
             _ => fail EvalError { message: "IsInjective requires a function" },
         }
         let injective = true
@@ -8633,6 +10216,16 @@ priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move en
         let fno = eval_single(m, args[2], bo.env)?
         let fv = force_value(m, fno.value.clone())?
         let pairs = value_pairs_of(fv.clone())
+        let union_fast = lambda_singleton_union(args[0])
+        if union_fast is .Some(_) {
+            let items: Vec<Value> = []
+            match acc.clone() {
+                Value.Set(xs) => { for x in xs { items.push(x.clone()) } },
+                _ => (),
+            }
+            for p in pairs.clone() { items.push(p.1.clone()) }
+            return outcome(make_set(items), fno.env)
+        }
         let keys: Vec<Value> = []
         for p in pairs.clone() { keys.push(p.0.clone()) }
         let sorted_keys = sort_values(keys)
@@ -8653,6 +10246,29 @@ priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move en
         let pairs = value_pairs_of(fv.clone())
         let io = eval_single(m, args[3], fno.env)?
         let indices = match io.value.clone() { Value.Set(xs) => sort_values(xs), _ => fail EvalError { message: "FoldFunctionOnSet requires a set" } }
+        let union_fast = lambda_singleton_union(args[0])
+        if union_fast is .Some(_) {
+            let items: Vec<Value> = []
+            match acc.clone() {
+                Value.Set(xs) => { for x in xs { items.push(x.clone()) } },
+                _ => (),
+            }
+            for p in pairs.clone() {
+                let lo = 0
+                let hi = indices.len()
+                let found = false
+                while lo < hi && !found {
+                    let mid = (lo + hi) / 2
+                    match value_cmp(indices[mid].clone(), p.0.clone()) {
+                        .Equal => found = true,
+                        .Less => lo = mid + 1,
+                        .Greater => hi = mid,
+                    }
+                }
+                if found { items.push(p.1.clone()) }
+            }
+            return outcome(make_set(items), io.env)
+        }
         for k in indices {
             let v = match func_lookup(pairs.clone(), k.clone()) {
                 .Some(x) => x,
@@ -8829,6 +10445,9 @@ priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move en
         let ko = eval_single(m, args[0], env)?
         let so = eval_single(m, args[1], ko.env)?
         let k = match ko.value { Value.Int(n) => n, _ => fail EvalError { message: "RandomSubset requires an integer" } }
+        if set_known_empty(so.value.clone()) {
+            return outcome(make_set([]), so.env)
+        }
         let items = match so.value.clone() { Value.Set(xs) => xs, _ => fail EvalError { message: "RandomSubset requires a set" } }
         let sorted = sort_values(items)
         let out: Vec<Value> = []
@@ -8977,7 +10596,11 @@ priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move en
     if name == "Restrict" && args.len() == 2 {
         let fo = eval_single(m, args[0], env)?
         let so = eval_single(m, args[1], fo.env)?
-        let pairs = match fo.value.clone() { Value.Func(p) => p, _ => fail EvalError { message: "Restrict requires a function" } }
+        let fval = match fo.value.clone() {
+            Value.LazyFunc(_, _, _, _, _, _) | Value.Thunk(_) => force_value(m, fo.value.clone())?,
+            _ => fo.value.clone(),
+        }
+        let pairs = match fval { Value.Func(p) => p, _ => fail EvalError { message: "Restrict requires a function" } }
         let keys = match so.value.clone() { Value.Set(xs) => xs, _ => fail EvalError { message: "Restrict requires a set" } }
         let out: Vec<(Value, Value)> = []
         for k in keys.clone() {
@@ -10451,6 +12074,10 @@ priv fn eval_arg_keys(m: Module, args: view Vec<Expr>, move env: Env) -> (Vec<Va
 }
 
 priv fn eval_apply(m: Module, f: view Expr, args: view Vec<Expr>, move env: Env) -> Vec<Outcome> fails { EvalError } {
+    match resolve_selector_expr(m, Expr.Apply(f.to_owned(), owned_exprs(args)), 0) {
+        .Some(resolved) => return eval_expr(m, resolved, move env)?,
+        .None => (),
+    }
     match f {
         Expr.OpCall(nm, a) => {
             if nm == "!" && a.len() == 2 {
@@ -10555,7 +12182,12 @@ priv fn eval_apply(m: Module, f: view Expr, args: view Vec<Expr>, move env: Env)
                     .Some(di) => if m.defs[di].params.len() == args.len() && m.defs[di].params.len() > 0 {
                         return eval_op_call(m, name, args, move env)?
                     },
-                    .None => (),
+                    .None => match find_infix_alias_def(m, name.clone()) {
+                        .Some(d) => if d.params.len() == args.len() && d.params.len() > 0 {
+                            return eval_op_call(m, name, args, move env)?
+                        },
+                        .None => (),
+                    },
                 }
             }
         },
@@ -11335,6 +12967,7 @@ priv fn eval_value_walk(m: view Module, e: view Expr, mut env: Env) -> Value fai
             match find_with_arity_idx(m, name, args.len()) {
                 .None => fail NotPure {},
                 .Some(idx) => {
+                    if expr_has_apply(m.defs[idx].body) { fail NotPure {} }
                     let dparams = m.defs[idx].params
                     if dparams.len() != args.len() {
                         fail NotPure {}
@@ -11610,6 +13243,14 @@ priv fn eval_value_walk(m: view Module, e: view Expr, mut env: Env) -> Value fai
                     set_diff_value(m, a, b)?
                 },
                 BinOp.Cartesian => {
+                    match right.clone() {
+                        Expr.SetEnum(items) => if items.len() == 0 { return make_set([]) },
+                        _ => (),
+                    }
+                    match left.clone() {
+                        Expr.SetEnum(items) => if items.len() == 0 { return make_set([]) },
+                        _ => (),
+                    }
                     let a = eval_value_walk(m, left, mut env)?
                     let b = eval_value_walk(m, right, mut env)?
                     match (a.clone(), b.clone()) {
@@ -12339,6 +13980,13 @@ priv fn eval_binary(m: Module, op: BinOp, left: view Expr, right: view Expr, mov
             _ => (),
         }
     }
+    if op is .And || op is .Or || op is .Implies || op is .Iff {
+        let comp = Expr.Binary(op, left.to_owned(), right.to_owned())
+        match fast_bool_view(m, env, comp) {
+            .Some(b) => return outcome(Value.Bool(b), env),
+            .None => (),
+        }
+    }
     if op is .And || op is .Or || op is .Implies {
         match fast_bool_view(m, env, left) {
             .Some(lb) => {
@@ -12532,6 +14180,14 @@ priv fn eval_binary_diff(m: Module, left: view Expr, right: view Expr, move env:
 }
 
 priv fn eval_binary_cartesian(m: Module, left: view Expr, right: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+    match right.clone() {
+        Expr.SetEnum(items) => if items.len() == 0 { return outcome(make_set([]), env) },
+        _ => (),
+    }
+    match left.clone() {
+        Expr.SetEnum(items) => if items.len() == 0 { return outcome(make_set([]), env) },
+        _ => (),
+    }
     let lo = eval_single(m, left, move env)?
     let lv = lo.value
     let ro = eval_single(m, right, lo.env)?
@@ -14524,6 +16180,7 @@ priv fn push_bound_item(mut e: Env, name: str, item: Value) {
 }
 
 priv fn eval_pure_bool_fast(m: Module, body: view Expr, mut env: Env) -> Option<bool> fails { EvalError } {
+    if expr_uses_apply_def(m, body, 0) { return .None }
     let out: Option<bool> = .None
     let bl = env.locals.len()
     let bo = env.oplocals.len()
@@ -14637,6 +16294,95 @@ priv fn quant_forall_multi(m: view Module, binders: view Vec<Binder>, rev: bool,
         push_bound_item(mut cur, b.name.clone(), item)
         quant_forall_multi(m, binders, rev, idx + 1, body, cur, mut all, mut count)?
         if !all { return }
+    }
+}
+
+priv fn inline_quant_body(m: view Module, e: view Expr, depth: u64) -> Expr {
+    if depth > 4 { return e.to_owned() }
+    match e {
+        Expr.OpCall(n, args) => {
+            match m.find(n.clone()) {
+                .Some(d) => {
+                    if !d.stdlib && d.params.len() == args.len() && d.params.len() > 0 && !contains_prime(d.body.clone()) && !expr_has_apply(d.body.clone()) {
+                        let subs: Vec<(str, Expr)> = []
+                        for i in 0..args.len() { subs.push((d.params[i].clone(), args[i].clone())) }
+                        let b = subst_expr(d.body.clone(), subs, [])
+                        return inline_quant_body(m, b, depth + 1)
+                    }
+                },
+                .None => (),
+            }
+            e.to_owned()
+        },
+        Expr.Binary(op, l, r) => {
+            let ll = inline_quant_body(m, l, depth + 1)
+            let rr = inline_quant_body(m, r, depth + 1)
+            Expr.Binary(op, ll, rr)
+        },
+        Expr.Unary(op, x) => Expr.Unary(op, inline_quant_body(m, x, depth + 1)),
+        _ => e.to_owned(),
+    }
+}
+
+priv fn expr_has_apply(e: view Expr) -> bool {
+    match e {
+        Expr.Apply(_, _) => true,
+        Expr.OpCall(_, a) => {
+            for x in a { if expr_has_apply(x) { return true } }
+            false
+        },
+        Expr.Unary(_, x) | Expr.Field(x, _) | Expr.Unchanged(x) | Expr.Always(x) | Expr.Eventually(x)
+        | Expr.PrimeExpr(x) | Expr.ChooseAny(_, x) | Expr.Lambda(_, x) | Expr.FuncCtor(_, x)
+        | Expr.Choose(_, x) | Expr.SetFilter(_, x) => expr_has_apply(x),
+        Expr.Binary(_, l, r) | Expr.FuncSet(l, r) => expr_has_apply(l) || expr_has_apply(r),
+        Expr.If(c, a, b) => expr_has_apply(c) || expr_has_apply(a) || expr_has_apply(b),
+        Expr.Quant(_, _, b) => expr_has_apply(b),
+        Expr.Let(ds, b) => {
+            for d in ds { if expr_has_apply(d.2) { return true } }
+            expr_has_apply(b)
+        },
+        Expr.SetEnum(xs) | Expr.Tuple(xs) => {
+            for x in xs { if expr_has_apply(x) { return true } }
+            false
+        },
+        Expr.Record(fs) | Expr.RecordSet(fs) => {
+            for f in fs { if expr_has_apply(f.1) { return true } }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn expr_uses_apply_def(m: view Module, e: view Expr, depth: u64) -> bool {
+    if depth > 4 { return false }
+    if expr_has_apply(e) { return true }
+    match e {
+        Expr.OpCall(n, a) => {
+            for x in a { if expr_uses_apply_def(m, x, depth + 1) { return true } }
+            match m.find(n.clone()) {
+                .Some(d) => expr_uses_apply_def(m, d.body, depth + 1),
+                .None => false,
+            }
+        },
+        Expr.Unary(_, x) | Expr.Field(x, _) | Expr.Unchanged(x) | Expr.Always(x) | Expr.Eventually(x)
+        | Expr.PrimeExpr(x) | Expr.ChooseAny(_, x) | Expr.Lambda(_, x) | Expr.FuncCtor(_, x)
+        | Expr.Choose(_, x) | Expr.SetFilter(_, x) => expr_uses_apply_def(m, x, depth + 1),
+        Expr.Binary(_, l, r) | Expr.FuncSet(l, r) => expr_uses_apply_def(m, l, depth + 1) || expr_uses_apply_def(m, r, depth + 1),
+        Expr.If(c, a, b) => expr_uses_apply_def(m, c, depth + 1) || expr_uses_apply_def(m, a, depth + 1) || expr_uses_apply_def(m, b, depth + 1),
+        Expr.Quant(_, _, b) => expr_uses_apply_def(m, b, depth + 1),
+        Expr.Let(ds, b) => {
+            for d in ds { if expr_uses_apply_def(m, d.2, depth + 1) { return true } }
+            expr_uses_apply_def(m, b, depth + 1)
+        },
+        Expr.SetEnum(xs) | Expr.Tuple(xs) => {
+            for x in xs { if expr_uses_apply_def(m, x, depth + 1) { return true } }
+            false
+        },
+        Expr.Record(fs) | Expr.RecordSet(fs) => {
+            for f in fs { if expr_uses_apply_def(m, f.1, depth + 1) { return true } }
+            false
+        },
+        _ => false,
     }
 }
 
@@ -14814,6 +16560,14 @@ priv fn quant_forall_indep(m: view Module, binders: view Vec<Binder>, rev: bool,
 }
 
 priv fn eval_quant(m: Module, kind: QuantKind, binders: view Vec<Binder>, body: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+    if binders.len() == 1 {
+        let eff = inline_quant_body(m, body, 0)
+        return eval_quant_raw(m, kind, binders, eff.clone(), env)?
+    }
+    eval_quant_raw(m, kind, binders, body, env)?
+}
+
+priv fn eval_quant_raw(m: Module, kind: QuantKind, binders: view Vec<Binder>, body: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     if binders.len() > 1 {
         for i in 0..binders.len() {
             let dv: Option<Value> = match fast_operand_value(m, env, binders[i].domain) {
@@ -15400,6 +17154,22 @@ priv fn eval_func_ctor(m: Module, binders: view Vec<Binder>, body: view Expr, mo
         }
         match dom.value.clone() {
             Value.Set(_) => (),
+            _ => (),
+        }
+        match body {
+            Expr.Var(vn) => {
+                let bnames = split_names(b.name.clone())
+                if bnames.len() == 1 && bnames[0] == vn {
+                    match dom.value.clone() {
+                        Value.Set(items) => {
+                            let pairs: Vec<(Value, Value)> = []
+                            for it in items { pairs.push((it.clone(), it.clone())) }
+                            return outcome(Value.Func(pairs), dom.env)
+                        },
+                        _ => (),
+                    }
+                }
+            },
             _ => (),
         }
         let cap = capture_env(m, env.clone(), split_names(b.name.clone()), body)

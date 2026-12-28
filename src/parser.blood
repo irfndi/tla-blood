@@ -196,6 +196,13 @@ priv fn parse_expr_inner(mut p: Parser, min_prec: u8) -> Expr fails { SyntaxErro
         if !(t.kind is .Symbol) {
             break left
         }
+        if t.text == "<" && p.pos > 0 && p.toks[p.pos - 1].line < t.line {
+            let t1 = peek_at(p, 1)
+            let t2 = peek_at(p, 2)
+            if t1.kind is .Int && t2.kind is .Symbol && t2.text == ">" {
+                break left
+            }
+        }
         if is_line_bullet(p, t.clone()) && p.stop_bullets && bullet_stops(p, t.clone()) {
             break left
         }
@@ -204,9 +211,9 @@ priv fn parse_expr_inner(mut p: Parser, min_prec: u8) -> Expr fails { SyntaxErro
             let is_and = t.text == "/\\"
             let item = parse_bullet_item(mut p, t.col, if is_and { 40 } else { 30 })?
             if is_and {
-                left = Expr.Binary(BinOp.And, left, item)
+                left = Expr.OpCall("__JUNC_AND__", [left, item])
             } else {
-                left = Expr.Binary(BinOp.Or, left, item)
+                left = Expr.OpCall("__JUNC_OR__", [left, item])
             }
         } else if p.stop_bullets && p.stop_inclusive && p.pos > 0 && p.toks[p.pos - 1].line < t.line && t.col <= p.stop_col && infix_prec_below(t.text, p.stop_op_prec) {
             break left
@@ -295,7 +302,10 @@ priv fn parse_unary_inner(mut p: Parser) -> Expr fails { SyntaxError } {
             // Leading bullet in a multi-line conjunction/disjunction: `== /\ a /\ b`.
             p.advance()
             let is_and = t.text == "/\\"
-            let result = parse_bullet_item(mut p, t.col, if is_and { 40 } else { 30 })?
+            let first_item = parse_bullet_item(mut p, t.col, if is_and { 40 } else { 30 })?
+            let mut_first: Vec<Expr> = []
+            mut_first.push(first_item)
+            let result = Expr.OpCall(if is_and { "__JUNC_AND__".clone() } else { "__JUNC_OR__".clone() }, mut_first)
             loop {
                 let nt = p.peek()
                 if nt.kind is .Symbol && is_line_bullet(p, nt.clone()) && nt.col == t.col && (nt.text == "/\\" || nt.text == "\\/") {
@@ -303,9 +313,9 @@ priv fn parse_unary_inner(mut p: Parser) -> Expr fails { SyntaxError } {
                     let nand = nt.text == "/\\"
                     let item = parse_bullet_item(mut p, nt.col, if nand { 40 } else { 30 })?
                     if nand {
-                        result = Expr.Binary(BinOp.And, result, item)
+                        result = Expr.OpCall("__JUNC_AND__", [result, item])
                     } else {
-                        result = Expr.Binary(BinOp.Or, result, item)
+                        result = Expr.OpCall("__JUNC_OR__", [result, item])
                     }
                 } else {
                     break result
@@ -379,26 +389,17 @@ priv fn parse_postfix(mut p: Parser) -> Expr fails { SyntaxError } {
             let f = p.peek()
             if f.kind is .Ident || f.kind is .Int || (f.kind is .Symbol && (f.text.starts_with("$") || is_infix_sym(f.text.clone()) || is_prefix_op_sym(f.text.clone()))) {
                 p.advance()
-                base = Expr.OpCall("!", [base, Expr.Str(f.text)])
+                let stxt = if f.kind is .Symbol { canonical_sym_text(f.text) } else { f.text.clone() }
+                base = Expr.OpCall("!", [base, Expr.Str(stxt)])
             } else if f.kind is .Symbol && f.text == "(" {
-                p.advance()
-                let sel_args: Vec<Expr> = []
-                sel_args.push(parse_expr(mut p, 0)?)
-                while is_sym(p, ",") {
+                let a1 = peek_at(p, 1)
+                let a2 = peek_at(p, 2)
+                if a1.kind is .Symbol && a2.kind is .Symbol && a2.text == ")" && (is_infix_sym(a1.text.clone()) || is_prefix_op_sym(a1.text.clone())) {
                     p.advance()
-                    sel_args.push(parse_expr(mut p, 0)?)
-                }
-                expect_sym(mut p, ")")?
-                base = Expr.Apply(Expr.OpCall("!", [base, Expr.Str("@")]), sel_args)
-            } else if f.kind is .Symbol && (f.text == ":" || f.text == "::" || f.text == "<<" || f.text == ">>" || f.text == "++" || f.text == "@" || f.text == "<:" || f.text == ":>" || f.text == "|-" || f.text == "-|" || f.text == "=|" || f.text == ":=" || f.text == "::=" || f.text == "<" || f.text == "-" || f.text == "=") {
-                p.advance()
-                let mut_sel = f.text.clone()
-                if f.text == "<" && is_sym(p, ":") {
                     p.advance()
-                    mut_sel = "<:"
-                }
-                let sel = Expr.Str(mut_sel.clone())
-                if is_sym(p, "(") {
+                    p.advance()
+                    base = Expr.OpCall("!", [base, Expr.Str("(${a1.text})")])
+                } else {
                     p.advance()
                     let sel_args: Vec<Expr> = []
                     sel_args.push(parse_expr(mut p, 0)?)
@@ -407,10 +408,11 @@ priv fn parse_postfix(mut p: Parser) -> Expr fails { SyntaxError } {
                         sel_args.push(parse_expr(mut p, 0)?)
                     }
                     expect_sym(mut p, ")")?
-                    base = Expr.Apply(Expr.OpCall("!", [base, sel]), sel_args)
-                } else {
-                    base = Expr.OpCall("!", [base, sel])
+                    base = Expr.Apply(Expr.OpCall("!", [base, Expr.Str("@")]), sel_args)
                 }
+            } else if f.kind is .Symbol && (f.text == ":" || f.text == "@" || f.text == "<<" || f.text == ">>") {
+                p.advance()
+                base = Expr.OpCall("!", [base, Expr.Str(f.text)])
             } else {
                 break base
             }
@@ -437,9 +439,9 @@ priv fn parse_postfix(mut p: Parser) -> Expr fails { SyntaxError } {
             p.advance()
             if is_sym(p, "(") {
                 p.advance()
-                let _sub = parse_expr(mut p, 0)?
+                let sub_expr = parse_expr(mut p, 0)?
                 expect_sym(mut p, ")")?
-                base = Expr.ActionOp(base, [])
+                base = Expr.OpCall("__ACTION_SUB__", [base, sub_expr])
             } else if is_sym(p, "<<") {
                 p.advance()
                 let names = skip_action_tuple(mut p)?
@@ -953,7 +955,8 @@ priv fn parse_bracket(mut p: Parser) -> Expr fails { SyntaxError } {
             p.advance()
             let sub_expr = parse_expr(mut p, 0)?
             expect_sym(mut p, ")")?
-            subscript.push("__expr")
+            p.stop_bullets = saved
+            return Expr.OpCall("__ACTION_SUB__", [base, sub_expr])
         } else if subscript.len() == 0 {
             let var_tok = expect_ident(mut p)?
             subscript.push(var_tok.text)
@@ -984,6 +987,14 @@ priv fn parse_primary(mut p: Parser) -> Expr fails { SyntaxError } {
     if t.kind is .Symbol {
         if t.text == "(" {
             p.advance()
+            let p1 = p.peek()
+            let p2 = peek_at(p, 1)
+            if p1.kind is .Symbol && p2.kind is .Symbol && p2.text == ")" {
+                p.advance()
+                p.advance()
+                let sym = if p1.text == "+" { "\\oplus".clone() } else if p1.text == "-" { "\\ominus".clone() } else if p1.text == "\\X" { "\\otimes".clone() } else if p1.text == "/" { "\\oslash".clone() } else if p1.text == "." { "\\odot".clone() } else { "(${p1.text})" }
+                return Expr.Var(sym)
+            }
             let first = parse_plain_expr(mut p)?
             if is_sym(p, ",") {
                 let items: Vec<Expr> = []
@@ -1052,9 +1063,11 @@ priv fn parse_primary(mut p: Parser) -> Expr fails { SyntaxError } {
     if t.kind is .Ident {
         let after_label = peek_at(p, 1)
         if after_label.kind is .Symbol && after_label.text == "::" {
+            let lbl = t.text.clone()
             p.advance()
             p.advance()
-            return parse_unary(mut p)?
+            let body = parse_expr(mut p, 0)?
+            return Expr.OpCall("__LABEL__", [Expr.Str(lbl), body])
         }
         if after_label.kind is .Symbol && after_label.text == "(" {
             let depth: u64 = 1
@@ -1074,10 +1087,12 @@ priv fn parse_primary(mut p: Parser) -> Expr fails { SyntaxError } {
                 .Some(end_off) => {
                     let nxt = peek_at(p, end_off + 1)
                     if nxt.kind is .Symbol && nxt.text == "::" {
+                        let lbl = t.text.clone()
                         p.advance()
                         let _ = parse_args(mut p)?
                         expect_sym(mut p, "::")?
-                        return parse_unary(mut p)?
+                        let body = parse_expr(mut p, 0)?
+                        return Expr.OpCall("__LABEL__", [Expr.Str(lbl), body])
                     }
                 },
                 .None => (),
@@ -1161,7 +1176,16 @@ priv fn parse_primary(mut p: Parser) -> Expr fails { SyntaxError } {
                 let sub = parse_expr(mut p, 0)?
                 expect_sym(mut p, ")")?
                 if is_sym(p, "(") {
-                    fname = match sub { Expr.Var(v) => "${fname}${v}", _ => "${fname}x" }
+                    match sub.clone() {
+                        Expr.Var(v) => { fname = "${fname}${v}" },
+                        _ => {
+                            let args2 = parse_args(mut p)?
+                            let pair: Vec<Expr> = []
+                            pair.push(sub.clone())
+                            for a2 in args2.clone() { pair.push(a2.clone()) }
+                            return Expr.OpCall("__ACTION_SUB__", pair)
+                        },
+                    }
                 }
             }
             if nxt.kind is .Symbol && nxt.text == "<<" {
@@ -1417,7 +1441,26 @@ priv fn parse_one_module(mut p: Parser) -> Module fails { SyntaxError } {
         } else if t.kind is .Ident && (t.text == "QED" || t.text == "BY" || t.text == "OBVIOUS" || t.text == "OMITTED" || t.text == "PROOF" || t.text == "DEF" || t.text == "USE" || t.text == "HIDE" || t.text == "HAVE" || t.text == "TAKE" || t.text == "WITNESS" || t.text == "PICK" || t.text == "SUFFICES" || t.text == "PROVE" || t.text == "CASE") {
             skip_proof(mut p)
         } else if t.kind is .Ident && (t.text == "THEOREM" || t.text == "LEMMA" || t.text == "PROPOSITION" || t.text == "COROLLARY" || t.text == "ASSUMPTION" || t.text == "AXIOM") {
-            skip_proof(mut p)
+            let _kw = p.advance()
+            let n1 = p.peek()
+            let n2 = peek_at(p, 1)
+            if n1.kind is .Ident && n2.kind is .Symbol && n2.text == "==" {
+                let tname = p.advance().text
+                p.advance()
+                let b0 = p.peek()
+                if b0.kind is .Ident && (b0.text == "ASSUME" || b0.text == "PROVE") {
+                    skip_proof(mut p)
+                } else {
+                    let save_pos = p.pos
+                    let saved: Option<Expr> = try { .Some(parse_expr(mut p, 0)?) } catch { SyntaxError { .. } => { p.pos = save_pos; .None } }
+                    match saved {
+                        .Some(body) => defs.push(Def { name: tname.clone(), params: [], body }),
+                        .None => skip_proof(mut p),
+                    }
+                }
+            } else {
+                skip_proof(mut p)
+            }
         } else if t.kind is .Ident && t.text == "EXTENDS" {
             p.advance()
             let nt = p.peek()
@@ -1586,6 +1629,24 @@ priv fn parse_one_module(mut p: Parser) -> Module fails { SyntaxError } {
     if !is_standard_module_name(name.clone()) {
         marks.push(intern_marker_payload(name.clone(), extends.clone(), instances.clone(), p.toks.clone()))
     }
+    let inst_names: Vec<str> = []
+    for inst in instances { inst_names.push(inst.alias.clone()) }
+    let any_selector = false
+    for d in defs {
+        if expr_has_selector(d.body.clone(), inst_names) { any_selector = true }
+    }
+    for a in assumes {
+        if expr_has_selector(a.4.clone(), inst_names) { any_selector = true }
+    }
+    if !any_selector && assumes.len() == 0 {
+        for i in 0..defs.len() {
+            defs[i].body = junc_to_binary(defs[i].body.clone())
+        }
+        for i in 0..assumes.len() {
+            let t = assumes[i].clone()
+            assumes[i] = (t.0, t.1, t.2, t.3, junc_to_binary(t.4.clone()))
+        }
+    }
     Module { name, vars, defs: defs.clone(), extends, instances, nested, constants, intern_marks: marks, index: def_index(defs), assumes: assumes.clone() }
 }
 
@@ -1709,6 +1770,152 @@ priv fn module_depth_exceeds(m: view Module) -> bool {
         if module_depth_exceeds(nm) { return true }
     }
     false
+}
+
+
+priv fn expr_has_selector(e: Expr, insts: view Vec<str>) -> bool {
+    match e {
+        Expr.OpCall(n, a) => {
+            if n == "!" && a.len() == 2 {
+                let is_inst = match a[0] {
+                    Expr.Var(b) => {
+                        let found = false
+                        for inst in insts { if inst.clone() == b.clone() { found = true } }
+                        found
+                    },
+                    _ => false,
+                }
+                if is_inst { return false }
+                return true
+            }
+            for x in a { if expr_has_selector(x, insts) { return true } }
+            false
+        },
+        Expr.Apply(f, a) => {
+            if expr_has_selector(f, insts) { return true }
+            for x in a { if expr_has_selector(x, insts) { return true } }
+            false
+        },
+        Expr.Field(b, _) => expr_has_selector(b, insts),
+        Expr.Unary(_, x) | Expr.Unchanged(x) | Expr.Always(x) | Expr.Eventually(x)
+        | Expr.PrimeExpr(x) | Expr.ChooseAny(_, x) => expr_has_selector(x, insts),
+        Expr.Binary(_, l, r) | Expr.FuncSet(l, r) => expr_has_selector(l, insts) || expr_has_selector(r, insts),
+        Expr.If(c, a, b) => expr_has_selector(c, insts) || expr_has_selector(a, insts) || expr_has_selector(b, insts),
+        Expr.Quant(_, _, b) => expr_has_selector(b, insts),
+        Expr.SetFilter(_, b) => expr_has_selector(b, insts),
+        Expr.SetMap(x, _) => expr_has_selector(x, insts),
+        Expr.Lambda(_, b) => expr_has_selector(b, insts),
+        Expr.Let(ds, b) => {
+            for d in ds { if expr_has_selector(d.2, insts) { return true } }
+            expr_has_selector(b, insts)
+        },
+        Expr.SetEnum(xs) | Expr.Tuple(xs) => {
+            for x in xs { if expr_has_selector(x, insts) { return true } }
+            false
+        },
+        Expr.Record(fs) | Expr.RecordSet(fs) => {
+            for f in fs { if expr_has_selector(f.1, insts) { return true } }
+            false
+        },
+        Expr.FuncCtor(_, b) | Expr.Choose(_, b) => expr_has_selector(b, insts),
+        Expr.Except(b, us) => {
+            if expr_has_selector(b, insts) { return true }
+            for u in us { if expr_has_selector(u.value, insts) { return true } }
+            false
+        },
+        Expr.ActionOp(b, _) => expr_has_selector(b, insts),
+        Expr.Case(arms, d) => {
+            for a in arms { if expr_has_selector(a.0, insts) || expr_has_selector(a.1, insts) { return true } }
+            match d { .Some(x) => expr_has_selector(x, insts), .None => false }
+        },
+        _ => false,
+    }
+}
+
+priv fn junc_to_binary(e: view Expr) -> Expr {
+    match e {
+        Expr.OpCall(n, a) => {
+            if n == "__JUNC_AND__" || n == "__JUNC_OR__" {
+                let is_and = n == "__JUNC_AND__"
+                let items: Vec<Expr> = []
+                for x in a { items.push(junc_to_binary(x.clone())) }
+                if items.len() == 0 { Expr.Bool(is_and) }
+                else {
+                    let acc = items[0].clone()
+                    let k = 1
+                    while k < items.len() {
+                        if is_and { acc = Expr.Binary(BinOp.And, acc, items[k].clone()) }
+                        else { acc = Expr.Binary(BinOp.Or, acc, items[k].clone()) }
+                        k += 1
+                    }
+                    acc
+                }
+            } else {
+                let out: Vec<Expr> = []
+                for x in a { out.push(junc_to_binary(x.clone())) }
+                Expr.OpCall(n.clone(), out)
+            }
+        },
+        Expr.Apply(f, a) => {
+            let out: Vec<Expr> = []
+            for x in a { out.push(junc_to_binary(x.clone())) }
+            Expr.Apply(junc_to_binary(f.clone()), out)
+        },
+        Expr.Field(b, n) => Expr.Field(junc_to_binary(b.clone()), n.clone()),
+        Expr.Unary(op, x) => Expr.Unary(op.clone(), junc_to_binary(x.clone())),
+        Expr.Binary(op, l, r) => Expr.Binary(op.clone(), junc_to_binary(l.clone()), junc_to_binary(r.clone())),
+        Expr.Quant(k, bs, b) => Expr.Quant(k.clone(), bs.clone(), junc_to_binary(b.clone())),
+        Expr.If(c, a, b) => Expr.If(junc_to_binary(c.clone()), junc_to_binary(a.clone()), junc_to_binary(b.clone())),
+        Expr.SetEnum(xs) => {
+            let out: Vec<Expr> = []
+            for x in xs { out.push(junc_to_binary(x.clone())) }
+            Expr.SetEnum(out)
+        },
+        Expr.SetFilter(bs, b) => Expr.SetFilter(bs.clone(), junc_to_binary(b.clone())),
+        Expr.SetMap(x, bs) => Expr.SetMap(junc_to_binary(x.clone()), bs.clone()),
+        Expr.Tuple(xs) => {
+            let out: Vec<Expr> = []
+            for x in xs { out.push(junc_to_binary(x.clone())) }
+            Expr.Tuple(out)
+        },
+        Expr.Record(fs) => {
+            let out: Vec<(str, Expr)> = []
+            for f in fs { out.push((f.0.clone(), junc_to_binary(f.1.clone()))) }
+            Expr.Record(out)
+        },
+        Expr.RecordSet(fs) => {
+            let out: Vec<(str, Expr)> = []
+            for f in fs { out.push((f.0.clone(), junc_to_binary(f.1.clone()))) }
+            Expr.RecordSet(out)
+        },
+        Expr.FuncCtor(bs, b) => Expr.FuncCtor(bs.clone(), junc_to_binary(b.clone())),
+        Expr.Except(b, us) => {
+            let out: Vec<ExceptUpdate> = []
+            for u in us { out.push(ExceptUpdate { path: u.path.clone(), value: junc_to_binary(u.value.clone()) }) }
+            Expr.Except(junc_to_binary(b.clone()), out)
+        },
+        Expr.Unchanged(x) => Expr.Unchanged(junc_to_binary(x.clone())),
+        Expr.ActionOp(b, st) => Expr.ActionOp(junc_to_binary(b.clone()), st.clone()),
+        Expr.Let(ds, b) => {
+            let nd: Vec<(str, Vec<str>, Expr)> = []
+            for d in ds { nd.push((d.0.clone(), d.1.clone(), junc_to_binary(d.2.clone()))) }
+            Expr.Let(nd, junc_to_binary(b.clone()))
+        },
+        Expr.Case(arms, d) => {
+            let na: Vec<(Expr, Expr)> = []
+            for a in arms { na.push((junc_to_binary(a.0.clone()), junc_to_binary(a.1.clone()))) }
+            let nd: Option<Expr> = match d { .Some(x) => .Some(junc_to_binary(x.clone())), .None => .None }
+            Expr.Case(na, nd)
+        },
+        Expr.FuncSet(l, r) => Expr.FuncSet(junc_to_binary(l.clone()), junc_to_binary(r.clone())),
+        Expr.Always(x) => Expr.Always(junc_to_binary(x.clone())),
+        Expr.Eventually(x) => Expr.Eventually(junc_to_binary(x.clone())),
+        Expr.Lambda(ps, b) => Expr.Lambda(ps.clone(), junc_to_binary(b.clone())),
+        Expr.PrimeExpr(x) => Expr.PrimeExpr(junc_to_binary(x.clone())),
+        Expr.Choose(bs, b) => Expr.Choose(bs.clone(), junc_to_binary(b.clone())),
+        Expr.ChooseAny(n, b) => Expr.ChooseAny(n.clone(), junc_to_binary(b.clone())),
+        _ => e.to_owned(),
+    }
 }
 
 pub fn parse_module(move toks: Vec<Token>) -> Module fails { SyntaxError } {

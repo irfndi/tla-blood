@@ -589,7 +589,12 @@ fn expr_is_temporal_v(m: Module, e: Expr, depth: u64, vis: Vec<str>) -> bool {
             .None => false,
         },
         Expr.OpCall(name, args) => {
-            if name.starts_with("WF_") || name.starts_with("SF_") {
+            if (name == "__JUNC_AND__" || name == "__JUNC_OR__") && args.len() >= 1 {
+                for a in args {
+                    if expr_is_temporal_v(m, a.clone(), depth, vis.clone()) { return true }
+                }
+                false
+            } else if name.starts_with("WF_") || name.starts_with("SF_") {
                 true
             } else if vis.contains(name.clone()) {
                 false
@@ -2034,14 +2039,32 @@ fn to_ltl(m: Module, e: Expr, neg: bool, ctx: Ctx, depth: u64) -> LFormula fails
             }
         },
         Expr.OpCall(name, args) => {
-            if name.starts_with("WF_") || name.starts_with("SF_") {
+            if (name == "__JUNC_AND__" || name == "__JUNC_OR__") && args.len() >= 1 {
+                let is_and = name == "__JUNC_AND__"
+                let neg_flag = neg
+                let items: Vec<LFormula> = []
+                for a in args {
+                    items.push(to_ltl(m, a.clone(), neg_flag, ctx.clone(), depth + 1)?)
+                }
+                if is_and {
+                    if neg_flag { combine_or(items, LFormula.F) } else { combine_and(items, LFormula.T) }
+                } else {
+                    if neg_flag { combine_and(items, LFormula.T) } else { combine_or(items, LFormula.F) }
+                }
+            } else if name.starts_with("WF_") || name.starts_with("SF_") {
                 let fair = fairness_formula(m, name.clone(), args)?
                 to_ltl(m, fair, neg, ctx, depth + 1)?
             } else if name == "!" {
                 match resolve_expr_call(m, e.clone()) {
                     .Some((d, cargs)) => {
                         let body = apply_call_def(m, d.clone(), cargs)
-                        to_ltl(m, body, neg, ctx, depth + 1)?
+                        return to_ltl(m, body, neg, ctx, depth + 1)?
+                    },
+                    .None => (),
+                }
+                match resolve_selector_expr(m, Expr.OpCall(name.clone(), args.clone()), 0) {
+                    .Some(res) => {
+                        return to_ltl(m, res, neg, ctx, depth + 1)?
                     },
                     .None => fail EvalError { message: "unsupported temporal operator '$name'" },
                 }
@@ -2055,12 +2078,20 @@ fn to_ltl(m: Module, e: Expr, neg: bool, ctx: Ctx, depth: u64) -> LFormula fails
                 }
             }
         },
-        Expr.Apply(_, _) => match resolve_expr_call(m, e.clone()) {
-            .Some((d, cargs)) => {
-                let body = apply_call_def(m, d.clone(), cargs)
-                to_ltl(m, body, neg, ctx, depth + 1)?
-            },
-            .None => fail EvalError { message: "unsupported temporal application" },
+        Expr.Apply(_, _) => {
+            match resolve_selector_expr(m, e.clone(), 0) {
+                .Some(res) => {
+                    return to_ltl(m, res, neg, ctx, depth + 1)?
+                },
+                .None => (),
+            }
+            match resolve_expr_call(m, e.clone()) {
+                .Some((d, cargs)) => {
+                    let body = apply_call_def(m, d.clone(), cargs)
+                    to_ltl(m, body, neg, ctx, depth + 1)?
+                },
+                .None => fail EvalError { message: "unsupported temporal application" },
+            }
         },
         _ => fail EvalError { message: "unsupported temporal formula" },
     }

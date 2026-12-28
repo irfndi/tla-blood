@@ -2915,6 +2915,13 @@ def wave9_10_builtin_and_except_field_regressions():
 
 
 @case
+def wave13_assume_selectors_and_theorem_resolution():
+    r, d = check_counts(SPEC_DIR / 'Wave13AssumeSelectors.tla',
+                        {'status': 'ok', 'generated': 4, 'distinct': 4},
+                        ['--cfg', str(SPEC_DIR / 'Wave13AssumeSelectors.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
 def wave14_op_local_shadowing_and_mask_truncation():
     r, d = check_counts(SPEC_DIR / 'Wave14OpLocalShadow.tla',
                         {'status': 'ok', 'generated': 2, 'distinct': 2},
