@@ -1033,14 +1033,99 @@ priv fn spec_alias_body(m: Module, name: str) -> Option<Expr> {
     }
 }
 
-priv fn spec_actions_expr(m: Module, e: Expr, depth: u64) -> SpecActions {
+priv fn spec_subst_lookup(subs: view Vec<(str, Expr)>, name: str) -> Option<Expr> {
+    for k in 0..subs.len() {
+        let i = subs.len() - 1 - k
+        if subs[i].0 == name {
+            return .Some(subs[i].1.clone())
+        }
+    }
+    .None
+}
+
+priv fn spec_subst_expr(e: Expr, subs: Vec<(str, Expr)>) -> Expr {
+    match e.clone() {
+        Expr.Var(n) => match spec_subst_lookup(subs.clone(), n.clone()) {
+            .Some(r) => r,
+            .None => Expr.Var(n),
+        },
+        Expr.OpCall(nm, args) => {
+            let out: Vec<Expr> = []
+            for a in args.clone() {
+                out.push(spec_subst_expr(a, subs.clone()))
+            }
+            match spec_subst_lookup(subs.clone(), nm.clone()) {
+                .Some(Expr.Var(real)) => { let r = real.clone(); Expr.OpCall(r, out) },
+                .Some(Expr.Lambda(lps, lbody)) => {
+                    let lps_c = lps.clone()
+                    let lbody_c = lbody.clone()
+                    let lsubs: Vec<(str, Expr)> = []
+                    for i in 0..lps_c.len() {
+                        if i < out.len() {
+                            lsubs.push((lps_c[i].clone(), out[i].clone()))
+                        }
+                    }
+                    spec_subst_expr(lbody_c, lsubs)
+                },
+                .Some(other) => { let oo = other.clone(); Expr.Apply(oo, out) },
+                .None => Expr.OpCall(nm, out),
+            }
+        },
+        Expr.Apply(f, args) => {
+            let out: Vec<Expr> = []
+            for a in args { out.push(spec_subst_expr(a, subs.clone())) }
+            Expr.Apply(spec_subst_expr(f, subs), out)
+        },
+        Expr.Unary(op, inner) => Expr.Unary(op, spec_subst_expr(inner, subs)),
+        Expr.Binary(op, l, r) => Expr.Binary(op, spec_subst_expr(l, subs.clone()), spec_subst_expr(r, subs)),
+        Expr.If(c, a, b) => Expr.If(spec_subst_expr(c, subs.clone()), spec_subst_expr(a, subs.clone()), spec_subst_expr(b, subs)),
+        Expr.Always(inner) => Expr.Always(spec_subst_expr(inner, subs)),
+        Expr.Eventually(inner) => Expr.Eventually(spec_subst_expr(inner, subs)),
+        Expr.ActionOp(inner, names) => Expr.ActionOp(spec_subst_expr(inner, subs), names),
+        Expr.Unchanged(inner) => Expr.Unchanged(spec_subst_expr(inner, subs)),
+        Expr.Tuple(items) => {
+            let out: Vec<Expr> = []
+            for it in items { out.push(spec_subst_expr(it, subs.clone())) }
+            Expr.Tuple(out)
+        },
+        Expr.SetEnum(items) => {
+            let out: Vec<Expr> = []
+            for it in items { out.push(spec_subst_expr(it, subs.clone())) }
+            Expr.SetEnum(out)
+        },
+        Expr.Let(defs, body) => {
+            let nd: Vec<(str, Vec<str>, Expr)> = []
+            for d in defs {
+                nd.push((d.0.clone(), d.1.clone(), spec_subst_expr(d.2, subs.clone())))
+            }
+            Expr.Let(nd, spec_subst_expr(body, subs))
+        },
+        other => other.clone(),
+    }
+}
+
+priv fn spec_local_def(lets: view Vec<(str, Vec<str>, Expr)>, name: str, arity: u64) -> Option<(Vec<str>, Expr)> {
+    for k in 0..lets.len() {
+        let i = lets.len() - 1 - k
+        if lets[i].0 == name && lets[i].1.len() == arity {
+            return .Some((lets[i].1.clone(), lets[i].2.clone()))
+        }
+    }
+    .None
+}
+
+priv fn spec_actions_expr_inner(m: Module, e: Expr, depth: u64, lets: Vec<(str, Vec<str>, Expr)>) -> SpecActions {
     if depth > 16 {
         return SpecActions { init: .None, next: .None }
     }
     match e.clone() {
         Expr.Var(v) => {
+            match spec_local_def(lets.clone(), v.clone(), 0) {
+                .Some((_, body)) => return spec_actions_expr_inner(m, body, depth + 1, lets),
+                .None => (),
+            }
             match spec_alias_body(m, v.clone()) {
-                .Some(body) => spec_actions_expr(m, body.clone(), depth + 1),
+                .Some(body) => spec_actions_expr_inner(m, body.clone(), depth + 1, lets),
                 .None => {
                     if expr_is_temporal_through(m, Expr.Var(v.clone()), 0) {
                         SpecActions { init: .None, next: .None }
@@ -1051,8 +1136,8 @@ priv fn spec_actions_expr(m: Module, e: Expr, depth: u64) -> SpecActions {
             }
         },
         Expr.Binary(BinOp.And, l, r) => {
-            let a = spec_actions_expr(m, l.clone(), depth)
-            let b = spec_actions_expr(m, r.clone(), depth)
+            let a = spec_actions_expr_inner(m, l.clone(), depth, lets.clone())
+            let b = spec_actions_expr_inner(m, r.clone(), depth, lets)
             let init = combine_spec_init(a.init.clone(), b.init.clone())
             let next = match a.next.clone() {
                 Option.Some(x) => Option.Some(x.clone()),
@@ -1065,7 +1150,7 @@ priv fn spec_actions_expr(m: Module, e: Expr, depth: u64) -> SpecActions {
                 let mut_init: Option<Expr> = .None
                 let mut_next: Option<Expr> = .None
                 for a in args.clone() {
-                    let r = spec_actions_expr(m, a.clone(), depth + 1)
+                    let r = spec_actions_expr_inner(m, a.clone(), depth + 1, lets.clone())
                     mut_init = combine_spec_init(mut_init.clone(), r.init.clone())
                     match mut_next.clone() {
                         Option.Some(_) => (),
@@ -1073,6 +1158,32 @@ priv fn spec_actions_expr(m: Module, e: Expr, depth: u64) -> SpecActions {
                     }
                 }
                 return SpecActions { init: mut_init, next: mut_next }
+            }
+            if !nm.starts_with("__") && nm != "!" && !nm.starts_with("WF_") && !nm.starts_with("SF_") && nm != "ENABLED" {
+                match spec_local_def(lets.clone(), nm.clone(), args.len()) {
+                    .Some((ps, body)) => {
+                        let subs: Vec<(str, Expr)> = []
+                        for i in 0..ps.len() {
+                            if i < args.len() { subs.push((ps[i].clone(), args[i].clone())) }
+                        }
+                        let expanded = spec_subst_expr(body, subs)
+                        return spec_actions_expr_inner(m, expanded, depth + 1, lets)
+                    },
+                    .None => (),
+                }
+                match m.find(nm.clone()) {
+                    .Some(d) => {
+                        if d.params.len() == args.len() && d.params.len() > 0 {
+                            let subs: Vec<(str, Expr)> = []
+                            for i in 0..d.params.len() {
+                                subs.push((d.params[i].clone(), args[i].clone()))
+                            }
+                            let expanded = spec_subst_expr(d.body.clone(), subs)
+                            return spec_actions_expr_inner(m, expanded, depth + 1, lets)
+                        }
+                    },
+                    .None => (),
+                }
             }
             let other = e.clone()
             if expr_is_temporal_through(m, other.clone(), 0) {
@@ -1096,12 +1207,14 @@ priv fn spec_actions_expr(m: Module, e: Expr, depth: u64) -> SpecActions {
         Expr.ActionOp(a, _) => SpecActions { init: .None, next: Option.Some(a.clone()) },
         Expr.Eventually(_) => SpecActions { init: .None, next: .None },
         Expr.Let(defs, body) => {
-            for d in defs {
+            for d in defs.clone() {
                 if d.0 == "Init" || d.0 == "Next" {
                     return SpecActions { init: .None, next: .None }
                 }
             }
-            spec_actions_expr(m, body.clone(), depth + 1)
+            let lets2 = lets.clone()
+            for d in defs.clone() { lets2.push(d.clone()) }
+            spec_actions_expr_inner(m, body.clone(), depth + 1, lets2)
         },
         other => {
             if expr_is_temporal_through(m, other.clone(), 0) {
@@ -1111,6 +1224,10 @@ priv fn spec_actions_expr(m: Module, e: Expr, depth: u64) -> SpecActions {
             }
         },
     }
+}
+
+priv fn spec_actions_expr(m: Module, e: Expr, depth: u64) -> SpecActions {
+    spec_actions_expr_inner(m, e, depth, [])
 }
 
 pub fn resolve_spec_parts(m: Module, spec_name: str) -> Option<SpecActions> {
@@ -1642,21 +1759,34 @@ priv fn invariant_eval_regs(m: view Module, inv_name: str, env: view Env, regs: 
     invariant_eval_body_regs(m, m.defs[idx].body, env, regs)?
 }
 
+priv fn inv_body_uses_regs(m: view Module, body: view Expr) -> bool {
+    if expr_uses_registers(body) { return true }
+    match body {
+        Expr.Var(v) => match m.find(v.clone()) {
+            .Some(d) => expr_uses_registers(d.body),
+            .None => false,
+        },
+        _ => false,
+    }
+}
+
 priv fn invariant_eval_body_regs(m: view Module, body: view Expr, env: view Env, regs: Vec<(str, Value)>) -> (bool, Vec<(str, Value)>) fails { EvalError } {
     let injected: Option<Env> = if regs.len() > 0 { .Some(inject_regs(env.to_owned(), regs.clone())) } else { .None }
-    let pure: Option<Value> = try {
-        match injected {
-            .Some(e2) => .Some(eval_value(m, body, e2)?),
-            .None => .Some(eval_value(m, body, env)?),
+    if !inv_body_uses_regs(m, body) {
+        let pure: Option<Value> = try {
+            match injected {
+                .Some(e2) => .Some(eval_value(m, body, e2)?),
+                .None => .Some(eval_value(m, body, env)?),
+            }
+        } catch {
+            NotPure { .. } => .None,
+            EvalError { message } => fail EvalError { message },
         }
-    } catch {
-        NotPure { .. } => .None,
-        EvalError { message } => fail EvalError { message },
-    }
-    match pure {
-        .Some(Value.Bool(b)) => return (b, if regs.len() > 0 { regs.clone() } else { [] }),
-        .Some(_) => fail EvalError { message: "invariant must be a boolean" },
-        .None => (),
+        match pure {
+            .Some(Value.Bool(b)) => return (b, if regs.len() > 0 { regs.clone() } else { [] }),
+            .Some(_) => fail EvalError { message: "invariant must be a boolean" },
+            .None => (),
+        }
     }
     let outcomes = match injected {
         .Some(e2) => eval_expr(m, body, e2)?,
@@ -1899,6 +2029,15 @@ priv fn expr_uses_registers(e: view Expr) -> bool {
     match e {
         Expr.OpCall(name, args) => {
             if name == "TLCGet" || name == "TLCSet" || name == "TLCGetOrDefault" || name == "TLCGetAndSet" || name == "TLCCache" { return true }
+            if name.contains("TLC") { return true }
+            if name == "!" && args.len() == 2 {
+                match args[1] {
+                    Expr.Str(s) => {
+                        if s == "TLCGet" || s == "TLCSet" || s == "TLCGetOrDefault" || s == "TLCGetAndSet" || s == "TLCCache" { return true }
+                    },
+                    _ => (),
+                }
+            }
             for a in args { if expr_uses_registers(a) { return true } }
             false
         },
@@ -1978,6 +2117,7 @@ priv fn expr_uses_registers(e: view Expr) -> bool {
             expr_uses_registers(body)
         },
         Expr.ChooseAny(_, body) => expr_uses_registers(body),
+        Expr.Var(v) => v.contains("TLC"),
         Expr.Lambda(_, body) => expr_uses_registers(body),
         Expr.Always(inner) => expr_uses_registers(inner),
         Expr.Eventually(inner) => expr_uses_registers(inner),

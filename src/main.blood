@@ -1122,9 +1122,10 @@ priv fn rewrite_qualified(e: Expr, prefix: str, aliases: Vec<str>, alias_params:
             if def_names.contains(n.clone()) {
                 let nargs: Vec<Expr> = []
                 for p in alias_params.clone() { nargs.push(Expr.Var(p.clone())) }
-                return Expr.OpCall("${prefix}!${n}", nargs)
+                Expr.OpCall("${prefix}!${n}", nargs)
+            } else {
+                Expr.Var(n)
             }
-            Expr.Var(n)
         },
         Expr.Binary(op, l, r) => Expr.Binary(op, rewrite_qualified(l.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone()), rewrite_qualified(r.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone())),
         Expr.Unary(op, inner) => Expr.Unary(op, rewrite_qualified(inner.clone(), prefix.clone(), aliases.clone(), alias_params.clone(), def_names.clone())),
@@ -1494,7 +1495,7 @@ priv fn resolve_lets_expr(e: Expr, dir: str, depth: u64, reg: Vec<Module>, libs:
                                 Expr.Str(s) => s,
                                 _ => "",
                             }
-                            if mn.len() > 0 {
+                            if mn.len() > 0 && mn != "TLC" && mn != "TCLExt" {
                                 let subs: Vec<(str, Expr)> = []
                                 for k in 1..iargs.len() {
                                     match iargs[k].clone() {
@@ -2005,8 +2006,8 @@ priv fn load_extends(m: Module, dir: str, depth: u64, reg: Vec<Module>, libs: Ve
                     } else {
                         let (rparams, ren) = freshen_def_params(d.params.clone(), inst.params.clone())
                         let b0 = subst_expr(d.body.clone(), ren, [])
-                        let b1 = subst_expr(b0, subs.clone(), rparams.clone())
-                        let body = rewrite_qualified(b1, effective_alias.clone(), child_aliases.clone(), inst.params.clone(), loaded_names.clone())
+                        let b1 = rewrite_qualified(b0, effective_alias.clone(), child_aliases.clone(), inst.params.clone(), loaded_names.clone())
+                        let body = subst_expr(b1, subs.clone(), rparams.clone())
                         let parms = inst.params.clone()
                         for p in rparams.clone() { parms.push(p.clone()) }
                         let dname = if d.name.starts_with("infix:") { d.name[6..].clone() } else { d.name.clone() }
@@ -2046,7 +2047,11 @@ priv fn load_extends(m: Module, dir: str, depth: u64, reg: Vec<Module>, libs: Ve
                             .None => (),
                         }
                         if add {
-                            if !vars.contains(mapped.clone()) { vars.push(mapped) }
+                            let shadowed = false
+                            for d in defs.clone() {
+                                if d.name == mapped && d.params.len() == 0 { shadowed = true }
+                            }
+                            if !shadowed && !vars.contains(mapped.clone()) { vars.push(mapped) }
                         }
                     }
                 }

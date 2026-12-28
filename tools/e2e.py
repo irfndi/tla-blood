@@ -3081,6 +3081,54 @@ def wave18_funcset_operand_membership():
     assert r.returncode == 0, (r.returncode, d)
 
 
+@case
+def wave19_binding_and_operator_resolution():
+    r, d = check_counts(SPEC_DIR / 'Wave19WfFalse.tla',
+                        {'status': 'ok', 'generated': 3, 'distinct': 2},
+                        ['--cfg', str(SPEC_DIR / 'Wave19WfFalse.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Wave19FuncSetInit.tla',
+                        {'status': 'ok', 'generated': 8, 'distinct': 4},
+                        ['--cfg', str(SPEC_DIR / 'Wave19FuncSetInit.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Wave19InitForall.tla',
+                        {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'Wave19InitForall.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Wave19InstanceShadow.tla',
+                        {'status': 'ok', 'generated': 2, 'distinct': 2},
+                        ['--cfg', str(SPEC_DIR / 'Wave19InstanceShadow.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Wave19Translated.tla',
+                        {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'Wave19Translated.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Wave19LetSpec.tla',
+                        {'status': 'ok', 'generated': 3, 'distinct': 2},
+                        ['--cfg', str(SPEC_DIR / 'Wave19LetSpec.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Wave19LetSpec.tla',
+                        {'status': 'ok', 'generated': 3, 'distinct': 2},
+                        ['--cfg', str(SPEC_DIR / 'Wave19LetSpec2.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Wave19ReduceInst.tla',
+                        {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'Wave19ReduceInst.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Wave19LetFunc.tla',
+                        {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'Wave19LetFunc.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Wave19InstanceSubst.tla',
+                        {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'Wave19InstanceSubst.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Wave19LetTlc.tla',
+                        {'status': 'ok', 'generated': 2, 'distinct': 2},
+                        ['--cfg', str(SPEC_DIR / 'Wave19LetTlc.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
 if __name__ == '__main__':
     sys.exit(main())
 

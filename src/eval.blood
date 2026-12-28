@@ -58,7 +58,7 @@ const DEPTH_LIMIT_DEFAULT: u64 = 1000
 /// instead of driving the arena out of memory.
 const MAX_ENUM_SET: u64 = 1000000
 const MAX_ENUM_RECORD: u64 = 4096
-const MAX_OUTCOMES: u64 = 100000
+const MAX_OUTCOMES: u64 = 200000
 
 /// Record the evaluator's recursion budget for the process's effective stack.
 /// The budget lives in `m.index` under a `$`-prefixed key no TLA+ identifier can
@@ -3240,7 +3240,8 @@ priv fn eval_expr_slow(m: Module, e: view Expr, move env: Env) -> Vec<Outcome> f
         Expr.ActionOp(inner, sub) => eval_action_op(m, inner, sub, env)?,
         Expr.Let(defs, body) => {
             let let_var_def = match defs[0].2 { Expr.Var(_) => true, _ => false }
-            if defs.len() == 1 && defs[0].1.len() == 0 && !defs[0].0.contains("!") && !contains_prime(defs[0].2) && !let_var_def {
+            let inst_def = match defs[0].2 { Expr.OpCall(nm, _) => nm == "__INSTANCE__", _ => false }
+            if defs.len() == 1 && defs[0].1.len() == 0 && !defs[0].0.contains("!") && !contains_prime(defs[0].2) && !let_var_def && !inst_def {
                 match fast_operand_value(m, env, defs[0].2) {
                     .Some(v) => {
                         let e2 = env
@@ -3256,6 +3257,8 @@ priv fn eval_expr_slow(m: Module, e: view Expr, move env: Env) -> Vec<Outcome> f
                     simple = false
                 } else if simple && expr_writes_next(m, d.2, 0) {
                     simple = false
+                } else if simple {
+                    match d.2 { Expr.OpCall(nm, _) => if nm == "__INSTANCE__" { simple = false }, _ => () }
                 }
             }
             let names_ok = true
@@ -5778,7 +5781,20 @@ priv fn eval_local_let(m: Module, defs: view Vec<(str, Vec<str>, Expr)>, body: v
         let oo = o
         oo.env.oplocals.truncate(base)
         oo.env.aliases.truncate(base_aliases)
-        oo.env.locals = saved_locals.clone()
+        let merged_locs = saved_locals.clone()
+        for l in oo.env.locals.clone() {
+            if l.0.starts_with("__tlc_") {
+                let replaced = false
+                for i in 0..merged_locs.len() {
+                    if merged_locs[i].0 == l.0 {
+                        merged_locs[i].1 = l.1.clone()
+                        replaced = true
+                    }
+                }
+                if !replaced { merged_locs.push(l.clone()) }
+            }
+        }
+        oo.env.locals = merged_locs
         out.push(oo)
     }
     out
@@ -5891,6 +5907,19 @@ priv fn eval_qualified_call(m: Module, head: view Expr, field: str, args: view V
             let all: Vec<Expr> = []
             for x in fargs.clone() { all.push(x.clone()) }
             for i in 0..args.len() { all.push(args[i].clone()) }
+            let first_n = one_segment(name.clone())
+            let std_alias = is_standard_base(first_n.clone()) || first_n == "TLC" || first_n == "TCLExt"
+            match alias_module_name(m, first_n.clone()) {
+                .Some(mn) => if is_standard_base(mn.clone()) || mn == "TLC" || mn == "TCLExt" { std_alias = true },
+                .None => (),
+            }
+            match alias_target(env.clone(), first_n.clone()) {
+                .Some(mn) => if is_standard_base(mn.clone()) || mn == "TLC" || mn == "TCLExt" { std_alias = true },
+                .None => (),
+            }
+            if std_alias && (field == "TLCGet" || field == "TLCSet" || field == "TLCGetAndSet" || field == "TLCGetOrDefault" || field == "TLCCache") {
+                return .Some(eval_op_call(m, field.clone(), all.clone(), move env)?)
+            }
             match m.find(name.clone()) {
                 .Some(d) => {
                     if d.params.len() == all.len() {
@@ -6466,13 +6495,18 @@ priv fn op_arg_expr(m: view Module, env: view Env, a: view Expr) -> Option<Expr>
                     .None => {
                         match flatten_qual_call(Expr.OpCall(n.clone(), a.clone())) {
                             .Some((joined, _)) => {
-                                if m.find(joined.clone()) is .Some(_) || is_standard_base(one_segment(joined.clone())) {
-                                    .Some(Expr.OpCall(n.clone(), a.clone()))
-                                } else {
-                                    match find_qualified_variants(m, joined.clone()) {
-                                        .Some(_) => .Some(Expr.OpCall(n.clone(), a.clone())),
-                                        .None => .None,
-                                    }
+                                match m.find(joined.clone()) {
+                                    .Some(d) => if d.params.len() > 0 || is_standard_base(one_segment(joined.clone())) {
+                                        .Some(Expr.OpCall(n.clone(), a.clone()))
+                                    } else { .None },
+                                    .None => if is_standard_base(one_segment(joined.clone())) {
+                                        .Some(Expr.OpCall(n.clone(), a.clone()))
+                                    } else {
+                                        match find_qualified_variants(m, joined.clone()) {
+                                            .Some(_) => .Some(Expr.OpCall(n.clone(), a.clone())),
+                                            .None => .None,
+                                        }
+                                    },
                                 }
                             },
                             .None => .None,
@@ -6480,7 +6514,19 @@ priv fn op_arg_expr(m: view Module, env: view Env, a: view Expr) -> Option<Expr>
                     },
                 }
             } else {
-                .None
+                if a.len() == 0 {
+                    match m.find(n.clone()) {
+                        .Some(d) => if d.params.len() > 0 {
+                            let q: Vec<Expr> = []
+                            q.push(Expr.Var(one_segment(n.clone())))
+                            q.push(Expr.Str(last_segment(n.clone())))
+                            .Some(Expr.OpCall("!".clone(), q))
+                        } else { .None },
+                        .None => .None,
+                    }
+                } else {
+                    .None
+                }
             }
         },
         Expr.Var(v) => {
@@ -7970,20 +8016,25 @@ priv fn find_qualified_variants(m: Module, name: str) -> Option<Def> {
 
 priv fn resolve_qualified_flat(m: Module, e: view Expr) -> Option<Expr> {
     match flatten_qual_call(e) {
-        .Some((qname, qargs)) => match find_qualified_variants(m, qname.clone()) {
-            .Some(d) => {
-                if d.params.len() == qargs.len() {
-                    if qargs.len() == 0 {
-                        return .Some(resolve_sel_target(m, d.body.clone(), 0))
+        .Some((qname, qargs)) => {
+            if qname.ends_with("!TLCGet") || qname.ends_with("!TLCSet") || qname.ends_with("!TLCGetAndSet") || qname.ends_with("!TLCGetOrDefault") || qname.ends_with("!TLCCache") {
+                return .None
+            }
+            match find_qualified_variants(m, qname.clone()) {
+                .Some(d) => {
+                    if d.params.len() == qargs.len() {
+                        if qargs.len() == 0 {
+                            return .Some(resolve_sel_target(m, d.body.clone(), 0))
+                        }
+                        let subs: Vec<(str, Expr)> = []
+                        for i in 0..qargs.len() { subs.push((d.params[i].clone(), qargs[i].clone())) }
+                        let b = subst_expr(d.body.clone(), subs, [])
+                        return .Some(resolve_sel_target(m, b, 0))
                     }
-                    let subs: Vec<(str, Expr)> = []
-                    for i in 0..qargs.len() { subs.push((d.params[i].clone(), qargs[i].clone())) }
-                    let b = subst_expr(d.body.clone(), subs, [])
-                    return .Some(resolve_sel_target(m, b, 0))
-                }
-                .None
-            },
-            .None => .None,
+                    .None
+                },
+                .None => .None,
+            }
         },
         .None => .None,
     }
@@ -15391,15 +15442,30 @@ priv fn eval_in(m: Module, left: view Expr, right: view Expr, move env: Env, neg
         let res = if negated { !inside } else { inside }
         return outcome(Value.Bool(res), lo.env)
     }
+    let unbounded = false
     let items = match ro.value {
         Value.Set(items) => items,
         other => match enumerable_set(m, other.clone())? {
             .Some(items) => items,
-            .None => {
-                let lo = eval_single(m, left, ro.env)?
-                let inside = set_member(m, lo.value, other)?
-                let res = if negated { !inside } else { inside }
-                return outcome(Value.Bool(res), lo.env)
+            .None => match other.clone() {
+                Value.FuncSet(dom, cod) => match enumerable_funcset_big(m, dom, cod)? {
+                    .Some(items) => {
+                        unbounded = true
+                        items
+                    },
+                    .None => {
+                        let lo = eval_single(m, left, ro.env)?
+                        let inside = set_member(m, lo.value, other)?
+                        let res = if negated { !inside } else { inside }
+                        return outcome(Value.Bool(res), lo.env)
+                    },
+                },
+                _ => {
+                    let lo = eval_single(m, left, ro.env)?
+                    let inside = set_member(m, lo.value, other)?
+                    let res = if negated { !inside } else { inside }
+                    return outcome(Value.Bool(res), lo.env)
+                },
             },
         },
     }
@@ -15433,7 +15499,7 @@ priv fn eval_in(m: Module, left: view Expr, right: view Expr, move env: Env, neg
                         let e2 = ro.env.clone()
                         e2.vars.insert(name.clone(), item.clone())
                         outs.push(Outcome { value: Value.Bool(true), env: e2 })
-                        outcome_limit(outs.len())?
+                        if !unbounded { outcome_limit(outs.len())? }
                     }
                     if outs.len() == 0 {
                         outcome(Value.Bool(false), ro.env)
@@ -15456,6 +15522,42 @@ priv fn eval_in(m: Module, left: view Expr, right: view Expr, move env: Env, neg
         let lo = eval_single(m, left, ro.env)?
         let inside = contains_value(m, items, lo.value)?
         outcome(Value.Bool(!inside), lo.env)
+    }
+}
+
+priv fn enumerable_funcset_big(m: Module, dom: Value, cod: Value) -> Option<Vec<Value>> fails { EvalError } {
+    let ds = enumerable_set(m, dom.clone())?
+    let cs = enumerable_set(m, cod.clone())?
+    match (ds, cs) {
+        (.Some(ds1), .Some(cs1)) => {
+            if ds1.len() == 0 {
+                let one: Vec<Value> = []
+                one.push(make_func([]))
+                .Some(one)
+            } else if cs1.len() == 0 {
+                .Some([])
+            } else if funcset_card_over(ds1.len(), cs1.len(), MAX_ENUM_SET) {
+                .None
+            } else {
+                let partials: Vec<Vec<(Value, Value)>> = []
+                partials.push([])
+                for d in ds1 {
+                    let next: Vec<Vec<(Value, Value)>> = []
+                    for p in partials {
+                        for c in cs1.clone() {
+                            let q = p.clone()
+                            q.push((d.clone(), c.clone()))
+                            next.push(q)
+                        }
+                    }
+                    partials = next
+                }
+                let out: Vec<Value> = []
+                for p in partials { out.push(Value.Func(p.clone())) }
+                .Some(out)
+            }
+        },
+        _ => .None,
     }
 }
 
@@ -17111,6 +17213,46 @@ priv fn eval_quant_raw(m: Module, kind: QuantKind, binders: view Vec<Binder>, bo
                 let saved_aliases = cur.aliases.len()
                 let base_locals = cur.locals.len()
                 let pure_body = !need_vars_save && !bind_next
+                if need_vars_save {
+                    let cands: Vec<Env> = []
+                    cands.push(env.clone())
+                    for item in items.clone() {
+                        let next: Vec<Env> = []
+                        for ce in cands.clone() {
+                            let c2 = ce.clone()
+                            c2.locals.truncate(base_locals)
+                            push_bound_item(mut c2, bname.clone(), item.clone())
+                            let body_res = try { eval_expr(m, body, c2)? } catch {
+                                EvalError { .. } => {
+                                    let empty: Vec<Outcome> = []
+                                    empty
+                                },
+                            }
+                            for o in body_res {
+                                let ov = o.value.clone()
+                                match ov {
+                                    Value.Bool(true) => {
+                                        let oe = o.env.clone()
+                                        next.push(oe)
+                                        outcome_limit(next.len())?
+                                    },
+                                    Value.Bool(false) => (),
+                                    _ => fail EvalError { message: "\\A body must be a boolean" },
+                                }
+                            }
+                        }
+                        cands = next
+                        if cands.len() == 0 {
+                            return outcome(Value.Bool(false), env.clone())
+                        }
+                    }
+                    let outs: Vec<Outcome> = []
+                    for ce in cands {
+                        let ce2 = ce.clone()
+                        outs.push(Outcome { value: Value.Bool(true), env: ce2 })
+                    }
+                    return outs
+                }
                 for item in move items {
                     if all {
                         if need_vars_save && cur.vars.len() != saved_var_len { cur.vars = saved_vars.clone() }
