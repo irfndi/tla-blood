@@ -2819,6 +2819,14 @@ def wave6_let_definitions_stay_lazy_and_memoized():
 
 
 @case
+def recursive_let_shadowing_does_not_leak_outer_binding():
+    r, d = check_counts(SPEC_DIR / 'LetShadowRec.tla',
+                        {'status': 'ok', 'generated': 3, 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'LetShadowRec.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
+@case
 def wave6_temporal_recursive_definitions_terminate():
     r, d = check_counts(SPEC_DIR / 'Wave6TemporalRec.tla',
                         {'status': 'ok', 'generated': 3, 'distinct': 3},

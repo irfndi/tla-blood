@@ -2976,6 +2976,9 @@ priv fn eval_let_eager(m: Module, defs: view Vec<(str, Vec<str>, Expr)>, body: v
     let saved = env.clone()
     let ok: Option<Vec<Outcome>> = try {
         let e2 = env
+        let base_locals = e2.locals.len()
+        let base_oplocals = e2.oplocals.len()
+        let base_aliases = e2.aliases.len()
         let saved_next = e2.next.clone()
         for di in 0..defs.len() {
             let d = defs[di]
@@ -2993,7 +2996,16 @@ priv fn eval_let_eager(m: Module, defs: view Vec<(str, Vec<str>, Expr)>, body: v
                 },
             }
         }
-        Option.Some(eval_expr(m, body, e2)?)
+        let outs = eval_expr(m, body, e2)?
+        let restored: Vec<Outcome> = []
+        for o in move outs {
+            let oo = o
+            oo.env.locals.truncate(base_locals)
+            oo.env.oplocals.truncate(base_oplocals)
+            oo.env.aliases.truncate(base_aliases)
+            restored.push(oo)
+        }
+        Option.Some(restored)
     } catch {
         EvalError { .. } => .None,
     }
@@ -5364,7 +5376,15 @@ priv fn op_local_arity(env: view Env, name: str, n: u64) -> Option<Expr> {
 priv fn eval_local_let(m: Module, defs: view Vec<(str, Vec<str>, Expr)>, body: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     let base = env.oplocals.len()
     let base_aliases = env.aliases.len()
-    let base_locals = env.locals.len()
+    let saved_locals = env.locals.clone()
+    for di in 0..defs.len() {
+        let dname = defs[di].0.clone()
+        let kept: Vec<(str, Value)> = []
+        for li in 0..env.locals.len() {
+            if env.locals[li].0 != dname { kept.push(env.locals[li].clone()) }
+        }
+        env.locals = kept
+    }
     for di in 0..defs.len() {
         let d = defs[di]
         let inst_mod: Option<str> = match d.2 {
@@ -5400,7 +5420,7 @@ priv fn eval_local_let(m: Module, defs: view Vec<(str, Vec<str>, Expr)>, body: v
         let oo = o
         oo.env.oplocals.truncate(base)
         oo.env.aliases.truncate(base_aliases)
-        oo.env.locals.truncate(base_locals)
+        oo.env.locals = saved_locals.clone()
         out.push(oo)
     }
     out
