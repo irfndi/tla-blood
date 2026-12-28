@@ -589,6 +589,12 @@ fn expr_is_temporal_v(m: Module, e: Expr, depth: u64, vis: Vec<str>) -> bool {
             .None => false,
         },
         Expr.OpCall(name, args) => {
+            if name == "__LABEL__" && args.len() == 2 {
+                return expr_is_temporal_v(m, args[1], depth + 1, vis)
+            }
+            if name == "__WF_SUB__" || name == "__SF_SUB__" {
+                return true
+            }
             if (name == "__JUNC_AND__" || name == "__JUNC_OR__") && args.len() >= 1 {
                 for a in args {
                     if expr_is_temporal_v(m, a.clone(), depth, vis.clone()) { return true }
@@ -2039,6 +2045,17 @@ fn to_ltl(m: Module, e: Expr, neg: bool, ctx: Ctx, depth: u64) -> LFormula fails
             }
         },
         Expr.OpCall(name, args) => {
+            if name == "__LABEL__" && args.len() == 2 {
+                return to_ltl(m, args[1], neg, ctx, depth + 1)?
+            }
+            if name == "__WF_SUB__" || name == "__SF_SUB__" {
+                if args.len() != 2 {
+                    fail EvalError { message: "fairness subscript expects two arguments" }
+                }
+                let kind = if name == "__SF_SUB__" { "SF_" } else { "WF_" }
+                let fair = fairness_formula_expr(kind.clone(), args[0].clone(), args[1].clone())
+                return to_ltl(m, fair, neg, ctx, depth + 1)?
+            }
             if (name == "__JUNC_AND__" || name == "__JUNC_OR__") && args.len() >= 1 {
                 let is_and = name == "__JUNC_AND__"
                 let neg_flag = neg
@@ -2125,13 +2142,26 @@ fn collect_fairness_exprs(m: Module, e: Expr, out: Vec<(Expr, Vec<(str, Value)>)
                 res.push((Expr.OpCall(name.clone(), args.clone()), locals.clone()))
                 res
             } else {
-                match resolve_expr_call(m, Expr.OpCall(name.clone(), args.clone())) {
-                    .Some((d, cargs)) => {
-                        let body = apply_call_def(m, d, cargs)
-                        collect_fairness_exprs(m, body, res, locals, env, depth + 1)?
+                let resolved: Option<Expr> = match resolve_expr_call(m, Expr.OpCall(name.clone(), args.clone())) {
+                    .Some((d, cargs)) => .Some(apply_call_def(m, d, cargs)),
+                    .None => {
+                        if name == "!" {
+                            resolve_selector_expr(m, Expr.OpCall(name.clone(), args.clone()), 0)
+                        } else {
+                            .None
+                        }
                     },
+                }
+                match resolved {
+                    .Some(body) => collect_fairness_exprs(m, body, res, locals, env, depth + 1)?,
                     .None => res,
                 }
+            }
+        },
+        Expr.Apply(_, _) => {
+            match resolve_selector_expr(m, e.clone(), 0) {
+                .Some(sel) => collect_fairness_exprs(m, sel, res, locals, env, depth + 1)?,
+                .None => res,
             }
         },
         Expr.Var(name) => {
@@ -2214,6 +2244,9 @@ fn expr_has_fairness_v(m: Module, e: Expr, depth: u64, vis: Vec<str>) -> bool {
     }
     match e.clone() {
         Expr.OpCall(name, args) => {
+            if name == "__WF_SUB__" || name == "__SF_SUB__" {
+                return true
+            }
             if name.starts_with("WF_") || name.starts_with("SF_") {
                 return true
             }

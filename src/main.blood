@@ -780,13 +780,31 @@ priv fn subst_expr(e: Expr, subs: Vec<(str, Expr)>, shadow: Vec<str>) -> Expr {
         Expr.Let(defs, body) => {
             let nd: Vec<(str, Vec<str>, Expr)> = []
             let sh: Vec<str> = shadow.clone()
+            let cur_subs: Vec<(str, Expr)> = subs.clone()
             for d in defs {
-                let psh = sh.clone()
-                for prm in d.1.clone() { psh.push(prm.clone()) }
-                nd.push((d.0.clone(), d.1.clone(), subst_expr(d.2.clone(), subs.clone(), psh)))
-                sh.push(d.0.clone())
+                let def_nm = if subs_mention(subs.clone(), d.0.clone()) { "${d.0}_r" } else { d.0.clone() }
+                let pnames: Vec<str> = []
+                let body_subs: Vec<(str, Expr)> = cur_subs.clone()
+                let psh: Vec<str> = sh.clone()
+                psh.push(def_nm.clone())
+                if def_nm != d.0 {
+                    body_subs.push((d.0.clone(), Expr.Var(def_nm.clone())))
+                }
+                for prm in d.1.clone() {
+                    let pnm = if subs_mention(subs.clone(), prm.clone()) { "${prm}_r" } else { prm.clone() }
+                    if pnm != prm {
+                        body_subs.push((prm.clone(), Expr.Var(pnm.clone())))
+                    }
+                    pnames.push(pnm.clone())
+                    psh.push(pnm.clone())
+                }
+                nd.push((def_nm.clone(), pnames, subst_expr(d.2.clone(), body_subs, psh)))
+                if def_nm != d.0 {
+                    cur_subs.push((d.0.clone(), Expr.Var(def_nm.clone())))
+                }
+                sh.push(def_nm.clone())
             }
-            Expr.Let(nd, subst_expr(body.clone(), subs.clone(), sh))
+            Expr.Let(nd, subst_expr(body.clone(), cur_subs, sh))
         },
         Expr.Case(arms, default) => {
             let na: Vec<(Expr, Expr)> = []
