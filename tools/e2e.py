@@ -2859,6 +2859,14 @@ def wave9_quantifier_and_guard_fast_paths_keep_state_counts():
 
 
 @case
+def wave10_primed_binding_and_set_fast_paths_keep_state_counts():
+    r, d = check_counts(SPEC_DIR / 'Wave10EvalFast.tla',
+                        {'status': 'ok', 'generated': 4, 'distinct': 4},
+                        ['--cfg', str(SPEC_DIR / 'Wave10EvalFast.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
+@case
 def non_enumerable_state_function_set_errors_like_tlc():
     r, d = json_case(SPEC_DIR / 'StateEnumerationError.tla',
                      ['--cfg', str(SPEC_DIR / 'StateEnumerationError.cfg')])
