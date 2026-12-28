@@ -10116,6 +10116,79 @@ priv fn contains_prime(e: view Expr) -> bool {
     }
 }
 
+pub fn expr_uses_prime(m: view Module, e: view Expr, depth: u64) -> bool {
+    if depth > 20 { return false }
+    match e {
+        Expr.Prime(_) | Expr.PrimeExpr(_) | Expr.Unchanged(_) => true,
+        Expr.Int(_) | Expr.Bool(_) | Expr.Str(_) | Expr.At => false,
+        Expr.Var(n) => match m.index.lookup(n) {
+            .Some(i) => if m.defs[i].params.len() == 0 { expr_uses_prime(m, m.defs[i].body, depth + 1) } else { false },
+            .None => false,
+        },
+        Expr.OpCall(n, args) => {
+            for a in args { if expr_uses_prime(m, a, depth + 1) { return true } }
+            match find_with_arity_idx(m, n, args.len()) {
+                .Some(i) => if m.defs[i].params.len() == args.len() { expr_uses_prime(m, m.defs[i].body, depth + 1) } else { false },
+                .None => false,
+            }
+        },
+        Expr.Apply(f, args) => {
+            if expr_uses_prime(m, f, depth + 1) { return true }
+            for a in args { if expr_uses_prime(m, a, depth + 1) { return true } }
+            false
+        },
+        Expr.Field(b, _) => expr_uses_prime(m, b, depth + 1),
+        Expr.Unary(_, x) => expr_uses_prime(m, x, depth + 1),
+        Expr.Binary(_, l, r) => expr_uses_prime(m, l, depth + 1) || expr_uses_prime(m, r, depth + 1),
+        Expr.Quant(_, bs, body) => {
+            for b in bs { if expr_uses_prime(m, b.domain, depth + 1) { return true } }
+            expr_uses_prime(m, body, depth + 1)
+        },
+        Expr.If(c, a, b) => expr_uses_prime(m, c, depth + 1) || expr_uses_prime(m, a, depth + 1) || expr_uses_prime(m, b, depth + 1),
+        Expr.SetEnum(xs) | Expr.Tuple(xs) => {
+            for x in xs { if expr_uses_prime(m, x, depth + 1) { return true } }
+            false
+        },
+        Expr.Record(fs) => {
+            for f in fs { if expr_uses_prime(m, f.1, depth + 1) { return true } }
+            false
+        },
+        Expr.SetFilter(bs, body) | Expr.FuncCtor(bs, body) => {
+            for b in bs { if expr_uses_prime(m, b.domain, depth + 1) { return true } }
+            expr_uses_prime(m, body, depth + 1)
+        },
+        Expr.SetMap(body, bs) => {
+            for b in bs { if expr_uses_prime(m, b.domain, depth + 1) { return true } }
+            expr_uses_prime(m, body, depth + 1)
+        },
+        Expr.Except(base, updates) => {
+            if expr_uses_prime(m, base, depth + 1) { return true }
+            for u in updates { if expr_uses_prime(m, u.value, depth + 1) { return true } }
+            false
+        },
+        Expr.ActionOp(inner, _) => expr_uses_prime(m, inner, depth + 1),
+        Expr.Let(ds, body) => {
+            for d in ds { if expr_uses_prime(m, d.2, depth + 1) { return true } }
+            expr_uses_prime(m, body, depth + 1)
+        },
+        Expr.Case(arms, other) => {
+            for a in arms { if expr_uses_prime(m, a.0, depth + 1) || expr_uses_prime(m, a.1, depth + 1) { return true } }
+            match other { .Some(o) => expr_uses_prime(m, o, depth + 1), .None => false }
+        },
+        Expr.FuncSet(a, b) => expr_uses_prime(m, a, depth + 1) || expr_uses_prime(m, b, depth + 1),
+        Expr.Always(inner) | Expr.Eventually(inner) | Expr.Lambda(_, inner) => expr_uses_prime(m, inner, depth + 1),
+        Expr.Choose(bs, body) => {
+            for b in bs { if expr_uses_prime(m, b.domain, depth + 1) { return true } }
+            expr_uses_prime(m, body, depth + 1)
+        },
+        Expr.ChooseAny(_, body) => expr_uses_prime(m, body, depth + 1),
+        Expr.RecordSet(fs) => {
+            for f in fs { if expr_uses_prime(m, f.1, depth + 1) { return true } }
+            false
+        },
+    }
+}
+
 priv fn resolve_prime_env(m: view Module, env: view Env, name: str) -> str {
     let cur = name.clone()
     let guard: u64 = 0
