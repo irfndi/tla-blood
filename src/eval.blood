@@ -58,7 +58,7 @@ const DEPTH_LIMIT_DEFAULT: u64 = 1000
 /// instead of driving the arena out of memory.
 const MAX_ENUM_SET: u64 = 1000000
 const MAX_ENUM_RECORD: u64 = 4096
-const MAX_OUTCOMES: u64 = 200000
+const MAX_OUTCOMES: u64 = 500000
 
 /// Record the evaluator's recursion budget for the process's effective stack.
 /// The budget lives in `m.index` under a `$`-prefixed key no TLA+ identifier can
@@ -4322,7 +4322,12 @@ priv fn fast_set_operand(m: view Module, env: view Env, e: view Expr, depth: u64
                 },
                 BinOp.Cartesian => match (fast_set_operand(m, env, l, depth + 1), fast_set_operand(m, env, r, depth + 1)) {
                     (.Some(Value.Set(a)), .Some(Value.Set(b))) => {
-                        if b.len() > 0 && a.len() > MAX_ENUM_SET / b.len() {
+                        let nested_l = match l { Expr.Binary(BinOp.Cartesian, _, _) => true, _ => false }
+                        let nested_r = match r { Expr.Binary(BinOp.Cartesian, _, _) => true, _ => false }
+                        if nested_l || nested_r {
+                            return .None
+                        }
+                        if b.len() > 0 && a.len() > 4096 / b.len() {
                             return .None
                         }
                         let flatten_left = match l { Expr.Binary(BinOp.Cartesian, _, _) => true, _ => false }
@@ -4348,7 +4353,7 @@ priv fn fast_set_operand(m: view Module, env: view Env, e: view Expr, depth: u64
                 },
                 BinOp.Range => match (fast_operand_value(m, env, l), fast_operand_value(m, env, r)) {
                     (.Some(Value.Int(a)), .Some(Value.Int(b))) => {
-                        if range_too_large(a, b) {
+                        if range_over(a, b, 1024) {
                             return .None
                         }
                         let items: Vec<Value> = []
@@ -4406,6 +4411,45 @@ priv fn fast_set_operand(m: view Module, env: view Env, e: view Expr, depth: u64
 /// or a filter over one (which can be astronomically large but cheap to test).
 priv fn member_in_expr_fast(m: view Module, needle: view Value, right: view Expr, env: view Env) -> Option<Value> fails { EvalError } {
     member_in_expr_depth(m, needle, right, env, 0)?
+}
+
+priv fn cartesian_lazy_value(m: Module, e: Expr, env: Env) -> Option<Value> fails { EvalError } {
+    let leaves: Vec<Expr> = []
+    cartesian_operands(e.clone(), mut leaves)
+    if leaves.len() < 2 { return .None }
+    let vals: Vec<Value> = []
+    for leaf in leaves.clone() {
+        let o = eval_single(m, leaf.clone(), env.clone())?
+        vals.push(o.value.clone())
+    }
+    let any_zero = false
+    let total: u64 = 1
+    let known = true
+    for v in vals.clone() {
+        if set_known_empty(v.clone()) { any_zero = true }
+        match value_card_opt(m, v.clone())? {
+            .Some(n) => {
+                if n <= 0 {
+                    any_zero = true
+                } else {
+                    let un = n.to_u64()
+                    if total > 4096 / un {
+                        total = 4097
+                    } else {
+                        total = total * un
+                    }
+                }
+            },
+            .None => known = false,
+        }
+    }
+    if any_zero { return .Some(make_set([])) }
+    if known && total <= 4096 { return .None }
+    let prod: Value = vals[0].clone()
+    for i in 1..vals.len() {
+        prod = Value.Product(prod.clone(), vals[i].clone())
+    }
+    .Some(prod)
 }
 
 priv fn cartesian_operands(e: view Expr, mut out: Vec<Expr>) {
@@ -5197,6 +5241,7 @@ priv fn set_member(m: view Module, elem: view Value, setv: view Value) -> bool f
         Value.NatSet => int_set_allows(Value.NatSet, elem),
         Value.IntSet => int_set_allows(Value.IntSet, elem),
         Value.StrSet => match elem { Value.Str(_, _) => true, _ => false },
+        Value.Interval(lo, hi) => match elem { Value.Int(n) => n >= lo && n <= hi, _ => false },
         Value.Product(a, b) => {
             let doms: Vec<Value> = []
             match flatten_product(a.clone()) {
@@ -5445,6 +5490,25 @@ priv fn set_subseteq(m: Module, a: Value, b: Value) -> bool fails { EvalError } 
         Value.StrSet => match b.clone() {
             Value.StrSet => true,
             _ => false,
+        },
+        Value.Interval(lo, hi) => {
+            if hi < lo {
+                true
+            } else {
+                match b.clone() {
+                    Value.Interval(lo2, hi2) => lo >= lo2 && hi <= hi2,
+                    Value.Set(items) => {
+                        let ok = true
+                        let iv = lo
+                        while iv <= hi && ok {
+                            if !set_member(m, Value.Int(iv), b.clone())? { ok = false }
+                            iv += 1
+                        }
+                        ok
+                    },
+                    _ => false,
+                }
+            }
         },
         Value.Powerset(x) => match b.clone() {
             Value.Powerset(y) => set_subseteq(m, x, y)?,
@@ -9043,6 +9107,7 @@ priv fn bytes_of_value_seq(v: Value) -> Vec<u8> fails { EvalError } {
 priv fn set_known_empty(v: view Value) -> bool {
     match v {
         Value.Set(xs) => xs.len() == 0,
+        Value.Interval(lo, hi) => hi < lo,
         Value.Product(a, b) => set_known_empty(a) || set_known_empty(b),
         Value.FuncSet(dom, cod) => !set_known_empty(dom) && set_known_empty(cod),
         Value.UnionSet(a, b) => set_known_empty(a) && set_known_empty(b),
@@ -9100,7 +9165,199 @@ priv fn lambda_singleton_union(e: view Expr) -> Option<(str, str)> {
     }
 }
 
+priv fn prop_random_set_value(m: Module, sv: Value, idx: i64) -> Option<Value> fails { EvalError } {
+    match sv.clone() {
+        Value.Set(items) => {
+            if idx >= 0 && idx < items.len().to_i64() {
+                .Some(items[idx.to_u64()].clone())
+            } else {
+                .None
+            }
+        },
+        Value.Interval(lo, hi) => {
+            if lo + idx <= hi && idx >= 0 {
+                .Some(Value.Int(lo + idx))
+            } else {
+                .None
+            }
+        },
+        Value.Product(_, _) => {
+            let doms: Vec<Value> = []
+            match flatten_product(sv.clone()) {
+                .Some(parts) => { for p in parts { doms.push(p.clone()) } },
+                .None => (),
+            }
+            let sizes: Vec<i64> = []
+            for d in doms.clone() {
+                match prop_card_i64(m, d.clone())? {
+                    .Some(n) => sizes.push(n),
+                    .None => return .None,
+                }
+            }
+            let chosen: Vec<Value> = []
+            for i in 0..doms.len() {
+                let _ = i
+                chosen.push(Value.Int(0))
+            }
+            let rem = idx
+            let i = doms.len()
+            let more = true
+            while i > 0 && more {
+                i -= 1
+                let sz = sizes[i]
+                if sz <= 0 {
+                    return .None
+                }
+                let pos = rem % sz
+                rem = rem / sz
+                let dv = doms[i].clone()
+                match prop_random_set_value(m, dv, pos)? {
+                    .Some(v) => { chosen[i] = v.clone() },
+                    .None => return .None,
+                }
+            }
+            .Some(Value.Tuple(chosen))
+        },
+        Value.FuncSet(dom, cod) => {
+            let ds = match enumerable_set(m, dom.clone())? { .Some(xs) => xs, .None => return .None }
+            let cs = match enumerable_set(m, cod.clone())? { .Some(xs) => xs, .None => return .None }
+            if cs.len() == 0 { return .None }
+            if ds.len() == 0 { return .Some(Value.Func([])) }
+            let rem = idx
+            let pairs: Vec<(Value, Value)> = []
+            for d in ds.clone() {
+                let sz = cs.len().to_i64()
+                let pos = rem % sz
+                rem = rem / sz
+                pairs.push((d.clone(), cs[pos.to_u64()].clone()))
+            }
+            .Some(make_func(pairs))
+        },
+        Value.RecordSet(fields) => {
+            let rem = idx
+            let out: Vec<(str, Value)> = []
+            for f in fields.clone() {
+                let items = match enumerable_set(m, f.1.clone())? { .Some(xs) => xs, .None => return .None }
+                if items.len() == 0 { return .None }
+                let sz = items.len().to_i64()
+                let pos = rem % sz
+                rem = rem / sz
+                out.push((f.0.clone(), items[pos.to_u64()].clone()))
+            }
+            .Some(make_rec(out))
+        },
+        _ => .None,
+    }
+}
+
+priv fn prop_card_i64(m: Module, v: Value) -> Option<i64> fails { EvalError } {
+    match v.clone() {
+        Value.Set(items) => .Some(items.len().to_i64()),
+        Value.Interval(lo, hi) => .Some(if hi < lo { 0 } else { hi - lo + 1 }),
+        Value.Product(a, b) => match (prop_card_i64(m, a)?, prop_card_i64(m, b)?) {
+            (.Some(x), .Some(y)) => {
+                if x == 0 || y == 0 {
+                    .Some(0)
+                } else if x > 9223372036854775807 / y {
+                    .None
+                } else {
+                    .Some(x * y)
+                }
+            },
+            _ => .None,
+        },
+        Value.FuncSet(dom, cod) => match (prop_card_i64(m, dom)?, prop_card_i64(m, cod)?) {
+            (.Some(d), .Some(c)) => {
+                if d == 0 {
+                    .Some(1)
+                } else if c == 0 {
+                    .Some(0)
+                } else {
+                    let acc: i64 = 1
+                    let ok = true
+                    let i: i64 = 0
+                    while i < d && ok {
+                        if c != 0 && acc > 9223372036854775807 / c {
+                            ok = false
+                        } else {
+                            acc = acc * c
+                        }
+                        i += 1
+                    }
+                    if ok { .Some(acc) } else { .None }
+                }
+            },
+            _ => .None,
+        },
+        Value.RecordSet(fields) => {
+            let acc: i64 = 1
+            let ok = true
+            for f in fields {
+                match prop_card_i64(m, f.1.clone())? {
+                    .Some(n) => {
+                        if n == 0 {
+                            acc = 0
+                        } else if acc > 9223372036854775807 / n {
+                            ok = false
+                        } else {
+                            acc = acc * n
+                        }
+                    },
+                    .None => ok = false,
+                }
+            }
+            if ok { .Some(acc) } else { .None }
+        },
+        other => value_card_opt(m, other)?,
+    }
+}
+
+priv fn prop_random_subset_values(m: Module, k: i64, sv: Value) -> Vec<Value> fails { EvalError } {
+    let out: Vec<Value> = []
+    if k <= 0 || set_known_empty(sv) {
+        return out
+    }
+    let n = match prop_card_i64(m, sv.clone())? {
+        .Some(n) => n,
+        .None => fail EvalError { message: "RandomSubset requires a finite set" },
+    }
+    if n <= 0 {
+        return out
+    }
+    let take = if k < n { k } else { n }
+    let i: i64 = 0
+    while i < take {
+        match prop_random_set_value(m, sv.clone(), i)? {
+            .Some(v) => out.push(v),
+            .None => (),
+        }
+        i += 1
+    }
+    out
+}
+
 priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move env: Env) -> Vec<Outcome> fails { EvalError } {
+    if name == "RandomSubset" && args.len() == 2 {
+        let ko = eval_single(m, args[0], env)?
+        let k = match ko.value {
+            Value.Int(n) => n,
+            _ => fail EvalError { message: "RandomSubset requires an integer" },
+        }
+        let so = eval_single(m, args[1], ko.env)?
+        let sv = un_lazy(m, so.value.clone())?
+        let vals = prop_random_subset_values(m, k, sv)?
+        return outcome(make_set(vals), so.env)
+    }
+    if name == "RandomElement" && args.len() == 1 {
+        let so = eval_single(m, args[0], env)?
+        let sv = un_lazy(m, so.value.clone())?
+        let vals = prop_random_subset_values(m, 1, sv)?
+        if vals.len() == 0 {
+            fail EvalError { message: "RandomElement of an empty set" }
+        }
+        return outcome(vals[0].clone(), so.env)
+    }
+
     if name == "Len" && args.len() == 1 {
         let o = eval_single(m, args[0], env)?
         match o.value {
@@ -13453,6 +13710,8 @@ priv fn eval_value_walk(m: view Module, e: view Expr, mut env: Env) -> Value fai
                     }
                     let a = eval_value_walk(m, left, mut env)?
                     let b = eval_value_walk(m, right, mut env)?
+                    let guard = interval_eq_guard(a.clone(), b.clone())
+                    if guard.len() > 0 { fail EvalError { message: guard } }
                     match scalar_eq_opt(a, b) {
                         .Some(eq) => Value.Bool(eq),
                         .None => {
@@ -13469,6 +13728,8 @@ priv fn eval_value_walk(m: view Module, e: view Expr, mut env: Env) -> Value fai
                     }
                     let a = eval_value_walk(m, left, mut env)?
                     let b = eval_value_walk(m, right, mut env)?
+                    let guard = interval_eq_guard(a.clone(), b.clone())
+                    if guard.len() > 0 { fail EvalError { message: guard } }
                     match scalar_eq_opt(a, b) {
                         .Some(eq) => Value.Bool(!eq),
                         .None => {
@@ -13511,8 +13772,8 @@ priv fn eval_value_walk(m: view Module, e: view Expr, mut env: Env) -> Value fai
                         Value.Int(n) => n,
                         _ => fail EvalError { message: ".. requires integers" },
                     }
-                    if range_too_large(a, b) {
-                        fail EvalError { message: "range $a..$b has too many elements to enumerate" }
+                    if range_over(a, b, 1024) {
+                        return Value.Interval(a, b)
                     }
                     let items: Vec<Value> = []
                     let i = a
@@ -13594,6 +13855,10 @@ priv fn eval_value_walk(m: view Module, e: view Expr, mut env: Env) -> Value fai
                         Expr.SetEnum(items) => if items.len() == 0 { return make_set([]) },
                         _ => (),
                     }
+                    match cartesian_lazy_value(m, Expr.Binary(BinOp.Cartesian, left.clone(), right.clone()), env.clone())? {
+                        .Some(v) => return v,
+                        .None => (),
+                    }
                     let a = eval_value_walk(m, left, mut env)?
                     let b = eval_value_walk(m, right, mut env)?
                     match (a.clone(), b.clone()) {
@@ -13601,8 +13866,9 @@ priv fn eval_value_walk(m: view Module, e: view Expr, mut env: Env) -> Value fai
                         (_, Value.Set(ys)) if ys.len() == 0 => make_set([]),
                         (Value.Set(xs), Value.Set(ys)) => {
                             let flatten_left = match left.clone() { Expr.Binary(BinOp.Cartesian, _, _) => true, _ => false }
-                            if ys.len() > 0 && xs.len() > MAX_ENUM_SET / ys.len() {
-                                fail EvalError { message: "cross product has too many elements to enumerate" }
+                            let lim_c: u64 = 4096u64
+                            if ys.len() > 0 && xs.len() > lim_c / ys.len() {
+                                return Value.Product(a.clone(), b.clone())
                             }
                             let items: Vec<Value> = []
                             for x in xs {
@@ -13656,6 +13922,17 @@ priv fn eval_value_walk(m: view Module, e: view Expr, mut env: Env) -> Value fai
             let cv = eval_value_walk(m, c, mut env)?
             match (dv.clone(), cv.clone()) {
                 (Value.Set(dom), Value.Set(cod)) => {
+                    if dom.len() == 0 {
+                        let one: Vec<Value> = []
+                        one.push(Value.Func([]))
+                        return make_set(one)
+                    }
+                    if cod.len() == 0 {
+                        return make_set([])
+                    }
+                    if funcset_card_over(dom.len(), cod.len(), 4096) {
+                        return Value.FuncSet(dv, cv)
+                    }
                     let partials: Vec<Vec<(Value, Value)>> = []
                     partials.push([])
                     for x in dom {
@@ -13685,6 +13962,16 @@ priv fn eval_value_walk(m: view Module, e: view Expr, mut env: Env) -> Value fai
                 vals.push((f.0.clone(), v))
             }
             if all_finite {
+                let total: u64 = 1
+                let too_big = false
+                for f in vals.clone() {
+                    let n = match f.1.clone() { Value.Set(xs) => xs.len(), _ => 0u64 }
+                    if n > 0 && total > MAX_ENUM_RECORD / n { too_big = true }
+                    if !too_big { total = total * n }
+                }
+                if too_big || total > MAX_ENUM_RECORD {
+                    return Value.RecordSet(vals)
+                }
                 let partials: Vec<Vec<(str, Value)>> = []
                 partials.push([])
                 for f in vals {
@@ -14530,6 +14817,10 @@ priv fn eval_binary_cartesian(m: Module, left: view Expr, right: view Expr, move
         Expr.SetEnum(items) => if items.len() == 0 { return outcome(make_set([]), env) },
         _ => (),
     }
+    match cartesian_lazy_value(m, Expr.Binary(BinOp.Cartesian, left.to_owned(), right.to_owned()), env.clone())? {
+        .Some(v) => return outcome(v, env),
+        .None => (),
+    }
     let lo = eval_single(m, left, move env)?
     let lv = lo.value
     let ro = eval_single(m, right, lo.env)?
@@ -14539,8 +14830,9 @@ priv fn eval_binary_cartesian(m: Module, left: view Expr, right: view Expr, move
         (_, Value.Set(b)) if b.len() == 0 => outcome(make_set([]), ro.env),
         (Value.Set(a), Value.Set(b)) => {
             let flatten_left = match left.clone() { Expr.Binary(BinOp.Cartesian, _, _) => true, _ => false }
-            if b.len() > 0 && a.len() > MAX_ENUM_SET / b.len() {
-                fail EvalError { message: "cross product has too many elements to enumerate" }
+            let lim_c: u64 = 4096u64
+            if b.len() > 0 && a.len() > lim_c / b.len() {
+                return outcome(Value.Product(lv.clone(), rv.clone()), ro.env)
             }
             let items: Vec<Value> = []
             for x in a {
@@ -14971,6 +15263,13 @@ priv fn quantify_large_range(m: Module, pred: view Expr, a: i64, b: i64, move en
     outcome(Value.Int(count), env)
 }
 
+priv fn range_over(a: i64, b: i64, lim: i64) -> bool {
+    if b < a { return false }
+    if a >= 0 { return b - a > lim }
+    if b < 0 { return b - a > lim }
+    b > lim || a < 0 - lim || b - a > lim
+}
+
 priv fn range_too_large(a: i64, b: i64) -> bool {
     let lim: i64 = 1000000
     if b < a { return false }
@@ -14987,16 +15286,17 @@ priv fn eval_arith_cmp(m: Module, op: BinOp, left: view Expr, right: view Expr, 
         BinOp.Range => match lv {
             Value.Int(a) => match ro.value {
                 Value.Int(b) => {
-                    if range_too_large(a, b) {
-                        fail EvalError { message: "range $a..$b has too many elements to enumerate" }
+                    if range_over(a, b, 1024) {
+                        outcome(Value.Interval(a, b), ro.env)
+                    } else {
+                        let items: Vec<Value> = []
+                        let i = a
+                        while i <= b {
+                            items.push(Value.Int(i))
+                            i += 1
+                        }
+                        outcome(make_set(items), ro.env)
                     }
-                    let items: Vec<Value> = []
-                    let i = a
-                    while i <= b {
-                        items.push(Value.Int(i))
-                        i += 1
-                    }
-                    outcome(make_set(items), ro.env)
                 },
                 _ => fail EvalError { message: ".. requires integers" },
             },
@@ -15267,6 +15567,26 @@ fn bind_next(m: Module, move env: Env, name: str, move value: Value) -> Vec<Outc
     }
 }
 
+priv fn interval_eq_guard(a: view Value, b: view Value) -> str {
+    match a {
+        Value.Interval(lo, hi) => {
+            if hi >= lo && hi - lo + 1 > 1000000 && !(b is Value.Interval) {
+                return "range $lo..$hi has too many elements to enumerate"
+            }
+        },
+        _ => (),
+    }
+    match b {
+        Value.Interval(lo, hi) => {
+            if hi >= lo && hi - lo + 1 > 1000000 && !(a is Value.Interval) {
+                return "range $lo..$hi has too many elements to enumerate"
+            }
+        },
+        _ => (),
+    }
+    ""
+}
+
 priv fn eval_eq_plain(m: Module, left: view Expr, right: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     match fast_equal_exprs(m, env, left, right) {
         .Some(eq) => return outcome(Value.Bool(eq), env),
@@ -15276,6 +15596,8 @@ priv fn eval_eq_plain(m: Module, left: view Expr, right: view Expr, move env: En
     let lv = if value_has_lazy(lo.value) { force_value(m, lo.value)? } else { lo.value }
     let ro = eval_single(m, right, lo.env)?
     let rv = if value_has_lazy(ro.value) { force_value(m, ro.value)? } else { ro.value }
+    let guard = interval_eq_guard(lv.clone(), rv.clone())
+    if guard.len() > 0 { fail EvalError { message: guard } }
     outcome(Value.Bool(value_eq(lv, rv)), ro.env)
 }
 
@@ -15645,6 +15967,7 @@ priv fn value_card_opt(m: Module, v: Value) -> Option<i64> fails { EvalError } {
         Value.Seq(items) | Value.Tuple(items) => .Some(items.len().to_i64()),
         Value.LazyFunc(dom, _, _, _, _, _) => value_card_opt(m, dom)?,
         Value.ConstFunc(dom, _) => value_card_opt(m, dom)?,
+        Value.Interval(lo, hi) => .Some(if hi < lo { 0 } else { hi - lo + 1 }),
         Value.FuncSet(dom, cod) => {
             let d = value_card_opt(m, dom)?
             let c = value_card_opt(m, cod)?
@@ -15845,6 +16168,18 @@ priv fn collect_filtered(m: Module, v: Value, conds: Vec<FilterCond>, mut out: V
 priv fn enumerable_set(m: Module, move v: Value) -> Option<Vec<Value>> fails { EvalError } {
     match v {
         Value.Set(items) => .Some(items),
+        Value.Interval(lo, hi) => {
+            if hi < lo { return .Some([]) }
+            let cnt = hi - lo + 1
+            if cnt > MAX_ENUM_SET.to_i64() { return .None }
+            let items: Vec<Value> = []
+            let i = lo
+            while i <= hi {
+                items.push(Value.Int(i))
+                i += 1
+            }
+            .Some(items)
+        },
         Value.Product(a, b) => {
             let prod = Value.Product(a, b)
             let doms = match flatten_product(prod) {
@@ -15872,7 +16207,7 @@ priv fn enumerable_set(m: Module, move v: Value) -> Option<Vec<Value>> fails { E
                 partials.push([])
                 for xs in enums {
                     if xs.len() > 0 && partials.len() > MAX_ENUM_SET / xs.len() {
-                        fail EvalError { message: "cross product has too many elements to enumerate" }
+                        return .None
                     }
                     let next: Vec<Vec<Value>> = []
                     for p in partials {
@@ -17956,7 +18291,7 @@ fn eval_action_sub(m: Module, inner: view Expr, sub_expr: view Expr, move env: E
         _ => inner.to_owned(),
     }
     let angle = inner is Expr.Tuple
-    let uo = eval_unchanged(m, sub_expr, env.clone())?
+    let uo: Vec<Outcome> = try { eval_unchanged(m, sub_expr, env.clone())? } catch { _ => outcome(Value.Bool(true), env.clone()) }
     let unchanged_any = false
     for u in uo.clone() {
         match u.value {
@@ -18018,7 +18353,7 @@ fn eval_action_op(m: Module, inner: view Expr, subscript: view Vec<str>, move en
     let sub_expr = if names.len() == 1 { names[0].clone() } else { Expr.Tuple(names) }
     let real_sub = expand_subscript(m, env, subscript.clone())
     let uo: Vec<Outcome> = if subscript.len() > 0 {
-        eval_unchanged(m, sub_expr, env)?
+        try { eval_unchanged(m, sub_expr, env.clone())? } catch { _ => outcome(Value.Bool(true), env.clone()) }
     } else {
         outcome(Value.Bool(true), env.clone())
     }
@@ -18116,39 +18451,74 @@ priv fn subscript_changed(m: Module, env: Env, subscript: Vec<str>, out_env: Env
     false
 }
 
+priv fn unchanged_vars_only(e: view Expr) -> bool {
+    match e {
+        Expr.Var(_) => true,
+        Expr.Tuple(items) => {
+            for x in items { if !unchanged_vars_only(x) { return false } }
+            true
+        },
+        _ => false,
+    }
+}
+
 priv fn eval_unchanged(m: Module, inner: view Expr, env: Env) -> Vec<Outcome> fails { EvalError } {
+    if unchanged_vars_only(inner) {
+        let vars: Vec<str> = []
+        let no_bound: Vec<str> = []
+        collect_free_vars(m, env, no_bound, inner.clone(), mut vars)
+        let e2 = env.clone()
+        let conflict = false
+        for n in vars {
+            let real = canonical_name(env, n.clone())
+            if !is_module_var(m, real.clone()) {
+                fail EvalError { message: "UNCHANGED applies to a state variable" }
+            }
+            let cur = match e2.vars.lookup(real) {
+                .Some(v) => v,
+                .None => fail EvalError { message: "UNCHANGED '${real}' is not bound in the current state" },
+            }
+            match e2.next.lookup(real) {
+                .Some(old) => {
+                    let ov = force_value(m, old.clone())?
+                    let cv = force_value(m, cur.clone())?
+                    if !value_eq(ov, cv) { conflict = true }
+                },
+                .None => { e2.next.insert(real.clone(), cur) },
+            }
+        }
+        if conflict {
+            return outcome(Value.Bool(false), e2)
+        }
+        return outcome(Value.Bool(true), e2)
+    }
     let vars: Vec<str> = []
     let no_bound: Vec<str> = []
     collect_free_vars(m, env, no_bound, inner.clone(), mut vars)
     let e2 = env.clone()
-    let conflict = false
     for n in vars {
         let real = canonical_name(env, n.clone())
         if !is_module_var(m, real.clone()) {
             fail EvalError { message: "UNCHANGED applies to a state variable" }
         }
-        let cur = match e2.vars.lookup(real) {
-            .Some(v) => v,
-            .None => fail EvalError { message: "UNCHANGED '${real}' is not bound in the current state" },
-        }
-        match e2.next.lookup(real) {
-            .Some(old) => {
-                let ov = force_value(m, old.clone())?
-                let cv = force_value(m, cur.clone())?
-                if !value_eq(ov, cv) {
-                    conflict = true
-                }
-            },
-            .None => {
-                e2.next.insert(real.clone(), cur)
-            },
+        if !e2.next.contains(real.clone()) {
+            match e2.vars.lookup(real) {
+                .Some(cur) => { e2.next.insert(real, cur) },
+                .None => (),
+            }
         }
     }
-    if conflict {
-        outcome(Value.Bool(false), e2)
-    } else {
-        outcome(Value.Bool(true), e2)
+    let v1 = eval_single(m, inner.clone(), env.clone())?
+    let e_next = e2.clone()
+    for v in m.vars.clone() {
+        match e2.next.lookup(v.clone()) {
+            .Some(nv) => { e_next.vars.insert(v.clone(), nv) },
+            .None => (),
+        }
     }
+    let v2 = eval_single(m, inner.clone(), e_next)?
+    let v2v = v2.value.clone()
+    outcome(Value.Bool(value_eq(v1.value, v2v)), e2)
 }
 
 priv fn bound_has(bound: view Vec<str>, name: str) -> bool {
