@@ -483,7 +483,8 @@ priv fn named_predicate(m: Module, name: str, move env: Env) -> bool fails { Eva
 
 priv fn prop_state_violation(m: Module, props: view Vec<(str, Expr)>, env: Env) -> str fails { EvalError } {
     for p in props {
-        if !named_predicate_body(m, p.0.clone(), p.1.clone(), env.clone())? {
+        let ok = try { named_predicate_body(m, p.0.clone(), p.1.clone(), env.clone())? } catch { EvalError { .. } => false }
+        if !ok {
             return p.0.clone()
         }
     }
@@ -499,7 +500,8 @@ priv fn prop_action_violation(m: Module, props: view Vec<(str, Expr)>, cur: view
         }
     }
     for p in props {
-        if !named_predicate_body(m, p.0.clone(), p.1.clone(), env.clone())? {
+        let ok = try { named_predicate_body(m, p.0.clone(), p.1.clone(), env.clone())? } catch { EvalError { .. } => false }
+        if !ok {
             return p.0.clone()
         }
     }
@@ -2538,6 +2540,8 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                 trace: build_trace(nodes, id),
             }
         }
+        let pending_av: str = ""
+        let pending_av_trace: Vec<State> = []
         for s0 in succs {
             if s0.tlc.len() > 0 && state_requests_exit(s0) {
                 stop_loop = true
@@ -2551,16 +2555,8 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                     if cont {
                         violations.push(Violation { kind: "invariant", name: av.clone(), message: "Action property violated", trace: trace.clone() })
                     } else {
-                        return CheckResult {
-                            status: Status.Invariant,
-                            invariant: av.clone(),
-                            message: "Action property violated",
-                            generated,
-                            distinct: nodes.len(),
-                            queue: queue.len() - head,
-                            depth: node.depth + 1,
-                            trace,
-                        }
+                        pending_av = av.clone()
+                        pending_av_trace = trace.clone()
                     }
                 }
             }
@@ -2802,6 +2798,22 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                             }
                         }
                     }
+                }
+            }
+            if pending_av.len() > 0 {
+                let av = pending_av.clone()
+                let trace = pending_av_trace.clone()
+                pending_av = ""
+                pending_av_trace = []
+                return CheckResult {
+                    status: Status.Invariant,
+                    invariant: av.clone(),
+                    message: "Action property violated",
+                    generated,
+                    distinct: nodes.len(),
+                    queue: queue.len() - head,
+                    depth: node.depth + 1,
+                    trace,
                 }
             }
         }

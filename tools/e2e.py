@@ -3157,6 +3157,37 @@ def wave20_property_splitting_randomsubset_and_outcomes_cap():
     assert d['status'] == 'incomplete' and d['distinct'] == 50, d
 
 
+@case
+def wave20_regressions_property_split_and_interval_sets():
+    spec = SPEC_DIR / 'Wave20PropEvalState.tla'
+    r, d = json_case(spec, ['--cfg', str(SPEC_DIR / 'Wave20PropEvalState.cfg')])
+    assert r.returncode == 12, (r.returncode, d)
+    assert d['status'] == 'invariant' and d['name'] == 'Prop', d
+    spec = SPEC_DIR / 'Wave20PropEvalAction.tla'
+    r, d = json_case(spec, ['--cfg', str(SPEC_DIR / 'Wave20PropEvalAction.cfg')])
+    assert r.returncode == 12, (r.returncode, d)
+    assert d['status'] == 'invariant' and d['name'] == 'Inv', d
+    spec = SPEC_DIR / 'Wave20PropName.tla'
+    r, d = json_case(spec, ['--cfg', str(SPEC_DIR / 'Wave20PropName.cfg')])
+    assert r.returncode == 13, (r.returncode, d)
+    assert d['status'] == 'liveness' and d['name'] == 'Prop', d
+    spec = SPEC_DIR / 'Wave20PropPrimedAlias.tla'
+    r, d = json_case(spec, ['--cfg', str(SPEC_DIR / 'Wave20PropPrimedAlias.cfg')])
+    assert r.returncode == 12, (r.returncode, d)
+    assert d['status'] == 'invariant' and d['name'] == 'Stable', d
+    spec = SPEC_DIR / 'Wave20ParamProps.tla'
+    r, d = json_case(spec, ['--cfg', str(SPEC_DIR / 'Wave20ParamProps.cfg')])
+    assert r.returncode == 12, (r.returncode, d)
+    assert d['status'] == 'invariant' and d['name'] == 'StepLow', d
+    r, d = check_counts(spec, {'status': 'ok', 'generated': 4, 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'Wave20ParamPropsHigh.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Wave20IntervalSets.tla',
+                        {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'Wave20IntervalSets.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
 if __name__ == '__main__':
     sys.exit(main())
 
