@@ -2939,6 +2939,30 @@ def wave14_quantifier_multi_binder_fast_path():
 
 
 @case
+def wave15_lazy_multi_binder_function_constructor():
+    r, d = check_counts(SPEC_DIR / 'Wave15LazyFuncCtor.tla',
+                        {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'Wave15LazyFuncCtor.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
+@case
+def wave15_symbolic_cardinality_over_function_sets_and_powersets():
+    r, d = check_counts(SPEC_DIR / 'Wave15SymbolicCard.tla',
+                        {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'Wave15SymbolicCard.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
+@case
+def wave15_symbolic_choose_over_powerset():
+    r, d = check_counts(SPEC_DIR / 'Wave15ChoosePowerset.tla',
+                        {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'Wave15ChoosePowerset.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
+@case
 def non_enumerable_state_function_set_errors_like_tlc():
     r, d = json_case(SPEC_DIR / 'StateEnumerationError.tla',
                      ['--cfg', str(SPEC_DIR / 'StateEnumerationError.cfg')])
