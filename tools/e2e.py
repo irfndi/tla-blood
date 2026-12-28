@@ -2835,6 +2835,14 @@ def wave6_temporal_recursive_definitions_terminate():
 
 
 @case
+def wave8_state_scan_hashes_lazy_and_nested_values():
+    r, d = check_counts(SPEC_DIR / 'Wave8StateScan.tla',
+                        {'status': 'ok', 'generated': 4, 'distinct': 4},
+                        ['--cfg', str(SPEC_DIR / 'Wave8StateScan.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
+@case
 def non_enumerable_state_function_set_errors_like_tlc():
     r, d = json_case(SPEC_DIR / 'StateEnumerationError.tla',
                      ['--cfg', str(SPEC_DIR / 'StateEnumerationError.cfg')])

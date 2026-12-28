@@ -173,18 +173,13 @@ priv fn hash_str64(s: str) -> u64 {
     h1 * m + h2
 }
 
-priv fn perm_atom_lookup(v: Value, p: view Vec<(Value, Value)>) -> Value {
-    for i in 0..p.len() {
-        if value_eq(p[i].0.clone(), v.clone()) {
-            return p[i].1.clone()
-        }
-    }
-    v.clone()
+priv struct StateScan {
+    has_lazy: bool = false
+    err: str = ""
 }
 
-priv fn atom_perm_hash(v: Value, p: view Vec<(Value, Value)>) -> u64 {
-    let a = perm_atom_lookup(v, p)
-    match a {
+priv fn scan_atom_hash(v: view Value) -> u64 {
+    match v {
         Value.Int(x) => {
             let q = x % 4294967296
             let ux = if q < 0 { (q + 4294967296).to_u64() } else { q.to_u64() }
@@ -202,16 +197,16 @@ priv fn hash_unordered(acc1: u64, acc2: u64, h: u64) -> (u64, u64) {
     ((acc1 + h / m) % m, (acc2 + h % m) % m)
 }
 
-priv fn value_hash_perm(v: view Value, p: view Vec<(Value, Value)>, has_p: bool) -> u64 {
+/// One walk over a state value computing its canonical hash while recording
+/// whether it contains a lazy value or a non-enumerable function set.
+priv fn scan_state_value(v: view Value, check_enum: bool, mut scan: StateScan) -> u64 {
     match v {
-        Value.Int(_) | Value.Bool(_) | Value.Model(_, _) | Value.Str(_, _) => {
-            atom_perm_hash(v.to_owned(), p)
-        },
+        Value.Int(_) | Value.Bool(_) | Value.Model(_, _) | Value.Str(_, _) => scan_atom_hash(v),
         Value.Set(items) => {
             let a1: u64 = 0
             let a2: u64 = 0
             for x in items {
-                let (n1, n2) = hash_unordered(a1, a2, value_hash_perm(x, p, has_p))
+                let (n1, n2) = hash_unordered(a1, a2, scan_state_value(x, check_enum, mut scan))
                 a1 = n1
                 a2 = n2
             }
@@ -220,14 +215,14 @@ priv fn value_hash_perm(v: view Value, p: view Vec<(Value, Value)>, has_p: bool)
         Value.Seq(items) => {
             let acc = hmix(22u64, items.len())
             for x in items {
-                acc = hmix(acc, value_hash_perm(x, p, has_p))
+                acc = hmix(acc, scan_state_value(x, check_enum, mut scan))
             }
             acc
         },
         Value.Tuple(items) => {
             let acc = hmix(22u64, items.len())
             for x in items {
-                acc = hmix(acc, value_hash_perm(x, p, has_p))
+                acc = hmix(acc, scan_state_value(x, check_enum, mut scan))
             }
             acc
         },
@@ -247,7 +242,7 @@ priv fn value_hash_perm(v: view Value, p: view Vec<(Value, Value)>, has_p: bool)
             if seq_ok {
                 let acc = hmix(22u64, pairs.len())
                 for i in 0..pairs.len() {
-                    acc = hmix(acc, value_hash_perm(pairs[i].1, p, has_p))
+                    acc = hmix(acc, scan_state_value(pairs[i].1, check_enum, mut scan))
                 }
                 acc
             } else if rec_ok {
@@ -256,7 +251,7 @@ priv fn value_hash_perm(v: view Value, p: view Vec<(Value, Value)>, has_p: bool)
                 for pair in pairs {
                     match pair.0 {
                         Value.Str(s, _) => {
-                            let h = hmix(hash_str64(s), value_hash_perm(pair.1, p, has_p))
+                            let h = hmix(hash_str64(s), scan_state_value(pair.1, check_enum, mut scan))
                             let (n1, n2) = hash_unordered(a1, a2, h)
                             a1 = n1
                             a2 = n2
@@ -269,8 +264,8 @@ priv fn value_hash_perm(v: view Value, p: view Vec<(Value, Value)>, has_p: bool)
                 let a1: u64 = 0
                 let a2: u64 = 0
                 for pair in pairs {
-                    let hk = value_hash_perm(pair.0, p, has_p)
-                    let hv = value_hash_perm(pair.1, p, has_p)
+                    let hk = scan_state_value(pair.0, check_enum, mut scan)
+                    let hv = scan_state_value(pair.1, check_enum, mut scan)
                     let h = hmix(hk, hv)
                     let (n1, n2) = hash_unordered(a1, a2, h)
                     a1 = n1
@@ -283,7 +278,7 @@ priv fn value_hash_perm(v: view Value, p: view Vec<(Value, Value)>, has_p: bool)
             let a1: u64 = 0
             let a2: u64 = 0
             for f in fields {
-                let h = hmix(hash_str64(f.0), value_hash_perm(f.1, p, has_p))
+                let h = hmix(hash_str64(f.0), scan_state_value(f.1, check_enum, mut scan))
                 let (n1, n2) = hash_unordered(a1, a2, h)
                 a1 = n1
                 a2 = n2
@@ -293,36 +288,43 @@ priv fn value_hash_perm(v: view Value, p: view Vec<(Value, Value)>, has_p: bool)
         Value.NatSet => 31u64,
         Value.IntSet => 32u64,
         Value.StrSet => 33u64,
-        Value.Product(a, b) => hmix(34u64, hmix(value_hash_perm(a, p, has_p), value_hash_perm(b, p, has_p))),
-        Value.FuncSet(a, b) => hmix(35u64, hmix(value_hash_perm(a, p, has_p), value_hash_perm(b, p, has_p))),
+        Value.Product(a, b) => hmix(34u64, hmix(scan_state_value(a, check_enum, mut scan), scan_state_value(b, check_enum, mut scan))),
+        Value.FuncSet(a, b) => {
+            if check_enum && scan.err.len() == 0 {
+                if value_has_infinite_set(a) {
+                    scan.err = "Attempted to enumerate a set of the form [D -> R], but the domain D: ${value_show(a.clone())} cannot be enumerated."
+                } else if value_has_infinite_set(b) {
+                    scan.err = "Attempted to enumerate a set of the form [D -> R], but the range R: ${value_show(b.clone())} cannot be enumerated."
+                }
+            }
+            hmix(35u64, hmix(scan_state_value(a, false, mut scan), scan_state_value(b, false, mut scan)))
+        },
         Value.RecordSet(fs) => {
             let a1: u64 = 0
             let a2: u64 = 0
             for f in fs {
-                let h = hmix(hash_str64(f.0), value_hash_perm(f.1, p, has_p))
+                let h = hmix(hash_str64(f.0), scan_state_value(f.1, check_enum, mut scan))
                 let (n1, n2) = hash_unordered(a1, a2, h)
                 a1 = n1
                 a2 = n2
             }
             hmix(36u64, hmix(a1 * 4294967296u64 + a2, fs.len()))
         },
-        Value.Powerset(a) => hmix(37u64, value_hash_perm(a, p, has_p)),
-        Value.SeqSet(a) => hmix(38u64, value_hash_perm(a, p, has_p)),
-        Value.UnionSet(a, b) => hmix(39u64, hmix(value_hash_perm(a, p, has_p), value_hash_perm(b, p, has_p))),
-        Value.DiffSet(a, b) => hmix(40u64, hmix(value_hash_perm(a, p, has_p), value_hash_perm(b, p, has_p))),
+        Value.Powerset(a) => hmix(37u64, scan_state_value(a, check_enum, mut scan)),
+        Value.SeqSet(a) => hmix(38u64, scan_state_value(a, check_enum, mut scan)),
+        Value.UnionSet(a, b) => hmix(39u64, hmix(scan_state_value(a, check_enum, mut scan), scan_state_value(b, check_enum, mut scan))),
+        Value.DiffSet(a, b) => hmix(40u64, hmix(scan_state_value(a, check_enum, mut scan), scan_state_value(b, check_enum, mut scan))),
         Value.LazySet(_, _, _, _, k) => hmix(41u64, hash_str64(k)),
-        Value.LazyFunc(_, _, _, _, _, k) => hmix(42u64, hash_str64(k)),
-        Value.ConstFunc(a, b) => hmix(43u64, hmix(value_hash_perm(a, p, has_p), value_hash_perm(b, p, has_p))),
-        Value.Thunk(_) => 44u64,
+        Value.LazyFunc(_, _, _, _, _, k) => {
+            scan.has_lazy = true
+            hmix(42u64, hash_str64(k))
+        },
+        Value.ConstFunc(a, b) => hmix(43u64, hmix(scan_state_value(a, check_enum, mut scan), scan_state_value(b, check_enum, mut scan))),
+        Value.Thunk(_) => {
+            scan.has_lazy = true
+            44u64
+        },
     }
-}
-
-priv fn hash_values(values: view Vec<Value>, p: view Vec<(Value, Value)>, has_p: bool) -> u64 {
-    let acc = hmix(7u64, values.len())
-    for i in 0..values.len() {
-        acc = hmix(acc, value_hash_perm(values[i], p, has_p))
-    }
-    acc
 }
 
 priv fn raw_state_key(m: Module, values: view Vec<Value>) -> str {
@@ -338,18 +340,28 @@ priv fn raw_state_key(m: Module, values: view Vec<Value>) -> str {
 
 priv fn make_state(m: Module, move values: Vec<Value>) -> State fails { EvalError } {
     let forced: Vec<Value> = []
+    let acc = hmix(7u64, values.len())
     for v in move values {
-        let fv = if value_has_lazy(v) { force_value(m, move v)? } else { v }
-        match state_value_enum_error(fv) {
-            .Some(e) => fail EvalError { message: e },
-            .None => (),
+        let sc = StateScan {}
+        let h0 = scan_state_value(v, true, mut sc)
+        let h: u64 = if sc.has_lazy {
+            let fvv = force_value(m, move v)?
+            let sc2 = StateScan {}
+            let h2 = scan_state_value(fvv, true, mut sc2)
+            if sc2.err.len() > 0 { fail EvalError { message: sc2.err } }
+            acc = hmix(acc, h2)
+            forced.push(fvv)
+            0u64
+        } else {
+            if sc.err.len() > 0 { fail EvalError { message: sc.err } }
+            acc = hmix(acc, h0)
+            forced.push(v)
+            0u64
         }
-        forced.push(fv)
+        let _ = h
     }
-    let nop: Vec<(Value, Value)> = []
-    let h = hash_values(forced, nop, false)
-    let key = "k${h}"
-    State { values: forced, key, hash: h }
+    let key = "k${acc}"
+    State { values: forced, key, hash: acc }
 }
 
 priv fn env_from_state(m: view Module, state: view State) -> Env {
@@ -409,12 +421,12 @@ priv fn absorb_state_tokens(mut m: Module, values: view Vec<Value>) {
     let next_model: u64 = match m.index.lookup("$$mtok_next".clone()) { .Some(n) => n, .None => 1000 }
     for p in strs {
         let key = "$$tok:${p.0}"
-        if m.index.lookup(key.clone()) is .None { m.index.insert(key, p.1) }
+        if m.index.lookup(key) is .None { m.index.insert(key, p.1) }
         if p.1 >= next_tok { next_tok = p.1 + 1 }
     }
     for p in models {
         let key = "$$mtok:${p.0}"
-        if m.index.lookup(key.clone()) is .None { m.index.insert(key, p.1) }
+        if m.index.lookup(key) is .None { m.index.insert(key, p.1) }
         if p.1 >= next_model { next_model = p.1 + 1 }
     }
     m.index.insert("$$tok_next".clone(), next_tok)
@@ -1309,7 +1321,7 @@ priv fn inline_zero_arg_op(m: Module, e: view Expr, depth: u64) -> Expr {
 
 priv fn inline_named_body(m: Module, n: str, depth: u64) -> Expr {
     if n.contains("!") { return Expr.Var(n.clone()) }
-    if m.cached.lookup(n.clone()) is .Some(_) { return Expr.Var(n.clone()) }
+    if m.cached.lookup(n) is .Some(_) { return Expr.Var(n.clone()) }
     for i in 0..m.vars.len() {
         if m.vars[i] == n { return Expr.Var(n.clone()) }
     }
@@ -1322,7 +1334,7 @@ priv fn inline_named_body(m: Module, n: str, depth: u64) -> Expr {
     for i in 0..m.nested.len() {
         if m.nested[i].name == n { return Expr.Var(n.clone()) }
     }
-    match m.index.lookup(n.clone()) {
+    match m.index.lookup(n) {
         .Some(i) => {
             let d = m.defs[i]
             if d.params.len() == 0 {
@@ -1466,7 +1478,7 @@ priv fn merge_regs(base: Vec<(str, Value)>, env: Env) -> Vec<(str, Value)> {
     let ckeys = env.tlc_cache.keys_view()
     for ci in 0..ckeys.len() {
         let k = ckeys[ci].clone()
-        match env.tlc_cache.lookup(k.clone()) {
+        match env.tlc_cache.lookup(k) {
             .Some(v) => {
                 let found = false
                 for i in 0..out.len() {
@@ -2011,7 +2023,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                 sx
             } else {
                 let rawk = "1:${raw_state_key(m, st0.values)}"
-                let k = match old_key_cache.lookup(rawk.clone()) {
+                let k = match old_key_cache.lookup(rawk) {
                     .Some(x) => x,
                     .None => {
                         let x = identity_key(m, st0.clone(), view.clone(), sym.clone(), 1u64)?
@@ -2252,7 +2264,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                     s0
                 } else {
                     let rawk = "${node.depth + 1}:${raw_state_key(m, s0.values)}"
-                    let k = match old_key_cache.lookup(rawk.clone()) {
+                    let k = match old_key_cache.lookup(rawk) {
                         .Some(x) => x,
                         .None => {
                             let x = identity_key(m, s0.clone(), view.clone(), sym.clone(), node.depth + 1)?
@@ -2508,7 +2520,7 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
             let h0: u64 = if fast_id { st0.hash } else { 0u64 }
             let k = if fast_id { "k${h0}".clone() } else {
                 let rawk = "1:${raw_state_key(m, st0.values.clone())}"
-                match old_key_cache.lookup(rawk.clone()) {
+                match old_key_cache.lookup(rawk) {
                     .Some(x) => x,
                     .None => {
                         let x = identity_key(m, st0.clone(), view.clone(), sym.clone(), 1u64)?
@@ -2608,7 +2620,7 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
                 let h1: u64 = if fast_id { s0.hash } else { 0u64 }
                 let k = if fast_id { "k${h1}".clone() } else {
                     let rawk = "${depths[id] + 1}:${raw_state_key(m, s0.values)}"
-                    match old_key_cache.lookup(rawk.clone()) {
+                    match old_key_cache.lookup(rawk) {
                         .Some(x) => x,
                         .None => {
                             let x = identity_key(m, s0.clone(), view.clone(), sym.clone(), depths[id] + 1)?
