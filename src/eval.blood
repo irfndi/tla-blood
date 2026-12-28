@@ -2799,7 +2799,7 @@ priv fn resolve_simple_arg_view(m: view Module, env: view Env, args: view Vec<Ex
 
 priv fn bsearch_pairs(pairs: view Vec<(Value, Value)>, key: view Value) -> Option<i64> {
     match key {
-        Value.Int(_) | Value.Bool(_) | Value.Model(_, _) | Value.Str(_, _) => (),
+        Value.Int(_) | Value.Bool(_) => (),
         _ => return .None,
     }
     let n = pairs.len().to_i64()
@@ -11169,6 +11169,30 @@ priv fn eval_value_walk(m: view Module, e: view Expr, mut env: Env) -> Value fai
                 let v = eval_value_walk(m, args[0], mut env)?
                 return Value.Bool(v is Value.Set(_))
             }
+            if name == "choose" && args.len() == 2 && !op_local_has(env, name) && !module_def_is_user(m, name, 2) {
+                let n = match eval_value_walk(m, args[0], mut env)? {
+                    Value.Int(x) => x,
+                    _ => fail EvalError { message: "choose requires a natural number" },
+                }
+                let k = match eval_value_walk(m, args[1], mut env)? {
+                    Value.Int(x) => x,
+                    _ => fail EvalError { message: "choose requires a natural number" },
+                }
+                if n < 0 || k < 0 || k > n {
+                    return Value.Int(0)
+                }
+                let kk = if k > n - k { n - k } else { k }
+                let res: i64 = 1
+                let i: i64 = 1
+                while i <= kk {
+                    res = res * (n - kk + i) / i
+                    i += 1
+                }
+                if res > 2147483647 {
+                    fail EvalError { message: "integer overflow in choose" }
+                }
+                return Value.Int(res)
+            }
             if name == "TLCDefer" && args.len() >= 1 {
                 return Value.Bool(true)
             }
@@ -11208,6 +11232,9 @@ priv fn eval_value_walk(m: view Module, e: view Expr, mut env: Env) -> Value fai
                     mask += 1
                 }
                 return make_set(out)
+            }
+            if is_builtin_op_name(name) && !op_local_has(env, name) && !module_def_is_user(m, name, args.len()) {
+                fail NotPure {}
             }
             if op_local_arity(env, name, args.len()) is .Some(lop) {
                 match lop {
