@@ -5281,6 +5281,14 @@ priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs
                 }
             } else if cfg.properties.len() > 0 {
                 try {
+                    let base_props: Vec<(str, Expr)> = []
+                    for pname in cfg.properties.clone() {
+                        match module.find(pname.clone()) {
+                            .Some(d) => base_props.push((pname.clone(), d.body.clone())),
+                            .None => fail EvalError { message: "unknown property '$pname'" },
+                        }
+                    }
+                    let split = split_config_properties(module.clone(), spec_text.clone(), base_props)?
                     let ccfg = CheckCfg {
                         check_deadlock: deadlock_check,
                         view: cfg.view.clone(),
@@ -5293,10 +5301,13 @@ priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs
                         continue_on_violation: opts.continue_flag,
                         workers: opts.workers,
                         invariants: invariants.clone(),
+                        prop_state: split.state.clone(),
+                        prop_action: split.action.clone(),
                         swallow_next_errors: true,
                         possible: cfg.possible.clone(),
                     }
                     let use_single_graph = opts.depth == 0 && !opts.continue_flag && cfg.constraints.len() == 0 && cfg.action_constraints.len() == 0 && !spec_uses_tlc_registers(spec_text.clone())
+                    let early_result: Option<CheckResult> = .None
                     let single_graph: Option<StateGraph> = if use_single_graph {
                         let gcfg = CheckCfg {
                             check_deadlock: deadlock_check,
@@ -5310,12 +5321,31 @@ priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs
                             continue_on_violation: opts.continue_flag,
                             workers: opts.workers,
                             invariants: invariants.clone(),
+                            prop_state: split.state.clone(),
+                            prop_action: split.action.clone(),
                             swallow_next_errors: false,
                             possible: cfg.possible.clone(),
                         }
                         try {
                             let g = build_graph(module.clone(), opts.max_states, init_name.clone(), next_name.clone(), gcfg)?
-                            if g.inits.len() == 1 && !g.limit_hit { .Some(g) } else { .None }
+                            if g.limit_hit && split.local_liveness.len() > 0 {
+                                let lr = try { local_liveness_on_partial(module.clone(), g.clone(), split.local_liveness.clone())? } catch {
+                                    EvalError { .. } => {
+                                        let none: Option<CheckResult> = .None
+                                        none
+                                    },
+                                }
+                                match lr {
+                                    .Some(r) => {
+                                        early_result = .Some(r)
+                                        let none: Option<StateGraph> = .None
+                                        none
+                                    },
+                                    .None => {
+                                        if g.inits.len() == 1 && !g.limit_hit { .Some(g) } else { .None }
+                                    },
+                                }
+                            } else if g.inits.len() == 1 && !g.limit_hit { .Some(g) } else { .None }
                         } catch {
                             EvalError { message } => {
                                 let _ = message
@@ -5329,13 +5359,7 @@ priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs
                         .Some(graph) => {
                             let base = check_result_from_graph(graph, deadlock_check)
                             if base.status is .Ok {
-                                let props: Vec<(str, Expr)> = []
-                                for pname in cfg.properties.clone() {
-                                    match module.find(pname.clone()) {
-                                        .Some(d) => props.push((pname.clone(), d.body.clone())),
-                                        .None => fail EvalError { message: "unknown property '$pname'" },
-                                    }
-                                }
+                                let props: Vec<(str, Expr)> = split.temporal.clone()
                                 let fairness = extract_fairness(module.clone(), cfg.spec.clone(), graph)?
                                 let plimit = match opts.max_states {
                                     .Some(lim) => lim * 4,
@@ -5347,7 +5371,9 @@ priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs
                                 base
                             }
                         },
-                        .None => {
+                        .None => match early_result.clone() {
+                            .Some(er) => er,
+                            .None => {
                             let basecfg = CheckCfg {
                                 check_deadlock: deadlock_check,
                                 view: cfg.view.clone(),
@@ -5359,6 +5385,8 @@ priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs
                                 max_depth: opts.depth,
                                 continue_on_violation: opts.continue_flag,
                                 workers: opts.workers,
+                                prop_state: split.state.clone(),
+                                prop_action: split.action.clone(),
                                 possible: [],
                             }
                             let base = try {
@@ -5368,13 +5396,7 @@ priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs
                             }
                             let next_errored = base.status is .Error && !base.message.contains("Assert")
                             if base.status is .Ok || next_errored {
-                                let props: Vec<(str, Expr)> = []
-                                for pname in cfg.properties.clone() {
-                                    match module.find(pname.clone()) {
-                                        .Some(d) => props.push((pname.clone(), d.body.clone())),
-                                        .None => fail EvalError { message: "unknown property '$pname'" },
-                                    }
-                                }
+                                let props: Vec<(str, Expr)> = split.temporal.clone()
                                 let graph = build_graph(module.clone(), opts.max_states, init_name.clone(), next_name.clone(), ccfg)?
                                 let fairness = extract_fairness(module.clone(), cfg.spec.clone(), graph)?
                                 let plimit = match opts.max_states {
@@ -5383,9 +5405,32 @@ priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs
                                 }
                                 let lr = check_temporal_properties(module.clone(), graph, props, fairness, plimit)?
                                 if lr.status is .Ok { base } else { lr }
+                            } else if base.status is .Incomplete && split.local_liveness.len() > 0 {
+                                let gopt: Option<StateGraph> = try { .Some(build_graph(module.clone(), opts.max_states, init_name.clone(), next_name.clone(), ccfg)?) } catch {
+                                    EvalError { .. } => {
+                                        let none: Option<StateGraph> = .None
+                                        none
+                                    },
+                                }
+                                match gopt {
+                                    .Some(graph) => {
+                                        let lr = try { local_liveness_on_partial(module.clone(), graph, split.local_liveness.clone())? } catch {
+                                            EvalError { .. } => {
+                                                let none: Option<CheckResult> = .None
+                                                none
+                                            },
+                                        }
+                                        match lr {
+                                            .Some(r) => r,
+                                            .None => base,
+                                        }
+                                    },
+                                    .None => base,
+                                }
                             } else {
                                 base
                             }
+                            },
                         },
                     }
                 } catch {

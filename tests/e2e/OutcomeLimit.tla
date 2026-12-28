@@ -3,7 +3,7 @@ EXTENDS Integers
 
 VARIABLE x, y
 
-Init == x \in 1..500 /\ y \in 1..500
+Init == x \in 1..800 /\ y \in 1..800
 Next == UNCHANGED <<x, y>>
 
 ====

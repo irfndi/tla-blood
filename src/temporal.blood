@@ -4065,3 +4065,972 @@ pub fn check_temporal_properties(m: Module, graph: view StateGraph, properties: 
         trace: [],
     }
 }
+
+// ---------- config PROPERTY splitting (TLC SpecProcessor parity) ----------
+
+pub struct SplitParts {
+    pub state: Vec<(str, Expr)> = []
+    pub action: Vec<(str, Expr)> = []
+    pub temporal: Vec<(str, Expr)> = []
+    pub local_liveness: Vec<(str, Expr)> = []
+}
+
+struct PropLeaf {
+    kind: str
+    expr: Expr
+    src: Expr
+    split: bool
+    inner_op: str
+}
+
+priv fn prop_has_action_exp(m: Module, e: Expr, depth: u64, vis: Vec<str>) -> bool {
+    if depth > 16 { return false }
+    let eo = e.clone()
+    match eo {
+        Expr.Prime(_) | Expr.PrimeExpr(_) | Expr.Unchanged(_) | Expr.ActionOp(_, _) => true,
+        Expr.Binary(_, l, r) => prop_has_action_exp(m, l.clone(), depth + 1, vis.clone()) || prop_has_action_exp(m, r, depth + 1, vis),
+        Expr.Unary(_, x) => prop_has_action_exp(m, x, depth + 1, vis),
+        Expr.Quant(_, _, body) => prop_has_action_exp(m, body, depth + 1, vis),
+        Expr.If(c, a, b) => prop_has_action_exp(m, c.clone(), depth + 1, vis.clone()) || prop_has_action_exp(m, a.clone(), depth + 1, vis.clone()) || prop_has_action_exp(m, b, depth + 1, vis),
+        Expr.Let(defs, body) => {
+            if prop_has_action_exp(m, body, depth + 1, vis.clone()) { return true }
+            for d in defs { if prop_has_action_exp(m, d.2.clone(), depth + 1, vis.clone()) { return true } }
+            false
+        },
+        Expr.Var(name) => {
+            if vis.contains(name.clone()) { return false }
+            match find_def_exact(m, name.clone(), 0) {
+                .Some(d) => {
+                    let v2: Vec<str> = []
+                    for x in vis.clone() { v2.push(x.clone()) }
+                    v2.push(name.clone())
+                    prop_has_action_exp(m, d.body, depth + 1, v2)
+                },
+                .None => false,
+            }
+        },
+        Expr.OpCall(name, args) => {
+            for a in args.clone() { if prop_has_action_exp(m, a, depth + 1, vis.clone()) { return true } }
+            match resolve_expr_call(m, e.clone()) {
+                .Some((d, cargs)) => {
+                    if d.params.len() > 0 && d.params.len() == cargs.len() {
+                        let body = apply_call_def(m, d.clone(), cargs)
+                        if !vis.contains(name.clone()) {
+                            let v2: Vec<str> = []
+                            for x in vis.clone() { v2.push(x.clone()) }
+                            v2.push(name.clone())
+                            return prop_has_action_exp(m, body, depth + 1, v2)
+                        }
+                    }
+                    false
+                },
+                .None => false,
+            }
+        },
+        Expr.SetFilter(_, body) | Expr.SetMap(body, _) | Expr.Choose(_, body) | Expr.ChooseAny(_, body) | Expr.Lambda(_, body) => prop_has_action_exp(m, body, depth + 1, vis),
+        Expr.Except(base, ups) => {
+            if prop_has_action_exp(m, base, depth + 1, vis.clone()) { return true }
+            for u in ups { if prop_has_action_exp(m, u.value.clone(), depth + 1, vis.clone()) { return true } }
+            false
+        },
+        Expr.Case(arms, def) => {
+            for a in arms { if prop_has_action_exp(m, a.0.clone(), depth + 1, vis.clone()) || prop_has_action_exp(m, a.1.clone(), depth + 1, vis.clone()) { return true } }
+            match def { .Some(x) => prop_has_action_exp(m, x, depth + 1, vis), .None => false }
+        },
+        Expr.Tuple(items) | Expr.SetEnum(items) => {
+            for x in items { if prop_has_action_exp(m, x, depth + 1, vis.clone()) { return true } }
+            false
+        },
+        Expr.Record(fs) | Expr.RecordSet(fs) => {
+            for f in fs { if prop_has_action_exp(m, f.1.clone(), depth + 1, vis.clone()) { return true } }
+            false
+        },
+        Expr.FuncSet(a, b) => prop_has_action_exp(m, a.clone(), depth + 1, vis.clone()) || prop_has_action_exp(m, b, depth + 1, vis),
+        Expr.FuncCtor(bs, body) => {
+            for b in bs { if prop_has_action_exp(m, b.domain.clone(), depth + 1, vis.clone()) { return true } }
+            prop_has_action_exp(m, body, depth + 1, vis)
+        },
+        Expr.Field(base, _) => prop_has_action_exp(m, base, depth + 1, vis),
+        _ => false,
+    }
+}
+
+priv fn prop_action_step(act: Expr, sub: Vec<str>) -> Expr {
+    if sub.len() == 0 {
+        return act.clone()
+    }
+    let unchanged = if sub.len() == 1 {
+        Expr.Unchanged(Expr.Var(sub[0].clone()))
+    } else {
+        let vars: Vec<Expr> = []
+        for s in sub { vars.push(Expr.Var(s.clone())) }
+        Expr.Unchanged(Expr.Tuple(vars))
+    }
+    Expr.Binary(BinOp.Or, act.clone(), unchanged)
+}
+
+priv fn make_prop_leaf(m: Module, e: Expr, src: Expr, split: bool) -> PropLeaf {
+    match e.clone() {
+        Expr.Always(inner) => match inner.clone() {
+            Expr.ActionOp(act, sub) => {
+                let an = prop_normalize_lets(act.clone(), 0)
+                PropLeaf { kind: "action", expr: prop_action_step(an, sub), src: src.clone(), split, inner_op: "" }
+            },
+            _ => {
+                if expr_is_temporal(m, inner.clone(), 0) {
+                    PropLeaf { kind: "temporal", expr: e.clone(), src: src.clone(), split, inner_op: "" }
+                } else if prop_has_action_exp(m, inner.clone(), 0, []) {
+                    let an = prop_normalize_lets(inner.clone(), 0)
+                    PropLeaf { kind: "action", expr: an, src: src.clone(), split, inner_op: "" }
+                } else {
+                    let opname = match inner.clone() {
+                        Expr.Var(v) => match find_def_exact(m, v.clone(), 0) {
+                            .Some(_) => v.clone(),
+                            .None => "".clone(),
+                        },
+                        _ => "".clone(),
+                    }
+                    PropLeaf { kind: "state", expr: inner.clone(), src: src.clone(), split, inner_op: opname }
+                }
+            },
+        },
+        _ => PropLeaf { kind: "temporal", expr: e.clone(), src: src.clone(), split, inner_op: "" },
+    }
+}
+
+priv fn prop_all_temporal(leaves: Vec<PropLeaf>) -> bool {
+    for l in leaves {
+        if l.kind != "temporal" { return false }
+    }
+    true
+}
+
+priv fn prop_expr_has_selector(e: Expr) -> bool {
+    match e {
+        Expr.OpCall(name, args) => {
+            if name == "!" || name.contains("!") { return true }
+            for a in args { if prop_expr_has_selector(a.clone()) { return true } }
+            false
+        },
+        Expr.Apply(f, args) => {
+            if prop_expr_has_selector(f.clone()) { return true }
+            for a in args { if prop_expr_has_selector(a.clone()) { return true } }
+            false
+        },
+        Expr.Var(n) => n.contains("!"),
+        Expr.Binary(_, l, r) => prop_expr_has_selector(l.clone()) || prop_expr_has_selector(r),
+        Expr.Unary(_, x) => prop_expr_has_selector(x),
+        Expr.Always(x) => prop_expr_has_selector(x),
+        Expr.Eventually(x) => prop_expr_has_selector(x),
+        Expr.ActionOp(x, _) => prop_expr_has_selector(x),
+        Expr.Quant(_, _, body) => prop_expr_has_selector(body),
+        Expr.If(c, a, b) => prop_expr_has_selector(c.clone()) || prop_expr_has_selector(a) || prop_expr_has_selector(b),
+        Expr.Let(_, body) => prop_expr_has_selector(body),
+        _ => false,
+    }
+}
+
+priv fn prop_leaf_append(a: Vec<PropLeaf>, b: Vec<PropLeaf>) -> Vec<PropLeaf> {
+    let out = a.clone()
+    for x in b { out.push(x.clone()) }
+    out
+}
+
+priv fn subst_prop_var(e: Expr, name: str, val: Expr) -> Expr {
+    match e.clone() {
+        Expr.Var(n) => if n == name { val } else { Expr.Var(n) },
+        Expr.Binary(op, l, r) => Expr.Binary(op, subst_prop_var(l, name.clone(), val.clone()), subst_prop_var(r, name, val)),
+        Expr.Unary(op, x) => Expr.Unary(op, subst_prop_var(x, name, val)),
+        Expr.OpCall(n, args) => {
+            let out: Vec<Expr> = []
+            for a in args { out.push(subst_prop_var(a, name.clone(), val.clone())) }
+            Expr.OpCall(n, out)
+        },
+        Expr.Apply(f, args) => {
+            let out: Vec<Expr> = []
+            for a in args { out.push(subst_prop_var(a, name.clone(), val.clone())) }
+            Expr.Apply(subst_prop_var(f, name.clone(), val.clone()), out)
+        },
+        Expr.Field(b, f) => Expr.Field(subst_prop_var(b, name, val), f),
+        Expr.Always(x) => Expr.Always(subst_prop_var(x, name, val)),
+        Expr.Eventually(x) => Expr.Eventually(subst_prop_var(x, name, val)),
+        Expr.Unchanged(x) => Expr.Unchanged(subst_prop_var(x, name, val)),
+        Expr.ActionOp(x, s) => Expr.ActionOp(subst_prop_var(x, name, val), s),
+        Expr.PrimeExpr(x) => Expr.PrimeExpr(subst_prop_var(x, name, val)),
+        Expr.Quant(k, bs, body) => {
+            let shadow = false
+            for b in bs.clone() { if b.name == name { shadow = true } }
+            let nbs: Vec<Binder> = []
+            for b in bs { nbs.push(Binder { name: b.name.clone(), domain: subst_prop_var(b.domain.clone(), name.clone(), val.clone()) }) }
+            if shadow {
+                Expr.Quant(k, nbs, body)
+            } else {
+                Expr.Quant(k, nbs, subst_prop_var(body, name, val))
+            }
+        },
+        Expr.If(c, a, b) => Expr.If(subst_prop_var(c, name.clone(), val.clone()), subst_prop_var(a, name.clone(), val.clone()), subst_prop_var(b, name, val)),
+        Expr.SetEnum(items) => {
+            let out: Vec<Expr> = []
+            for x in items { out.push(subst_prop_var(x, name.clone(), val.clone())) }
+            Expr.SetEnum(out)
+        },
+        Expr.SetFilter(bs, body) => {
+            let nbs: Vec<Binder> = []
+            for b in bs { nbs.push(Binder { name: b.name.clone(), domain: subst_prop_var(b.domain.clone(), name.clone(), val.clone()) }) }
+            Expr.SetFilter(nbs, subst_prop_var(body, name, val))
+        },
+        Expr.SetMap(body, bs) => {
+            let nbs: Vec<Binder> = []
+            for b in bs { nbs.push(Binder { name: b.name.clone(), domain: subst_prop_var(b.domain.clone(), name.clone(), val.clone()) }) }
+            Expr.SetMap(subst_prop_var(body, name, val), nbs)
+        },
+        Expr.Tuple(items) => {
+            let out: Vec<Expr> = []
+            for x in items { out.push(subst_prop_var(x, name.clone(), val.clone())) }
+            Expr.Tuple(out)
+        },
+        Expr.Record(fs) => {
+            let out: Vec<(str, Expr)> = []
+            for f in fs { out.push((f.0.clone(), subst_prop_var(f.1.clone(), name.clone(), val.clone()))) }
+            Expr.Record(out)
+        },
+        Expr.FuncCtor(bs, body) => {
+            let nbs: Vec<Binder> = []
+            for b in bs { nbs.push(Binder { name: b.name.clone(), domain: subst_prop_var(b.domain.clone(), name.clone(), val.clone()) }) }
+            Expr.FuncCtor(nbs, subst_prop_var(body, name, val))
+        },
+        other => other,
+    }
+}
+
+priv fn value_prop_literal(v: Value) -> Option<Expr> {
+    let vo = v.clone()
+    match vo {
+        Value.Int(n) => .Some(Expr.Int(n)),
+        Value.Bool(b) => .Some(Expr.Bool(b)),
+        Value.Str(s, _) => .Some(Expr.Str(s)),
+        _ => .None,
+    }
+}
+
+priv fn prop_expand_leaf(m: Module, e: Expr, src: Expr, split: bool, depth: u64, vis: Vec<str>) -> Vec<PropLeaf> {
+    if depth > 16 {
+        let one: Vec<PropLeaf> = []
+        one.push(make_prop_leaf(m, e, src, split))
+        return one
+    }
+    match e.clone() {
+        Expr.Binary(BinOp.And, l, r) => {
+            let (sl, sr) = match src.clone() {
+                Expr.Binary(BinOp.And, a, b) => (a.clone(), b.clone()),
+                other => (other.clone(), other.clone()),
+            }
+            let p1 = prop_expand_leaf(m, l, sl, true, depth + 1, vis.clone())
+            let p2 = prop_expand_leaf(m, r, sr, true, depth + 1, vis)
+            prop_leaf_append(p1, p2)
+        },
+        Expr.Quant(QuantKind.Forall, binders, body) => {
+            if binders.len() == 1 {
+                let dom_val: Option<Value> = try {
+                    let outs = eval_expr(m, binders[0].domain.clone(), Env.new())?
+                    if outs.len() > 0 { .Some(outs[0].value.clone()) } else { .None }
+                } catch {
+                    EvalError { .. } => .None,
+                }
+                match dom_val {
+                    .Some(Value.Set(items)) => {
+                        if items.len() > 0 && items.len() <= 64 {
+                            let out: Vec<PropLeaf> = []
+                            let ok_all = true
+                            for item in items.clone() {
+                                match value_prop_literal(item.clone()) {
+                                    .Some(lit) => {
+                                        let inst = subst_prop_var(body.clone(), binders[0].name.clone(), lit)
+                                        let sub = prop_expand_leaf(m, inst, body.clone(), true, depth + 1, vis.clone())
+                                        for x in sub { out.push(x.clone()) }
+                                    },
+                                    .None => {
+                                        ok_all = false
+                                    },
+                                }
+                            }
+                            if ok_all { return out }
+                        }
+                    },
+                    _ => (),
+                }
+            }
+            let one: Vec<PropLeaf> = []
+            one.push(make_prop_leaf(m, e, src, split))
+            one
+        },
+        Expr.Always(_) | Expr.Eventually(_) => {
+            let one: Vec<PropLeaf> = []
+            one.push(make_prop_leaf(m, e, src, split))
+            one
+        },
+        Expr.Binary(BinOp.LeadsTo, _, _) => {
+            let one: Vec<PropLeaf> = []
+            one.push(make_prop_leaf(m, e, src, split))
+            one
+        },
+        Expr.Var(name) => {
+            let is_var = m.vars.contains(name.clone())
+            let has_def = find_def_exact(m, name.clone(), 0) is .Some(_)
+            if !is_var && has_def && !vis.contains(name.clone()) {
+                match find_def_exact(m, name.clone(), 0) {
+                    .Some(d) => {
+                        let v2: Vec<str> = []
+                        for x in vis.clone() { v2.push(x.clone()) }
+                        v2.push(name.clone())
+                        let sub = prop_expand_leaf(m, d.body, src.clone(), split, depth + 1, v2)
+                        if prop_all_temporal(sub.clone()) {
+                            let one: Vec<PropLeaf> = []
+                            one.push(make_prop_leaf(m, e.clone(), src.clone(), split))
+                            return one
+                        }
+                        return sub
+                    },
+                    .None => (),
+                }
+            }
+            let one: Vec<PropLeaf> = []
+            one.push(make_prop_leaf(m, e, src, split))
+            one
+        },
+        Expr.OpCall(name, args) => {
+            let is_special = name == "WF_" || name.starts_with("WF_") || name.starts_with("SF_") || name == "~>" || name == "__WF_SUB__" || name == "__SF_SUB__" || name == "!" || name.contains("!")
+            if is_special {
+                let one: Vec<PropLeaf> = []
+                one.push(make_prop_leaf(m, e, src, split))
+                return one
+            }
+            match resolve_expr_call(m, e.clone()) {
+                .Some((d, cargs)) => {
+                    let ho = false
+                    for pn in d.params.clone() {
+                        if pn.contains("(") || pn.contains("_") { ho = true }
+                    }
+                    if ho {
+                        let one: Vec<PropLeaf> = []
+                        one.push(make_prop_leaf(m, e.clone(), src.clone(), split))
+                        return one
+                    }
+                    if d.params.len() == cargs.len() && !vis.contains(name.clone()) {
+                        let body = apply_call_def(m, d, cargs)
+                        let v2: Vec<str> = []
+                        for x in vis.clone() { v2.push(x.clone()) }
+                        v2.push(name.clone())
+                        let sub = prop_expand_leaf(m, body, src.clone(), split, depth + 1, v2)
+                        if prop_all_temporal(sub.clone()) {
+                            let one: Vec<PropLeaf> = []
+                            one.push(make_prop_leaf(m, e.clone(), src.clone(), split))
+                            return one
+                        }
+                        return sub
+                    }
+                    let one: Vec<PropLeaf> = []
+                    one.push(make_prop_leaf(m, e, src, split))
+                    one
+                },
+                .None => {
+                    let one: Vec<PropLeaf> = []
+                    one.push(make_prop_leaf(m, e, src, split))
+                    one
+                },
+            }
+        },
+        Expr.Apply(_, _) => match resolve_expr_call(m, e.clone()) {
+            .Some((d, cargs)) => {
+                let ho = false
+                for pn in d.params.clone() {
+                    if pn.contains("(") || pn.contains("_") { ho = true }
+                }
+                if ho {
+                    let one: Vec<PropLeaf> = []
+                    one.push(make_prop_leaf(m, e.clone(), src.clone(), split))
+                    return one
+                }
+                if d.params.len() == cargs.len() && !vis.contains(d.name.clone()) {
+                    let body = apply_call_def(m, d, cargs)
+                    let v2: Vec<str> = []
+                    for x in vis.clone() { v2.push(x.clone()) }
+                    v2.push(d.name.clone())
+                    let sub = prop_expand_leaf(m, body, src.clone(), split, depth + 1, v2)
+                    if prop_all_temporal(sub.clone()) {
+                        let one: Vec<PropLeaf> = []
+                        one.push(make_prop_leaf(m, e.clone(), src.clone(), split))
+                        return one
+                    }
+                    return sub
+                }
+                let one: Vec<PropLeaf> = []
+                one.push(make_prop_leaf(m, e, src, split))
+                one
+            },
+            .None => {
+                let one: Vec<PropLeaf> = []
+                one.push(make_prop_leaf(m, e, src, split))
+                one
+            },
+        },
+        Expr.Let(defs, body) => {
+            // Reduce simple one-argument LET operator applications in the body.
+            let dnames: Vec<str> = []
+            for d in defs.clone() { dnames.push(d.0.clone()) }
+            let reduced = prop_reduce_let(defs, body, 0)
+            let still_defs = prop_uses_def_name(reduced.clone(), dnames)
+            if !still_defs && expr_key(reduced.clone()) != expr_key(e.clone()) && depth < 16 {
+                match reduced.clone() {
+                    Expr.Let(_, _) => {
+                        let one: Vec<PropLeaf> = []
+                        one.push(make_prop_leaf(m, e, src, split))
+                        one
+                    },
+                    _ => {
+                        let sub = prop_expand_leaf(m, reduced, src.clone(), split, depth + 1, vis)
+                        if prop_all_temporal(sub.clone()) {
+                            let one: Vec<PropLeaf> = []
+                            one.push(make_prop_leaf(m, e.clone(), src.clone(), split))
+                            return one
+                        }
+                        sub
+                    },
+                }
+            } else {
+                let one: Vec<PropLeaf> = []
+                one.push(make_prop_leaf(m, e, src, split))
+                one
+            }
+        },
+        _ => {
+            let one: Vec<PropLeaf> = []
+            one.push(make_prop_leaf(m, e, src, split))
+            one
+        },
+    }
+}
+
+priv fn subst_prop_expr_var(e: Expr, name: str, val: Expr) -> Expr {
+    subst_prop_var(e, name, val)
+}
+
+priv fn prop_reduce_let(defs: Vec<(str, Vec<str>, Expr)>, body: Expr, depth: u64) -> Expr {
+    if depth > 8 { return body.clone() }
+    let out = body.clone()
+    match body.clone() {
+        Expr.OpCall(n, args) => {
+            let found = false
+            let nargs: Vec<Expr> = []
+            for a in args.clone() {
+                let ac = a.clone()
+                nargs.push(prop_reduce_let(defs.clone(), ac, depth + 1))
+            }
+            for d in defs.clone() {
+                if !found && d.0 == n && d.1.len() == nargs.len() {
+                    found = true
+                    let mut_b = d.2.clone()
+                    for i in 0..d.1.len() {
+                        let pname = d.1[i].clone()
+                        let aval = nargs[i].clone()
+                        mut_b = subst_prop_expr_var(mut_b.clone(), pname, aval)
+                    }
+                    let nm = mut_b.clone()
+                    return prop_reduce_let(defs.clone(), nm, depth + 1)
+                }
+            }
+            Expr.OpCall(n, nargs)
+        },
+        Expr.Var(n) => {
+            for d in defs.clone() {
+                if d.0 == n && d.1.len() == 0 {
+                    let db = d.2.clone()
+                    return prop_reduce_let(defs.clone(), db, depth + 1)
+                }
+            }
+            out
+        },
+        Expr.Binary(op, l, r) => {
+            let lc = l.clone()
+            let rc = r.clone()
+            Expr.Binary(op, prop_reduce_let(defs.clone(), lc, depth + 1), prop_reduce_let(defs, rc, depth + 1))
+        },
+        Expr.Always(x) => {
+            let xc = x.clone()
+            Expr.Always(prop_reduce_let(defs, xc, depth + 1))
+        },
+        Expr.Eventually(x) => {
+            let xc = x.clone()
+            Expr.Eventually(prop_reduce_let(defs, xc, depth + 1))
+        },
+        Expr.ActionOp(x, s) => {
+            let xc = x.clone()
+            Expr.ActionOp(prop_reduce_let(defs, xc, depth + 1), s)
+        },
+        Expr.PrimeExpr(x) => {
+            let xc = x.clone()
+            Expr.PrimeExpr(prop_reduce_let(defs, xc, depth + 1))
+        },
+        Expr.Apply(f, args) => {
+            let fc = f.clone()
+            let nf = prop_reduce_let(defs.clone(), fc, depth + 1)
+            let na: Vec<Expr> = []
+            for a in args.clone() {
+                let ac = a.clone()
+                na.push(prop_reduce_let(defs.clone(), ac, depth + 1))
+            }
+            Expr.Apply(nf, na)
+        },
+        Expr.Unary(op, x) => {
+            let xc = x.clone()
+            Expr.Unary(op, prop_reduce_let(defs, xc, depth + 1))
+        },
+        Expr.If(c, a, b) => {
+            let cc = c.clone()
+            let ac = a.clone()
+            let bc = b.clone()
+            Expr.If(prop_reduce_let(defs.clone(), cc, depth + 1), prop_reduce_let(defs.clone(), ac, depth + 1), prop_reduce_let(defs, bc, depth + 1))
+        },
+        Expr.Tuple(items) => {
+            let outv: Vec<Expr> = []
+            for x in items.clone() {
+                let xc = x.clone()
+                outv.push(prop_reduce_let(defs.clone(), xc, depth + 1))
+            }
+            Expr.Tuple(outv)
+        },
+        Expr.SetEnum(items) => {
+            let outv: Vec<Expr> = []
+            for x in items.clone() {
+                let xc = x.clone()
+                outv.push(prop_reduce_let(defs.clone(), xc, depth + 1))
+            }
+            Expr.SetEnum(outv)
+        },
+        _ => out,
+    }
+}
+
+priv fn prop_uses_def_name(e: Expr, names: Vec<str>) -> bool {
+    match e {
+        Expr.Var(n) => names.contains(n),
+        Expr.OpCall(n, args) => {
+            if names.contains(n) { return true }
+            for a in args { if prop_uses_def_name(a.clone(), names.clone()) { return true } }
+            false
+        },
+        Expr.Apply(f, args) => {
+            if prop_uses_def_name(f.clone(), names.clone()) { return true }
+            for a in args { if prop_uses_def_name(a.clone(), names.clone()) { return true } }
+            false
+        },
+        Expr.Binary(_, l, r) => prop_uses_def_name(l.clone(), names.clone()) || prop_uses_def_name(r.clone(), names),
+        Expr.Unary(_, x) => prop_uses_def_name(x, names),
+        Expr.Always(x) => prop_uses_def_name(x, names),
+        Expr.Eventually(x) => prop_uses_def_name(x, names),
+        Expr.ActionOp(x, _) => prop_uses_def_name(x, names),
+        Expr.Unchanged(x) => prop_uses_def_name(x, names),
+        Expr.PrimeExpr(x) => prop_uses_def_name(x, names),
+        Expr.Field(b, _) => prop_uses_def_name(b, names),
+        Expr.Tuple(items) | Expr.SetEnum(items) => {
+            for x in items { if prop_uses_def_name(x.clone(), names.clone()) { return true } }
+            false
+        },
+        Expr.If(c, a, b) => prop_uses_def_name(c.clone(), names.clone()) || prop_uses_def_name(a.clone(), names.clone()) || prop_uses_def_name(b, names),
+        _ => false,
+    }
+}
+
+priv fn prop_normalize_lets(e: Expr, depth: u64) -> Expr {
+    if depth > 8 { return e.clone() }
+    match e.clone() {
+        Expr.Let(defs, body) => {
+            let skip = false
+            for d in defs.clone() {
+                for pn in d.1.clone() {
+                    if pn.contains(" ") || pn.contains("\\in") || pn.contains("_") || pn.contains("(") {
+                        skip = true
+                    }
+                }
+            }
+            if skip { return e.clone() }
+            let dnames: Vec<str> = []
+            for d in defs.clone() { dnames.push(d.0.clone()) }
+            let r = prop_reduce_let(defs.clone(), body.clone(), 0)
+            if expr_key(r.clone()) == expr_key(e.clone()) || prop_uses_def_name(r.clone(), dnames) {
+                e
+            } else {
+                prop_normalize_lets(r, depth + 1)
+            }
+        },
+        Expr.Binary(op, l, r) => {
+            let lc = l.clone()
+            let rc = r.clone()
+            Expr.Binary(op, prop_normalize_lets(lc, depth + 1), prop_normalize_lets(rc, depth + 1))
+        },
+        Expr.Unary(op, x) => {
+            let xc = x.clone()
+            Expr.Unary(op, prop_normalize_lets(xc, depth + 1))
+        },
+        Expr.ActionOp(x, s) => {
+            let xc = x.clone()
+            Expr.ActionOp(prop_normalize_lets(xc, depth + 1), s)
+        },
+        Expr.PrimeExpr(x) => {
+            let xc = x.clone()
+            Expr.PrimeExpr(prop_normalize_lets(xc, depth + 1))
+        },
+        Expr.Always(x) => {
+            let xc = x.clone()
+            Expr.Always(prop_normalize_lets(xc, depth + 1))
+        },
+        Expr.Eventually(x) => {
+            let xc = x.clone()
+            Expr.Eventually(prop_normalize_lets(xc, depth + 1))
+        },
+        _ => e,
+    }
+}
+
+// Source tokens for an expression, in the spelling used by the lexer.
+priv fn prop_expr_tokens(e: Expr, out: Vec<str>) -> Vec<str> {
+    let res = out.clone()
+    let eo = e.clone()
+    match eo {
+        Expr.Int(n) => res.push("${n}"),
+        Expr.Bool(b) => res.push(if b { "TRUE".clone() } else { "FALSE".clone() }),
+        Expr.Str(s) => res.push("\"$s\""),
+        Expr.Var(n) => res.push(n),
+        Expr.Prime(n) => {
+            res.push(n)
+            res.push("'")
+        },
+        Expr.PrimeExpr(x) => {
+            res.push("'")
+            res = prop_expr_tokens(x, res)
+        },
+        Expr.OpCall(n, args) => {
+            res.push(n)
+            res.push("(")
+            let first = true
+            for a in args {
+                if !first { res.push(",") }
+                first = false
+                res = prop_expr_tokens(a, res)
+            }
+            res.push(")")
+        },
+        Expr.Apply(f, args) => {
+            res = prop_expr_tokens(f, res)
+            res.push("[")
+            let first = true
+            for a in args {
+                if !first { res.push(",") }
+                first = false
+                res = prop_expr_tokens(a, res)
+            }
+            res.push("]")
+        },
+        Expr.Field(b, f) => {
+            res = prop_expr_tokens(b, res)
+            res.push(".")
+            res.push(f)
+        },
+        Expr.Unary(op, x) => {
+            res.push(match op { UnOp.Neg => "-", UnOp.Not => "~" })
+            res = prop_expr_tokens(x, res)
+        },
+        Expr.Binary(op, l, r) => {
+            res = prop_expr_tokens(l, res)
+            res.push(match op {
+                BinOp.Eq => "=",
+                BinOp.Neq => "#",
+                BinOp.Lt => "<",
+                BinOp.Le => "<=",
+                BinOp.Gt => ">",
+                BinOp.Ge => ">=",
+                BinOp.And => "/\\",
+                BinOp.Or => "\\/",
+                BinOp.Implies => "=>",
+                BinOp.Iff => "<=>",
+                BinOp.In => "\\in",
+                BinOp.NotIn => "\\notin",
+                BinOp.Subseteq => "\\subseteq",
+                BinOp.Union => "\\cup",
+                BinOp.Inter => "\\cap",
+                BinOp.Diff => "\\",
+                BinOp.Cartesian => "\\X",
+                BinOp.SeqConcat => "\\o",
+                BinOp.LeadsTo => "~>",
+                BinOp.Range => "..",
+                BinOp.Add => "+",
+                BinOp.Sub => "-",
+                BinOp.Mul => "*",
+                BinOp.Div => "/",
+                BinOp.Mod => "%",
+            })
+            res = prop_expr_tokens(r, res)
+        },
+        Expr.Quant(k, bs, body) => {
+            res.push(if k is QuantKind.Forall { "\\A".clone() } else { "\\E".clone() })
+            let first = true
+            for b in bs {
+                if !first { res.push(",") }
+                first = false
+                res.push(b.name.clone())
+                res.push("\\in")
+                res = prop_expr_tokens(b.domain, res)
+            }
+            res.push(":")
+            res = prop_expr_tokens(body, res)
+        },
+        Expr.If(c, a, b) => {
+            res.push("IF")
+            res = prop_expr_tokens(c, res)
+            res.push("THEN")
+            res = prop_expr_tokens(a, res)
+            res.push("ELSE")
+            res = prop_expr_tokens(b, res)
+        },
+        Expr.SetEnum(items) => {
+            res.push("{")
+            let first = true
+            for x in items {
+                if !first { res.push(",") }
+                first = false
+                res = prop_expr_tokens(x, res)
+            }
+            res.push("}")
+        },
+        Expr.Tuple(items) => {
+            res.push("<<")
+            let first = true
+            for x in items {
+                if !first { res.push(",") }
+                first = false
+                res = prop_expr_tokens(x, res)
+            }
+            res.push(">>")
+        },
+        Expr.Always(x) => {
+            res.push("[")
+            res.push("]")
+            res = prop_expr_tokens(x, res)
+        },
+        Expr.Eventually(x) => {
+            res.push("<")
+            res.push(">")
+            res = prop_expr_tokens(x, res)
+        },
+        Expr.Unchanged(x) => {
+            res.push("UNCHANGED")
+            res = prop_expr_tokens(x, res)
+        },
+        Expr.ActionOp(x, sub) => {
+            res.push("[")
+            res = prop_expr_tokens(x, res)
+            res.push("]")
+            if sub.len() > 0 {
+                res.push("_")
+                if sub.len() == 1 {
+                    res.push(sub[0].clone())
+                } else {
+                    res.push("<<")
+                    let first = true
+                    for s in sub {
+                        if !first { res.push(",") }
+                        first = false
+                        res.push(s.clone())
+                    }
+                    res.push(">>")
+                }
+            }
+        },
+        _ => (),
+    }
+    res
+}
+
+priv fn prop_def_tokens(spec_text: str, pname: str) -> Vec<Token> {
+    let toks: Vec<Token> = try { lex(spec_text)? } catch { SyntaxError { .. } => [] }
+    let start: u64 = 0
+    let found = false
+    for i in 0..toks.len() {
+        if !found && toks[i].text == pname && i + 1 < toks.len() && toks[i + 1].text == "==" {
+            start = i + 2
+            found = true
+        }
+    }
+    if !found { return [] }
+    let out: Vec<Token> = []
+    for i in start..toks.len() {
+        if toks[i].kind is .ModuleEnd { break }
+        out.push(toks[i].clone())
+    }
+    out
+}
+
+pub fn prop_location_name(spec_text: str, module_name: str, pname: str, src: Expr) -> str {
+    let dtoks = prop_def_tokens(spec_text.clone(), pname.clone())
+    if dtoks.len() == 0 { return "" }
+    let pat = prop_expr_tokens(src, [])
+    if pat.len() == 0 || pat.len() > dtoks.len() { return "" }
+    let si: u64 = 0
+    let last_ti: u64 = 0
+    let matched = false
+    let i: u64 = 0
+    while i < dtoks.len() && !matched {
+        let pi: u64 = 0
+        let ti = i
+        let ok = true
+        while pi < pat.len() && ti < dtoks.len() && ok {
+            if dtoks[ti].text == pat[pi] {
+                pi += 1
+                ti += 1
+            } else if pi + 1 < pat.len() && dtoks[ti].text == "${pat[pi]}${pat[pi + 1]}" {
+                pi += 2
+                ti += 1
+            } else {
+                ok = false
+            }
+        }
+        if ok && pi == pat.len() {
+            si = i
+            last_ti = ti - 1
+            matched = true
+        }
+        i += 1
+    }
+    if !matched { return "" }
+    let first = dtoks[si].clone()
+    let last = dtoks[last_ti].clone()
+    let last_col = last.col + last.text.len() - 1
+    return "line ${first.line}, col ${first.col} to line ${last.line}, col ${last_col} of module ${module_name}"
+}
+
+priv fn prop_local_liveness_cond(m: Module, e: Expr) -> Option<Expr> {
+    match e.clone() {
+        Expr.Always(inner) => match inner.clone() {
+            Expr.Binary(BinOp.Implies, p, q) => match q.clone() {
+                Expr.Always(q0) => {
+                    let pp = p.clone()
+                    let qq = q0.clone()
+                    if !expr_is_temporal(m, pp.clone(), 0) && !prop_has_action_exp(m, pp.clone(), 0, []) &&
+                       !expr_is_temporal(m, qq.clone(), 0) && !prop_has_action_exp(m, qq.clone(), 0, []) {
+                        .Some(Expr.Binary(BinOp.And, pp.clone(), Expr.Unary(UnOp.Not, qq.clone())))
+                    } else {
+                        .None
+                    }
+                },
+                _ => .None,
+            },
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+pub fn split_config_properties(m: Module, spec_text: str, properties: Vec<(str, Expr)>) -> SplitParts fails { EvalError } {
+    let parts = SplitParts { state: [], action: [], temporal: [], local_liveness: [] }
+    for pair in properties {
+        let pname = pair.0.clone()
+        let pexpr = pair.1.clone()
+        let leaves = if prop_expr_has_selector(pexpr.clone()) {
+            let one: Vec<PropLeaf> = []
+            one.push(PropLeaf { kind: "temporal", expr: pexpr.clone(), src: pexpr.clone(), split: false, inner_op: "" })
+            one
+        } else {
+            prop_expand_leaf(m.clone(), pexpr.clone(), pexpr.clone(), false, 0, [])
+        }
+        for leaf in leaves.clone() {
+            let name = if leaf.kind == "state" && leaf.inner_op.len() > 0 {
+                leaf.inner_op.clone()
+            } else if leaves.len() == 1 && !leaf.split {
+                pname.clone()
+            } else {
+                let loc = prop_location_name(spec_text.clone(), m.name.clone(), pname.clone(), leaf.src.clone())
+                if loc.len() > 0 { loc } else { pname.clone() }
+            }
+            if leaf.kind == "state" {
+                parts.state.push((name.clone(), leaf.expr.clone()))
+            } else if leaf.kind == "action" {
+                parts.action.push((name.clone(), leaf.expr.clone()))
+            } else {
+                parts.temporal.push((name.clone(), leaf.expr.clone()))
+                match prop_local_liveness_cond(m.clone(), leaf.expr.clone()) {
+                    .Some(cond) => parts.local_liveness.push((name.clone(), cond)),
+                    .None => (),
+                }
+            }
+        }
+    }
+    parts
+}
+
+pub fn local_liveness_on_partial(m: Module, graph: view StateGraph, checks: Vec<(str, Expr)>) -> Option<CheckResult> fails { EvalError } {
+    if checks.len() == 0 || graph.states.len() == 0 { return .None }
+    let mm = with_fast_guards(with_const_cache(with_intern_tokens(m.clone())))
+    let n = graph.states.len()
+    let parents: Vec<Option<u64>> = []
+    for i in 0..n {
+        let _ = i
+        parents.push(.None)
+    }
+    let visited: Map<u64, bool> = Map.new()
+    let order: Vec<u64> = []
+    let queue: Vec<u64> = []
+    for init in graph.inits.clone() {
+        if !visited.contains(init) {
+            visited.insert(init, true)
+            queue.push(init)
+        }
+    }
+    let head: u64 = 0
+    while head < queue.len() {
+        let u = queue[head]
+        head += 1
+        order.push(u)
+        for v in graph.edges[u].clone() {
+            if !visited.contains(v) {
+                visited.insert(v, true)
+                parents[v] = .Some(u)
+                queue.push(v)
+            }
+        }
+    }
+    for sid in order.clone() {
+        let st = graph.states[sid].clone()
+        let env0 = state_env(mm.clone(), st.clone(), [])
+        for c in checks.clone() {
+            let expanded = expand_atom_defs(mm.clone(), c.1.clone(), [], [], 0)
+            let holds = try { eval_truth(mm.clone(), expanded, env0.clone())? } catch { EvalError { .. } => true }
+            if holds {
+                let rev: Vec<State> = []
+                let cur = sid
+                let more = true
+                while more {
+                    rev.push(graph.states[cur].clone())
+                    match parents[cur] {
+                        .Some(p) => { cur = p },
+                        .None => { more = false },
+                    }
+                }
+                let trace: Vec<State> = []
+                let total = rev.len()
+                for i in 0..total { trace.push(rev[total - 1 - i].clone()) }
+                return .Some(CheckResult {
+                    status: Status.Liveness,
+                    invariant: c.0.clone(),
+                    message: "Temporal property violated",
+                    generated: graph.generated,
+                    distinct: graph.states.len(),
+                    queue: 0,
+                    depth: trace.len(),
+                    trace,
+                    loop_to: .None,
+                })
+            }
+        }
+    }
+    .None
+}

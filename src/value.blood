@@ -17,6 +17,7 @@ pub enum Value {
     NatSet
     IntSet
     StrSet
+    Interval(i64, i64)
     Product(Value, Value)
     FuncSet(Value, Value)
     RecordSet(Vec<(str, Value)>)
@@ -104,6 +105,7 @@ priv fn value_rank(v: Value) -> u64 {
         Value.NatSet => 9
         Value.IntSet => 9
         Value.StrSet => 9
+        Value.Interval(_, _) => 9
         Value.Product(_, _) => 10
         Value.FuncSet(_, _) => 11
         Value.RecordSet(_) => 12
@@ -347,6 +349,15 @@ pub fn value_cmp(a: Value, b: Value) -> std.Ordering {
                 Value.StrSet => .Equal,
                 _ => .Equal,
             },
+            Value.Interval(lo, hi) => match b {
+                Value.Interval(lo2, hi2) => {
+                    match cmp_i64(lo, lo2) {
+                        .Equal => cmp_i64(hi, hi2),
+                        other => other,
+                    }
+                },
+                _ => .Equal,
+            },
             Value.Product(x, y) => match b {
                 Value.Product(x2, y2) => {
                     match value_cmp(x, x2) {
@@ -491,6 +502,7 @@ priv fn digest_into(v: view Value, h: u64) -> u64 {
         Value.NatSet => dg_u64(x, 11),
         Value.IntSet => dg_u64(x, 12),
         Value.StrSet => dg_u64(x, 13),
+        Value.Interval(lo, hi) => dg_u64(dg_u64(x, 25), dg_u64(lo.to_u64(), hi.to_u64())),
         Value.Product(a, b) => digest_into(b, digest_into(a, dg_u64(x, 14))),
         Value.FuncSet(a, b) => digest_into(b, digest_into(a, dg_u64(x, 15))),
         Value.RecordSet(fs) => {
@@ -615,6 +627,7 @@ priv fn value_key_into(v: view Value, mut out: str) {
         Value.NatSet => out.push("nat;"),
         Value.IntSet => out.push("int;"),
         Value.StrSet => out.push("str;"),
+        Value.Interval(lo, hi) => out.push("iv$lo..$hi;"),
         Value.Product(a, b) => {
             out.push("prod(")
             value_key_into(a, mut out)
@@ -743,6 +756,10 @@ pub fn value_eq(a: view Value, b: view Value) -> bool {
         Value.NatSet => match b { Value.NatSet => true, _ => false },
         Value.IntSet => match b { Value.IntSet => true, _ => false },
         Value.StrSet => match b { Value.StrSet => true, _ => false },
+        Value.Interval(lo, hi) => match b {
+            Value.Interval(lo2, hi2) => lo == lo2 && hi == hi2,
+            _ => false,
+        },
         Value.Product(x, y) => match b {
             Value.Product(x2, y2) => value_eq(x, x2) && value_eq(y, y2),
             _ => false,
@@ -1165,6 +1182,7 @@ pub fn value_show(v: Value) -> str {
         Value.NatSet => "Nat",
         Value.IntSet => "Int",
         Value.StrSet => "STRING",
+        Value.Interval(lo, hi) => "${lo}..${hi}",
         Value.Product(a, b) => "[${value_show(a)} \\X ${value_show(b)}]",
         Value.FuncSet(a, b) => "[${value_show(a)} -> ${value_show(b)}]",
         Value.RecordSet(fs) => {

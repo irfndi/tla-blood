@@ -288,6 +288,7 @@ priv fn scan_state_value(v: view Value, check_enum: bool, mut scan: StateScan) -
         Value.NatSet => 31u64,
         Value.IntSet => 32u64,
         Value.StrSet => 33u64,
+        Value.Interval(lo, hi) => hmix(45u64, hmix(lo.to_u64(), hi.to_u64())),
         Value.Product(a, b) => hmix(34u64, hmix(scan_state_value(a, check_enum, mut scan), scan_state_value(b, check_enum, mut scan))),
         Value.FuncSet(a, b) => {
             if check_enum && scan.err.len() == 0 {
@@ -445,6 +446,8 @@ pub struct CheckCfg {
     pub continue_on_violation: bool = false
     pub workers: u64 = 1
     pub invariants: Vec<str> = []
+    pub prop_state: Vec<(str, Expr)> = []
+    pub prop_action: Vec<(str, Expr)> = []
     pub swallow_next_errors: bool = false
     pub possible: Vec<str> = []
 }
@@ -476,6 +479,31 @@ priv fn named_predicate(m: Module, name: str, move env: Env) -> bool fails { Eva
         Value.Bool(b) => b,
         _ => fail EvalError { message: "'$name' must be a boolean" },
     }
+}
+
+priv fn prop_state_violation(m: Module, props: view Vec<(str, Expr)>, env: Env) -> str fails { EvalError } {
+    for p in props {
+        if !named_predicate_body(m, p.0.clone(), p.1.clone(), env.clone())? {
+            return p.0.clone()
+        }
+    }
+    ""
+}
+
+priv fn prop_action_violation(m: Module, props: view Vec<(str, Expr)>, cur: view State, nxt: view State, level: u64) -> str fails { EvalError } {
+    if props.len() == 0 { return "" }
+    let env = state_env_at(m, cur.to_owned(), level)
+    for i in 0..m.vars.len() {
+        if i < nxt.values.len() {
+            env.next.insert(m.vars[i].clone(), nxt.values[i].clone())
+        }
+    }
+    for p in props {
+        if !named_predicate_body(m, p.0.clone(), p.1.clone(), env.clone())? {
+            return p.0.clone()
+        }
+    }
+    ""
 }
 
 priv fn named_predicate_body(m: Module, name: str, body: Expr, move env: Env) -> bool fails { EvalError } {
@@ -2188,6 +2216,8 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
             .None => fail EvalError { message: "unknown invariant '$inv'" },
         }
     }
+    let state_props = cfg.prop_state.clone()
+    let action_props = cfg.prop_action.clone()
     if view.len() > 0 && m.find(view.clone()) is .None {
         fail EvalError { message: "unknown VIEW operator '$view'" }
     }
@@ -2345,6 +2375,47 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                         }
                     }
                 }
+                if state_props.len() > 0 {
+                    let pv = prop_state_violation(m, state_props, inv_env)?
+                    if pv.len() > 0 {
+                        let trace: Vec<State> = [st.clone()]
+                        if cont {
+                            violations.push(Violation { kind: "invariant", name: pv.clone(), message: "Invariant violation", trace: trace.clone() })
+                        } else {
+                            return CheckResult {
+                                status: Status.Invariant,
+                                invariant: pv.clone(),
+                                message: "Invariant violation",
+                                generated,
+                                distinct: nodes.len(),
+                                queue: queue.len() - head,
+                                depth: 1,
+                                trace,
+                            }
+                        }
+                    }
+                }
+            }
+            if added && state_props.len() > 0 {
+                let penv = if uses_regs { apply_stats(env0.clone(), stats_locals(generated, nodes.len(), queue.len() - head, 1)) } else { env0.clone() }
+                let pv = prop_state_violation(m, state_props, penv)?
+                if pv.len() > 0 {
+                    let trace: Vec<State> = if nodes.len() > id { build_trace(nodes, id) } else { let one: Vec<State> = []; one.push(st.clone()); one }
+                    if cont {
+                        violations.push(Violation { kind: "invariant", name: pv.clone(), message: "Invariant violation", trace: trace.clone() })
+                    } else {
+                        return CheckResult {
+                            status: Status.Invariant,
+                            invariant: pv.clone(),
+                            message: "Invariant violation",
+                            generated,
+                            distinct: nodes.len(),
+                            queue: queue.len() - head,
+                            depth: 1,
+                            trace,
+                        }
+                    }
+                }
             }
         } else {
             let inv_env = if uses_regs { apply_stats(env0.clone(), stats_locals(generated, nodes.len(), queue.len() - head, 1)) } else { env0.clone() }
@@ -2366,6 +2437,26 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                         return CheckResult {
                             status: Status.Invariant,
                             invariant: inv.clone(),
+                            message: "Invariant violation",
+                            generated,
+                            distinct: nodes.len(),
+                            queue: queue.len() - head,
+                            depth: 1,
+                            trace,
+                        }
+                    }
+                }
+            }
+            if state_props.len() > 0 {
+                let pv = prop_state_violation(m, state_props, inv_env)?
+                if pv.len() > 0 {
+                    let trace: Vec<State> = [st.clone()]
+                    if cont {
+                        violations.push(Violation { kind: "invariant", name: pv.clone(), message: "Invariant violation", trace: trace.clone() })
+                    } else {
+                        return CheckResult {
+                            status: Status.Invariant,
+                            invariant: pv.clone(),
                             message: "Invariant violation",
                             generated,
                             distinct: nodes.len(),
@@ -2451,6 +2542,28 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
             if s0.tlc.len() > 0 && state_requests_exit(s0) {
                 stop_loop = true
             }
+            if action_props.len() > 0 {
+                let av = prop_action_violation(m, action_props, node.state.clone(), s0.clone(), node.depth)?
+                if av.len() > 0 {
+                    let base: Vec<State> = build_trace(nodes, id)
+                    let trace: Vec<State> = base.clone()
+                    trace.push(s0.clone())
+                    if cont {
+                        violations.push(Violation { kind: "invariant", name: av.clone(), message: "Action property violated", trace: trace.clone() })
+                    } else {
+                        return CheckResult {
+                            status: Status.Invariant,
+                            invariant: av.clone(),
+                            message: "Action property violated",
+                            generated,
+                            distinct: nodes.len(),
+                            queue: queue.len() - head,
+                            depth: node.depth + 1,
+                            trace,
+                        }
+                    }
+                }
+            }
             let cok = if constraints.len() == 0 { true } else { try { constraint_holds(m, constraints, s0, node.depth + 1)? } catch {
                 EvalError { message } => {
                     if is_assert_failure(message.clone()) {
@@ -2497,6 +2610,29 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                             return CheckResult {
                                 status: Status.Invariant,
                                 invariant: inv.clone(),
+                                message: "Invariant violation",
+                                generated,
+                                distinct: nodes.len(),
+                                queue: queue.len() - head,
+                                depth: node.depth + 1,
+                                trace,
+                            }
+                        }
+                    }
+                }
+                if state_props.len() > 0 {
+                    let penv = inv_state_env(m, uses_regs, s0.clone(), node.depth + 1, generated, nodes.len(), queue.len() - head)
+                    let pv = prop_state_violation(m, state_props, penv)?
+                    if pv.len() > 0 {
+                        let base: Vec<State> = build_trace(nodes, id)
+                        let trace: Vec<State> = base.clone()
+                        trace.push(s0.clone())
+                        if cont {
+                            violations.push(Violation { kind: "invariant", name: pv.clone(), message: "Invariant violation", trace: trace.clone() })
+                        } else {
+                            return CheckResult {
+                                status: Status.Invariant,
+                                invariant: pv.clone(),
                                 message: "Invariant violation",
                                 generated,
                                 distinct: nodes.len(),
@@ -2586,6 +2722,27 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                         }
                     }
                 }
+                if added && state_props.len() > 0 {
+                    let penv = inv_state_env(m, uses_regs, s.clone(), node.depth + 1, generated, nodes.len(), queue.len() - head)
+                    let pv = prop_state_violation(m, state_props, penv)?
+                    if pv.len() > 0 {
+                        let trace = if nodes.len() > new_id { build_trace(nodes, new_id) } else { build_trace(nodes, id) }
+                        if cont {
+                            violations.push(Violation { kind: "invariant", name: pv.clone(), message: "Invariant violation", trace: trace.clone() })
+                        } else {
+                            return CheckResult {
+                                status: Status.Invariant,
+                                invariant: pv.clone(),
+                                message: "Invariant violation",
+                                generated,
+                                distinct: nodes.len(),
+                                queue: queue.len() - head,
+                                depth: node.depth + 1,
+                                trace,
+                            }
+                        }
+                    }
+                }
             } else if cok {
                 let env0 = inv_state_env(m, uses_regs, s0, node.depth + 1, generated, nodes.len(), queue.len() - head)
                 for inv_i in 0..invariants.len() {
@@ -2613,6 +2770,29 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                             return CheckResult {
                                 status: Status.Invariant,
                                 invariant: inv.clone(),
+                                message: "Invariant violation",
+                                generated,
+                                distinct: nodes.len(),
+                                queue: queue.len() - head,
+                                depth: node.depth + 1,
+                                trace,
+                            }
+                        }
+                    }
+                }
+                if state_props.len() > 0 {
+                    let penv = inv_state_env(m, uses_regs, s0.clone(), node.depth + 1, generated, nodes.len(), queue.len() - head)
+                    let pv = prop_state_violation(m, state_props, penv)?
+                    if pv.len() > 0 {
+                        let base: Vec<State> = build_trace(nodes, id)
+                        let trace: Vec<State> = base.clone()
+                        trace.push(s0.clone())
+                        if cont {
+                            violations.push(Violation { kind: "invariant", name: pv.clone(), message: "Invariant violation", trace: trace.clone() })
+                        } else {
+                            return CheckResult {
+                                status: Status.Invariant,
+                                invariant: pv.clone(),
                                 message: "Invariant violation",
                                 generated,
                                 distinct: nodes.len(),
@@ -2774,6 +2954,8 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
     let view = cfg.view.clone()
     let constraints = cfg.constraints.clone()
     let invs = cfg.invariants.clone()
+    let state_props = cfg.prop_state.clone()
+    let action_props = cfg.prop_action.clone()
     let regs: Vec<(str, Value)> = []
     let stop_exit = false
     let graph_trace = module_uses_trace(m)
@@ -2799,6 +2981,14 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
                     violation_trace = [st0.clone()]
                 }
                 regs = regs2
+            }
+            if state_props.len() > 0 && violation.len() == 0 {
+                let penv = inv_state_env(m, uses_regs, st0.clone(), 1u64, generated, states.len(), queue.len())
+                let pv = prop_state_violation(m, state_props, penv)?
+                if pv.len() > 0 {
+                    violation = pv.clone()
+                    violation_trace = [st0.clone()]
+                }
             }
         } else {
             let h0: u64 = if fast_id { st0.hash } else { 0u64 }
@@ -2848,6 +3038,14 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
                                 stop_exit = true
                             }
                     }
+                    if state_props.len() > 0 && violation.len() == 0 {
+                        let penv = inv_state_env(m, uses_regs, st.clone(), 1u64, generated, states.len(), queue.len())
+                        let pv = prop_state_violation(m, state_props, penv)?
+                        if pv.len() > 0 {
+                            violation = pv.clone()
+                            violation_trace = [st.clone()]
+                        }
+                    }
                 }
             }
         }
@@ -2861,7 +3059,7 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
         .None => fail EvalError { message: "unknown operator '$next_name' for Next" },
     }
     let inlined_next = inline_zero_arg_op(m, m.defs[next_idx].body, 0)
-    while head < queue.len() && !limit_hit && !stop_exit {
+    while head < queue.len() && !limit_hit && !stop_exit && violation.len() == 0 {
         let id = queue[head]
         head += 1
         let trace: Vec<State> = if graph_trace { graph_path(states, parents, id) } else { [] }
@@ -2887,6 +3085,9 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
             if state_requests_exit(s0) {
                 stop_exit = true
             }
+            let act_viol = if action_props.len() == 0 || violation.len() > 0 { "" } else {
+                prop_action_violation(m, action_props, states[id].clone(), s0.clone(), depths[id])?
+            }
             if !constraint_holds(m, constraints.clone(), s0, depths[id] + 1)? {
                 generated += 1
                 for inv_i in 0..invs.len() {
@@ -2899,6 +3100,20 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
                         violation_trace.push(s0.clone())
                     }
                     regs = regs2
+                }
+                if state_props.len() > 0 && violation.len() == 0 {
+                    let penv = inv_state_env(m, uses_regs, s0.clone(), depths[id] + 1, generated, states.len(), queue.len() - head)
+                    let pv = prop_state_violation(m, state_props, penv)?
+                    if pv.len() > 0 {
+                        violation = pv.clone()
+                        violation_trace = graph_path(states, parents, id)
+                        violation_trace.push(s0.clone())
+                    }
+                }
+                if act_viol.len() > 0 && violation.len() == 0 {
+                    violation = act_viol.clone()
+                    violation_trace = graph_path(states, parents, id)
+                    violation_trace.push(s0.clone())
                 }
             } else {
                 let h1: u64 = if fast_id { s0.hash } else { 0u64 }
@@ -2925,6 +3140,10 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
                         edges[id].push(sid)
                         edge_states[id].push(s0.clone())
                         if sid == id { real_self[id] = true }
+                        if act_viol.len() > 0 && violation.len() == 0 {
+                            violation = act_viol.clone()
+                            violation_trace = graph_path(states, parents, sid)
+                        }
                     },
                     .None => {
                         if max_states is .Some(lim) && states.len() >= lim {
@@ -2954,6 +3173,18 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
                                     if tlc_regs_request_exit(regs.clone()) {
                                         stop_exit = true
                                     }
+                            }
+                            if state_props.len() > 0 && violation.len() == 0 {
+                                let penv = inv_state_env(m, uses_regs, s.clone(), depths[id] + 1, generated, states.len(), queue.len() - head)
+                                let pv = prop_state_violation(m, state_props, penv)?
+                                if pv.len() > 0 {
+                                    violation = pv.clone()
+                                    violation_trace = graph_path(states, parents, sid)
+                                }
+                            }
+                            if act_viol.len() > 0 && violation.len() == 0 {
+                                violation = act_viol.clone()
+                                violation_trace = graph_path(states, parents, sid)
                             }
                         }
                     },

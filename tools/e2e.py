@@ -671,11 +671,14 @@ def leads_to_action_safety_and_quantified_temporal():
         r, d = check_counts(spec, {'status': 'ok'},
                             ['--cfg', str(SPEC_DIR / f'{name}.cfg')])
         assert r.returncode == 0, name
-    for name, prop in [('LivenessBadLeads', 'Bad'), ('LivenessBadAction', 'BadAction')]:
-        r, d = json_case(spec, ['--cfg', str(SPEC_DIR / f'{name}.cfg')])
-        assert r.returncode == 13, name
-        assert d['status'] == 'liveness' and d['name'] == prop, d
-        assert 'loopTo' in d and len(d['trace']) >= 2, d
+    r, d = json_case(spec, ['--cfg', str(SPEC_DIR / 'LivenessBadLeads.cfg')])
+    assert r.returncode == 13, 'LivenessBadLeads'
+    assert d['status'] == 'liveness' and d['name'] == 'Bad', d
+    assert 'loopTo' in d and len(d['trace']) >= 2, d
+    r, d = json_case(spec, ['--cfg', str(SPEC_DIR / 'LivenessBadAction.cfg')])
+    assert r.returncode == 12, 'LivenessBadAction'
+    assert d['status'] == 'invariant' and d['name'] == 'BadAction', d
+    assert len(d['trace']) >= 2, d
 
 @case
 def pluscal_sequential_procedure_macro_either():
@@ -942,9 +945,9 @@ def wave3_soundness_regressions():
                         ['--cfg', str(SPEC_DIR / 'TemporalLetParams.cfg')])
     assert r.returncode == 13
     assert d['name'] == 'Prop'
-    r, d = check_counts(spec, {'status': 'liveness', 'distinct': 2},
+    r, d = check_counts(spec, {'status': 'invariant', 'distinct': 2},
                         ['--cfg', str(SPEC_DIR / 'TemporalLetParamsStable.cfg')])
-    assert r.returncode == 13
+    assert r.returncode == 12
     assert d['name'] == 'Stable'
 
     r, d = check_counts(SPEC_DIR / 'Wave3EvalSoundness.tla',
@@ -2557,9 +2560,9 @@ def eval_seam_hooks_assume_seq_let_temporal():
     assert r.returncode == 0
 
     r, d = check_counts(SPEC_DIR / 'TemporalLetFunctionPrime.tla',
-                        {'status': 'liveness', 'name': 'Prop', 'distinct': 4},
+                        {'status': 'invariant', 'name': 'Prop', 'distinct': 2},
                         ['--cfg', str(SPEC_DIR / 'TemporalLetFunctionPrime.cfg')])
-    assert r.returncode == 13
+    assert r.returncode == 12
 
 
 @case
@@ -2805,9 +2808,9 @@ def recursive_operator_evaluation_above_expression_nesting_cap():
 @case
 def wave5_shared_property_caches_keep_liveness_semantics():
     r, d = check_counts(SPEC_DIR / 'Wave5SharedProps.tla',
-                        {'status': 'liveness', 'name': 'PropBad', 'generated': 3, 'distinct': 2},
+                        {'status': 'invariant', 'name': 'PropBad', 'generated': 2, 'distinct': 2},
                         ['--cfg', str(SPEC_DIR / 'Wave5SharedProps.cfg')])
-    assert r.returncode == 13, (r.returncode, d)
+    assert r.returncode == 12, (r.returncode, d)
 
 
 @case
@@ -3127,6 +3130,31 @@ def wave19_binding_and_operator_resolution():
                         {'status': 'ok', 'generated': 2, 'distinct': 2},
                         ['--cfg', str(SPEC_DIR / 'Wave19LetTlc.cfg')])
     assert r.returncode == 0, (r.returncode, d)
+
+@case
+def wave20_property_splitting_randomsubset_and_outcomes_cap():
+    spec = SPEC_DIR / 'Wave20PropForall.tla'
+    r, d = json_case(spec, ['--cfg', str(SPEC_DIR / 'Wave20PropForall.cfg')])
+    assert r.returncode == 12, (r.returncode, d)
+    assert d['status'] == 'invariant' and 'col 27 to line 10, col 38' in d['name'], d
+    assert d['generated'] == 7 and d['distinct'] == 7, d
+    spec = SPEC_DIR / 'Wave20PropWrap.tla'
+    r, d = json_case(spec, ['--cfg', str(SPEC_DIR / 'Wave20PropWrap.cfg')])
+    assert r.returncode == 12, (r.returncode, d)
+    assert d['status'] == 'invariant' and 'col 9 to line 10, col 12' in d['name'], d
+    spec = SPEC_DIR / 'Wave20NestedLiveness.tla'
+    r, d = json_case(spec, ['--cfg', str(SPEC_DIR / 'Wave20NestedLiveness.cfg'), '--max-states', '50'])
+    assert r.returncode == 13, (r.returncode, d)
+    assert d['status'] == 'liveness' and d['name'] == 'AtMostOnce', d
+    assert len(d['trace']) == 2, d
+    r, d = check_counts(SPEC_DIR / 'Wave20RandomSubset.tla',
+                        {'status': 'ok', 'generated': 24, 'distinct': 12},
+                        ['--cfg', str(SPEC_DIR / 'Wave20RandomSubset.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = json_case(SPEC_DIR / 'Wave20OutcomesCap.tla',
+                     ['--cfg', str(SPEC_DIR / 'Wave20OutcomesCap.cfg'), '--max-states', '50'])
+    assert r.returncode == 124, (r.returncode, d)
+    assert d['status'] == 'incomplete' and d['distinct'] == 50, d
 
 
 if __name__ == '__main__':
