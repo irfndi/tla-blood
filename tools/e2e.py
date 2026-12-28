@@ -2867,6 +2867,22 @@ def wave10_primed_binding_and_set_fast_paths_keep_state_counts():
 
 
 @case
+def wave11_pure_or_keeps_state_counts():
+    r, d = check_counts(SPEC_DIR / 'Wave11EvalOr.tla',
+                        {'status': 'ok', 'generated': 3, 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'Wave11EvalOr.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
+@case
+def wave11_guard_call_disjunction_keeps_state_counts():
+    r, d = check_counts(SPEC_DIR / 'Wave11GuardOr.tla',
+                        {'status': 'ok', 'generated': 2, 'distinct': 2},
+                        ['--cfg', str(SPEC_DIR / 'Wave11GuardOr.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
+@case
 def non_enumerable_state_function_set_errors_like_tlc():
     r, d = json_case(SPEC_DIR / 'StateEnumerationError.tla',
                      ['--cfg', str(SPEC_DIR / 'StateEnumerationError.cfg')])

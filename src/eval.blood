@@ -1105,6 +1105,21 @@ priv fn fast_bool_view(m: view Module, env: view Env, e: view Expr) -> Option<bo
             },
             .None => .None,
         },
+        Expr.OpCall(name, args) => {
+            if args.len() == 1 && !op_local_has(env, name) {
+                match find_with_arity_idx(m, name, 1) {
+                    .Some(fi) => {
+                        if fi < m.plan_fg.len() && m.plan_fg[fi] && fi < m.plan_fg_v.len() {
+                            if fast_guard_false_at(m, env, args, m.plan_fg_v[fi]) {
+                                return .Some(false)
+                            }
+                        }
+                    },
+                    .None => (),
+                }
+            }
+            .None
+        },
         Expr.Unary(UnOp.Not, inner) => match fast_bool_view(m, env, inner) {
             .Some(b) => .Some(!b),
             .None => .None,
@@ -2939,7 +2954,7 @@ priv fn eval_disjunction_plan(m: Module, plan: view Value, name: str, args: view
     .Some(outs)
 }
 
-priv fn fast_guard_false_at(m: Module, env: Env, args: view Vec<Expr>, plan: view Value) -> bool {
+priv fn fast_guard_false_at(m: view Module, env: view Env, args: view Vec<Expr>, plan: view Value) -> bool {
     if args.len() != 1 { return false }
     let arg_val: view Value = match args[0] {
         Expr.Var(an) => match fast_lookup_var_view(m, env, an) {
