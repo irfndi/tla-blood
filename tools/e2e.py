@@ -2899,6 +2899,14 @@ def wave9_10_builtin_and_except_field_regressions():
 
 
 @case
+def wave13_assume_selectors_and_theorem_resolution():
+    r, d = check_counts(SPEC_DIR / 'Wave13AssumeSelectors.tla',
+                        {'status': 'ok', 'generated': 4, 'distinct': 4},
+                        ['--cfg', str(SPEC_DIR / 'Wave13AssumeSelectors.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
+@case
 def non_enumerable_state_function_set_errors_like_tlc():
     r, d = json_case(SPEC_DIR / 'StateEnumerationError.tla',
                      ['--cfg', str(SPEC_DIR / 'StateEnumerationError.cfg')])

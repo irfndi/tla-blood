@@ -118,6 +118,63 @@ priv fn parse_constant_line(line: str) -> Option<(str, str)> {
     .None
 }
 
+priv fn split_inline_tokens(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in s.split(" ") {
+        let t = part.trim().clone()
+        if t.len() > 0 { out.push(t) }
+    }
+    out
+}
+
+priv fn parse_inline_constants(rest: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let toks = split_inline_tokens(rest.clone())
+    let i: u64 = 0
+    while i < toks.len() {
+        let cur = toks[i].clone()
+        let eqp: Option<u64> = try { .Some(cur.find("=")?) } catch { _ => .None }
+        let handled = false
+        match eqp {
+            .Some(k) => {
+                if k > 0 && k + 1 < cur.len() {
+                    let nm = cur[0..k].trim().clone()
+                    let val = cur[k + 1..cur.len()].trim().clone()
+                    if nm.len() > 0 && val.len() > 0 {
+                        out.push((nm, val))
+                        i += 1
+                        handled = true
+                    }
+                }
+            },
+            .None => (),
+        }
+        if handled { continue }
+        if i + 2 < toks.len() && (toks[i + 1] == "=" || toks[i + 1] == "<-") {
+            let nxt = i + 3
+            let val = toks[i + 2].clone()
+            let more = true
+            while nxt < toks.len() && more {
+                let t = toks[nxt].clone()
+                let heq: Option<u64> = try { .Some(t.find("=")?) } catch { _ => .None }
+                let has_eq = heq.is_some()
+                let next_assign = nxt + 1 < toks.len() && (toks[nxt + 1] == "=" || toks[nxt + 1] == "<-")
+                if has_eq || next_assign {
+                    more = false
+                } else {
+                    val = "${val} ${t}"
+                    nxt += 1
+                }
+            }
+            out.push((cur, val))
+            i = nxt
+        } else {
+            i += 1
+        }
+    }
+    out
+}
+
 /// Remove TLC config comments: `(* ... *)` blocks (possibly multi-line) and
 /// `\*` comments to end of line, leaving string literals untouched.
 priv fn strip_cfg_comments(text: str) -> str {
@@ -250,8 +307,16 @@ pub fn parse_cfg(text: str) -> Config {
                         }
                     } else if mode == "CONSTANTS" {
                         match parse_constant_line(line.clone()) {
-                            .Some(pair) => constants.push(pair),
-                            .None => (),
+                            .Some(pair) => {
+                                if pair.1.contains("=") || pair.1.contains("<-") {
+                                    for q in parse_inline_constants(line.clone()) { constants.push(q.clone()) }
+                                } else {
+                                    constants.push(pair.clone())
+                                }
+                            },
+                            .None => {
+                                for q in parse_inline_constants(line.clone()) { constants.push(q.clone()) }
+                            },
                         }
                     } else if mode == "DEFINITIONS" {
                         let dname = nonempty[0].clone()
@@ -413,29 +478,17 @@ pub fn parse_cfg(text: str) -> Config {
                                 .None => (),
                             }
                         } else {
-                            let idx: u64 = 1
-                            while idx + 1 < nonempty.len() {
-                                let cname = nonempty[idx].clone()
-                                let op = nonempty[idx + 1].clone()
-                                if op == "=" || op == "<-" {
-                                    let start = idx + 2
-                                    let end = start
-                                    let scanning = true
-                                    while end < nonempty.len() && scanning {
-                                        if end + 1 < nonempty.len() && (nonempty[end + 1] == "=" || nonempty[end + 1] == "<-") {
-                                            scanning = false
-                                        } else {
-                                            end += 1
-                                        }
+                            match parse_constant_line(rest.clone()) {
+                                .Some(pair) => {
+                                    if pair.1.contains("=") || pair.1.contains("<-") {
+                                        for q in parse_inline_constants(rest.clone()) { constants.push(q.clone()) }
+                                    } else {
+                                        constants.push(pair.clone())
                                     }
-                                    let value = join_tokens(nonempty.clone(), start, end)
-                                    if value.len() > 0 {
-                                        constants.push((cname, value))
-                                    }
-                                    idx = end
-                                } else {
-                                    idx = nonempty.len()
-                                }
+                                },
+                                .None => {
+                                    for q in parse_inline_constants(rest.clone()) { constants.push(q.clone()) }
+                                },
                             }
                         }
                         mode = ""
