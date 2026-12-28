@@ -312,7 +312,11 @@ pub fn with_intern_tokens(move m: Module) -> Module {
         let s = strs[i].clone()
         let key = "$$tok:${s}"
         if !work.index.contains(key) {
-            work.index.insert(key, i + 1)
+            work.index.insert(key.clone(), i + 1)
+        }
+        match work.index.lookup(key) {
+            .Some(t) => work.tok_index.insert(s.clone(), t),
+            .None => (),
         }
     }
     let next_tok: u64 = if strs.len() > 1000 { strs.len() + 1000 } else { 1000 }
@@ -599,9 +603,15 @@ priv fn env_state_token(env: view Env, s: str, is_model: bool) -> Option<u64> {
     found
 }
 
+pub fn tok_of(m: view Module, s: str) -> Option<u64> {
+    match m.tok_index.get_view_str(s) {
+        .Some(t) => .Some(t.to_owned()),
+        .None => m.index.lookup("$$tok:${s}"),
+    }
+}
+
 pub fn intern_tok(m: Module, move env: Env, s: str) -> (u64, Env) {
-    let skey = "$$tok:${s}"
-    match m.index.lookup(skey) {
+    match tok_of(m, s) {
         .Some(t) => {
             return (t, env)
         },
@@ -2463,7 +2473,7 @@ priv fn fast_guard_lhs(e: view Expr, param: str) -> Option<str> {
 
 priv fn fast_guard_lit(m: Module, e: view Expr) -> Option<Value> {
     match e {
-        Expr.Str(x) => match m.index.lookup("$$tok:${x}") {
+        Expr.Str(x) => match tok_of(m, x) {
             .Some(t) => .Some(Value.Str(x.clone(), t)),
             .None => .Some(Value.Str(x.clone(), 0)),
         },
@@ -3113,7 +3123,7 @@ priv fn eval_let_eager(m: Module, defs: view Vec<(str, Vec<str>, Expr)>, body: v
 }
 
 priv fn eval_expr_str(m: Module, s: str, move env: Env) -> Vec<Outcome> fails { EvalError } {
-    match m.index.lookup("$$tok:${s}") {
+    match tok_of(m, s) {
         .Some(t) => outcome(Value.Str(s.clone(), t), env),
         .None => {
             let (v, e2) = make_str(m, env, s.clone())
@@ -3157,7 +3167,7 @@ priv fn eval_expr_slow(m: Module, e: view Expr, move env: Env) -> Vec<Outcome> f
         Expr.Int(n) => outcome(Value.Int(n), env),
         Expr.Bool(b) => outcome(Value.Bool(b), env),
         Expr.Str(s) => {
-            match m.index.lookup("$$tok:${s}") {
+            match tok_of(m, s) {
                 .Some(t) => outcome(Value.Str(s.clone(), t), env),
                 .None => {
                     let (v, e2) = make_str(m, env, s.clone())
@@ -3461,7 +3471,7 @@ priv fn try_eval_value(m: Module, e: view Expr, env: Env) -> Option<Value> {
 priv fn collect_choose_cands(m: Module, e: view Expr, name: str, env: Env, mut cands: Vec<Value>) {
     match e {
         Expr.Int(n) => add_cand(mut cands, Value.Int(n)),
-        Expr.Str(s) => match m.index.lookup("$$tok:${s}") {
+        Expr.Str(s) => match tok_of(m, s) {
             .Some(t) => add_cand(mut cands, Value.Str(s.clone(), t)),
             .None => add_cand(mut cands, Value.Str(s.clone(), 0)),
         },
@@ -3543,7 +3553,7 @@ priv fn eval_choose_any(m: Module, name: str, body: view Expr, move env: Env) ->
     for c in cands {
         let e2 = env.clone()
         e2.locals.push((name.clone(), c.clone()))
-        let o = eval_single(m, body, e2.clone())?
+        let o = eval_single(m, body, e2)?
         match o.value {
             Value.Bool(true) => return outcome(c.clone(), env.clone()),
             _ => (),
@@ -3950,7 +3960,7 @@ pub fn apply_operator(m: Module, op: Expr, values: Vec<Value>, env: Env) -> Valu
                                     let vals: Vec<Value> = []
                                     let cur = env.clone()
                                     for fa in fargs.clone() {
-                                        let o = eval_single(m, fa.clone(), cur.clone())?
+                                        let o = eval_single(m, fa.clone(), cur)?
                                         vals.push(o.value)
                                         cur = o.env
                                     }
@@ -4064,7 +4074,7 @@ priv fn eval_record_set(m: Module, fields: Vec<(str, Expr)>, env: Env) -> Vec<Ou
     let cur_env = env.clone()
     let all_finite = true
     for f in fields.clone() {
-        let o = eval_single(m, f.1.clone(), cur_env.clone())?
+        let o = eval_single(m, f.1.clone(), cur_env)?
         cur_env = o.env
         match o.value.clone() {
             Value.Set(_) => (),
@@ -4177,8 +4187,8 @@ priv fn eval_set_map_elem(m: Module, body: view Expr, env: Env) -> Value fails {
                 _ => (),
             }
             let do_ = eval_single(m, d.clone(), env.clone())?
-            let co = eval_single(m, c.clone(), do_.env.clone())?
             let dom_v = do_.value.clone()
+            let co = eval_single(m, c.clone(), do_.env)?
             let cod_v = co.value.clone()
             match (dom_v.clone(), cod_v.clone()) {
                 (Value.Set(dom), Value.Set(cod)) => {
@@ -4221,6 +4231,36 @@ priv fn eval_set_map_elem(m: Module, body: view Expr, env: Env) -> Value fails {
 }
 
 priv fn set_has_view(items: view Vec<Value>, value: view Value) -> bool {
+    match value {
+        Value.Int(x) => {
+            for i in 0..items.len() {
+                match items[i] {
+                    Value.Int(y) => if x == y { return true },
+                    _ => (),
+                }
+            }
+            return false
+        },
+        Value.Str(x, _) => {
+            for i in 0..items.len() {
+                match items[i] {
+                    Value.Str(y, _) => if x == y { return true },
+                    _ => (),
+                }
+            }
+            return false
+        },
+        Value.Bool(x) => {
+            for i in 0..items.len() {
+                match items[i] {
+                    Value.Bool(y) => if x == y { return true },
+                    _ => (),
+                }
+            }
+            return false
+        },
+        _ => (),
+    }
     for i in 0..items.len() {
         if value_eq(items[i], value) {
             return true
@@ -5192,7 +5232,7 @@ priv fn set_member(m: view Module, elem: view Value, setv: view Value) -> bool f
                 let hit = false
                 while lo < hi {
                     let mid = lo + (hi - lo) / 2
-                    match value_cmp(elem.to_owned(), items[mid].clone()) {
+                    match value_cmp(elem, items[mid]) {
                         .Equal => {
                             hit = true
                             lo = hi
@@ -5881,7 +5921,7 @@ priv fn eval_let_module(m: Module, defs: Vec<(str, Vec<str>, Expr)>, body: view 
             }
         }
     }
-    let extended = Module { name: m.name.clone(), vars: m.vars.clone(), defs: local_defs, extends: [], instances: [], constants: m.constants.clone(), intern_marks: m.intern_marks.clone(), index: idx, assumes: m.assumes.clone(), binop_aliases: m.binop_aliases.clone(), plan_fg: m.plan_fg.clone(), plan_gd: m.plan_gd.clone(), plan_fg_v: m.plan_fg_v.clone(), plan_gd_v: m.plan_gd_v.clone(), def_binds_next: m.def_binds_next.clone(), def_has_prime: m.def_has_prime.clone() }
+    let extended = Module { name: m.name.clone(), vars: m.vars.clone(), defs: local_defs, extends: [], instances: [], constants: m.constants.clone(), intern_marks: m.intern_marks.clone(), index: idx, tok_index: m.tok_index.clone(), assumes: m.assumes.clone(), binop_aliases: m.binop_aliases.clone(), plan_fg: m.plan_fg.clone(), plan_gd: m.plan_gd.clone(), plan_fg_v: m.plan_fg_v.clone(), plan_gd_v: m.plan_gd_v.clone(), def_binds_next: m.def_binds_next.clone(), def_has_prime: m.def_has_prime.clone() }
     extended.def_writes_next = compute_writes_next_flags(extended)
     match m.index.lookup(STACK_BUDGET_KEY) {
         .Some(n) => extended.index.insert(STACK_BUDGET_KEY.clone(), n),
@@ -5977,7 +6017,7 @@ priv fn eval_qualified_call(m: Module, head: view Expr, field: str, args: view V
                 .Some(mn) => if is_standard_base(mn.clone()) || mn == "TLC" || mn == "TCLExt" { std_alias = true },
                 .None => (),
             }
-            match alias_target(env.clone(), first_n.clone()) {
+            match alias_target(env, first_n.clone()) {
                 .Some(mn) => if is_standard_base(mn.clone()) || mn == "TLC" || mn == "TCLExt" { std_alias = true },
                 .None => (),
             }
@@ -6024,7 +6064,7 @@ priv fn eval_qualified_call(m: Module, head: view Expr, field: str, args: view V
                 .Some(mn) => if is_standard_base(mn) { std_mod = true },
                 .None => (),
             }
-            match alias_target(env.clone(), first.clone()) {
+            match alias_target(env, first.clone()) {
                 .Some(mn) => if is_standard_base(mn.clone()) || mn == "TLC" || mn == "TCLExt" { std_mod = true },
                 .None => (),
             }
@@ -6912,7 +6952,7 @@ priv fn simple_arg_value(m: view Module, env: view Env, a: view Expr) -> Option<
     match a {
         Expr.Int(n) => .Some(Value.Int(n)),
         Expr.Bool(b) => .Some(Value.Bool(b)),
-        Expr.Str(st) => match m.index.lookup("$$tok:${st}") {
+        Expr.Str(st) => match tok_of(m, st) {
             .Some(t) => .Some(Value.Str(st.clone(), t)),
             .None => .Some(Value.Str(st.clone(), 0)),
         },
@@ -8261,13 +8301,13 @@ priv fn eval_op_call(m: Module, name: str, args: view Vec<Expr>, move env: Env) 
         let key = "__tlc_cache:${expr_fingerprint(args[0])}:${value_digest(co.value)}"
         match co.env.tlc_cache.lookup(key) {
             .Some(v) => return outcome(v.clone(), co.env),
-            .None => match local_lookup(co.env.clone(), key.clone()) {
+            .None => match local_lookup(co.env, key.clone()) {
                 .Some(v) => return outcome(v.clone(), co.env),
                 .None => (),
             },
         }
         let ro = eval_single(m, args[0], co.env.clone())?
-        if tlc_cache_const(m, args[0], env.clone(), 0) {
+        if tlc_cache_const(m, args[0], env, 0) {
             let e2 = ro.env
             e2.tlc_cache.insert(key, ro.value.clone())
             return outcome(ro.value, e2)
@@ -8302,7 +8342,7 @@ priv fn eval_op_call(m: Module, name: str, args: view Vec<Expr>, move env: Env) 
                     let has_op_arg = false
                     for i in 0..args.len() {
                         if !has_op_arg {
-                            match op_arg_expr(m, env.clone(), args[i]) {
+                            match op_arg_expr(m, env, args[i]) {
                                 .Some(_) => { has_op_arg = true },
                                 .None => (),
                             }
@@ -10759,7 +10799,7 @@ priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move en
                 let found = false
                 while lo < hi && !found {
                     let mid = (lo + hi) / 2
-                    match value_cmp(indices[mid].clone(), p.0.clone()) {
+                    match value_cmp(indices[mid], p.0) {
                         .Equal => found = true,
                         .Less => lo = mid + 1,
                         .Greater => hi = mid,
@@ -11265,7 +11305,7 @@ priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move en
                             .Some(mn) => if is_standard_base(mn) { std_mod = true },
                             .None => (),
                         }
-                        match alias_target(env.clone(), first.clone()) {
+                        match alias_target(env, first.clone()) {
                             .Some(mn) => if is_standard_base(mn.clone()) || mn == "TLC" || mn == "TCLExt" { std_mod = true },
                             .None => (),
                         }
@@ -11524,7 +11564,7 @@ priv fn bind_call_args(m: Module, idx: u64, args: view Vec<Expr>, move env: Env)
                 match args[i] {
                     Expr.Int(n) => vals.push(Value.Int(n)),
                     Expr.Bool(b) => vals.push(Value.Bool(b)),
-                    Expr.Str(st) => match m.index.lookup("$$tok:${st}") {
+                    Expr.Str(st) => match tok_of(m, st) {
                         .Some(t) => vals.push(Value.Str(st.clone(), t)),
                         .None => vals.push(Value.Str(st.clone(), 0)),
                     },
@@ -11587,7 +11627,7 @@ fn eval_single(m: Module, e: view Expr, move env: Env) -> Outcome fails { EvalEr
 }
 
 priv fn eval_single_str(m: Module, s: str, move env: Env) -> Outcome fails { EvalError } {
-    match m.index.lookup("$$tok:${s}") {
+    match tok_of(m, s) {
         .Some(t) => Outcome { value: Value.Str(s.clone(), t), env },
         .None => {
             let (v, e2) = make_str(m, env, s.clone())
@@ -12393,6 +12433,35 @@ priv fn eval_single_slow(m: Module, e: view Expr, move env: Env) -> Outcome fail
 }
 
 priv fn find_with_arity_idx(m: view Module, name: str, n: u64) -> Option<u64> {
+    if m.arity_index.len() > 0 {
+        match m.arity_index.get_view_str(name) {
+            .Some(vs) => {
+                let first = vs[0]
+                for k in 0..vs.len() {
+                    let idx = vs[k]
+                    if m.defs[idx].params.len() == n {
+                        return .Some(idx)
+                    }
+                }
+                if n == 2 {
+                    match m.infix_index.get_view_str(name) {
+                        .Some(k) => return .Some(k.to_owned()),
+                        .None => (),
+                    }
+                }
+                return .Some(first)
+            },
+            .None => {
+                if n == 2 {
+                    match m.infix_index.get_view_str(name) {
+                        .Some(k) => return .Some(k.to_owned()),
+                        .None => (),
+                    }
+                }
+                return .None
+            },
+        }
+    }
     match m.index.lookup(name) {
         .Some(i) => {
             if m.defs[i].params.len() == n {
@@ -12689,7 +12758,7 @@ priv fn eval_apply(m: Module, f: view Expr, args: view Vec<Expr>, move env: Env)
                                     .Some(mn) => if is_standard_base(mn) { std_mod = true },
                                     .None => (),
                                 }
-                                match alias_target(env.clone(), first.clone()) {
+                                match alias_target(env, first.clone()) {
                                     .Some(mn) => if is_standard_base(mn.clone()) || mn == "TLC" || mn == "TCLExt" { std_mod = true },
                                     .None => (),
                                 }
@@ -13120,7 +13189,7 @@ priv fn eval_value_walk(m: view Module, e: view Expr, mut env: Env) -> Value fai
         Expr.Int(n) => Value.Int(n),
         Expr.Bool(b) => Value.Bool(b),
         Expr.Str(s) => {
-            match m.index.lookup("$$tok:${s}") {
+            match tok_of(m, s) {
                 .Some(t) => Value.Str(s.clone(), t),
                 .None => {
                     let (v, _) = make_str(m, env.clone(), s.clone())
@@ -13584,7 +13653,7 @@ priv fn eval_value_walk(m: view Module, e: view Expr, mut env: Env) -> Value fai
                                 let v = match a {
                                     Expr.Int(n) => Value.Int(n),
                                     Expr.Bool(b) => Value.Bool(b),
-                                    Expr.Str(st) => match m.index.lookup("$$tok:${st}") {
+                                    Expr.Str(st) => match tok_of(m, st) {
                                         .Some(t) => Value.Str(st.clone(), t),
                                         .None => Value.Str(st.clone(), 0),
                                     },
@@ -14228,7 +14297,7 @@ priv fn fast_operand_value(m: view Module, env: view Env, e: view Expr) -> Optio
     match e {
         Expr.Int(n) => .Some(Value.Int(n)),
         Expr.Bool(b) => .Some(Value.Bool(b)),
-        Expr.Str(st) => match m.index.lookup("$$tok:${st}") {
+        Expr.Str(st) => match tok_of(m, st) {
             .Some(t) => .Some(Value.Str(st.clone(), t)),
             .None => .None,
         },
@@ -14571,6 +14640,37 @@ pub fn with_binop_aliases(move m: Module) -> Module {
         }
     }
     m.binop_aliases = tbl
+    if m.arity_index.len() == 0 && m.defs.len() > 0 {
+        for i in 0..m.defs.len() {
+            let nm = m.defs[i].name.clone()
+            let vs: Vec<u64> = match m.arity_index.lookup(nm.clone()) {
+                .Some(v) => v,
+                .None => [],
+            }
+            let nvs = vs
+            nvs.push(i)
+            m.arity_index.insert(nm.clone(), nvs)
+            if nm.starts_with("infix:") {
+                let raw = nm[6..nm.len()].clone()
+                let is_paren = raw.starts_with("(") && raw.ends_with(")")
+                let key = if is_paren { raw[1..raw.len() - 1].clone() } else { raw.clone() }
+                if is_paren {
+                    if m.infix_index.lookup(key.clone()) is .None {
+                        m.infix_index.insert(key, i)
+                    }
+                } else {
+                    let replace = match m.infix_index.lookup(key.clone()) {
+                        .Some(j) => {
+                            let old = m.defs[j].name.clone()
+                            old.starts_with("infix:(")
+                        },
+                        .None => true,
+                    }
+                    if replace { m.infix_index.insert(key, i) }
+                }
+            }
+        }
+    }
     m
 }
 
@@ -15778,7 +15878,7 @@ priv fn eval_in(m: Module, left: view Expr, right: view Expr, move env: Env, neg
     let ro = eval_single(m, right, move env)?
     let must_bind = match left_dl {
         Expr.Prime(name) => {
-            let real = canonical_name(ro.env, resolve_prime_env(m.clone(), ro.env.clone(), name.clone()))
+            let real = canonical_name(ro.env, resolve_prime_env(m, ro.env, name.clone()))
             ro.env.next.lookup(real) is .None
         },
         Expr.Var(name) => is_unbound_var(m, ro.env, name.clone()),
@@ -16677,7 +16777,7 @@ priv fn filter_multi_rec(m: Module, body: view Expr, binders: view Vec<Binder>, 
         if count > MAX_ENUM_SET {
             fail EvalError { message: "quantifier bindings have too many combinations to enumerate" }
         }
-        let bv = eval_value(m, body, env.clone())?
+        let bv = eval_value(m, body, env)?
         match bv {
             Value.Bool(true) => {
                 if first_name.contains(",") {
@@ -19164,6 +19264,9 @@ pub fn with_const_cache_roots(move m: Module, roots: Vec<str>) -> Module {
         constants: m.constants.clone(),
         intern_marks: m.intern_marks.clone(),
         index: m.index.clone(),
+        tok_index: m.tok_index.clone(),
+        arity_index: m.arity_index.clone(),
+        infix_index: m.infix_index.clone(),
         cached: m.cached.clone(),
         assumes: m.assumes.clone(),
         binop_aliases: m.binop_aliases.clone(),
