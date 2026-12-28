@@ -4548,6 +4548,13 @@ priv fn eval_var(m: Module, name: str, move env: Env) -> Vec<Outcome> fails { Ev
     match find_with_arity_idx(m, name, 0) {
         .Some(idx) => {
             if m.defs[idx].params.len() == 0 {
+                let ck = if m.vars.len() == 0 { "pureconst:${idx}" } else { "" }
+                if ck != "" {
+                    match env.tlc_cache.lookup(ck.clone()) {
+                        .Some(v) => return outcome(v.clone(), env),
+                        .None => (),
+                    }
+                }
                 let sl = env.locals.len()
                 let so = env.oplocals.len()
                 let sa = env.aliases.len()
@@ -4559,6 +4566,9 @@ priv fn eval_var(m: Module, name: str, move env: Env) -> Vec<Outcome> fails { Ev
                     outs[i].env.oplocals.truncate(so)
                     outs[i].env.aliases.truncate(sa)
                     outs[i].env.depth = saved_depth
+                }
+                if ck != "" && outs.len() == 1 {
+                    outs[0].env.tlc_cache.insert(ck, outs[0].value.clone())
                 }
                 outs
             } else {
@@ -6751,6 +6761,21 @@ priv fn eval_op_call_generic(m: Module, name: str, args: view Vec<Expr>, move en
                 }
             }
             if fast_simple {
+                let ckey_g = if m.vars.len() == 0 {
+                    let kg = "purecall:${idx}"
+                    let okg = true
+                    for i in 0..fast_vals.len() {
+                        if value_has_lazy(fast_vals[i].clone()) { okg = false }
+                        kg = "${kg}:${value_digest(fast_vals[i].clone())}"
+                    }
+                    if okg { kg } else { "" }
+                } else { "" }
+                if ckey_g != "" {
+                    match env.tlc_cache.lookup(ckey_g.clone()) {
+                        .Some(v) => return outcome(v.clone(), env),
+                        .None => (),
+                    }
+                }
                 let base_locals = env.locals.len()
                 let base_oplocals = env.oplocals.len()
                 let base_aliases = env.aliases.len()
@@ -6796,6 +6821,7 @@ priv fn eval_op_call_generic(m: Module, name: str, args: view Vec<Expr>, move en
                     outs[0].env.locals.truncate(base_locals)
                     outs[0].env.oplocals.truncate(base_oplocals)
                     outs[0].env.aliases.truncate(base_aliases)
+                    if ckey_g != "" { outs[0].env.tlc_cache.insert(ckey_g, outs[0].value.clone()) }
                     return outs
                 }
                 let restored: Vec<Outcome> = []
@@ -7804,10 +7830,7 @@ priv fn resolve_qualified_flat(m: Module, e: view Expr) -> Option<Expr> {
                     if qargs.len() == 0 {
                         return .Some(resolve_sel_target(m, d.body.clone(), 0))
                     }
-                    let subs: Vec<(str, Expr)> = []
-                    for i in 0..qargs.len() { subs.push((d.params[i].clone(), qargs[i].clone())) }
-                    let b = subst_expr(d.body.clone(), subs, [])
-                    return .Some(resolve_sel_target(m, b, 0))
+                    return .Some(Expr.OpCall(d.name.clone(), qargs))
                 }
                 .None
             },
@@ -7951,12 +7974,18 @@ priv fn eval_op_call(m: Module, name: str, args: view Vec<Expr>, move env: Env) 
             },
             .None => (),
         }
-        match infix_info(name.clone()) {
-            .Some(info) => {
-                let op = info.0
-                return eval_binary(m, op, args[0], args[1], move env)?
-            },
-            .None => (),
+        let exact_user = match find_with_arity_idx(m, name.clone(), 2) {
+            .Some(i) => !m.defs[i].stdlib,
+            .None => false,
+        }
+        if !exact_user {
+            match infix_info(name.clone()) {
+                .Some(info) => {
+                    let op = info.0
+                    return eval_binary(m, op, args[0], args[1], move env)?
+                },
+                .None => (),
+            }
         }
     }
     if name == "__TLCCacheConst" && args.len() == 1 {
@@ -8006,14 +8035,16 @@ priv fn eval_op_call(m: Module, name: str, args: view Vec<Expr>, move env: Env) 
                     if ps.len() != args.len() {
                         fail EvalError { message: "'$name' takes ${ps.len()} arguments, got ${args.len()}" }
                     }
-                    let all_simple = true
+                    let has_op_arg = false
                     for i in 0..args.len() {
-                        match simple_arg_value(m, env.clone(), args[i])? {
-                            .Some(_) => (),
-                            .None => { all_simple = false },
+                        if !has_op_arg {
+                            match op_arg_expr(m, env.clone(), args[i]) {
+                                .Some(_) => { has_op_arg = true },
+                                .None => (),
+                            }
                         }
                     }
-                    if !all_simple {
+                    if has_op_arg {
                         let subs: Vec<(str, Expr)> = []
                         for i in 0..ps.len() { subs.push((ps[i].clone(), args[i].clone())) }
                         let inlined = subst_expr(body.clone(), subs, [])
@@ -8022,10 +8053,15 @@ priv fn eval_op_call(m: Module, name: str, args: view Vec<Expr>, move env: Env) 
                     let vals: Vec<Value> = []
                     let cur = env
                     for i in 0..args.len() {
-                        let a = args[i]
-                        let o = eval_single(m, a, move cur)?
-                        vals.push(o.value)
-                        cur = o.env
+                        let pname: Vec<str> = [ps[i].clone()]
+                        if expr_uses_name_local(body, pname) {
+                            let a = args[i]
+                            let o = eval_single(m, a, move cur)?
+                            vals.push(o.value)
+                            cur = o.env
+                        } else {
+                            vals.push(Value.Bool(false))
+                        }
                     }
                     let do_args = vals
                     return apply_local_lambda(m, ps, body, do_args, cur)?
@@ -13080,6 +13116,22 @@ priv fn eval_value_walk(m: view Module, e: view Expr, mut env: Env) -> Value fai
                                 }
                                 pvals.push(v)
                             }
+                            let cacheable = m.vars.len() == 0
+                            let ckey = if cacheable {
+                                let k = "purecall:${idx}"
+                                let ok = true
+                                for i in 0..pvals.len() {
+                                    if value_has_lazy(pvals[i].clone()) { ok = false }
+                                    k = "${k}:${value_digest(pvals[i].clone())}"
+                                }
+                                if ok { k } else { "" }
+                            } else { "" }
+                            if ckey != "" {
+                                match env.tlc_cache.lookup(ckey.clone()) {
+                                    .Some(v) => return v,
+                                    .None => (),
+                                }
+                            }
                             let base_locals = env.locals.len()
                             for i in 0..dparams.len() {
                                 env.locals.push((dparams[i].clone(), pvals[i].clone()))
@@ -13088,6 +13140,7 @@ priv fn eval_value_walk(m: view Module, e: view Expr, mut env: Env) -> Value fai
                             let out = eval_value_walk(m, m.defs[idx].body, mut env)?
                             env.locals.truncate(base_locals)
                             env.depth = saved_depth
+                            if ckey != "" { env.tlc_cache.insert(ckey, out.clone()) }
                             out
                         }
                     }
@@ -16642,10 +16695,6 @@ priv fn quant_forall_indep(m: view Module, binders: view Vec<Binder>, rev: bool,
 }
 
 priv fn eval_quant(m: Module, kind: QuantKind, binders: view Vec<Binder>, body: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
-    if binders.len() == 1 {
-        let eff = inline_quant_body(m, body, 0)
-        return eval_quant_raw(m, kind, binders, eff.clone(), env)?
-    }
     eval_quant_raw(m, kind, binders, body, env)?
 }
 

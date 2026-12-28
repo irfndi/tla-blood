@@ -3030,6 +3030,34 @@ def wave16_temporal_if_guard_and_primed_bindings():
 
 
 @case
+def reg163_builtin_operator_override_and_recursive_let_capture():
+    r, d = check_counts(SPEC_DIR / 'Reg163BuiltinOpOverride.tla',
+                        {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'Reg163BuiltinOpOverride.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Reg163RecursiveLetCapture.tla',
+                        {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'Reg163RecursiveLetCapture.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
+@case
+def reg163_wf_tuple_subscript_errors_like_oracle():
+    r, d = json_case(SPEC_DIR / 'Reg163WfTupleIndex.tla',
+                     ['--cfg', str(SPEC_DIR / 'Reg163WfTupleIndex.cfg')])
+    assert d.get('status') == 'error' and 'tuple index' in d.get('message', ''), d
+    assert r.returncode == 75, (r.returncode, d)
+
+
+@case
+def reg163_possible_unwitnessed_errors_like_oracle():
+    r, d = json_case(SPEC_DIR / 'Reg163PossibleUnwitnessed.tla',
+                     ['--cfg', str(SPEC_DIR / 'Reg163PossibleUnwitnessed.cfg')])
+    assert d.get('status') == 'error' and 'never witnessed' in d.get('message', ''), d
+    assert r.returncode == 75, (r.returncode, d)
+
+
+@case
 def wave17_possible_named_registers_and_postcondition():
     r, d = check_counts(SPEC_DIR / 'Wave17PossibleRegisters.tla',
                         {'status': 'ok', 'generated': 4, 'distinct': 3},
