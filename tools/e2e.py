@@ -2851,6 +2851,14 @@ def large_range_quantify_and_cardinality_do_not_enumerate():
 
 
 @case
+def wave9_quantifier_and_guard_fast_paths_keep_state_counts():
+    r, d = check_counts(SPEC_DIR / 'Wave9QuantifierFast.tla',
+                        {'status': 'ok', 'generated': 4, 'distinct': 4},
+                        ['--cfg', str(SPEC_DIR / 'Wave9QuantifierFast.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
+@case
 def non_enumerable_state_function_set_errors_like_tlc():
     r, d = json_case(SPEC_DIR / 'StateEnumerationError.tla',
                      ['--cfg', str(SPEC_DIR / 'StateEnumerationError.cfg')])
