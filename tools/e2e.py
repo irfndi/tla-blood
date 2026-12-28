@@ -2922,6 +2922,26 @@ def wave13_assume_selectors_and_theorem_resolution():
     assert r.returncode == 0, (r.returncode, d)
 
 
+@case
+def wave13_regression_bullets_selectors_recursion_labels():
+    r, d = check_counts(SPEC_DIR / 'Wave13LineBulletAssume.tla',
+                        {'status': 'ok', 'generated': 3, 'distinct': 2},
+                        ['--cfg', str(SPEC_DIR / 'Wave13LineBulletAssume.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Wave13SelectorSpec.tla',
+                        {'status': 'ok', 'generated': 4, 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'Wave13SelectorSpec.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Wave13LabeledAction.tla',
+                        {'status': 'ok', 'generated': 6, 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'Wave13LabeledAction.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Wave13RecursiveLet.tla',
+                        {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'Wave13RecursiveLet.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
 def wave14_op_local_shadowing_and_mask_truncation():
     r, d = check_counts(SPEC_DIR / 'Wave14OpLocalShadow.tla',
                         {'status': 'ok', 'generated': 2, 'distinct': 2},

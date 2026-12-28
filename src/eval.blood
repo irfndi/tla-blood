@@ -5868,7 +5868,7 @@ priv fn find_local_op_lambda(e: view Expr, sel: str) -> Option<Expr> {
         Expr.Let(defs, body) => {
             for d in defs {
                 let dn = d.0.clone()
-                let matches = dn == sel || dn == "infix:${sel}" || dn == "infix:(${sel})"
+                let matches = dn == sel || dn == "${sel}_r" || dn == "infix:${sel}" || dn == "infix:(${sel})"
                 if matches {
                     if d.1.len() > 0 {
                         return .Some(Expr.Lambda(d.1.clone(), d.2.clone()))
@@ -6095,7 +6095,7 @@ priv fn traverse_sel_lambda(m: Module, e: view Expr, sels: view Vec<str>, names:
             let found_idx: i64 = -1
             for i in 0..defs.len() {
                 let dn = defs[i].0.clone()
-                let matches = dn == sel || dn == "infix:${sel}" || dn == "infix:(${sel})"
+                let matches = dn == sel || dn == "${sel}_r" || dn == "infix:${sel}" || dn == "infix:(${sel})"
                 if found_idx < 0 && matches { found_idx = i.to_i64() }
             }
             if found_idx >= 0 {
@@ -7306,10 +7306,14 @@ priv fn select_pos_expr(m: Module, e: view Expr, sel: str) -> Option<Expr> {
             sel_cartesian_operands(e, mut ops)
             pick_sel_item(ops, sel)
         },
-        Expr.Binary(_, l, r) => {
+        Expr.Binary(op, l, r) => {
             let ops: Vec<Expr> = []
-            ops.push(l.clone())
-            ops.push(r.clone())
+            if op is .And || op is .Or {
+                junc_operands(e, mut ops)
+            } else {
+                ops.push(l.clone())
+                ops.push(r.clone())
+            }
             pick_sel_item(ops, sel)
         },
         Expr.Tuple(items) | Expr.SetEnum(items) => pick_sel_item(items, sel),
@@ -7460,7 +7464,7 @@ priv fn select_label_or_name(m: Module, e: view Expr, sel: str) -> Option<Expr> 
         Expr.Let(defs, _) => {
             for d in defs {
                 let dn = d.0.clone()
-                let matches = dn == sel || dn == "infix:${sel}" || dn == "infix:(${sel})"
+                let matches = dn == sel || dn == "${sel}_r" || dn == "infix:${sel}" || dn == "infix:(${sel})"
                 if matches && d.1.len() == 0 {
                     return .Some(scope_wrap(encode_scope_defs(defs), d.2.clone()))
                 }
@@ -7542,7 +7546,7 @@ priv fn select_with_args(m: Module, e: view Expr, args: view Vec<Expr>) -> Optio
 priv fn match_local_def_args(defs: view Vec<(str, Vec<str>, Expr)>, sel: str, args: view Vec<Expr>) -> Option<Expr> {
     for d in defs {
         let dn = d.0.clone()
-        let matches = dn == sel || dn == "infix:${sel}" || dn == "infix:(${sel})"
+        let matches = dn == sel || dn == "${sel}_r" || dn == "infix:${sel}" || dn == "infix:(${sel})"
         if matches {
             if d.1.len() == args.len() {
                 let subs: Vec<(str, Expr)> = []
@@ -7909,6 +7913,9 @@ priv fn resolve_selector_expr(m: Module, e: view Expr, depth: u64) -> Option<Exp
 }
 
 priv fn eval_op_call(m: Module, name: str, args: view Vec<Expr>, move env: Env) -> Vec<Outcome> fails { EvalError } {
+    if name == "__ACTION_SUB__" && args.len() == 2 {
+        return eval_action_sub(m, args[0], args[1], move env)?
+    }
     if name == "__LABEL__" && args.len() == 2 {
         return eval_expr(m, args[1], move env)?
     }
@@ -13040,7 +13047,6 @@ priv fn eval_value_walk(m: view Module, e: view Expr, mut env: Env) -> Value fai
             match find_with_arity_idx(m, name, args.len()) {
                 .None => fail NotPure {},
                 .Some(idx) => {
-                    if expr_has_apply(m.defs[idx].body) { fail NotPure {} }
                     let dparams = m.defs[idx].params
                     if dparams.len() != args.len() {
                         fail NotPure {}
@@ -16374,6 +16380,9 @@ priv fn inline_quant_body(m: view Module, e: view Expr, depth: u64) -> Expr {
     if depth > 4 { return e.to_owned() }
     match e {
         Expr.OpCall(n, args) => {
+            if is_builtin_op_name(n.clone()) {
+                return e.to_owned()
+            }
             match m.find(n.clone()) {
                 .Some(d) => {
                     if !d.stdlib && d.params.len() == args.len() && d.params.len() > 0 && !contains_prime(d.body.clone()) && !expr_has_apply(d.body.clone()) {
@@ -17577,6 +17586,61 @@ priv fn unchanged_var(m: Module, move env: Env, name: str) -> Vec<Outcome> fails
         .None => fail EvalError { message: "UNCHANGED '$name' is not bound in the current state" },
     }
     bind_next(m, move env, real, current)?
+}
+
+fn eval_action_sub(m: Module, inner: view Expr, sub_expr: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+    let act: Expr = match inner {
+        Expr.Tuple(items) => {
+            if items.len() == 1 {
+                items[0].clone()
+            } else if items.len() == 0 {
+                Expr.Bool(true)
+            } else {
+                let acc = items[0].clone()
+                for i in 1..items.len() {
+                    acc = Expr.Binary(BinOp.And, acc, items[i].clone())
+                }
+                acc
+            }
+        },
+        _ => inner.to_owned(),
+    }
+    let angle = inner is Expr.Tuple
+    let uo = eval_unchanged(m, sub_expr, env.clone())?
+    let unchanged_any = false
+    for u in uo.clone() {
+        match u.value {
+            Value.Bool(true) => { unchanged_any = true },
+            _ => (),
+        }
+    }
+    let outs = eval_expr(m, act, env.clone())?
+    let result: Vec<Outcome> = []
+    for o in outs {
+        match o.value {
+            Value.Bool(true) => {
+                if angle {
+                    if !unchanged_any { result.push(o.clone()) }
+                } else {
+                    result.push(o.clone())
+                }
+            },
+            _ => (),
+        }
+    }
+    if !angle && unchanged_any {
+        for u in uo {
+            match u.value {
+                Value.Bool(true) => result.push(u.clone()),
+                _ => (),
+            }
+        }
+    }
+    if result.len() == 0 {
+        outcome(Value.Bool(false), move env)
+    } else {
+        result
+    }
 }
 
 fn eval_action_op(m: Module, inner: view Expr, subscript: view Vec<str>, move env: Env) -> Vec<Outcome> fails { EvalError } {
