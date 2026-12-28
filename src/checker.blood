@@ -446,6 +446,7 @@ pub struct CheckCfg {
     pub workers: u64 = 1
     pub invariants: Vec<str> = []
     pub swallow_next_errors: bool = false
+    pub possible: Vec<str> = []
 }
 
 priv fn default_check_cfg(check_deadlock: bool) -> CheckCfg {
@@ -475,6 +476,64 @@ priv fn named_predicate(m: Module, name: str, move env: Env) -> bool fails { Eva
         Value.Bool(b) => b,
         _ => fail EvalError { message: "'$name' must be a boolean" },
     }
+}
+
+priv fn named_predicate_body(m: Module, name: str, body: Expr, move env: Env) -> bool fails { EvalError } {
+    let outs = eval_expr(m, body, move env)?
+    if outs.len() == 0 {
+        fail EvalError { message: "operator '$name' produced no value" }
+    }
+    match outs[0].value {
+        Value.Bool(b) => b,
+        _ => fail EvalError { message: "'$name' must be a boolean" },
+    }
+}
+
+priv fn possible_bump(counts: Vec<(str, i64)>, name: str, hit: bool) -> Vec<(str, i64)> {
+    let out = counts.clone()
+    for i in 0..out.len() {
+        if out[i].0 == name {
+            if hit { out[i].1 = out[i].1 + 1 }
+            return out.clone()
+        }
+    }
+    if hit {
+        out.push((name.clone(), 1))
+    } else {
+        out.push((name.clone(), 0))
+    }
+    out.clone()
+}
+
+priv fn track_state_possibles(m: Module, preds: view Vec<(str, Expr)>, env: view Env, counts: Vec<(str, i64)>) -> Vec<(str, i64)> fails { EvalError } {
+    let out = counts.clone()
+    for p in preds {
+        let hit = named_predicate_body(m, p.0.clone(), p.1.clone(), env.to_owned())?
+        out = possible_bump(out, p.0.clone(), hit)
+    }
+    out.clone()
+}
+
+priv fn track_action_possibles(m: Module, preds: view Vec<(str, Expr)>, cur: view State, nxt: view State, level: u64, counts: Vec<(str, i64)>) -> Vec<(str, i64)> fails { EvalError } {
+    let out = counts.clone()
+    if preds.len() == 0 { return out.clone() }
+    let env = state_env_at(m, cur.to_owned(), level)
+    for i in 0..m.vars.len() {
+        env.next.insert(m.vars[i].clone(), nxt.values[i].clone())
+    }
+    for p in preds {
+        let hit = named_predicate_body(m, p.0.clone(), p.1.clone(), env.clone())?
+        out = possible_bump(out, p.0.clone(), hit)
+    }
+    out.clone()
+}
+
+priv fn possible_record(counts: view Vec<(str, i64)>) -> Value {
+    let fields: Vec<(str, Value)> = []
+    for c in counts {
+        fields.push((c.0.clone(), Value.Int(c.1)))
+    }
+    make_rec(fields)
 }
 
 struct SymmetryCfg {
@@ -1969,11 +2028,13 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
     let constraints = cfg.constraints.clone()
     let action_constraints = cfg.action_constraints.clone()
     let posts = cfg.postconditions.clone()
+    let possible = cfg.possible.clone()
     let roots: Vec<str> = [init_name.clone(), next_name.clone()]
     for inv in invariants.clone() { roots.push(inv.clone()) }
     for c in constraints.clone() { roots.push(c.clone()) }
     for c in action_constraints.clone() { roots.push(c.clone()) }
     for p in posts.clone() { roots.push(p.clone()) }
+    for p in possible.clone() { roots.push(p.clone()) }
     if view.len() > 0 { roots.push(view.clone()) }
     let m = with_fast_guards(with_const_cache_roots(with_intern_tokens(m.clone()), roots))
     let uses_regs = module_uses_registers(m)
@@ -2003,6 +2064,26 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
             fail EvalError { message: "unknown POSTCONDITION operator '$pc'" }
         }
     }
+    let possible_state: Vec<(str, Expr)> = []
+    let possible_action: Vec<(str, Expr)> = []
+    let possible_active: Vec<str> = []
+    for p in possible.clone() {
+        match m.find(p.clone()) {
+            .Some(d) => {
+                if d.params.len() == 0 {
+                    let body = d.body.clone()
+                    possible_active.push(p.clone())
+                    if expr_uses_prime(m, body.clone(), 0) {
+                        possible_action.push((p.clone(), body))
+                    } else {
+                        possible_state.push((p.clone(), body))
+                    }
+                }
+            },
+            .None => (),
+        }
+    }
+    let poss_counts: Vec<(str, i64)> = []
     let sym = symmetry_cfg(m, cfg.symmetry.clone())?
     let need_trace = invariants.len() > 0 && any_invariant_uses_trace(m, invariants.clone())
     let next_trace = module_uses_trace(m)
@@ -2035,6 +2116,9 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                 if is_assert_failure(message.clone()) { return eval_error_at(message, generated, nodes.len(), queue.len() - head, 1, [st0.clone()]) }
                 fail EvalError { message }
             },
+        }
+        if cok && possible_state.len() > 0 {
+            poss_counts = track_state_possibles(m, possible_state, state_env_at(m, st0.clone(), 1u64), poss_counts)?
         }
         let h0: u64 = if cok && fast_id { st0.hash } else { 0u64 }
         let st = if cok {
@@ -2237,6 +2321,12 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                 },
             } }
             let aok = if action_constraints.len() == 0 { true } else { action_constraint_holds(m, action_constraints.clone(), node.state.clone(), s0.clone(), node.depth)? }
+            if cok && possible_state.len() > 0 {
+                poss_counts = track_state_possibles(m, possible_state, state_env_at(m, s0.clone(), node.depth + 1), poss_counts)?
+            }
+            if cok && aok && possible_action.len() > 0 {
+                poss_counts = track_action_possibles(m, possible_action, node.state.clone(), s0.clone(), node.depth, poss_counts)?
+            }
             if aok && !cok {
                 generated += 1
                 let env0 = inv_state_env(m, uses_regs, s0, node.depth + 1, generated, nodes.len(), queue.len() - head)
@@ -2398,6 +2488,24 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
 
     let status = if limit_hit { Status.Incomplete } else { Status.Ok }
     let message = if limit_hit { "Reached max-states limit" } else { "" }
+    for p in possible_active.clone() {
+        let witnessed = 0i64
+        for c in poss_counts.clone() {
+            if c.0 == p { witnessed = c.1 }
+        }
+        if witnessed == 0 {
+            return CheckResult {
+                status: Status.Error,
+                invariant: p.clone(),
+                message: "The _POSSIBLE predicate ${p} was never witnessed",
+                generated,
+                distinct: nodes.len(),
+                queue: queue.len() - head,
+                depth: max_depth_of(nodes),
+                trace: [],
+            }
+        }
+    }
     let post_tlc0: Vec<(str, Value)> = if nodes.len() > 0 { nodes[nodes.len() - 1].state.tlc.clone() } else { [] }
     for r in regs.clone() {
         let found = false
@@ -2409,6 +2517,19 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
         }
         if !found {
             post_tlc0.push(r.clone())
+        }
+    }
+    if possible_active.len() > 0 {
+        let rec = possible_record(poss_counts.clone())
+        let replaced = false
+        for i in 0..post_tlc0.len() {
+            if post_tlc0[i].0 == "__tlc_s:_possible" {
+                post_tlc0[i].1 = rec.clone()
+                replaced = true
+            }
+        }
+        if !replaced {
+            post_tlc0.push(("__tlc_s:_possible", rec))
         }
     }
     let failed_post = try { check_postconditions(m, posts.clone(), generated, nodes.len(), queue.len() - head, max_depth_of(nodes), post_tlc0)? } catch {

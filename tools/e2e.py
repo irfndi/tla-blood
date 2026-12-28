@@ -3009,6 +3009,22 @@ def wave16_temporal_if_guard_and_primed_bindings():
     assert r.returncode == 0, (r.returncode, d)
 
 
+@case
+def wave17_possible_named_registers_and_postcondition():
+    r, d = check_counts(SPEC_DIR / 'Wave17PossibleRegisters.tla',
+                        {'status': 'ok', 'generated': 4, 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'Wave17PossibleRegisters.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Wave17PossibleSubseteq.tla',
+                        {'status': 'ok', 'generated': 68, 'distinct': 8},
+                        ['--cfg', str(SPEC_DIR / 'Wave17PossibleSubseteq.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = json_case(SPEC_DIR / 'Wave17PossibleUnwitnessed.tla',
+                     ['--cfg', str(SPEC_DIR / 'Wave17PossibleUnwitnessed.cfg')])
+    assert d.get('status') == 'error' and 'never witnessed' in d.get('message', ''), d
+    assert r.returncode == 75, (r.returncode, d)
+
+
 if __name__ == '__main__':
     sys.exit(main())
 
