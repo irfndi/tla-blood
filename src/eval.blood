@@ -2807,7 +2807,20 @@ priv fn bsearch_pairs(pairs: view Vec<(Value, Value)>, key: view Value) -> Optio
     let hi: i64 = n - 1
     while lo <= hi {
         let mid = (lo + hi) / 2
-        match value_cmp(pairs[mid.to_u64()].0, key) {
+        let pk = pairs[mid.to_u64()].0
+        let ord: std.Ordering = match key {
+            Value.Int(k) => match pk {
+                Value.Int(x) => if x < k { .Less } else if x > k { .Greater } else { .Equal },
+                _ => .Greater,
+            },
+            Value.Bool(k) => match pk {
+                Value.Bool(x) => if x == k { .Equal } else if !x { .Less } else { .Greater },
+                Value.Int(_) => .Less,
+                _ => .Greater,
+            },
+            _ => value_cmp(pk, key),
+        }
+        match ord {
             .Less => lo = mid + 1,
             .Greater => hi = mid - 1,
             .Equal => return .Some(mid),
@@ -10599,7 +10612,7 @@ priv fn apply_func_action(m: Module, fval: Value, key: Value, move env: Env) -> 
 priv fn eval_field(m: Module, base: view Expr, name: str, move env: Env) -> Vec<Outcome> fails { EvalError } {
     match base.clone() {
         Expr.Var(vn) => {
-            if !has_local(env, vn.clone()) && !op_local_has(env, vn) && env.vars.contains(vn) {
+            if !has_local(env, vn.clone()) && !op_local_has(env, vn) {
                 match env.vars.get_view_str(vn) {
                     .Some(vv) => {
                         match vv.clone() {
@@ -14348,6 +14361,179 @@ priv fn quant_forall_multi(m: view Module, binders: view Vec<Binder>, rev: bool,
     }
 }
 
+priv fn quant_exists_indep(m: view Module, binders: view Vec<Binder>, rev: bool, all_items: view Vec<Vec<Value>>, idx: u64, body: view Expr, move cur: Env, need_vars_save: bool, bind_next: bool, saved_next: view Map<str, Value>, saved_vars: view Map<str, Value>, mut outs: Vec<Outcome>, mut count: u64) -> Env fails { EvalError } {
+    let n = binders.len()
+    let bi = if rev { n - 1 - idx } else { idx }
+    let bname = binders[bi].name.clone()
+    let base_locals = cur.locals.len()
+    let base_oplocals = cur.oplocals.len()
+    let base_aliases = cur.aliases.len()
+    let base_depth = cur.depth
+    let c = move cur
+    if idx + 1 == n {
+        let saved_var_len = c.vars.len()
+        let saved_prints_len = c.prints.len()
+        let pure_body = !need_vars_save && !bind_next
+        let fallback = c.clone()
+        let n_items = all_items[idx].len()
+        for k in 0..n_items {
+            c.locals.truncate(base_locals)
+            c.oplocals.truncate(base_oplocals)
+            c.aliases.truncate(base_aliases)
+            c.depth = base_depth
+            if c.prints.len() != saved_prints_len { c.prints.truncate(saved_prints_len) }
+            if need_vars_save && c.vars.len() != saved_var_len { c.vars = saved_vars.to_owned() }
+            if bind_next { c.next = saved_next.to_owned() }
+            push_bound_item(mut c, bname.clone(), all_items[idx][k].clone())
+            count += 1
+            if count > MAX_ENUM_SET {
+                fail EvalError { message: "quantifier bindings have too many combinations to enumerate" }
+            }
+            let pure_done = false
+            if pure_body {
+                match eval_pure_bool_fast(m, body, mut c)? {
+                    .Some(true) => {
+                        outs.push(Outcome { value: Value.Bool(true), env: c.clone() })
+                        pure_done = true
+                    },
+                    .Some(false) => { pure_done = true },
+                    .None => (),
+                }
+            }
+            if !pure_done {
+                let body_res = if outs.len() > 0 {
+                    try { eval_expr(m, body, move c)? } catch {
+                        EvalError { .. } => {
+                            c = fallback.clone()
+                            let empty: Vec<Outcome> = []
+                            empty
+                        },
+                    }
+                } else {
+                    eval_expr(m, body, move c)?
+                }
+                let reuse: Option<Env> = .None
+                for o in move body_res {
+                    match o.value {
+                        Value.Bool(true) => {
+                            outs.push(Outcome { value: Value.Bool(true), env: o.env })
+                        },
+                        Value.Bool(false) => {
+                            reuse = .Some(o.env)
+                        },
+                        _ => fail EvalError { message: "\\E body must be a boolean" },
+                    }
+                }
+                match reuse {
+                    .Some(re) => { c = re },
+                    .None => { c = fallback.clone() },
+                }
+            }
+        }
+        c.locals.truncate(base_locals)
+        c.oplocals.truncate(base_oplocals)
+        c.aliases.truncate(base_aliases)
+        c.depth = base_depth
+        return c
+    }
+    let n_items = all_items[idx].len()
+    for k in 0..n_items {
+        c.locals.truncate(base_locals)
+        c.oplocals.truncate(base_oplocals)
+        c.aliases.truncate(base_aliases)
+        c.depth = base_depth
+        push_bound_item(mut c, bname.clone(), all_items[idx][k].clone())
+        c = quant_exists_indep(m, binders, rev, all_items, idx + 1, body, move c, need_vars_save, bind_next, saved_next, saved_vars, mut outs, mut count)?
+    }
+    c.locals.truncate(base_locals)
+    c.oplocals.truncate(base_oplocals)
+    c.aliases.truncate(base_aliases)
+    c.depth = base_depth
+    c
+}
+
+priv fn quant_forall_indep(m: view Module, binders: view Vec<Binder>, rev: bool, all_items: view Vec<Vec<Value>>, idx: u64, body: view Expr, move cur: Env, need_vars_save: bool, bind_next: bool, saved_next: view Map<str, Value>, saved_vars: view Map<str, Value>, mut all: bool, mut count: u64) -> Env fails { EvalError } {
+    if !all { return cur }
+    let n = binders.len()
+    let bi = if rev { n - 1 - idx } else { idx }
+    let bname = binders[bi].name.clone()
+    let base_locals = cur.locals.len()
+    let base_oplocals = cur.oplocals.len()
+    let base_aliases = cur.aliases.len()
+    let base_depth = cur.depth
+    let c = move cur
+    if idx + 1 == n {
+        let saved_var_len = c.vars.len()
+        let saved_prints_len = c.prints.len()
+        let pure_body = !need_vars_save && !bind_next
+        let fallback = c.clone()
+        let n_items = all_items[idx].len()
+        for k in 0..n_items {
+            if all {
+                c.locals.truncate(base_locals)
+                c.oplocals.truncate(base_oplocals)
+                c.aliases.truncate(base_aliases)
+                c.depth = base_depth
+                if c.prints.len() != saved_prints_len { c.prints.truncate(saved_prints_len) }
+                if need_vars_save && c.vars.len() != saved_var_len { c.vars = saved_vars.to_owned() }
+                if bind_next { c.next = saved_next.to_owned() }
+                push_bound_item(mut c, bname.clone(), all_items[idx][k].clone())
+                count += 1
+                if count > MAX_ENUM_SET {
+                    fail EvalError { message: "quantifier bindings have too many combinations to enumerate" }
+                }
+                let pure_done = false
+                if pure_body {
+                    match eval_pure_bool_fast(m, body, mut c)? {
+                        .Some(true) => { pure_done = true },
+                        .Some(false) => { all = false; pure_done = true },
+                        .None => (),
+                    }
+                }
+                if !pure_done {
+                    let body_res = eval_expr(m, body, move c)?
+                    let reuse: Option<Env> = .None
+                    for o in move body_res {
+                        match o.value {
+                            Value.Bool(true) => { reuse = .Some(o.env) },
+                            Value.Bool(false) => {
+                                all = false
+                                reuse = .Some(o.env)
+                            },
+                            _ => fail EvalError { message: "\\A body must be a boolean" },
+                        }
+                    }
+                    match reuse {
+                        .Some(re) => { c = re },
+                        .None => { c = fallback.clone() },
+                    }
+                }
+            }
+        }
+        c.locals.truncate(base_locals)
+        c.oplocals.truncate(base_oplocals)
+        c.aliases.truncate(base_aliases)
+        c.depth = base_depth
+        return c
+    }
+    let n_items = all_items[idx].len()
+    for k in 0..n_items {
+        if all {
+            c.locals.truncate(base_locals)
+            c.oplocals.truncate(base_oplocals)
+            c.aliases.truncate(base_aliases)
+            c.depth = base_depth
+            push_bound_item(mut c, bname.clone(), all_items[idx][k].clone())
+            c = quant_forall_indep(m, binders, rev, all_items, idx + 1, body, move c, need_vars_save, bind_next, saved_next, saved_vars, mut all, mut count)?
+        }
+    }
+    c.locals.truncate(base_locals)
+    c.oplocals.truncate(base_oplocals)
+    c.aliases.truncate(base_aliases)
+    c.depth = base_depth
+    c
+}
+
 priv fn eval_quant(m: Module, kind: QuantKind, binders: view Vec<Binder>, body: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     if binders.len() > 1 {
         for i in 0..binders.len() {
@@ -14647,23 +14833,59 @@ priv fn eval_quant(m: Module, kind: QuantKind, binders: view Vec<Binder>, body: 
         }
     }
     let rev = binders_reverse_order(binders)
-    match kind {
-        QuantKind.Exists => {
-            let outs: Vec<Outcome> = []
-            let count = 0
-            quant_exists_multi(m, binders, rev, 0, body, env, mut outs, mut count)?
-            if outs.len() == 0 {
-                outcome(Value.Bool(false), env)
-            } else {
-                outs
+    if binders.len() >= 4 && quant_binders_independent(binders) {
+        let all_items: Vec<Vec<Value>> = []
+        let cur2 = env.clone()
+        for step in 0..binders.len() {
+            let bi = if rev { binders.len() - 1 - step } else { step }
+            let dom = eval_single(m, binders[bi].domain, move cur2)?
+            match enumerable_set(m, move dom.value)? {
+                .Some(items) => all_items.push(items),
+                .None => fail EvalError { message: "quantifier domain must be a set" },
             }
-        },
-        QuantKind.Forall => {
-            let all = true
-            let count = 0
-            quant_forall_multi(m, binders, rev, 0, body, env, mut all, mut count)?
-            outcome(Value.Bool(all), env)
-        },
+            cur2 = dom.env
+        }
+        let need_vars_save = expr_may_assign_unbound(m, cur2, body, 0)
+        let bind_next = expr_binds_next(m, body, 0)
+        let saved_next = if bind_next { cur2.next.clone() } else { Map.new() }
+        let saved_vars = if need_vars_save { cur2.vars.clone() } else { Map.new() }
+        match kind {
+            QuantKind.Exists => {
+                let outs: Vec<Outcome> = []
+                let count = 0
+                quant_exists_indep(m, binders, rev, all_items, 0, body, move cur2, need_vars_save, bind_next, saved_next, saved_vars, mut outs, mut count)?
+                if outs.len() == 0 {
+                    outcome(Value.Bool(false), env)
+                } else {
+                    outs
+                }
+            },
+            QuantKind.Forall => {
+                let all = true
+                let count = 0
+                quant_forall_indep(m, binders, rev, all_items, 0, body, move cur2, need_vars_save, bind_next, saved_next, saved_vars, mut all, mut count)?
+                outcome(Value.Bool(all), env)
+            },
+        }
+    } else {
+        match kind {
+            QuantKind.Exists => {
+                let outs: Vec<Outcome> = []
+                let count = 0
+                quant_exists_multi(m, binders, rev, 0, body, env, mut outs, mut count)?
+                if outs.len() == 0 {
+                    outcome(Value.Bool(false), env)
+                } else {
+                    outs
+                }
+            },
+            QuantKind.Forall => {
+                let all = true
+                let count = 0
+                quant_forall_multi(m, binders, rev, 0, body, env, mut all, mut count)?
+                outcome(Value.Bool(all), env)
+            },
+        }
     }
 }
 
