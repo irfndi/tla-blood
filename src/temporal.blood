@@ -1082,11 +1082,27 @@ fn resolve_instance_refs(m: Module, prefix: str, alias_args: Vec<Expr>, e: Expr,
         Expr.Unary(op, x) => Expr.Unary(op, resolve_instance_refs(m, prefix, alias_args, x, depth + 1)),
         Expr.If(c, a, b) => Expr.If(resolve_instance_refs(m, prefix.clone(), alias_args.clone(), c, depth + 1), resolve_instance_refs(m, prefix.clone(), alias_args.clone(), a, depth + 1), resolve_instance_refs(m, prefix, alias_args, b, depth + 1)),
         Expr.ActionOp(inner, names) => {
-            let rinner = resolve_instance_refs(m, prefix.clone(), alias_args.clone(), inner.clone(), depth + 1)
+            let rinner_raw = resolve_instance_refs(m, prefix.clone(), alias_args.clone(), inner.clone(), depth + 1)
+            let angle = inner is Expr.Tuple
+            let rinner = match rinner_raw.clone() {
+                Expr.Tuple(items) => {
+                    if items.len() == 1 {
+                        items[0].clone()
+                    } else if items.len() == 0 {
+                        Expr.Bool(true)
+                    } else {
+                        let acc = items[0].clone()
+                        for i in 1..items.len() {
+                            acc = Expr.Binary(BinOp.And, acc, items[i].clone())
+                        }
+                        acc
+                    }
+                },
+                _ => rinner_raw.clone(),
+            }
             if names.len() == 0 {
                 return Expr.ActionOp(rinner, names)
             }
-            let angle = inner is Expr.Tuple
             let mapped: Vec<Expr> = []
             let all_vars = true
             for nm in names.clone() {
@@ -1822,6 +1838,24 @@ fn apply_params(d: Def, args: Vec<Expr>) -> Expr {
     rename_fairness_subs(replaced, subs, 0)
 }
 
+fn const_guard_bool(m: Module, e: Expr, ctx: Ctx) -> Option<bool> {
+    let res: Option<bool> = .None
+    let env0 = Env.new()
+    env0.locals = ctx.locals.clone()
+    try {
+        let outs = eval_expr(m, e, env0)?
+        if outs.len() == 1 {
+            match outs[0].value {
+                Value.Bool(b) => { res = .Some(b) },
+                _ => (),
+            }
+        }
+    } catch {
+        EvalError { .. } => (),
+    }
+    res
+}
+
 fn to_ltl(m: Module, e: Expr, neg: bool, ctx: Ctx, depth: u64) -> LFormula fails { EvalError } {
     if depth > 40 {
         fail EvalError { message: "temporal formula nesting is too deep" }
@@ -1965,6 +1999,11 @@ fn to_ltl(m: Module, e: Expr, neg: bool, ctx: Ctx, depth: u64) -> LFormula fails
             }
         },
         Expr.If(c, a, b) => {
+            match const_guard_bool(m, c.clone(), ctx.clone()) {
+                .Some(true) => return to_ltl(m, a, neg, ctx, depth + 1)?,
+                .Some(false) => return to_ltl(m, b, neg, ctx, depth + 1)?,
+                .None => (),
+            }
             let cond_pos = mark_lax_formula(to_ltl(m, c.clone(), false, ctx.clone(), depth + 1)?)
             let cond_neg = mark_lax_formula(to_ltl(m, c, true, ctx.clone(), depth + 1)?)
             if neg {

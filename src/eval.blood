@@ -1642,10 +1642,16 @@ priv fn capture_names(m: Module, env: view Env, bound: view Vec<str>, e: view Ex
                 let real = canonical_name(env, n.clone())
                 if real != n { cap_name_add(mut out, real.clone()) }
                 match m.find(n.clone()) {
-                    .Some(d) => if d.params.len() == 0 && !d.stdlib && !cap_has(seen, n.clone()) {
+                    .Some(d) => if !d.stdlib && !cap_has(seen, n.clone()) {
                         seen.push(n.clone())
                         let nb = add_bound(vec_str_copy(bound), "$".clone())
-                        capture_names(m, env, nb, d.body, mut out, depth + 1, mut seen)
+                        if d.params.len() == 0 {
+                            capture_names(m, env, nb, d.body, mut out, depth + 1, mut seen)
+                        } else {
+                            let mut_nb = nb.clone()
+                            for pn in d.params { mut_nb = add_bound(mut_nb, pn.clone()) }
+                            capture_names(m, env, mut_nb, d.body, mut out, depth + 1, mut seen)
+                        }
                     },
                     .None => {
                         let key = "@op:${n}"
@@ -12441,6 +12447,59 @@ priv fn eval_binary_neq(m: Module, left: view Expr, right: view Expr, move env: 
 }
 
 priv fn eval_binary_subseteq(m: Module, left: view Expr, right: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+    let left_dl = normalize_prime_expr(m, deref_def_expr(m, reduce_let_alias(left.to_owned()), 0))
+    let bind_kind = match left_dl.clone() {
+        Expr.Var(name) => if is_unbound_var(m, env, name.clone()) { 1u64 } else { 0u64 },
+        Expr.Prime(name) => {
+            let real = canonical_name(env, resolve_prime_env(m, env, name.clone()))
+            if !env.next.contains(real) { 2u64 } else { 0u64 }
+        },
+        _ => 0u64,
+    }
+    if bind_kind > 0 {
+        let ro = eval_single(m, right, move env)?
+        let items = match ro.value.clone() {
+            Value.Set(xs) => xs,
+            Value.NatSet => fail EvalError { message: "cannot enumerate subsets of an infinite set" },
+            Value.IntSet => fail EvalError { message: "cannot enumerate subsets of an infinite set" },
+            Value.StrSet => fail EvalError { message: "cannot enumerate subsets of an infinite set" },
+            other => match enumerable_set(m, other.clone())? {
+                .Some(xs) => xs,
+                .None => fail EvalError { message: "cannot enumerate subsets of a symbolic set" },
+            },
+        }
+        let total: u64 = if items.len() >= 63 { 0u64 } else { 1u64 << items.len() }
+        if total == 0 || (items.len() > 20) {
+            fail EvalError { message: "subset enumeration is too large" }
+        }
+        let outs: Vec<Outcome> = []
+        let mask: u64 = 0
+        while mask < total {
+            let sub: Vec<Value> = []
+            for j in 0..items.len() {
+                if (mask >> j) & 1u64 == 1u64 { sub.push(items[j].clone()) }
+            }
+            let sv = make_set(sub)
+            match bind_kind {
+                1u64 => {
+                    let name = match left_dl.clone() { Expr.Var(n) => n, _ => "" }
+                    let e2 = ro.env.clone()
+                    e2.vars.insert(name.clone(), sv)
+                    outs.push(Outcome { value: Value.Bool(true), env: e2 })
+                },
+                _ => {
+                    let name = match left_dl.clone() { Expr.Prime(n) => n, _ => "" }
+                    let real = canonical_name(ro.env, resolve_prime_env(m, ro.env, name))
+                    let e2 = ro.env.clone()
+                    e2.next.insert(real.clone(), sv)
+                    outs.push(Outcome { value: Value.Bool(true), env: e2 })
+                },
+            }
+            mask += 1
+            outcome_limit(outs.len())?
+        }
+        return outs
+    }
     let lo = eval_single(m, left, move env)?
     let lv = lo.value
     let ro = eval_single(m, right, lo.env)?
@@ -13111,7 +13170,9 @@ priv fn eq_side_special(m: view Module, env: view Env, e: view Expr, depth: u64)
     }
 }
 
-priv fn eval_eq(m: Module, left: view Expr, right: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_eq(m: Module, left0: view Expr, right0: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+    let left = reduce_let_alias(left0.to_owned())
+    let right = reduce_let_alias(right0.to_owned())
     if !eq_side_special(m, env, left, 0) && !eq_side_special(m, env, right, 0) {
         return eval_eq_plain(m, left, right, move env)?
     }
@@ -13367,8 +13428,9 @@ priv fn eval_in(m: Module, left: view Expr, right: view Expr, move env: Env, neg
         },
         _ => (),
     }
+    let left_dl = normalize_prime_expr(m, deref_def_expr(m, reduce_let_alias(left.to_owned()), 0))
     let ro = eval_single(m, right, move env)?
-    let must_bind = match left {
+    let must_bind = match left_dl {
         Expr.Prime(name) => {
             let real = canonical_name(ro.env, resolve_prime_env(m.clone(), ro.env.clone(), name.clone()))
             ro.env.next.lookup(real) is .None
@@ -13395,7 +13457,7 @@ priv fn eval_in(m: Module, left: view Expr, right: view Expr, move env: Env, neg
         },
     }
     if !negated {
-        let dl = deref_def_expr(m, left, 0)
+        let dl = left_dl
         match dl {
             Expr.Prime(name) => {
                 let real = canonical_name(ro.env, resolve_prime_env(m, ro.env, name))
