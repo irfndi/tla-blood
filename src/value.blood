@@ -715,43 +715,25 @@ pub fn value_eq(a: view Value, b: view Value) -> bool {
         Value.Seq(xs) => match b {
             Value.Seq(ys) => keys_eq_seq(xs, ys),
             Value.Tuple(ys) => keys_eq_seq(xs, ys),
-            Value.Func(yp) => match func_seq_values(yp) {
-                .Some(ys) => keys_eq_seq(xs, ys),
-                .None => false,
-            },
+            Value.Func(yp) => func_seq_eq(yp, xs),
             _ => false,
         },
         Value.Tuple(xs) => match b {
             Value.Seq(ys) => keys_eq_seq(xs, ys),
             Value.Tuple(ys) => keys_eq_seq(xs, ys),
-            Value.Func(yp) => match func_seq_values(yp) {
-                .Some(ys) => keys_eq_seq(xs, ys),
-                .None => false,
-            },
+            Value.Func(yp) => func_seq_eq(yp, xs),
             _ => false,
         },
         Value.Func(xs) => match b {
             Value.Func(ys) => pairs_eq(xs, ys),
-            Value.Seq(ys) => match func_seq_values(xs) {
-                .Some(xv) => keys_eq_seq(xv, ys),
-                .None => false,
-            },
-            Value.Tuple(ys) => match func_seq_values(xs) {
-                .Some(xv) => keys_eq_seq(xv, ys),
-                .None => false,
-            },
-            Value.Rec(ys) => match func_rec_fields(xs) {
-                .Some(xf) => rec_fields_eq(xf, ys),
-                .None => false,
-            },
+            Value.Seq(ys) => func_seq_eq(xs, ys),
+            Value.Tuple(ys) => func_seq_eq(xs, ys),
+            Value.Rec(ys) => func_rec_eq(xs, ys),
             _ => false,
         },
         Value.Rec(xs) => match b {
             Value.Rec(ys) => rec_fields_eq(xs, ys),
-            Value.Func(ypairs) => match func_rec_fields(ypairs) {
-                .Some(yf) => rec_fields_eq(xs, yf),
-                .None => false,
-            },
+            Value.Func(ypairs) => func_rec_eq(ypairs, xs),
             _ => false,
         },
         Value.NatSet => match b { Value.NatSet => true, _ => false },
@@ -813,19 +795,67 @@ pub fn value_eq(a: view Value, b: view Value) -> bool {
     }
 }
 
+priv fn func_seq_eq(pairs: view Vec<(Value, Value)>, ys: view Vec<Value>) -> bool {
+    if pairs.len() != ys.len() {
+        return false
+    }
+    for i in 0..pairs.len() {
+        match pairs[i].0 {
+            Value.Int(k) => if k != (i + 1).to_i64() { return false },
+            _ => return false,
+        }
+        if !value_eq(pairs[i].1, ys[i]) { return false }
+    }
+    true
+}
+
+priv fn func_rec_eq(pairs: view Vec<(Value, Value)>, fields: view Vec<(str, Value)>) -> bool {
+    if pairs.len() != fields.len() {
+        return false
+    }
+    for i in 0..pairs.len() {
+        match pairs[i].0 {
+            Value.Str(_, _) => (),
+            _ => return false,
+        }
+    }
+    for i in 0..fields.len() {
+        let found = false
+        for j in 0..pairs.len() {
+            if !found {
+                match pairs[j].0 {
+                    Value.Str(s, _) => if s == fields[i].0 && value_eq(pairs[j].1, fields[i].1) { found = true },
+                    _ => (),
+                }
+            }
+        }
+        if !found { return false }
+    }
+    true
+}
+
 priv fn rec_fields_eq(xs: view Vec<(str, Value)>, ys: view Vec<(str, Value)>) -> bool {
     if xs.len() != ys.len() { return false }
-    let same = true
+    let ordered = true
+    for i in 0..xs.len() {
+        if xs[i].0 != ys[i].0 { ordered = false }
+    }
+    if ordered {
+        for i in 0..xs.len() {
+            if !value_eq(xs[i].1, ys[i].1) { return false }
+        }
+        return true
+    }
     for i in 0..xs.len() {
         let found = false
         for j in 0..ys.len() {
-            if xs[i].0 == ys[j].0 && value_eq(xs[i].1, ys[j].1) {
+            if !found && xs[i].0 == ys[j].0 && value_eq(xs[i].1, ys[j].1) {
                 found = true
             }
         }
-        if !found { same = false }
+        if !found { return false }
     }
-    same
+    true
 }
 
 priv fn sets_eq(xs: view Vec<Value>, ys: view Vec<Value>) -> bool {
@@ -835,56 +865,93 @@ priv fn sets_eq(xs: view Vec<Value>, ys: view Vec<Value>) -> bool {
     if keys_eq_seq(xs, ys) {
         return true
     }
-    let same = true
     for i in 0..xs.len() {
         let found = false
         for j in 0..ys.len() {
-            if value_eq(xs[i], ys[j]) {
+            if !found && value_eq(xs[i], ys[j]) {
                 found = true
             }
         }
-        if !found { same = false }
+        if !found { return false }
     }
-    same
+    true
 }
 
 priv fn keys_eq_seq(xs: view Vec<Value>, ys: view Vec<Value>) -> bool {
     if xs.len() != ys.len() {
         return false
     }
-    let same = true
     for i in 0..xs.len() {
         if !value_eq(xs[i], ys[i]) {
-            same = false
+            return false
         }
     }
-    same
+    true
 }
 
 priv fn pairs_eq(xs: view Vec<(Value, Value)>, ys: view Vec<(Value, Value)>) -> bool {
     if xs.len() != ys.len() {
         return false
     }
-    let same = true
     for i in 0..xs.len() {
         if !value_eq(xs[i].0, ys[i].0) || !value_eq(xs[i].1, ys[i].1) {
-            same = false
+            return false
         }
     }
-    same
+    true
 }
 
 pub fn make_set(move items: Vec<Value>) -> Value {
     let n = items.len()
-    let ordered = true
-    if n > 1 {
+    if n <= 1 {
+        return Value.Set(items)
+    }
+    let all_int = true
+    for i in 0..n {
+        match items[i] {
+            Value.Int(_) => (),
+            _ => { all_int = false },
+        }
+    }
+    if all_int {
+        let ordered = true
         for i in 1..n {
-            match value_cmp(items[i - 1], items[i]) {
-                .Less => (),
-                _ => {
-                    ordered = false
-                },
+            match (items[i - 1], items[i]) {
+                (Value.Int(a), Value.Int(b)) => if !(a < b) { ordered = false },
+                _ => (),
             }
+        }
+        if ordered {
+            return Value.Set(items)
+        }
+        let sorted = items
+        sorted.sort_by { a, b => match (a, b) {
+            (Value.Int(x), Value.Int(y)) => if x < y { .Less } else if x > y { .Greater } else { .Equal },
+            _ => .Equal,
+        } }
+        let out: Vec<Value> = []
+        for x in move sorted {
+            let dup = false
+            if out.len() > 0 {
+                let m = out.len()
+                match (out[m - 1], x) {
+                    (Value.Int(px), Value.Int(py)) => if px == py { dup = true },
+                    _ => (),
+                }
+            }
+            if !dup {
+                out.push(move x)
+            }
+        }
+        return Value.Set(out)
+    }
+    let ordered = true
+    for i in 1..n {
+        match value_cmp(items[i - 1], items[i]) {
+            .Less => (),
+            _ => {
+                ordered = false
+            },
         }
     }
     if ordered {
@@ -907,15 +974,62 @@ pub fn make_set(move items: Vec<Value>) -> Value {
 
 pub fn make_func(move pairs: Vec<(Value, Value)>) -> Value {
     let n = pairs.len()
-    let ordered = true
-    if n > 1 {
+    if n <= 1 {
+        return Value.Func(pairs)
+    }
+    let all_int = true
+    for i in 0..n {
+        match pairs[i].0 {
+            Value.Int(_) => (),
+            _ => { all_int = false },
+        }
+    }
+    if all_int {
+        let ordered = true
         for i in 1..n {
-            match value_cmp(pairs[i - 1].0, pairs[i].0) {
-                .Less => (),
-                _ => {
-                    ordered = false
+            match pairs[i - 1].0 {
+                Value.Int(a) => match pairs[i].0 {
+                    Value.Int(b) => if !(a < b) { ordered = false },
+                    _ => (),
                 },
+                _ => (),
             }
+        }
+        if ordered {
+            return Value.Func(pairs)
+        }
+        let items = pairs
+        items.sort_by { a, b => match (a.0, b.0) {
+            (Value.Int(x), Value.Int(y)) => if x < y { .Less } else if x > y { .Greater } else { .Equal },
+            _ => .Equal,
+        } }
+        let out: Vec<(Value, Value)> = []
+        for it in move items {
+            let replaced = false
+            if out.len() > 0 {
+                let m = out.len()
+                let same = match (out[m - 1].0, it.0) {
+                    (Value.Int(x), Value.Int(y)) => x == y,
+                    _ => false,
+                }
+                if same {
+                    out[m - 1].1 = it.1.clone()
+                    replaced = true
+                }
+            }
+            if !replaced {
+                out.push((move it.0, move it.1))
+            }
+        }
+        return Value.Func(out)
+    }
+    let ordered = true
+    for i in 1..n {
+        match value_cmp(pairs[i - 1].0, pairs[i].0) {
+            .Less => (),
+            _ => {
+                ordered = false
+            },
         }
     }
     if ordered {
