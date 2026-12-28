@@ -7440,6 +7440,12 @@ priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move en
         }
     }
     if name == "Cardinality" && args.len() == 1 {
+        match try_int_range_bounds(m, args[0], env) {
+            .Some((a, b)) => if range_too_large(a, b) {
+                return outcome(Value.Int(if b < a { 0 } else { b - a + 1 }), env)
+            },
+            .None => (),
+        }
         let o = eval_single(m, args[0], env)?
         let ov = un_lazy(m, o.value.clone())?
         let n = match ov {
@@ -8266,6 +8272,12 @@ priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move en
         return outcome(acc, se)
     }
     if name == "Quantify" && args.len() == 2 {
+        match try_int_range_bounds(m, args[0], env) {
+            .Some((a, b)) => if range_too_large(a, b) {
+                return quantify_large_range(m, args[1], a, b, env)?
+            },
+            .None => (),
+        }
         let so = eval_single(m, args[0], env)?
         let items = match so.value {
             Value.Set(xs) => xs,
@@ -8307,6 +8319,12 @@ priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move en
         return outcome(Value.Int(total), so.env)
     }
     if name == "Cardinality" && args.len() == 1 {
+        match try_int_range_bounds(m, args[0], env) {
+            .Some((a, b)) => if range_too_large(a, b) {
+                return outcome(Value.Int(if b < a { 0 } else { b - a + 1 }), env)
+            },
+            .None => (),
+        }
         let o = eval_single(m, args[0], env)?
         let n = match o.value {
             Value.Set(items) => items.len().to_i64(),
@@ -10950,6 +10968,12 @@ pub fn eval_value(m: view Module, e: view Expr, env: view Env) -> Value fails { 
                 return make_set(keys)
             }
             if name == "Cardinality" && args.len() == 1 {
+                match try_int_range_bounds(m, args[0], env) {
+                    .Some((a, b)) => if range_too_large(a, b) {
+                        return Value.Int(if b < a { 0 } else { b - a + 1 })
+                    },
+                    .None => (),
+                }
                 let v = eval_value(m, args[0], env)?
                 match v {
                     Value.Set(items) => return Value.Int(items.len().to_i64()),
@@ -12355,6 +12379,78 @@ priv fn eval_binary(m: Module, op: BinOp, left: view Expr, right: view Expr, mov
         BinOp.LeadsTo => fail EvalError { message: "temporal operator '~>' cannot be evaluated" },
         _ => eval_arith_cmp(m, op, left, right, env)?,
     }
+}
+
+priv fn resolve_range_expr(m: view Module, e: view Expr, env: view Env, depth: u64) -> Option<Expr> {
+    if depth > 16 { return .None }
+    match e {
+        Expr.Binary(BinOp.Range, _, _) => .Some(e.to_owned()),
+        Expr.Var(n) => match op_local_lookup(env, n) {
+            .Some(op) => resolve_range_expr(m, op, env, depth + 1),
+            .None => if has_local(env, n.clone()) {
+                .None
+            } else {
+                match m.find(n.clone()) {
+                    .Some(d) => if d.params.len() == 0 { resolve_range_expr(m, d.body, env, depth + 1) } else { .None },
+                    .None => .None,
+                }
+            },
+        },
+        _ => .None,
+    }
+}
+
+priv fn try_int_range_bounds(m: view Module, e: view Expr, env: view Env) -> Option<(i64, i64)> {
+    match resolve_range_expr(m, e, env, 0) {
+        .None => .None,
+        .Some(re) => match re {
+            Expr.Binary(BinOp.Range, lo, hi) => {
+                let res: Option<(i64, i64)> = try {
+                    let o1 = eval_single(m, lo, env.to_owned())?
+                    let a = match o1.value {
+                        Value.Int(x) => x,
+                        _ => fail EvalError { message: ".. requires integers" },
+                    }
+                    let o2 = eval_single(m, hi, o1.env)?
+                    let b = match o2.value {
+                        Value.Int(y) => y,
+                        _ => fail EvalError { message: ".. requires integers" },
+                    }
+                    Option.Some((a, b))
+                } catch {
+                    EvalError { .. } => .None,
+                }
+                res
+            },
+            _ => .None,
+        },
+    }
+}
+
+priv fn quantify_large_range(m: Module, pred: view Expr, a: i64, b: i64, move env: Env) -> Vec<Outcome> fails { EvalError } {
+    let total: i64 = if b < a { 0 } else { b - a + 1 }
+    let const_bool: Option<bool> = match pred {
+        Expr.Lambda(ps, body) => if ps.len() == 1 {
+            match body { Expr.Bool(v) => .Some(v), _ => .None }
+        } else { .None },
+        _ => .None,
+    }
+    match const_bool {
+        .Some(v) => return outcome(Value.Int(if v { total } else { 0 }), env),
+        .None => (),
+    }
+    let count: i64 = 0
+    let i = a
+    while i <= b {
+        let keep = apply_operator(m, pred.to_owned(), [Value.Int(i)], env.clone())?
+        match keep {
+            Value.Bool(true) => count += 1,
+            Value.Bool(false) => (),
+            _ => fail EvalError { message: "Quantify predicate must be boolean" },
+        }
+        i += 1
+    }
+    outcome(Value.Int(count), env)
 }
 
 priv fn range_too_large(a: i64, b: i64) -> bool {
