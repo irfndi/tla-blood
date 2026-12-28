@@ -2915,6 +2915,30 @@ def wave9_10_builtin_and_except_field_regressions():
 
 
 @case
+def wave14_op_local_shadowing_and_mask_truncation():
+    r, d = check_counts(SPEC_DIR / 'Wave14OpLocalShadow.tla',
+                        {'status': 'ok', 'generated': 2, 'distinct': 2},
+                        ['--cfg', str(SPEC_DIR / 'Wave14OpLocalShadow.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
+@case
+def wave14_value_rank_and_function_key_ordering():
+    r, d = check_counts(SPEC_DIR / 'Wave14ValueOrder.tla',
+                        {'status': 'ok', 'generated': 3, 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'Wave14ValueOrder.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
+@case
+def wave14_quantifier_multi_binder_fast_path():
+    r, d = check_counts(SPEC_DIR / 'Wave14QuantMulti.tla',
+                        {'status': 'ok', 'generated': 209, 'distinct': 33},
+                        ['--cfg', str(SPEC_DIR / 'Wave14QuantMulti.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
+@case
 def non_enumerable_state_function_set_errors_like_tlc():
     r, d = json_case(SPEC_DIR / 'StateEnumerationError.tla',
                      ['--cfg', str(SPEC_DIR / 'StateEnumerationError.cfg')])
