@@ -2420,25 +2420,24 @@ fn state_values_map(m: Module, st: view State) -> Map<str, Value> {
     map
 }
 
-fn state_env(m: Module, st: view State, locals: Vec<(str, Value)>) -> Env {
+fn append_env_locals(locals: view Vec<(str, Value)>, tlc: view Vec<(str, Value)>) -> Vec<(str, Value)> {
     let l: Vec<(str, Value)> = []
-    for x in locals {
-        l.push(x.clone())
+    for i in 0..locals.len() {
+        l.push(locals[i].clone())
     }
-    for x in st.tlc.clone() {
-        l.push(x.clone())
+    for i in 0..tlc.len() {
+        l.push(tlc[i].clone())
     }
+    l
+}
+
+fn state_env(m: Module, st: view State, locals: Vec<(str, Value)>) -> Env {
+    let l = append_env_locals(locals, st.tlc)
     Env { vars: state_values_map(m, st), next: Map.new(), locals: l, aliases: [], oplocals: [], tlc_cache: Map.new() }
 }
 
 fn step_env(m: Module, s: view State, t: view State, locals: Vec<(str, Value)>) -> Env {
-    let l: Vec<(str, Value)> = []
-    for x in locals {
-        l.push(x.clone())
-    }
-    for x in t.tlc.clone() {
-        l.push(x.clone())
-    }
+    let l = append_env_locals(locals, t.tlc)
     Env { vars: state_values_map(m, s), next: state_values_map(m, t), locals: l, aliases: [], oplocals: [], tlc_cache: Map.new() }
 }
 
@@ -2454,24 +2453,12 @@ fn cached_state_values(m: view Module, st: view State, sid: u64, mut cache: Map<
 }
 
 fn state_env_cached(m: view Module, st: view State, sid: u64, locals: Vec<(str, Value)>, mut cache: Map<u64, Map<str, Value>>) -> Env {
-    let l: Vec<(str, Value)> = []
-    for x in locals {
-        l.push(x.clone())
-    }
-    for x in st.tlc.clone() {
-        l.push(x.clone())
-    }
+    let l = append_env_locals(locals, st.tlc)
     Env { vars: cached_state_values(m, st, sid, mut cache), next: Map.new(), locals: l, aliases: [], oplocals: [], tlc_cache: Map.new() }
 }
 
 fn step_env_cached(m: view Module, s: view State, sid_s: u64, t: view State, sid_t: u64, locals: Vec<(str, Value)>, mut cache: Map<u64, Map<str, Value>>) -> Env {
-    let l: Vec<(str, Value)> = []
-    for x in locals {
-        l.push(x.clone())
-    }
-    for x in t.tlc.clone() {
-        l.push(x.clone())
-    }
+    let l = append_env_locals(locals, t.tlc)
     let sv = cached_state_values(m, s, sid_s, mut cache)
     let tv = cached_state_values(m, t, sid_t, mut cache)
     Env { vars: sv, next: tv, locals: l, aliases: [], oplocals: [], tlc_cache: Map.new() }
@@ -2545,11 +2532,10 @@ fn atom_holds(m: Module, a: view Atom, s: view State, t: view State, graph: view
                 }
                 let any = false
                 if gsid < graph.edges.len() {
-                    let ed = graph.edges[gsid]
                     let has_es = gsid < graph.edge_states.len()
-                    for k in 0..ed.len() {
+                    for k in 0..graph.edges[gsid].len() {
                         if !any {
-                            let sv = ed[k]
+                            let sv = graph.edges[gsid][k]
                             let env = if has_es && k < graph.edge_states[gsid].len() {
                                 if use_cache { step_env_cached(m, s, gsid, graph.edge_states[gsid][k], sv, a.locals.clone(), mut ecache) } else { step_env(m, s, graph.edge_states[gsid][k], a.locals.clone()) }
                             } else if sv < graph.states.len() {
@@ -2769,6 +2755,25 @@ fn expand_nodes(formulas: Vec<LFormula>, pending: Vec<LFormula>) -> Vec<AutoNode
 
 // ---------- property checking ----------
 
+pub struct LitCache {
+    pub ids: Map<str, u64> = Map.new()
+    pub next: u64 = 1
+    pub fast: Map<u64, bool> = Map.new()
+    pub slow: Map<str, bool> = Map.new()
+}
+
+fn lit_id(mut cache: LitCache, move key: str) -> u64 {
+    match cache.ids.lookup(key.clone()) {
+        .Some(x) => x,
+        .None => {
+            let x = cache.next
+            cache.next = x + 1
+            cache.ids.insert(key, x)
+            x
+        },
+    }
+}
+
 pub struct PropertyResult {
     pub violated: bool
     pub name: str
@@ -2788,25 +2793,52 @@ fn eval_bool_atom(m: Module, a: Atom, s: State, t: State, graph: view StateGraph
     r
 }
 
-fn lit_state_holds(m: Module, a: view Atom, st: view State, sid: u64, graph: view StateGraph, mut cache: Map<str, bool>, mut ecache: Map<u64, Map<str, Value>>) -> bool fails { EvalError } {
+fn lit_state_holds(m: Module, a: view Atom, st: view State, sid: u64, graph: view StateGraph, mut cache: LitCache, mut ecache: Map<u64, Map<str, Value>>) -> bool fails { EvalError } {
+    let n = graph.states.len()
+    if !graph.view_merged && !graph.sym_used && n < 4000000u64 {
+        let stride = n + 1
+        let aid = lit_id(mut cache, a.key.clone())
+        let key = aid * stride + sid
+        match cache.fast.lookup(key) {
+            .Some(v) => return v,
+            .None => (),
+        }
+        let v = atom_holds(m, a, st, st, graph, sid, .Some(sid), mut ecache)?
+        cache.fast.insert(key, v)
+        return v
+    }
     let key = "S:${a.key}#${sid}:${st.key}"
-    match cache.lookup(key.clone()) {
+    match cache.slow.lookup(key.clone()) {
         .Some(v) => v,
         .None => {
             let v = atom_holds(m, a, st, st, graph, sid, .Some(sid), mut ecache)?
-            cache.insert(key, v)
+            cache.slow.insert(key, v)
             v
         },
     }
 }
 
-fn lit_action_holds(m: Module, a: view Atom, s: view State, t: view State, sid: u64, tid: u64, graph: view StateGraph, mut cache: Map<str, bool>, mut ecache: Map<u64, Map<str, Value>>) -> bool fails { EvalError } {
+fn lit_action_holds(m: Module, a: view Atom, s: view State, t: view State, sid: u64, tid: u64, graph: view StateGraph, mut cache: LitCache, mut ecache: Map<u64, Map<str, Value>>) -> bool fails { EvalError } {
+    let n = graph.states.len()
+    if !graph.view_merged && !graph.sym_used && n < 4000000u64 {
+        let stride = n + 1
+        let aid = lit_id(mut cache, a.key.clone())
+        let sv = tid / 1000000u64
+        let key = (aid * stride + sid) * stride + sv
+        match cache.fast.lookup(key) {
+            .Some(v) => return v,
+            .None => (),
+        }
+        let v = atom_holds(m, a, s, t, graph, sid, .Some(sv), mut ecache)?
+        cache.fast.insert(key, v)
+        return v
+    }
     let key = "A:${a.key}#${sid}:${tid}"
-    match cache.lookup(key.clone()) {
+    match cache.slow.lookup(key.clone()) {
         .Some(v) => v,
         .None => {
             let v = atom_holds(m, a, s, t, graph, sid, .Some(tid / 1000000u64), mut ecache)?
-            cache.insert(key, v)
+            cache.slow.insert(key, v)
             v
         },
     }
@@ -2825,20 +2857,39 @@ fn atom_requires_change(a: view Atom) -> bool {
     }
 }
 
-fn class_action_holds(m: Module, graph: view StateGraph, a: view Atom, su: u64, sv: u64, mut cache: Map<str, bool>, mut ecache: Map<u64, Map<str, Value>>) -> bool fails { EvalError } {
-    let ckey = "C:${a.key}#${su}:${sv}"
-    match cache.lookup(ckey.clone()) {
-        .Some(v) => return v,
-        .None => (),
+fn class_action_holds(m: Module, graph: view StateGraph, a: view Atom, su: u64, sv: u64, mut cache: LitCache, mut ecache: Map<u64, Map<str, Value>>) -> bool fails { EvalError } {
+    let n = graph.states.len()
+    let trusted = !graph.view_merged && !graph.sym_used && n < 4000000u64
+    let ckey: u64 = if trusted {
+        let stride = n + 1
+        let aid = lit_id(mut cache, a.key.clone())
+        (aid * stride + su) * stride + sv
+    } else {
+        0u64
+    }
+    let cslow: str = if trusted { "" } else { "C:${a.key}#${su}:${sv}" }
+    if trusted {
+        match cache.fast.lookup(ckey) {
+            .Some(v) => return v,
+            .None => (),
+        }
+    } else {
+        match cache.slow.lookup(cslow.clone()) {
+            .Some(v) => return v,
+            .None => (),
+        }
     }
     if su == sv && su < graph.real_self.len() && !graph.real_self[su] && atom_requires_change(a) {
-        cache.insert(ckey, false)
+        if trusted {
+            cache.fast.insert(ckey, false)
+        } else {
+            cache.slow.insert(cslow, false)
+        }
         return false
     }
-    let ed = graph.edges[su]
     let found = false
-    for k in 0..ed.len() {
-        if ed[k] == sv && !found {
+    for k in 0..graph.edges[su].len() {
+        if graph.edges[su][k] == sv && !found {
             let has_es = su < graph.edge_states.len() && k < graph.edge_states[su].len()
             let taken = if has_es {
                 lit_action_holds(m, a, graph.states[su], graph.edge_states[su][k], su, sv * 1000000u64 + k, graph, mut cache, mut ecache)?
@@ -2850,7 +2901,11 @@ fn class_action_holds(m: Module, graph: view StateGraph, a: view Atom, su: u64, 
             }
         }
     }
-    cache.insert(ckey, found)
+    if trusted {
+        cache.fast.insert(ckey, found)
+    } else {
+        cache.slow.insert(cslow, found)
+    }
     found
 }
 
@@ -2870,8 +2925,9 @@ fn with_rep_stats(target: State, rep: State) -> State {
     out
 }
 
-fn node_state_ok(m: Module, node: view AutoNode, st: view State, sid: u64, graph: view StateGraph, mut cache: Map<str, bool>, mut ecache: Map<u64, Map<str, Value>>) -> bool fails { EvalError } {
-    for a in node.lits {
+fn node_state_ok(m: Module, node: view AutoNode, st: view State, sid: u64, graph: view StateGraph, mut cache: LitCache, mut ecache: Map<u64, Map<str, Value>>) -> bool fails { EvalError } {
+    for i in 0..node.lits.len() {
+        let a = node.lits[i]
         if !a.action {
             if !lit_state_holds(m, a, st, sid, graph, mut cache, mut ecache)? {
                 return false
@@ -2881,8 +2937,9 @@ fn node_state_ok(m: Module, node: view AutoNode, st: view State, sid: u64, graph
     true
 }
 
-fn node_action_ok(m: Module, node: view AutoNode, s: view State, t: view State, sid: u64, tid: u64, graph: view StateGraph, mut cache: Map<str, bool>, mut ecache: Map<u64, Map<str, Value>>) -> bool fails { EvalError } {
-    for a in node.lits {
+fn node_action_ok(m: Module, node: view AutoNode, s: view State, t: view State, sid: u64, tid: u64, graph: view StateGraph, mut cache: LitCache, mut ecache: Map<u64, Map<str, Value>>) -> bool fails { EvalError } {
+    for i in 0..node.lits.len() {
+        let a = node.lits[i]
         if a.action {
             if !lit_action_holds(m, a, s, t, sid, tid, graph, mut cache, mut ecache)? {
                 return false
@@ -3091,25 +3148,23 @@ for v in __pe {
     found
 }
 
-fn fair_scc_ok(m: Module, graph: view StateGraph, f: FairnessObligation, members: Vec<u64>, p_edges: view Vec<Vec<u64>>, p_states: view Vec<u64>, comp: view Vec<i64>, cid: i64, mut scache: Map<str, bool>, mut acache: Map<str, bool>, mut ecache: Map<u64, Map<str, Value>>) -> bool fails { EvalError } {
-    let taken = false
-    for u in members.clone() {
-        let __pe: Vec<u64> = p_edges[u].clone()
-for v in __pe {
+fn fair_scc_ok(m: Module, graph: view StateGraph, f: FairnessObligation, members: Vec<u64>, p_edges: view Vec<Vec<u64>>, p_states: view Vec<u64>, comp: view Vec<i64>, cid: i64, mut scache: LitCache, mut acache: LitCache, mut ecache: Map<u64, Map<str, Value>>) -> bool fails { EvalError } {
+    for ui in 0..members.len() {
+        let u = members[ui]
+        let su = p_states[u]
+        for j in 0..p_edges[u].len() {
+            let v = p_edges[u][j]
             if comp[v] == cid {
-                let su = p_states[u]
                 let sv = p_states[v]
                 if class_action_holds(m, graph, f.action, su, sv, mut acache, mut ecache)? {
-                    taken = true
+                    return true
                 }
             }
         }
     }
-    if taken {
-        return true
-    }
     if !f.strong {
-        for u in members.clone() {
+        for ui in 0..members.len() {
+            let u = members[ui]
             let su = p_states[u]
             let en = lit_state_holds(m, f.enabled, graph.states[su], su, graph, mut scache, mut ecache)?
             if !en {
@@ -3119,7 +3174,8 @@ for v in __pe {
         false
     } else {
         let disabled: Map<u64, bool> = Map.new()
-        for u in members.clone() {
+        for ui in 0..members.len() {
+            let u = members[ui]
             let su = p_states[u]
             let en = lit_state_holds(m, f.enabled, graph.states[su], su, graph, mut scache, mut ecache)?
             if !en {
@@ -3163,7 +3219,7 @@ fn push_unique(v: Vec<u64>, x: u64) -> Vec<u64> {
     out
 }
 
-fn build_witness_cycle(m: Module, graph: view StateGraph, cid: i64, members: Vec<u64>, until_keys: Vec<str>, fairness: Vec<FairnessObligation>, p_edges: view Vec<Vec<u64>>, p_autos: view Vec<u64>, p_states: view Vec<u64>, auto_nodes: view Vec<AutoNode>, comp: view Vec<i64>, mut scache: Map<str, bool>, mut acache: Map<str, bool>, mut ecache: Map<u64, Map<str, Value>>) -> Vec<u64> fails { EvalError } {
+fn build_witness_cycle(m: Module, graph: view StateGraph, cid: i64, members: Vec<u64>, until_keys: Vec<str>, fairness: Vec<FairnessObligation>, p_edges: view Vec<Vec<u64>>, p_autos: view Vec<u64>, p_states: view Vec<u64>, auto_nodes: view Vec<AutoNode>, comp: view Vec<i64>, mut scache: LitCache, mut acache: LitCache, mut ecache: Map<u64, Map<str, Value>>) -> Vec<u64> fails { EvalError } {
     let waypoints: Vec<u64> = []
     for uk in until_keys {
         let found = false
@@ -3471,7 +3527,7 @@ fn build_cycle_with_edges(start: u64, waypoints: Vec<u64>, req_edges: Vec<(u64, 
     cyc
 }
 
-fn strong_fair_cycle(m: Module, graph: view StateGraph, cid: i64, members: Vec<u64>, until_keys: Vec<str>, fairness: Vec<FairnessObligation>, p_edges: view Vec<Vec<u64>>, p_autos: view Vec<u64>, p_states: view Vec<u64>, auto_nodes: view Vec<AutoNode>, comp: view Vec<i64>, mut scache: Map<str, bool>, mut acache: Map<str, bool>, mut ecache: Map<u64, Map<str, Value>>) -> Vec<u64> fails { EvalError } {
+fn strong_fair_cycle(m: Module, graph: view StateGraph, cid: i64, members: Vec<u64>, until_keys: Vec<str>, fairness: Vec<FairnessObligation>, p_edges: view Vec<Vec<u64>>, p_autos: view Vec<u64>, p_states: view Vec<u64>, auto_nodes: view Vec<AutoNode>, comp: view Vec<i64>, mut scache: LitCache, mut acache: LitCache, mut ecache: Map<u64, Map<str, Value>>) -> Vec<u64> fails { EvalError } {
     let k = fairness.len()
     if k > 12 {
         return []
@@ -3631,7 +3687,7 @@ fn strong_fair_cycle(m: Module, graph: view StateGraph, cid: i64, members: Vec<u
     []
 }
 
-fn check_ltl(m: Module, graph: view StateGraph, phi: LFormula, until_keys: Vec<str>, fairness: Vec<FairnessObligation>, gf: Vec<LFormula>, product_limit: u64, rep_state: bool, mut s_cache: Map<str, bool>, mut a_cache: Map<str, bool>, mut ecache: Map<u64, Map<str, Value>>) -> PropertyResult fails { EvalError } {
+fn check_ltl(m: Module, graph: view StateGraph, phi: LFormula, until_keys: Vec<str>, fairness: Vec<FairnessObligation>, gf: Vec<LFormula>, product_limit: u64, rep_state: bool, mut s_cache: LitCache, mut a_cache: LitCache, mut ecache: Map<u64, Map<str, Value>>) -> PropertyResult fails { EvalError } {
     let auto_nodes: Vec<AutoNode> = []
     let auto_index: Map<str, u64> = Map.new()
     let auto_succs: Vec<Vec<u64>> = []
@@ -3653,7 +3709,7 @@ fn check_ltl(m: Module, graph: view StateGraph, phi: LFormula, until_keys: Vec<s
     let p_autos: Vec<u64> = []
     let p_edges: Vec<Vec<u64>> = []
     let p_parent: Vec<Option<u64>> = []
-    let p_seen: Map<str, u64> = Map.new()
+    let p_seen: Map<u64, u64> = Map.new()
     let queue: Vec<u64> = []
     let head: u64 = 0
     let incomplete = false
@@ -3663,8 +3719,9 @@ fn check_ltl(m: Module, graph: view StateGraph, phi: LFormula, until_keys: Vec<s
         for aid in 0..auto_nodes.len() {
             let node = auto_nodes[aid]
             if node_state_ok(m, node, graph.states[s0], s0, graph, mut s_cache, mut ecache)? {
-                let pkey = "${s0}:${aid}"
-                if !p_seen.contains(pkey.clone()) {
+                let pkey = s0 * 4294967296u64 + aid
+                let already = p_seen.contains(pkey)
+                if !already {
                     let pid = p_states.len()
                     p_states.push(s0)
                     p_autos.push(aid)
@@ -3706,8 +3763,8 @@ fn check_ltl(m: Module, graph: view StateGraph, phi: LFormula, until_keys: Vec<s
                         node_state_ok(m, bnode, cs, t, graph, mut s_cache, mut ecache)?
                     }
                     if sok {
-                        let pkey = "${t}:${bid}"
-                        match p_seen.lookup(pkey.clone()) {
+                        let pkey = t * 4294967296u64 + bid
+                        match p_seen.lookup(pkey) {
                             .Some(pid2) => {
                                 p_edges[pid].push(pid2)
                             },
@@ -4033,8 +4090,8 @@ pub fn check_temporal_properties(m: Module, graph: view StateGraph, properties: 
     }
     let fair: Vec<FairnessObligation> = []
     let extras: Vec<Expr> = []
-    let prop_scache: Map<str, bool> = Map.new()
-    let prop_acache: Map<str, bool> = Map.new()
+    let prop_scache: LitCache = LitCache {}
+    let prop_acache: LitCache = LitCache {}
     let prop_ecache: Map<u64, Map<str, Value>> = Map.new()
     for f in fairness {
         if f.extra {
