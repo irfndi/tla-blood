@@ -2418,7 +2418,7 @@ fn step_env(m: Module, s: view State, t: view State, locals: Vec<(str, Value)>) 
     Env { vars: state_values_map(m, s), next: state_values_map(m, t), locals: l, aliases: [], oplocals: [], tlc_cache: Map.new() }
 }
 
-fn eval_truth(m: Module, e: Expr, move env: Env) -> bool fails { EvalError } {
+fn eval_truth(m: Module, e: view Expr, move env: Env) -> bool fails { EvalError } {
     let outs = eval_expr(m, e, env)?
     let any = false
     for o in outs {
@@ -2451,31 +2451,31 @@ fn mark_lax_formula(f: LFormula) -> LFormula {
     }
 }
 
+fn eval_truth_lets(m: Module, lets: view Vec<(str, Vec<str>, Expr)>, base: view Expr, move env: Env) -> bool fails { EvalError } {
+    if lets.len() > 0 {
+        let e = Expr.Let(lets.to_owned(), base.to_owned())
+        eval_truth(m, e, env)?
+    } else {
+        eval_truth(m, base, env)?
+    }
+}
+
+priv fn strip_nots(e: view Expr, negated: bool) -> (bool, view Expr) {
+    match e {
+        Expr.Unary(UnOp.Not, inner) => strip_nots(inner, !negated),
+        _ => (negated, e),
+    }
+}
+
 fn atom_holds(m: Module, a: view Atom, s: view State, t: view State, graph: view StateGraph, gsid: u64) -> bool fails { EvalError } {
     if !a.action {
-        let negated = a.neg
-        let e0 = a.expr.clone()
-        let peeling = true
-        while peeling {
-            match e0.clone() {
-                Expr.Unary(UnOp.Not, inner) => {
-                    negated = !negated
-                    e0 = inner.clone()
-                },
-                _ => { peeling = false },
-            }
-        }
-        match e0.clone() {
+        let (negated, e0) = strip_nots(a.expr, a.neg)
+        match e0 {
             Expr.OpCall(nm, args) => if nm == "ENABLED" && args.len() == 1 {
-                let act = args[0].clone()
-                let e = if a.lets.len() > 0 {
-                    Expr.Let(a.lets.clone(), act.clone())
-                } else {
-                    act.clone()
-                }
+                let act = args[0]
                 let local_ok: Option<bool> = try {
                     let lenv = state_env(m, s, a.locals.clone())
-                    .Some(eval_truth(m, e.clone(), lenv)?)
+                    .Some(eval_truth_lets(m, a.lets, act, lenv)?)
                 } catch {
                     EvalError { .. } => .None,
                 }
@@ -2485,17 +2485,22 @@ fn atom_holds(m: Module, a: view Atom, s: view State, t: view State, graph: view
                 }
                 let any = false
                 if gsid < graph.edges.len() {
-                    let ed = graph.edges[gsid].clone()
-                    let es: Vec<State> = if gsid < graph.edge_states.len() { graph.edge_states[gsid].clone() } else { [] }
+                    let ed = graph.edges[gsid]
+                    let has_es = gsid < graph.edge_states.len()
                     for k in 0..ed.len() {
                         if !any {
                             let sv = ed[k]
-                            let ct: State = if k < es.len() { es[k].clone() } else if sv < graph.states.len() { graph.states[sv].clone() } else { s.to_owned() }
-                            let env = step_env(m, s, ct, a.locals.clone())
-                            let tv = if a.lax {
-                                try { eval_truth(m, e.clone(), env)? } catch { EvalError { .. } => false }
+                            let env = if has_es && k < graph.edge_states[gsid].len() {
+                                step_env(m, s, graph.edge_states[gsid][k], a.locals.clone())
+                            } else if sv < graph.states.len() {
+                                step_env(m, s, graph.states[sv], a.locals.clone())
                             } else {
-                                eval_truth(m, e.clone(), env)?
+                                step_env(m, s, s, a.locals.clone())
+                            }
+                            let tv = if a.lax {
+                                try { eval_truth_lets(m, a.lets, act, env)? } catch { EvalError { .. } => false }
+                            } else {
+                                eval_truth_lets(m, a.lets, act, env)?
                             }
                             if tv { any = true }
                         }
@@ -2511,20 +2516,13 @@ fn atom_holds(m: Module, a: view Atom, s: view State, t: view State, graph: view
     } else {
         state_env(m, s, a.locals.clone())
     }
-    let base_expr = a.expr.clone()
-    let e = if a.lets.len() > 0 {
-        Expr.Let(a.lets.clone(), base_expr.clone())
-    } else {
-        base_expr.clone()
-    }
     let v = if a.lax {
-        try { eval_truth(m, e, env)? } catch { EvalError { .. } => false }
+        try { eval_truth_lets(m, a.lets, a.expr, env)? } catch { EvalError { .. } => false }
     } else {
-        eval_truth(m, e, env)?
+        eval_truth_lets(m, a.lets, a.expr, env)?
     }
     if a.neg { !v } else { v }
 }
-
 // ---------- tableau expansion ----------
 
 struct Part {

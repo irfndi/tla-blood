@@ -282,3 +282,26 @@ Inv == Fold(Keep, 3, <<1, 2>>) > 2
     let res = check(m2, invs, .None, "Init", "Next")?
     assert res.status is .Ok
 }
+
+test "fast guards and disjunction plans cover membership guards" {
+    let m = parse_src(r#"
+---- MODULE JG ----
+EXTENDS Naturals
+VARIABLES pc, x
+Init == pc = [t \in {"T1"} |-> "a"] /\ x = 0
+A(t) == /\ pc[t] = "a" /\ pc' = [pc EXCEPT ![t] = "b"] /\ x' = 1
+B(t) == /\ pc[t] \in {"b", "z"} /\ pc' = [pc EXCEPT ![t] = "done"] /\ x' = 2
+Step(t) ==
+    \/ A(t) \/ B(t)
+Next == \E t \in {"T1"} : Step(t)
+Inv == x >= 0
+===="#)?
+    let m2 = with_fast_guards(m)
+    let is = match find_with_arity_idx(m2, "Step".clone(), 1) { .Some(i) => i, .None => 0u64 }
+    let ib = match find_with_arity_idx(m2, "B".clone(), 0) { .Some(i) => i, .None => 0u64 }
+    assert m2.plan_gd[is]
+    assert m2.plan_fg[ib]
+    let res = check(m2, ["Inv".clone()], .None, "Init".clone(), "Next".clone())?
+    assert res.status is .Ok
+    assert res.distinct == 3u64
+}
