@@ -3308,6 +3308,14 @@ def wave25_deadlock_property_precedence_and_naming():
                      ['--cfg', str(SPEC_DIR / 'Wave25DeadlockPropHolds.cfg')])
     assert r.returncode == 11, (r.returncode, d)
     assert d['status'] == 'deadlock' and d.get('name') in (None, ''), d
+    r, d = json_case(SPEC_DIR / 'Wave25DeadlockNestedLeadsTo.tla',
+                     ['--cfg', str(SPEC_DIR / 'Wave25DeadlockNestedLeadsTo.cfg')])
+    assert r.returncode == 11, (r.returncode, d)
+    assert d['status'] == 'deadlock' and d.get('name') in (None, '') and d['distinct'] == 4, d
+    r, d = json_case(SPEC_DIR / 'Wave25DeadlockLivenessProps.tla',
+                     ['--cfg', str(SPEC_DIR / 'Wave25DeadlockLivenessProps.cfg')])
+    assert r.returncode == 11, (r.returncode, d)
+    assert d['status'] == 'deadlock' and d.get('name') in (None, '') and d['distinct'] == 3, d
 
 
 @case
