@@ -3275,6 +3275,22 @@ def wave23_error_semantics():
 
 
 @case
+def wave26_error_setup_assume_tail():
+    r, d = check_counts(SPEC_DIR / 'Wave26Cfg.tla',
+                        {'status': 'ok', 'generated': 4, 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'Wave26Cfg.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Wave26Ops.tla',
+                        {'status': 'ok', 'generated': 4, 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'Wave26Ops.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Wave26Symmetry.tla',
+                        {'status': 'ok', 'generated': 2971, 'distinct': 330},
+                        ['--cfg', str(SPEC_DIR / 'Wave26Symmetry.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
+@case
 def wave25_deadlock_property_precedence_and_naming():
     r, d = json_case(SPEC_DIR / 'Wave25DeadlockLiveness.tla',
                      ['--cfg', str(SPEC_DIR / 'Wave25DeadlockLiveness.cfg')])
