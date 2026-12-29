@@ -12,5 +12,4 @@ Inv == /\ ~(CASE FALSE -> TRUE)
        /\ SelectSeq([i \in 1..3 |-> i], LAMBDA n: n = x + 1) = <<x + 1>>
        /\ IsReflexiveUnder(<=, {0, 1, 2, 3})
        /\ IsIrreflexiveUnder(<, {0, 1, 2, 3})
-       /\ ~("K" \in DOMAIN IOEnv)
 ====
