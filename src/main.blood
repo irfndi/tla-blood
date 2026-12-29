@@ -2165,6 +2165,16 @@ priv fn split_prop_is_safety(m: Module, props: view Vec<(str, Expr)>, name: str)
     if found { res } else { false }
 }
 
+priv fn split_any_safety_prop(m: Module, props: view Vec<(str, Expr)>) -> bool {
+    let i: u64 = 0
+    let found = false
+    while i < props.len() && !found {
+        if prop_expr_is_safety_for_deadlock(m, props[i].1.clone(), 0) { found = true }
+        i += 1
+    }
+    found
+}
+
 priv fn liveness_precedes_deadlock(g: view StateGraph, r: view CheckResult) -> bool {
     if r.trace.len() == 0 { return false }
     let last_key = r.trace[r.trace.len() - 1].key.clone()
@@ -5402,7 +5412,7 @@ priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs
                     match single_graph {
                         .Some(graph) => {
                             let base = check_result_from_graph(graph, deadlock_check)
-                            if base.status is .Ok || base.status is .Deadlock {
+                            if base.status is .Ok || (base.status is .Deadlock && split_any_safety_prop(module.clone(), split.temporal)) {
                                 let props: Vec<(str, Expr)> = split.temporal.clone()
                                 let fairness = extract_fairness(module.clone(), cfg.spec.clone(), graph)?
                                 let plimit = match opts.max_states {
@@ -5455,7 +5465,7 @@ priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs
                                 EvalError { message } => eval_error_result(message),
                             }
                             let next_errored = base.status is .Error && !base.message.contains("Assert")
-                            if base.status is .Ok || base.status is .Deadlock || next_errored {
+                            if base.status is .Ok || (base.status is .Deadlock && split_any_safety_prop(module.clone(), split.temporal)) || next_errored {
                                 let props: Vec<(str, Expr)> = split.temporal.clone()
                                 let graph = build_graph(module.clone(), opts.max_states, init_name.clone(), next_name.clone(), ccfg)?
                                 let fairness = extract_fairness(module.clone(), cfg.spec.clone(), graph)?
