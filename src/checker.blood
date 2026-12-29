@@ -6,19 +6,19 @@ pub struct State {
     pub key: str
     pub tlc: Vec<(str, Value)> = []
     pub hash: u64 = 0
+    pub vhash: Vec<u64> = []
 }
 
 pub fn state_requests_exit(st: view State) -> bool {
-    let ex = false
-    for r in st.tlc.clone() {
-        if r.0 == "__tlc_exit" {
-            match r.1 {
-                Value.Bool(true) => { ex = true },
+    for i in 0..st.tlc.len() {
+        if st.tlc[i].0 == "__tlc_exit" {
+            match st.tlc[i].1 {
+                Value.Bool(true) => return true,
                 _ => (),
             }
         }
     }
-    ex
+    false
 }
 
 pub fn tlc_regs_request_exit(regs: view Vec<(str, Value)>) -> bool {
@@ -344,29 +344,43 @@ priv fn raw_state_key(m: Module, values: view Vec<Value>) -> str {
 }
 
 priv fn make_state(m: Module, move values: Vec<Value>) -> State fails { EvalError } {
+    make_state_cached(m, move values, [], [])?
+}
+
+priv fn make_state_cached(m: Module, move values: Vec<Value>, prev: view Vec<u64>, reuse: view Vec<bool>) -> State fails { EvalError } {
     let forced: Vec<Value> = []
+    let vh: Vec<u64> = []
     let acc = hmix(7u64, values.len())
+    let idx: u64 = 0
     for v in move values {
+        if idx < prev.len() && idx < reuse.len() && reuse[idx] {
+            let h1 = prev[idx]
+            acc = hmix(acc, h1)
+            forced.push(v)
+            vh.push(h1)
+            idx += 1
+            continue
+        }
         let sc = StateScan {}
         let h0 = scan_state_value(v, true, mut sc)
-        let h: u64 = if sc.has_lazy {
+        if sc.has_lazy {
             let fvv = force_value(m, move v)?
             let sc2 = StateScan {}
             let h2 = scan_state_value(fvv, true, mut sc2)
             if sc2.err.len() > 0 { fail EvalError { message: sc2.err } }
             acc = hmix(acc, h2)
             forced.push(fvv)
-            0u64
+            vh.push(h2)
         } else {
             if sc.err.len() > 0 { fail EvalError { message: sc.err } }
             acc = hmix(acc, h0)
             forced.push(v)
-            0u64
+            vh.push(h0)
         }
-        let _ = h
+        idx += 1
     }
     let key = "k${acc}"
-    State { values: forced, key, hash: acc }
+    State { values: forced, key, hash: acc, vhash: vh }
 }
 
 priv fn env_from_state_tlc(m: view Module, state: view State, tlc: view Vec<(str, Value)>) -> Env {
@@ -1549,7 +1563,7 @@ pub fn initial_states(m: Module, init_name: str) -> Vec<State> fails { EvalError
             Value.Bool(true) => {
                 let tl = extract_tlc_locals(o.env.clone())
                 let st = state_from_vars(m, o.env)?
-                let st2 = State { values: st.values.clone(), key: st.key.clone(), tlc: tl, hash: st.hash }
+                let st2 = State { values: st.values.clone(), key: st.key.clone(), tlc: tl, hash: st.hash, vhash: st.vhash.clone() }
                 states.push(st2)
             },
             Value.Bool(false) => (),
@@ -1831,14 +1845,21 @@ priv fn successors_with_view(m: view Module, next_idx: u64, next_body: view Expr
         match o.value {
             Value.Bool(true) => {
                 let values: Vec<Value> = []
+                let reuse: Vec<bool> = []
                 for i in 0..m.vars.len() {
                     let var_name = m.vars[i]
                     match o.env.next.remove(var_name) {
-                        .Some(v) => values.push(v),
-                        .None => values.push(cur.values[i].clone()),
+                        .Some(v) => {
+                            values.push(v)
+                            reuse.push(false)
+                        },
+                        .None => {
+                            values.push(cur.values[i].clone())
+                            reuse.push(true)
+                        },
                     }
                 }
-                let st0 = make_state(m, values)?
+                let st0 = make_state_cached(m, values, cur.vhash, reuse)?
                 st0.tlc = tl
                 states.push(st0)
             },
@@ -3252,7 +3273,7 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
                     },
                 }
             }
-            let st = State { values: st0.values.clone(), key: k, tlc: st0.tlc.clone(), hash: st0.hash }
+            let st = State { values: st0.values.clone(), key: k, tlc: st0.tlc.clone(), hash: st0.hash, vhash: st0.vhash.clone() }
             generated += 1
             let init_existing: Option<u64> = if fast_id {
                 lookup_fast_state(states, seen_hash, seen_extra, h0, st.values)
@@ -3301,8 +3322,10 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
         }
     }
     let init_q = queue.len()
-    for id in queue.clone() {
-        states[id] = set_state_stat(states[id].clone(), "__tlc_queue", Value.Int(init_q.to_i64()))
+    if uses_regs {
+        for id in queue.clone() {
+            states[id] = set_state_stat(states[id].clone(), "__tlc_queue", Value.Int(init_q.to_i64()))
+        }
     }
     let next_idx = match find_with_arity_idx(m, next_name.clone(), 0) {
         .Some(i) => i,
@@ -3379,17 +3402,18 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
                         },
                     }
                 }
-                let s = State { values: s0.values.clone(), key: k, tlc: s0.tlc.clone(), hash: s0.hash }
                 generated += 1
                 let existing_id: Option<u64> = if fast_id {
-                    lookup_fast_state(states, seen_hash, seen_extra, h1, s.values)
+                    lookup_fast_state(states, seen_hash, seen_extra, h1, s0.values)
                 } else {
-                    seen.lookup(s.key.clone())
+                    seen.lookup(k.clone())
                 }
                 match existing_id {
                     .Some(sid) => {
                         edges[id].push(sid)
-                        edge_states[id].push(s0.clone())
+                        if !fast_id {
+                            edge_states[id].push(s0.clone())
+                        }
                         if sid == id { real_self[id] = true }
                         if act_viol.len() > 0 && violation.len() == 0 {
                             violation = act_viol.clone()
@@ -3401,19 +3425,24 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
                             limit_hit = true
                         } else {
                             let sid = states.len()
-                            states.push(s.clone())
+                            let s = State { values: s0.values.clone(), key: k.clone(), tlc: s0.tlc.clone(), hash: s0.hash, vhash: s0.vhash.clone() }
+                            states.push(s)
                             edges.push([])
                             edge_states.push([])
-                            reps.push(s0.clone())
+                            if !fast_id {
+                                reps.push(s0.clone())
+                            }
                             real_self.push(false)
                             depths.push(depths[id] + 1)
                             parents.push(.Some(id))
-                            if fast_id { register_fast_node(mut seen_hash, mut seen_extra, h1, sid) } else { seen.insert(s.key.clone(), sid) }
+                            if fast_id { register_fast_node(mut seen_hash, mut seen_extra, h1, sid) } else { seen.insert(k.clone(), sid) }
                             queue.push(sid)
                             edges[id].push(sid)
-                            edge_states[id].push(s0.clone())
+                            if !fast_id {
+                                edge_states[id].push(s0.clone())
+                            }
                             if invs.len() > 0 || (state_props.len() > 0 && violation.len() == 0) {
-                                let ienv = inv_state_env(m, uses_regs, s, depths[id] + 1, generated, states.len(), queue.len() - head)
+                                let ienv = inv_state_env(m, uses_regs, states[sid], depths[id] + 1, generated, states.len(), queue.len() - head)
                                 for inv_i in 0..invs.len() {
                                     let inv = invs[inv_i].clone()
                                     let (inv_ok, regs2) = invariant_eval_body_known(m, inv_bodies[inv_i], inv_uses_regs[inv_i], ienv, regs)?
@@ -3443,8 +3472,10 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
                 }
             }
         }
-        let qlen = queue.len() - head
-        states[id] = set_state_stat(states[id].clone(), "__tlc_queue", Value.Int(qlen.to_i64()))
+        if uses_regs {
+            let qlen = queue.len() - head
+            states[id] = set_state_stat(states[id].clone(), "__tlc_queue", Value.Int(qlen.to_i64()))
+        }
     }
     for i in 0..edges.len() {
         let has_self = false
@@ -3455,10 +3486,12 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
         }
         if !has_self {
             edges[i].push(i)
-            if i < edge_states.len() && i < reps.len() {
-                edge_states[i].push(reps[i].clone())
-            } else {
-                edge_states[i].push(states[i].clone())
+            if !fast_id {
+                if i < edge_states.len() && i < reps.len() {
+                    edge_states[i].push(reps[i].clone())
+                } else {
+                    edge_states[i].push(states[i].clone())
+                }
             }
         }
     }
