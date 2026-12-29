@@ -3326,6 +3326,14 @@ def wave27_eval_fast_paths():
     assert r.returncode == 0, (r.returncode, d)
 
 
+@case
+def wave29_membership_fast_paths():
+    r, d = check_counts(SPEC_DIR / 'Wave29MembershipFastPaths.tla',
+                        {'status': 'ok', 'generated': 744, 'distinct': 28},
+                        ['--cfg', str(SPEC_DIR / 'Wave29MembershipFastPaths.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
 if __name__ == '__main__':
     sys.exit(main())
 
