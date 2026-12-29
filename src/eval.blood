@@ -19561,19 +19561,32 @@ pub fn check_assumptions(m: Module, deadlock: bool, mode: str, workers: u64) -> 
     eval_assumptions(m, deadlock, mode, workers).0
 }
 
+priv fn assumption_regs(env: Env, cfg_v: view Value, spec_v: view Value, rev_v: view Value) -> Vec<(str, Value)> {
+    let out: Vec<(str, Value)> = []
+    for r in extract_tlc_locals(env) {
+        let seeded = (r.0 == "__tlc_config" && value_eq(r.1, cfg_v))
+            || (r.0 == "__tlc_spec" && value_eq(r.1, spec_v))
+            || (r.0 == "__tlc_revision" && value_eq(r.1, rev_v))
+        if !seeded { out.push(r.clone()) }
+    }
+    out
+}
+
 pub fn eval_assumptions(m: Module, deadlock: bool, mode: str, workers: u64) -> (Option<str>, Vec<(str, Value)>) needs { std.sys.Stdio } {
     let env0 = Env.new()
     env0.capture_prints = true
     env0.assume_eval = true
     let (cfg_v, env1) = tlc_config_record(m, env0, deadlock, mode, workers)
-    env1.locals.push(("__tlc_config", cfg_v))
-    env1.locals.push(("__tlc_spec", tlc_spec_record()))
-    env1.locals.push(("__tlc_revision", tlc_revision_record()))
+    let spec_v = tlc_spec_record()
+    let rev_v = tlc_revision_record()
+    env1.locals.push(("__tlc_config", cfg_v.clone()))
+    env1.locals.push(("__tlc_spec", spec_v.clone()))
+    env1.locals.push(("__tlc_revision", rev_v.clone()))
     for a in m.assumes.clone() {
         env1.prints = []
         let outs = try { eval_expr(m, a.4.clone(), env1.clone())? } catch {
             EvalError { message } => {
-                return (.Some("Assumption line ${a.0}, col ${a.1} to line ${a.2}, col ${a.3} of module ${m.name} could not be evaluated: $message."), extract_tlc_locals(env1))
+                return (.Some("Assumption line ${a.0}, col ${a.1} to line ${a.2}, col ${a.3} of module ${m.name} could not be evaluated: $message."), assumption_regs(env1, cfg_v, spec_v, rev_v))
             },
         }
         let false_seen = false
@@ -19588,10 +19601,10 @@ pub fn eval_assumptions(m: Module, deadlock: bool, mode: str, workers: u64) -> (
             env1 = o.env
         }
         if false_seen {
-            return (.Some("Assumption line ${a.0}, col ${a.1} to line ${a.2}, col ${a.3} of module ${m.name} is false."), extract_tlc_locals(env1))
+            return (.Some("Assumption line ${a.0}, col ${a.1} to line ${a.2}, col ${a.3} of module ${m.name} is false."), assumption_regs(env1, cfg_v, spec_v, rev_v))
         }
     }
-    (.None, extract_tlc_locals(env1))
+    (.None, assumption_regs(env1, cfg_v, spec_v, rev_v))
 }
 
 pub fn with_const_cache_roots(move m: Module, roots: Vec<str>) -> Module {
