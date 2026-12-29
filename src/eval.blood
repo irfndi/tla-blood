@@ -1092,6 +1092,9 @@ priv fn fast_equal_exprs(m: view Module, env: view Env, l: view Expr, r: view Ex
                 if value_has_lazy(lv) || value_has_lazy(rv) {
                     return .None
                 }
+                if override_cmp_mismatch(lv, rv) {
+                    return .None
+                }
                 .Some(value_eq(lv, rv))
             },
             .None => .None,
@@ -4093,8 +4096,14 @@ priv fn apply_binop_value(op: str, a: Value, b: Value) -> Value fails { EvalErro
         if y == 0 { fail EvalError { message: "division by zero" } }
         return Value.Int(x / y)
     }
-    if op == "=" { return Value.Bool(value_eq(a.clone(), b.clone())) }
-    if op == "#" || op == "/=" { return Value.Bool(!value_eq(a.clone(), b.clone())) }
+    if op == "=" {
+        let _ = override_cmp_guard(a.clone(), b.clone())?
+        return Value.Bool(value_eq(a.clone(), b.clone()))
+    }
+    if op == "#" || op == "/=" {
+        let _ = override_cmp_guard(a.clone(), b.clone())?
+        return Value.Bool(!value_eq(a.clone(), b.clone()))
+    }
     if op == "\\cup" || op == "\\union" {
         let xs = match a { Value.Set(xs) => xs, _ => fail EvalError { message: "union requires sets" } }
         let ys = match b { Value.Set(xs) => xs, _ => fail EvalError { message: "union requires sets" } }
@@ -5535,6 +5544,11 @@ priv fn value_has_token(v: view Value) -> bool {
 priv fn set_member(m: view Module, elem: view Value, setv: view Value) -> bool fails { EvalError } {
     match setv {
         Value.Set(items) => {
+            if is_set_like_v(elem) {
+                for it0 in items.clone() {
+                    let _ = override_cmp_guard(elem.to_owned(), it0.clone())?
+                }
+            }
             let lazy_elem = elem is Value.LazyFunc(_, _, _, _, _, _) || elem is Value.Thunk(_)
             if !lazy_elem {
                 let lo: u64 = 0
@@ -5638,6 +5652,7 @@ priv fn set_member(m: view Module, elem: view Value, setv: view Value) -> bool f
             Value.Func(pairs) => {
                 let keys: Vec<Value> = []
                 for p in pairs.clone() { keys.push(p.0.clone()) }
+                let _ = override_cmp_guard(make_set(keys.clone()), dom.clone())?
                 let same_dom = value_eq(make_set(keys), dom)
                 let vals_ok = true
                 for p in pairs {
@@ -5654,7 +5669,10 @@ priv fn set_member(m: view Module, elem: view Value, setv: view Value) -> bool f
                     _ => set_member(m, fv, Value.FuncSet(dom.clone(), cod.clone()))?,
                 }
             },
-            Value.ConstFunc(d, v) => value_eq(d, dom) && set_member(m, v, cod)?,
+            Value.ConstFunc(d, v) => {
+                let _ = override_cmp_guard(d.clone(), dom.clone())?
+                value_eq(d, dom) && set_member(m, v, cod)?
+            },
             Value.Seq(items) => {
                 let keys: Vec<Value> = []
                 let ok = true
@@ -5662,6 +5680,7 @@ priv fn set_member(m: view Module, elem: view Value, setv: view Value) -> bool f
                     keys.push(Value.Int((i + 1).to_i64()))
                     if !set_member(m, items[i].clone(), cod.clone())? { ok = false }
                 }
+                let _ = override_cmp_guard(make_set(keys.clone()), dom.clone())?
                 ok && value_eq(make_set(keys), dom)
             },
             Value.Tuple(items) => {
@@ -5671,6 +5690,7 @@ priv fn set_member(m: view Module, elem: view Value, setv: view Value) -> bool f
                     keys.push(Value.Int((i + 1).to_i64()))
                     if !set_member(m, items[i].clone(), cod.clone())? { ok = false }
                 }
+                let _ = override_cmp_guard(make_set(keys.clone()), dom.clone())?
                 ok && value_eq(make_set(keys), dom)
             },
             _ => false,
@@ -7545,13 +7565,16 @@ priv fn is_builtin_op_name(name: str) -> bool {
         return name == "IODeserialize" || name == "JsonSerialize" || name == "PickSuccessor" || name == "RandomElement" || name == "TLCModelValue" || name == "CBORSerialize"
     }
     if n == 14 {
-        return name == "CSVWriteRecord" || name == "MapThenFoldSet" || name == "AreConnectedIn"
+        return name == "CSVWriteRecord" || name == "MapThenFoldSet" || name == "AreConnectedIn" || name == "SelectInSubSeq"
     }
     if n == 15 {
         return name == "JsonDeserialize" || name == "TLCGetOrDefault" || name == "ndJsonSerialize" || name == "CBORDeserialize"
     }
     if n == 17 {
         return name == "ndJsonDeserialize" || name == "FoldFunctionOnSet" || name == "ReplaceAllSubSeqs"
+    }
+    if n == 18 {
+        return name == "SelectLastInSubSeq"
     }
     if n == 19 {
         return name == "IsStronglyConnected" || name == "ConnectedComponents"
@@ -11037,6 +11060,42 @@ priv fn eval_builtin_op_call(m: view Module, name: str, args: view Vec<Expr>, mo
             },
         }
     }
+    if (name == "SelectInSubSeq" || name == "SelectLastInSubSeq") && args.len() == 4 {
+        let so = eval_single(m, args[0], env)?
+        let items = match seq_items(force_value(m, so.value.clone())?) {
+            .Some(xs) => xs,
+            .None => fail EvalError { message: "The first argument of $name should be a sequence" },
+        }
+        let fo = eval_single(m, args[1], so.env)?
+        let from = match fo.value { Value.Int(n) => n, _ => fail EvalError { message: "The second argument of $name should be a natural" } }
+        let to_o = eval_single(m, args[2], fo.env)?
+        let to = match to_o.value.clone() { Value.Int(n) => n, _ => fail EvalError { message: "The third argument of $name should be a natural" } }
+        let n = items.len().to_i64()
+        if from <= to && (from < 1 || to > n) {
+            fail EvalError { message: "The bounds of $name must be in the domain of its first argument" }
+        }
+        let best: i64 = 0
+        let i = from
+        while i <= to {
+            if i >= 1 && i <= n {
+                let x = items[(i - 1).to_u64()].clone()
+                let keep = apply_operator(m, args[3].clone(), [x], to_o.env.clone())?
+                match keep {
+                    Value.Bool(true) => {
+                        if name == "SelectInSubSeq" {
+                            if best == 0 { best = i }
+                        } else {
+                            best = i
+                        }
+                    },
+                    Value.Bool(false) => (),
+                    _ => fail EvalError { message: "$name predicate must be boolean" },
+                }
+            }
+            i += 1
+        }
+        return outcome(Value.Int(best), to_o.env)
+    }
     if name == "FoldLeft" && args.len() == 3 {
         let bo = eval_single(m, args[1], env)?
         let so = eval_single(m, args[2], bo.env)?
@@ -11149,7 +11208,7 @@ priv fn eval_builtin_op_call(m: view Module, name: str, args: view Vec<Expr>, mo
         let fno = eval_single(m, args[2], bo.env)?
         let fv = force_value(m, fno.value.clone())?
         match fv.clone() {
-            Value.Func(_) | Value.Rec(_) | Value.Seq(_) | Value.Tuple(_) => (),
+            Value.Func(_) | Value.Rec(_) | Value.Seq(_) | Value.Tuple(_) | Value.LazyFunc(_, _, _, _, _, _) | Value.ConstFunc(_, _) => (),
             _ => fail EvalError { message: "FoldFunction requires a function" },
         }
         let pairs = value_pairs_of(fv.clone())
@@ -11181,7 +11240,7 @@ priv fn eval_builtin_op_call(m: view Module, name: str, args: view Vec<Expr>, mo
         let fno = eval_single(m, args[2], bo.env)?
         let fv = force_value(m, fno.value.clone())?
         match fv.clone() {
-            Value.Func(_) | Value.Rec(_) | Value.Seq(_) | Value.Tuple(_) => (),
+            Value.Func(_) | Value.Rec(_) | Value.Seq(_) | Value.Tuple(_) | Value.LazyFunc(_, _, _, _, _, _) | Value.ConstFunc(_, _) => (),
             _ => fail EvalError { message: "FoldFunctionOnSet requires a function" },
         }
         let pairs = value_pairs_of(fv.clone())
@@ -11436,6 +11495,12 @@ priv fn eval_builtin_op_call(m: view Module, name: str, args: view Vec<Expr>, mo
         let bag = eval_single(m, args[2], bo.env)?
         let pairs = match forced_pairs(m, bag.value.clone())? { .Some(p) => p, .None => fail EvalError { message: "FoldBag requires a bag" } }
         let acc = bo.value.clone()
+        for pair in pairs.clone() {
+            match pair.1.clone() {
+                Value.Int(n) => if n <= 0 { fail EvalError { message: "Applying FoldBag to the following value, which is not an element of Nat" } },
+                _ => fail EvalError { message: "Applying FoldBag to the following value, which is not an element of Nat" },
+            }
+        }
         for pair in pairs {
             let count = match pair.1 { Value.Int(n) => n, _ => 1 }
             let j: i64 = 0
@@ -11509,6 +11574,12 @@ priv fn eval_builtin_op_call(m: view Module, name: str, args: view Vec<Expr>, mo
     if name == "SumBag" && args.len() == 1 {
         let bo = eval_single(m, args[0], env)?
         let pairs = match forced_pairs(m, bo.value.clone())? { .Some(p) => p, .None => fail EvalError { message: "SumBag requires a bag" } }
+        for pair in pairs.clone() {
+            match pair.1.clone() {
+                Value.Int(n) => if n <= 0 { fail EvalError { message: "Applying FoldBag to the following value, which is not an element of Nat" } },
+                _ => fail EvalError { message: "Applying FoldBag to the following value, which is not an element of Nat" },
+            }
+        }
         let total: i64 = 0
         for pair in pairs {
             match (pair.0.clone(), pair.1.clone()) {
@@ -14397,6 +14468,7 @@ priv fn eval_value_walk(m: view Module, e: view Expr, mut env: Env) -> Value fai
                         .None => {
                             let fa = if value_has_lazy(a) { force_value(m, move a)? } else { a }
                             let fb = if value_has_lazy(b) { force_value(m, move b)? } else { b }
+                            let _ = override_cmp_guard(fa.clone(), fb.clone())?
                             Value.Bool(value_eq_relaxed(fa, fb))
                         },
                     }
@@ -14415,6 +14487,7 @@ priv fn eval_value_walk(m: view Module, e: view Expr, mut env: Env) -> Value fai
                         .None => {
                             let fa = if value_has_lazy(a) { force_value(m, move a)? } else { a }
                             let fb = if value_has_lazy(b) { force_value(m, move b)? } else { b }
+                            let _ = override_cmp_guard(fa.clone(), fb.clone())?
                             Value.Bool(!value_eq_relaxed(fa, fb))
                         },
                     }
@@ -15595,6 +15668,7 @@ priv fn eval_binary_neq(m: view Module, left: view Expr, right: view Expr, move 
     let lo = eval_single(m, left, move env)?
     let lv = lo.value
     let ro = eval_single(m, right, lo.env)?
+    let _ = override_cmp_guard(lv.clone(), ro.value.clone())?
     outcome(Value.Bool(!value_eq(lv, ro.value)), ro.env)
 }
 
@@ -16516,6 +16590,36 @@ priv fn value_eq_relaxed(a: view Value, b: view Value) -> bool {
     value_eq(a, b)
 }
 
+priv fn is_set_like_v(v: view Value) -> bool {
+    match v {
+        Value.Set(_) | Value.Interval(_, _) | Value.Product(_, _) | Value.FuncSet(_, _) | Value.RecordSet(_) | Value.Powerset(_) | Value.SeqSet(_) | Value.NatSet | Value.IntSet | Value.StrSet | Value.UnionSet(_, _) | Value.DiffSet(_, _) | Value.LazySet(_, _, _, _, _) => true,
+        _ => false,
+    }
+}
+
+priv fn override_cmp_mismatch(a: view Value, b: view Value) -> bool {
+    let a_sym = a is Value.NatSet || a is Value.IntSet || a is Value.StrSet
+    let b_sym = b is Value.NatSet || b is Value.IntSet || b is Value.StrSet
+    let a_sq = match a { Value.SeqSet(_) => true, _ => false }
+    let b_sq = match b { Value.SeqSet(_) => true, _ => false }
+    let a_model = match a { Value.Model(_, _) => true, _ => false }
+    let b_model = match b { Value.Model(_, _) => true, _ => false }
+    if a_sq && b_sq { return false }
+    if a_sq { if b_sym || !b_model { return true } }
+    if b_sq { if a_sym || !a_model { return true } }
+    if a_sym && b_sym { return (a is Value.StrSet) != (b is Value.StrSet) }
+    if (a_sym || a_sq) && !(b_sym || b_sq) { return !b_model }
+    if (b_sym || b_sq) && !(a_sym || a_sq) { return !a_model }
+    false
+}
+
+priv fn override_cmp_guard(a: view Value, b: view Value) -> bool fails { EvalError } {
+    if override_cmp_mismatch(a, b) {
+        fail EvalError { message: "Attempted to compare overridden value with non-overridden value" }
+    }
+    true
+}
+
 priv fn eval_eq_plain(m: view Module, left: view Expr, right: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     match fast_equal_exprs(m, env, left, right) {
         .Some(eq) => return outcome(Value.Bool(eq), env),
@@ -16527,6 +16631,7 @@ priv fn eval_eq_plain(m: view Module, left: view Expr, right: view Expr, move en
     let rv = if value_has_lazy(ro.value) { force_value(m, ro.value)? } else { ro.value }
     let guard = interval_eq_guard(lv.clone(), rv.clone())
     if guard.len() > 0 { fail EvalError { message: guard } }
+    let _ = override_cmp_guard(lv.clone(), rv.clone())?
     outcome(Value.Bool(value_eq_relaxed(lv, rv)), ro.env)
 }
 
