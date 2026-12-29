@@ -82,7 +82,7 @@ pub fn with_stack_depth_limit(move m: Module, limit: u64) -> Module {
 
 /// Carry the stack budget over to a derived module whose index was rebuilt
 /// from a local-operator list (LET/LAMBDA scopes).
-pub fn inherit_stack_budget(from: Module, move to: Module) -> Module {
+pub fn inherit_stack_budget(from: view Module, move to: Module) -> Module {
     match from.index.lookup(STACK_BUDGET_KEY) {
         .Some(n) => to.index.insert(STACK_BUDGET_KEY.clone(), n),
         .None => (),
@@ -90,14 +90,14 @@ pub fn inherit_stack_budget(from: Module, move to: Module) -> Module {
     to
 }
 
-priv fn depth_limit_of(m: Module) -> u64 {
+priv fn depth_limit_of(m: view Module) -> u64 {
     match m.index.lookup(STACK_BUDGET_KEY) {
         .Some(n) => if n < 1 { 1u64 } else { n },
         .None => DEPTH_LIMIT_DEFAULT,
     }
 }
 
-priv fn bump_depth(m: Module, move env: Env) -> Env fails { EvalError } {
+priv fn bump_depth(m: view Module, move env: Env) -> Env fails { EvalError } {
     if env.depth >= depth_limit_of(m) {
         fail EvalError { message: "evaluation recursion limit exceeded" }
     }
@@ -156,7 +156,7 @@ priv fn parse_intern_marker(payload: str) -> InternMarker {
     InternMarker { name: mname, deps, toks }
 }
 
-priv fn intern_markers_of(m: Module) -> Vec<InternMarker> {
+priv fn intern_markers_of(m: view Module) -> Vec<InternMarker> {
     let out: Vec<InternMarker> = []
     for payload in m.intern_marks {
         let mi = parse_intern_marker(payload.clone())
@@ -333,7 +333,7 @@ pub fn with_intern_tokens(move m: Module) -> Module {
     with_binop_aliases(work2)
 }
 
-pub fn ensure_intern(m: Module, move env: Env) -> Env {
+pub fn ensure_intern(m: view Module, move env: Env) -> Env {
     if env.intern_ready { return env }
     let e = env
     e.intern_ready = true
@@ -610,7 +610,7 @@ pub fn tok_of(m: view Module, s: str) -> Option<u64> {
     }
 }
 
-pub fn intern_tok(m: Module, move env: Env, s: str) -> (u64, Env) {
+pub fn intern_tok(m: view Module, move env: Env, s: str) -> (u64, Env) {
     match tok_of(m, s) {
         .Some(t) => {
             return (t, env)
@@ -637,7 +637,7 @@ pub fn intern_tok(m: Module, move env: Env, s: str) -> (u64, Env) {
     (t, e)
 }
 
-pub fn model_tok(m: Module, move env: Env, s: str) -> (u64, Env) {
+pub fn model_tok(m: view Module, move env: Env, s: str) -> (u64, Env) {
     let mkey = "$$mtok:${s}"
     match m.index.lookup(mkey) {
         .Some(t) => {
@@ -665,12 +665,12 @@ pub fn model_tok(m: Module, move env: Env, s: str) -> (u64, Env) {
     (t, e)
 }
 
-pub fn make_str(m: Module, move env: Env, s: str) -> (Value, Env) {
+pub fn make_str(m: view Module, move env: Env, s: str) -> (Value, Env) {
     let (t, e2) = intern_tok(m, move env, s.clone())
     (Value.Str(s.clone(), t), e2)
 }
 
-pub fn make_model(m: Module, move env: Env, s: str) -> (Value, Env) {
+pub fn make_model(m: view Module, move env: Env, s: str) -> (Value, Env) {
     let (t, e2) = model_tok(m, move env, s.clone())
     (Value.Model(s.clone(), t), e2)
 }
@@ -892,7 +892,7 @@ priv fn scalar_eq_opt(a: view Value, b: view Value) -> Option<bool> {
     }
 }
 
-priv fn values_equal_forced(m: Module, move lv: Value, move rv: Value) -> bool fails { EvalError } {
+priv fn values_equal_forced(m: view Module, move lv: Value, move rv: Value) -> bool fails { EvalError } {
     let a = if value_has_lazy(lv) { force_value(m, move lv)? } else { lv }
     let b = if value_has_lazy(rv) { force_value(m, move rv)? } else { rv }
     value_eq(a, b)
@@ -1201,18 +1201,12 @@ priv fn fast_bool_view(m: view Module, env: view Env, e: view Expr) -> Option<bo
                 .None => .None,
             },
             BinOp.Lt | BinOp.Le | BinOp.Gt | BinOp.Ge | BinOp.Add | BinOp.Sub | BinOp.Mul | BinOp.Div | BinOp.Mod => {
-                match fast_operand_value(m, env, l) {
-                    .Some(lv) => match fast_operand_value(m, env, r) {
-                        .Some(rv) => match fast_binop_value(op, lv, rv) {
-                            .Some(Value.Bool(b)) => .Some(b),
-                            _ => .None,
-                        },
-                        .None => .None,
-                    },
-                    .None => .None,
+                match fast_binop_operands(m, env, op, l, r) {
+                    .Some(Value.Bool(b)) => .Some(b),
+                    _ => .None,
                 }
             },
-            BinOp.In | BinOp.NotIn => match fast_operand_value(m, env, l) {
+            BinOp.In | BinOp.NotIn => match fast_operand_view(m, env, l) {
                 .Some(lv) => {
                     let mb: Option<Value> = try { member_in_expr_fast(m, lv, r, env)? } catch { EvalError { .. } => .None }
                     match mb {
@@ -1259,16 +1253,18 @@ priv fn canonical_name(env: view Env, name: str) -> str {
 }
 
 priv fn is_module_var(m: view Module, name: str) -> bool {
-    let found = false
+    if m.var_index.len() > 0 {
+        return m.var_index.contains(name)
+    }
     for v in m.vars {
         if v == name {
-            found = true
+            return true
         }
     }
-    found
+    false
 }
 
-priv fn resolve_prime_def(m: Module, name: str) -> str {
+priv fn resolve_prime_def(m: view Module, name: str) -> str {
     match m.index.lookup(name) {
         .Some(i) => {
             let pn = m.defs[i].params.len()
@@ -1319,7 +1315,7 @@ priv fn add_bound(bound: Vec<str>, name: str) -> Vec<str> {
     out
 }
 
-priv fn prime_paths(m: Module, bound: Vec<str>, path: Vec<ExceptPath>) -> Vec<ExceptPath> {
+priv fn prime_paths(m: view Module, bound: Vec<str>, path: Vec<ExceptPath>) -> Vec<ExceptPath> {
     let out: Vec<ExceptPath> = []
     for p in path {
         let pc = p.clone()
@@ -1338,7 +1334,7 @@ priv fn prime_paths(m: Module, bound: Vec<str>, path: Vec<ExceptPath>) -> Vec<Ex
     out.clone()
 }
 
-priv fn prime_subst_depth(m: Module, bound: Vec<str>, e: view Expr, depth: u64) -> Expr {
+priv fn prime_subst_depth(m: view Module, bound: Vec<str>, e: view Expr, depth: u64) -> Expr {
     match e.clone() {
         Expr.Var(n) => {
             if !name_in(bound, n.clone()) && is_module_var(m, n.clone()) {
@@ -1513,7 +1509,7 @@ priv fn prime_subst_depth(m: Module, bound: Vec<str>, e: view Expr, depth: u64) 
     }
 }
 
-priv fn prime_subst(m: Module, bound: Vec<str>, e: view Expr) -> Expr {
+priv fn prime_subst(m: view Module, bound: Vec<str>, e: view Expr) -> Expr {
     prime_subst_depth(m, bound, e, 0)
 }
 
@@ -1557,7 +1553,7 @@ priv fn expr_calls_name(e: Expr, name: str, depth: u64) -> bool {
     }
 }
 
-priv fn expr_mentions_state(m: Module, e: Expr, depth: u64) -> bool {
+priv fn expr_mentions_state(m: view Module, e: Expr, depth: u64) -> bool {
     if depth > 12 { return true }
     match e {
         Expr.Var(n) => {
@@ -1636,7 +1632,7 @@ priv fn push_var(mut out: Vec<str>, name: str) {
     }
 }
 
-priv fn free_vars_paths(m: Module, env: Env, bound: Vec<str>, path: Vec<ExceptPath>, mut out: Vec<str>) {
+priv fn free_vars_paths(m: view Module, env: Env, bound: Vec<str>, path: Vec<ExceptPath>, mut out: Vec<str>) {
     for p in path {
         match p {
             ExceptPath.Index(e) => collect_free_vars(m, env, bound.clone(), e.clone(), mut out),
@@ -1676,7 +1672,7 @@ priv fn cap_has(names: view Vec<str>, name: str) -> bool {
     false
 }
 
-priv fn capture_names(m: Module, env: view Env, bound: view Vec<str>, e: view Expr, mut out: Vec<str>, depth: u64, mut seen: Vec<str>) {
+priv fn capture_names(m: view Module, env: view Env, bound: view Vec<str>, e: view Expr, mut out: Vec<str>, depth: u64, mut seen: Vec<str>) {
     if depth > 24 { return }
     match e {
         Expr.Var(n) => {
@@ -1962,7 +1958,7 @@ priv fn capture_names(m: Module, env: view Env, bound: view Vec<str>, e: view Ex
     }
 }
 
-priv fn capture_qual_name(m: Module, env: view Env, bound: view Vec<str>, qname: str, qargs: Vec<Expr>, mut out: Vec<str>, depth: u64, mut seen: Vec<str>) {
+priv fn capture_qual_name(m: view Module, env: view Env, bound: view Vec<str>, qname: str, qargs: Vec<Expr>, mut out: Vec<str>, depth: u64, mut seen: Vec<str>) {
     if depth > 24 { return }
     if !cap_has(bound, qname.clone()) { cap_name_add(mut out, qname.clone()) }
     for i in 0..qargs.len() {
@@ -2019,7 +2015,7 @@ priv fn ovs_digest(ovs: view Vec<(Value, Value)>) -> str {
     s
 }
 
-priv fn capture_env(m: Module, env: Env, bound: Vec<str>, body: view Expr) -> Env {
+priv fn capture_env(m: view Module, env: Env, bound: Vec<str>, body: view Expr) -> Env {
     let used: Vec<str> = []
     let seen: Vec<str> = []
     capture_names(m, env, bound, body, mut used, 0, mut seen)
@@ -2083,7 +2079,7 @@ priv fn capture_env(m: Module, env: Env, bound: Vec<str>, body: view Expr) -> En
     out
 }
 
-priv fn collect_free_vars(m: Module, env: view Env, bound: view Vec<str>, e: view Expr, mut out: Vec<str>) {
+priv fn collect_free_vars(m: view Module, env: view Env, bound: view Vec<str>, e: view Expr, mut out: Vec<str>) {
     match e {
         Expr.Var(n) => {
             if !name_in(bound, n.clone()) {
@@ -2341,7 +2337,7 @@ priv fn reduce_let_alias(move e: Expr) -> Expr {
     }
 }
 
-priv fn expand_identity(m: Module, e: view Expr) -> Expr {
+priv fn expand_identity(m: view Module, e: view Expr) -> Expr {
     match e {
         Expr.OpCall(name, args) => {
             match m.find(name.clone()) {
@@ -2497,7 +2493,7 @@ priv fn fast_guard_lhs(e: view Expr, param: str) -> Option<str> {
     }
 }
 
-priv fn fast_guard_lit(m: Module, e: view Expr) -> Option<Value> {
+priv fn fast_guard_lit(m: view Module, e: view Expr) -> Option<Value> {
     match e {
         Expr.Str(x) => match tok_of(m, x) {
             .Some(t) => .Some(Value.Str(x.clone(), t)),
@@ -2509,7 +2505,7 @@ priv fn fast_guard_lit(m: Module, e: view Expr) -> Option<Value> {
     }
 }
 
-priv fn fast_guard_atom(m: Module, e: view Expr, param: str) -> Option<(str, i64, Value)> {
+priv fn fast_guard_atom(m: view Module, e: view Expr, param: str) -> Option<(str, i64, Value)> {
     match e {
         Expr.Binary(BinOp.Eq, l, r) => {
             match fast_guard_lhs(l, param.clone()) {
@@ -2578,7 +2574,7 @@ priv fn plan_atom_lits(kind: view Value, lit: view Value) -> Option<Vec<Value>> 
 
 /// If an operator body begins with a pure guard on a state function at the
 /// parameter (the common action-guard shape), return (var, kind, literal).
-priv fn analyze_fast_guard(m: Module, body: view Expr, param: str) -> Option<(str, i64, Value)> {
+priv fn analyze_fast_guard(m: view Module, body: view Expr, param: str) -> Option<(str, i64, Value)> {
     let cur = body.to_owned()
     let names: Vec<str> = []
     let more = true
@@ -2777,7 +2773,180 @@ pub fn with_fast_guards(move m: Module) -> Module {
     m.plan_gd = gd_flags
     m.def_has_prime = cp_flags
     m.def_writes_next = compute_writes_next_flags(m)
+    m.def_single = compute_single_flags(m)
     m
+}
+
+priv fn expr_single_static(m: view Module, flags: view Vec<bool>, e: view Expr, depth: u64) -> bool {
+    if depth > 8 { return false }
+    match e {
+        Expr.Int(_) | Expr.Bool(_) | Expr.Str(_) | Expr.At | Expr.Prime(_) => true,
+        Expr.Var(n) => match find_with_arity_idx(m, n, 0) {
+            .Some(i) => i < flags.len() && flags[i],
+            .None => true,
+        },
+        Expr.Unary(_, x) => expr_single_static(m, flags, x, depth + 1),
+        Expr.Field(b, _) => expr_single_static(m, flags, b, depth + 1),
+        Expr.Apply(f, args) => {
+            if !expr_single_static(m, flags, f, depth + 1) { return false }
+            for a in args { if !expr_single_static(m, flags, a, depth + 1) { return false } }
+            true
+        },
+        Expr.Binary(op, l, r) => {
+            if op is .Or || op is .In || op is .NotIn || op is .Subseteq || op is .Eq || op is .Neq { return false }
+            expr_single_static(m, flags, l, depth + 1) && expr_single_static(m, flags, r, depth + 1)
+        },
+        Expr.If(c, a, b) => expr_single_static(m, flags, c, depth + 1) && expr_single_static(m, flags, a, depth + 1) && expr_single_static(m, flags, b, depth + 1),
+        Expr.Tuple(items) | Expr.SetEnum(items) => {
+            for x in items { if !expr_single_static(m, flags, x, depth + 1) { return false } }
+            true
+        },
+        Expr.Record(fs) => {
+            for f in fs { if !expr_single_static(m, flags, f.1, depth + 1) { return false } }
+            true
+        },
+        Expr.Let(defs, body) => {
+            for d in defs { if !expr_single_static(m, flags, d.2, depth + 1) { return false } }
+            expr_single_static(m, flags, body, depth + 1)
+        },
+        Expr.Case(arms, default) => {
+            for a in arms {
+                if !expr_single_static(m, flags, a.0, depth + 1) || !expr_single_static(m, flags, a.1, depth + 1) { return false }
+            }
+            match default {
+                .Some(d) => expr_single_static(m, flags, d, depth + 1),
+                .None => true,
+            }
+        },
+        Expr.Except(base, updates) => {
+            if !expr_single_static(m, flags, base, depth + 1) { return false }
+            for u in updates { if !expr_single_static(m, flags, u.value, depth + 1) { return false } }
+            true
+        },
+        Expr.Unchanged(_) => true,
+        Expr.OpCall(n, args) => {
+            if n == "__JUNC_OR__" { return false }
+            if n == "__JUNC_AND__" {
+                for a in args { if !expr_single_static(m, flags, a, depth + 1) { return false } }
+                return true
+            }
+            if n.starts_with("__") { return false }
+            for a in args { if !expr_single_static(m, flags, a, depth + 1) { return false } }
+            if is_builtin_op_name(n) && !module_def_is_user(m, n, args.len()) { return false }
+            match find_with_arity_idx(m, n, args.len()) {
+                .Some(i) => i < flags.len() && flags[i],
+                .None => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+pub fn compute_single_flags(m: view Module) -> Vec<bool> {
+    let n = m.defs.len()
+    let flags: Vec<bool> = []
+    for i in 0..n { flags.push(true) }
+    let changed = true
+    let guard: u64 = 0
+    while changed && guard < 32 {
+        changed = false
+        guard += 1
+        for i in 0..n {
+            if flags[i] {
+                if !expr_single_static(m, flags, m.defs[i].body, 0) {
+                    flags[i] = false
+                    changed = true
+                }
+            }
+        }
+    }
+    flags
+}
+
+priv fn expr_single_outcome(m: view Module, env: view Env, e: view Expr, depth: u64) -> bool {
+    if depth > 8 { return false }
+    match e {
+        Expr.Int(_) | Expr.Bool(_) | Expr.Str(_) | Expr.At | Expr.Prime(_) => true,
+        Expr.Var(n) => {
+            if local_index(env, n) is .Some(_) { return true }
+            match op_local_view(env, n) {
+                .Some(op) => match op {
+                    Expr.Lambda(ps, _) => if ps.len() == 0 { expr_single_outcome(m, env, op, depth + 1) } else { false },
+                    _ => expr_single_outcome(m, env, op, depth + 1),
+                },
+                .None => match find_with_arity_idx(m, n, 0) {
+                    .Some(i) => i < m.def_single.len() && m.def_single[i],
+                    .None => true,
+                },
+            }
+        },
+        Expr.Unary(_, x) => expr_single_outcome(m, env, x, depth + 1),
+        Expr.Field(b, _) => expr_single_outcome(m, env, b, depth + 1),
+        Expr.Apply(f, args) => {
+            if !expr_single_outcome(m, env, f, depth + 1) { return false }
+            for a in args { if !expr_single_outcome(m, env, a, depth + 1) { return false } }
+            true
+        },
+        Expr.Binary(op, l, r) => {
+            if op is .Or { return false }
+            if !expr_single_outcome(m, env, l, depth + 1) || !expr_single_outcome(m, env, r, depth + 1) { return false }
+            if op is .Eq || op is .Neq || op is .In || op is .NotIn || op is .Subseteq {
+                if may_bind(m, env, l) || may_bind(m, env, r) { return false }
+            }
+            true
+        },
+        Expr.If(c, a, b) => expr_single_outcome(m, env, c, depth + 1) && expr_single_outcome(m, env, a, depth + 1) && expr_single_outcome(m, env, b, depth + 1),
+        Expr.Tuple(items) | Expr.SetEnum(items) => {
+            for x in items { if !expr_single_outcome(m, env, x, depth + 1) { return false } }
+            true
+        },
+        Expr.Record(fs) => {
+            for f in fs { if !expr_single_outcome(m, env, f.1, depth + 1) { return false } }
+            true
+        },
+        Expr.Let(defs, body) => {
+            for d in defs { if !expr_single_outcome(m, env, d.2, depth + 1) { return false } }
+            expr_single_outcome(m, env, body, depth + 1)
+        },
+        Expr.Case(arms, default) => {
+            for a in arms {
+                if !expr_single_outcome(m, env, a.0, depth + 1) || !expr_single_outcome(m, env, a.1, depth + 1) { return false }
+            }
+            match default {
+                .Some(d) => expr_single_outcome(m, env, d, depth + 1),
+                .None => true,
+            }
+        },
+        Expr.Except(base, updates) => {
+            if !expr_single_outcome(m, env, base, depth + 1) { return false }
+            for u in updates { if !expr_single_outcome(m, env, u.value, depth + 1) { return false } }
+            true
+        },
+        Expr.Unchanged(_) => true,
+        Expr.OpCall(n, args) => {
+            if n == "__JUNC_OR__" { return false }
+            if n == "__JUNC_AND__" {
+                for a in args { if !expr_single_outcome(m, env, a, depth + 1) { return false } }
+                return true
+            }
+            if n.starts_with("__") { return false }
+            for a in args { if !expr_single_outcome(m, env, a, depth + 1) { return false } }
+            match op_local_view(env, n) {
+                .Some(op) => match op {
+                    Expr.Lambda(ps, body) => if ps.len() == args.len() { expr_single_outcome(m, env, body, depth + 1) } else { false },
+                    _ => if args.len() == 0 { expr_single_outcome(m, env, op, depth + 1) } else { false },
+                },
+                .None => {
+                    if is_builtin_op_name(n) && !module_def_is_user(m, n, args.len()) { return false }
+                    match find_with_arity_idx(m, n, args.len()) {
+                        .Some(i) => i < m.def_single.len() && m.def_single[i],
+                        .None => false,
+                    }
+                },
+            }
+        },
+        _ => false,
+    }
 }
 
 priv fn flatten_disjuncts_list(args: view Vec<Expr>, i: u64, move out: Vec<Expr>) -> Vec<Expr> {
@@ -2811,7 +2980,7 @@ priv fn flatten_disjuncts(e: view Expr, move out: Vec<Expr>) -> Vec<Expr> {
     }
 }
 
-priv fn resolve_simple_arg(m: Module, env: Env, args: view Vec<Expr>) -> Option<Value> {
+priv fn resolve_simple_arg(m: view Module, env: Env, args: view Vec<Expr>) -> Option<Value> {
     if args.len() != 1 { return .None }
     match args[0].clone() {
         Expr.Var(an) => {
@@ -2992,7 +3161,7 @@ priv fn func_lookup_view(pairs: view Vec<(Value, Value)>, key: view Value) -> Op
     .None
 }
 
-priv fn eval_disjunction_plan(m: Module, plan: view Value, name: str, args: view Vec<Expr>, env: Env) -> Option<Vec<Outcome>> fails { EvalError } {
+priv fn disjunction_plan_slots(m: view Module, plan: view Value, args: view Vec<Expr>, env: view Env) -> Option<Vec<u64>> {
     let gvar = ""
     let plan_pairs: Option<view Value> = .None
     match plan {
@@ -3015,7 +3184,10 @@ priv fn eval_disjunction_plan(m: Module, plan: view Value, name: str, args: view
         .Some(gv) => match gv {
             Value.Func(pairs) => match func_lookup_view(pairs, av) {
                 .Some(v) => v,
-                .None => return .Some(outcome(Value.Bool(false), env.clone())),
+                .None => {
+                    let none: Vec<u64> = []
+                    return .Some(none)
+                },
             },
             _ => return .None,
         },
@@ -3044,56 +3216,23 @@ priv fn eval_disjunction_plan(m: Module, plan: view Value, name: str, args: view
             lo = mid + 1
         }
     }
+    let slots: Vec<u64> = []
     if found < 0 {
-        let _ = name
-        return .Some(outcome(Value.Bool(false), env.clone()))
+        return .Some(slots)
     }
-    let outs: Vec<Outcome> = []
     match pairs[found.to_u64()].1 {
         Value.Tuple(list) => {
-            if list.len() == 1 {
-                match list[0] {
-                    Value.Int(ci) => {
-                        let cname = m.defs[ci.to_u64()].name.clone()
-                        let sub = eval_op_call(m, cname, args, env.clone())?
-                        let single_true = sub.len() == 1 && (sub[0].value is Value.Bool(true))
-                        if single_true { return .Some(sub) }
-                        for o in move sub {
-                            match o.value {
-                                Value.Bool(true) => outs.push(o),
-                                _ => (),
-                            }
-                        }
-                    },
+            for ci_val in list {
+                match ci_val {
+                    Value.Int(ci) => slots.push(ci.to_u64()),
                     _ => (),
-                }
-            } else {
-                for ci_val in list {
-                    match ci_val {
-                        Value.Int(ci) => {
-                            let cname = m.defs[ci.to_u64()].name.clone()
-                            let sub = eval_op_call(m, cname, args, env.clone())?
-                            for o in move sub {
-                                match o.value {
-                                    Value.Bool(true) => outs.push(o),
-                                    _ => (),
-                                }
-                            }
-                        },
-                        _ => (),
-                    }
                 }
             }
         },
         _ => (),
     }
-    if outs.len() == 0 {
-        let _ = name
-        return .Some(outcome(Value.Bool(false), env.clone()))
-    }
-    .Some(outs)
+    .Some(slots)
 }
-
 priv fn fast_guard_false_at(m: view Module, env: view Env, args: view Vec<Expr>, plan: view Value) -> bool {
     if args.len() != 1 { return false }
     let arg_val: view Value = match args[0] {
@@ -3158,7 +3297,7 @@ priv fn fast_guard_false_at(m: view Module, env: view Env, args: view Vec<Expr>,
     }
 }
 
-priv fn eval_let_eager(m: Module, defs: view Vec<(str, Vec<str>, Expr)>, body: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_let_eager(m: view Module, defs: view Vec<(str, Vec<str>, Expr)>, body: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     let saved = env.clone()
     let ok: Option<Vec<Outcome>> = try {
         let e2 = env
@@ -3201,7 +3340,7 @@ priv fn eval_let_eager(m: Module, defs: view Vec<(str, Vec<str>, Expr)>, body: v
     }
 }
 
-priv fn eval_expr_str(m: Module, s: str, move env: Env) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_expr_str(m: view Module, s: str, move env: Env) -> Vec<Outcome> fails { EvalError } {
     match tok_of(m, s) {
         .Some(t) => outcome(Value.Str(s.clone(), t), env),
         .None => {
@@ -3211,7 +3350,7 @@ priv fn eval_expr_str(m: Module, s: str, move env: Env) -> Vec<Outcome> fails { 
     }
 }
 
-priv fn eval_expr_if(m: Module, cond: view Expr, then_e: view Expr, else_e: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_expr_if(m: view Module, cond: view Expr, then_e: view Expr, else_e: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     let c = eval_single(m, cond, move env)?
     match c.value {
         Value.Bool(true) => eval_expr(m, then_e, c.env)?,
@@ -3220,16 +3359,16 @@ priv fn eval_expr_if(m: Module, cond: view Expr, then_e: view Expr, else_e: view
     }
 }
 
-pub fn eval_expr(m: Module, e: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+pub fn eval_expr(m: view Module, e: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     match e {
         Expr.Int(n) => outcome(Value.Int(n), env),
         Expr.Bool(b) => outcome(Value.Bool(b), env),
-        Expr.Binary(op, left, right) => eval_binary(m, op, left, right, env)?,
-        Expr.Var(name) => eval_var(m, name, env)?,
-        Expr.OpCall(name, args) => eval_op_call(m, name, args, env)?,
-        Expr.Unary(op, inner) => eval_unary(m, op, inner, env)?,
-        Expr.Field(base, name) => eval_field(m, base, name, env)?,
-        Expr.Apply(f, args) => eval_apply(m, f, args, env)?,
+        Expr.Binary(op, left, right) => eval_binary(m, op, left, right, move env)?,
+        Expr.Var(name) => eval_var(m, name, move env)?,
+        Expr.OpCall(name, args) => eval_op_call(m, name, args, move env)?,
+        Expr.Unary(op, inner) => eval_unary(m, op, inner, move env)?,
+        Expr.Field(base, name) => eval_field(m, base, name, move env)?,
+        Expr.Apply(f, args) => eval_apply(m, f, args, move env)?,
         Expr.Str(s) => eval_expr_str(m, s, move env)?,
         Expr.If(cond, then_e, else_e) => eval_expr_if(m, cond, then_e, else_e, move env)?,
         Expr.At => match local_lookup(env, "@") {
@@ -3240,9 +3379,9 @@ pub fn eval_expr(m: Module, e: view Expr, move env: Env) -> Vec<Outcome> fails {
     }
 }
 
-priv fn eval_expr_slow(m: Module, e: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_expr_slow(m: view Module, e: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     match e {
-        Expr.Binary(op, left, right) => eval_binary(m, op, left, right, env)?,
+        Expr.Binary(op, left, right) => eval_binary(m, op, left, right, move env)?,
         Expr.Int(n) => outcome(Value.Int(n), env),
         Expr.Bool(b) => outcome(Value.Bool(b), env),
         Expr.Str(s) => {
@@ -3258,7 +3397,7 @@ priv fn eval_expr_slow(m: Module, e: view Expr, move env: Env) -> Vec<Outcome> f
             .Some(v) => outcome(v, env),
             .None => fail EvalError { message: "'@' is only valid inside an EXCEPT update" },
         },
-        Expr.Var(name) => eval_var(m, name, env)?,
+        Expr.Var(name) => eval_var(m, name, move env)?,
         Expr.Prime(name) => {
             let real = canonical_name(env, resolve_prime_env(m, env, name.clone()))
             if is_module_var(m, real.clone()) || env.next.contains(real) {
@@ -3270,7 +3409,7 @@ priv fn eval_expr_slow(m: Module, e: view Expr, move env: Env) -> Vec<Outcome> f
                 match m.find(name.clone()) {
                     .Some(d) => if d.params.len() == 0 {
                         let primed = prime_subst(m, [], d.body);
-                        eval_expr(m, primed, env)?
+                        eval_expr(m, primed, move env)?
                     } else {
                         fail EvalError { message: "primed variable '$name' is not bound" }
                     },
@@ -3278,11 +3417,11 @@ priv fn eval_expr_slow(m: Module, e: view Expr, move env: Env) -> Vec<Outcome> f
                 }
             }
         },
-        Expr.OpCall(name, args) => eval_op_call(m, name, args, env)?,
-        Expr.Apply(f, args) => eval_apply(m, f, args, env)?,
-        Expr.Field(base, name) => eval_field(m, base, name, env)?,
-        Expr.Unary(op, inner) => eval_unary(m, op, inner, env)?,
-        Expr.Quant(kind, binders, body) => eval_quant(m, kind, binders, body, env)?,
+        Expr.OpCall(name, args) => eval_op_call(m, name, args, move env)?,
+        Expr.Apply(f, args) => eval_apply(m, f, args, move env)?,
+        Expr.Field(base, name) => eval_field(m, base, name, move env)?,
+        Expr.Unary(op, inner) => eval_unary(m, op, inner, move env)?,
+        Expr.Quant(kind, binders, body) => eval_quant(m, kind, binders, body, move env)?,
         Expr.If(cond, then_e, else_e) => {
             let c = eval_single(m, cond, move env)?
             match c.value {
@@ -3301,8 +3440,8 @@ priv fn eval_expr_slow(m: Module, e: view Expr, move env: Env) -> Vec<Outcome> f
             }
             outcome(make_set(vals), cur)
         },
-        Expr.SetFilter(binders, body) => eval_set_filter(m, binders, body, env)?,
-        Expr.SetMap(body, binders) => eval_set_map(m, body, binders, env)?,
+        Expr.SetFilter(binders, body) => eval_set_filter(m, binders, body, move env)?,
+        Expr.SetMap(body, binders) => eval_set_map(m, body, binders, move env)?,
         Expr.Tuple(items) => {
             let vals: Vec<Value> = []
             let cur = env
@@ -3323,10 +3462,10 @@ priv fn eval_expr_slow(m: Module, e: view Expr, move env: Env) -> Vec<Outcome> f
             }
             outcome(make_rec(vals), cur)
         },
-        Expr.FuncCtor(binders, body) => eval_func_ctor(m, binders, body, env)?,
-        Expr.Except(base, updates) => eval_except(m, base, updates, env)?,
-        Expr.Unchanged(inner) => eval_unchanged(m, inner, env)?,
-        Expr.ActionOp(inner, sub) => eval_action_op(m, inner, sub, env)?,
+        Expr.FuncCtor(binders, body) => eval_func_ctor(m, binders, body, move env)?,
+        Expr.Except(base, updates) => eval_except(m, base, updates, move env)?,
+        Expr.Unchanged(inner) => eval_unchanged(m, inner, move env)?,
+        Expr.ActionOp(inner, sub) => eval_action_op(m, inner, sub, move env)?,
         Expr.Let(defs, body) => {
             let let_var_def = match defs[0].2 { Expr.Var(_) => true, _ => false }
             let inst_def = match defs[0].2 { Expr.OpCall(nm, _) => nm == "__INSTANCE__", _ => false }
@@ -3344,7 +3483,7 @@ priv fn eval_expr_slow(m: Module, e: view Expr, move env: Env) -> Vec<Outcome> f
             for d in defs {
                 if d.1.len() > 0 || d.0.contains("!") || contains_prime(d.2) {
                     simple = false
-                } else if simple && expr_writes_next(m, d.2, 0) {
+                } else if simple && expr_writes_next_flag(m, d.2) {
                     simple = false
                 } else if simple {
                     match d.2 { Expr.OpCall(nm, _) => if nm == "__INSTANCE__" { simple = false }, _ => () }
@@ -3394,8 +3533,8 @@ priv fn eval_expr_slow(m: Module, e: view Expr, move env: Env) -> Vec<Outcome> f
                 }
             }
         },
-        Expr.Case(arms, default) => eval_case(m, arms, default, env)?,
-        Expr.FuncSet(domain, codomain) => eval_func_set(m, domain, codomain, env)?,
+        Expr.Case(arms, default) => eval_case(m, arms, default, move env)?,
+        Expr.FuncSet(domain, codomain) => eval_func_set(m, domain, codomain, move env)?,
         Expr.Always(_) => fail EvalError { message: "temporal operator [] cannot be evaluated" },
         Expr.Eventually(_) => fail EvalError { message: "temporal operator <> cannot be evaluated" },
         Expr.Lambda(_, _) => fail EvalError { message: "LAMBDA is only valid as an operator argument" },
@@ -3495,7 +3634,7 @@ priv fn eval_expr_slow(m: Module, e: view Expr, move env: Env) -> Vec<Outcome> f
                 }
             }
         },
-        Expr.ChooseAny(name, body) => eval_choose_any(m, name, body, env)?,
+        Expr.ChooseAny(name, body) => eval_choose_any(m, name, body, move env)?,
         Expr.PrimeExpr(inner) => {
             match inner.clone() {
                 Expr.OpCall(nm, a) => {
@@ -3518,7 +3657,7 @@ priv fn eval_expr_slow(m: Module, e: view Expr, move env: Env) -> Vec<Outcome> f
             let primed = prime_subst(m, [], reduce_let_alias(inner.clone()));
             eval_expr(m, primed, move env)?
         },
-        Expr.RecordSet(fields) => eval_record_set(m, fields, env)?,
+        Expr.RecordSet(fields) => eval_record_set(m, fields, move env)?,
     }
 }
 
@@ -3536,7 +3675,7 @@ priv fn add_cand(mut cands: Vec<Value>, v: Value) {
     }
 }
 
-priv fn try_eval_value(m: Module, e: view Expr, env: Env) -> Option<Value> {
+priv fn try_eval_value(m: view Module, e: view Expr, env: Env) -> Option<Value> {
     let out: Option<Value> = .None
     let r = try {
         let o = eval_single(m, e.clone(), env.clone())?
@@ -3547,7 +3686,7 @@ priv fn try_eval_value(m: Module, e: view Expr, env: Env) -> Option<Value> {
     out
 }
 
-priv fn collect_choose_cands(m: Module, e: view Expr, name: str, env: Env, mut cands: Vec<Value>) {
+priv fn collect_choose_cands(m: view Module, e: view Expr, name: str, env: Env, mut cands: Vec<Value>) {
     match e {
         Expr.Int(n) => add_cand(mut cands, Value.Int(n)),
         Expr.Str(s) => match tok_of(m, s) {
@@ -3618,7 +3757,7 @@ priv fn collect_choose_cands(m: Module, e: view Expr, name: str, env: Env, mut c
     }
 }
 
-priv fn eval_choose_any(m: Module, name: str, body: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_choose_any(m: view Module, name: str, body: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     let cands: Vec<Value> = []
     let x: i64 = 0
     while x <= 8 {
@@ -3641,7 +3780,7 @@ priv fn eval_choose_any(m: Module, name: str, body: view Expr, move env: Env) ->
     fail EvalError { message: "CHOOSE found no satisfying value" }
 }
 
-priv fn apply_local_lambda(m: Module, ps: Vec<str>, body: view Expr, vals: Vec<Value>, move env: Env) -> Vec<Outcome> fails { EvalError } {
+priv fn apply_local_lambda(m: view Module, ps: Vec<str>, body: view Expr, vals: Vec<Value>, move env: Env) -> Vec<Outcome> fails { EvalError } {
     let base_locals = env.locals.len()
     let saved_depth = env.depth
     let e2 = bind_local_values(env, ps, vals)
@@ -3689,7 +3828,7 @@ priv fn value_as_pairs(v: Value) -> Option<Vec<(Value, Value)>> {
     }
 }
 
-priv fn forced_pairs(m: Module, v: Value) -> Option<Vec<(Value, Value)>> fails { EvalError } {
+priv fn forced_pairs(m: view Module, v: Value) -> Option<Vec<(Value, Value)>> fails { EvalError } {
     match v.clone() {
         Value.LazyFunc(_, _, _, _, _, _) | Value.Thunk(_) => value_as_pairs(force_value(m, v.clone())?),
         _ => value_as_pairs(v),
@@ -3729,7 +3868,7 @@ priv fn graph_lookup_idx(items: view Vec<Value>, x: Value) -> Option<u64> {
     found
 }
 
-priv fn graph_parts(m: Module, g: Value) -> Option<(Vec<Value>, Vec<Vec<u64>>, Vec<(Value, Value)>)> fails { EvalError } {
+priv fn graph_parts(m: view Module, g: Value) -> Option<(Vec<Value>, Vec<Vec<u64>>, Vec<(Value, Value)>)> fails { EvalError } {
     let nodes: Vec<Value> = []
     let edges: Vec<(Value, Value)> = []
     let fields: Vec<(str, Value)> = match g {
@@ -4035,7 +4174,7 @@ priv fn apply_binop_value(op: str, a: Value, b: Value) -> Value fails { EvalErro
     fail EvalError { message: "operator '$op' is not supported as an operator argument" }
 }
 
-pub fn apply_operator(m: Module, op: Expr, values: Vec<Value>, env: Env) -> Value fails { EvalError } {
+pub fn apply_operator(m: view Module, op: Expr, values: Vec<Value>, env: Env) -> Value fails { EvalError } {
     match op {
         Expr.Lambda(params, body) => {
             if params.len() != values.len() {
@@ -4168,7 +4307,7 @@ priv fn sort_values(xs: Vec<Value>) -> Vec<Value> {
     out
 }
 
-priv fn eval_record_set(m: Module, fields: Vec<(str, Expr)>, env: Env) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_record_set(m: view Module, fields: Vec<(str, Expr)>, move env: Env) -> Vec<Outcome> fails { EvalError } {
     let field_vals: Vec<(str, Value)> = []
     let cur_env = env.clone()
     let all_finite = true
@@ -4219,7 +4358,7 @@ priv fn eval_record_set(m: Module, fields: Vec<(str, Expr)>, env: Env) -> Vec<Ou
     outcome(make_set(out), cur_env)
 }
 
-priv fn eval_func_set(m: Module, domain: view Expr, codomain: view Expr, env: Env) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_func_set(m: view Module, domain: view Expr, codomain: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     match codomain {
         Expr.SetEnum(items) => if items.len() == 0 {
             let dom_empty = match domain { Expr.SetEnum(ds) => ds.len() == 0, _ => false }
@@ -4276,7 +4415,7 @@ priv fn eval_func_set(m: Module, domain: view Expr, codomain: view Expr, env: En
 /// Evaluate one element of a set map: function sets stay symbolic once they grow
 /// past 64 elements so map results (e.g. `UNION {[1..n -> S] : n \in 1..m}`) do
 /// not materialise every intermediate function set.
-priv fn eval_set_map_elem(m: Module, body: view Expr, env: Env) -> Value fails { EvalError } {
+priv fn eval_set_map_elem(m: view Module, body: view Expr, env: Env) -> Value fails { EvalError } {
     match body {
         Expr.FuncSet(d, c) => {
             match c.clone() {
@@ -4613,7 +4752,7 @@ priv fn member_in_expr_fast(m: view Module, needle: view Value, right: view Expr
     member_in_expr_depth(m, needle, right, env, 0)?
 }
 
-priv fn cartesian_lazy_value(m: Module, e: Expr, env: Env) -> Option<Value> fails { EvalError } {
+priv fn cartesian_lazy_value(m: view Module, e: Expr, env: Env) -> Option<Value> fails { EvalError } {
     let leaves: Vec<Expr> = []
     cartesian_operands(e.clone(), mut leaves)
     if leaves.len() < 2 { return .None }
@@ -4861,7 +5000,7 @@ priv fn member_in_expr_depth(m: view Module, needle: view Value, right: view Exp
     }
 }
 
-priv fn eval_case(m: Module, arms: view Vec<(Expr, Expr)>, default: view Option<Expr>, move env: Env) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_case(m: view Module, arms: view Vec<(Expr, Expr)>, default: view Option<Expr>, move env: Env) -> Vec<Outcome> fails { EvalError } {
     let cur = env
     for ai in 0..arms.len() {
         let arm = arms[ai]
@@ -4884,7 +5023,7 @@ priv fn make_thunk(move expr: Expr, move env: Env) -> Value {
     Value.Thunk(items)
 }
 
-priv fn local_value(m: Module, li: u64, move env: Env) -> Outcome fails { EvalError } {
+priv fn local_value(m: view Module, li: u64, move env: Env) -> Outcome fails { EvalError } {
     let lv = env.locals[li].1.clone()
     match lv {
         Value.Thunk(items) => {
@@ -4902,7 +5041,7 @@ priv fn local_value(m: Module, li: u64, move env: Env) -> Outcome fails { EvalEr
     }
 }
 
-priv fn eval_var(m: Module, name: str, move env: Env) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_var(m: view Module, name: str, move env: Env) -> Vec<Outcome> fails { EvalError } {
     if local_index(env, name) is .Some(li) {
         let lv = env.locals[li].1.clone()
         match lv {
@@ -5005,7 +5144,7 @@ priv fn eval_var(m: Module, name: str, move env: Env) -> Vec<Outcome> fails { Ev
     }
 }
 
-priv fn bag_combine(m: Module, a: Value, b: Value, union_mode: bool) -> Value fails { EvalError } {
+priv fn bag_combine(m: view Module, a: Value, b: Value, union_mode: bool) -> Value fails { EvalError } {
     let pa = match forced_pairs(m, a.clone())? { .Some(pairs) => pairs, .None => fail EvalError { message: "bag operation requires a bag" } }
     let pb = match forced_pairs(m, b.clone())? { .Some(pairs) => pairs, .None => fail EvalError { message: "bag operation requires a bag" } }
     let keys: Vec<Value> = []
@@ -5348,7 +5487,7 @@ priv fn split_names(name: str) -> Vec<str> {
 }
 
 
-priv fn contains_value(m: Module, items: Vec<Value>, v: Value) -> bool fails { EvalError } {
+priv fn contains_value(m: view Module, items: Vec<Value>, v: Value) -> bool fails { EvalError } {
     let ev = match v {
         Value.LazyFunc(_, _, _, _, _, _) | Value.Thunk(_) => force_value(m, v.clone())?,
         _ => v.clone(),
@@ -5678,7 +5817,7 @@ priv fn flatten_product(v: Value) -> Option<Vec<Value>> {
     }
 }
 
-priv fn set_subseteq(m: Module, a: Value, b: Value) -> bool fails { EvalError } {
+priv fn set_subseteq(m: view Module, a: Value, b: Value) -> bool fails { EvalError } {
     match a.clone() {
         Value.Set(items) => {
             let ok = true
@@ -5764,7 +5903,7 @@ priv fn set_subseteq(m: Module, a: Value, b: Value) -> bool fails { EvalError } 
     }
 }
 
-priv fn set_intersect_symbolic(m: Module, a: Value, b: Value) -> Value fails { EvalError } {
+priv fn set_intersect_symbolic(m: view Module, a: Value, b: Value) -> Value fails { EvalError } {
     match (a.clone(), b.clone()) {
         (Value.SeqSet(x), Value.SeqSet(y)) => return Value.SeqSet(set_intersect_symbolic(m, x, y)?),
         (Value.Powerset(x), Value.Powerset(y)) => return Value.Powerset(set_intersect_symbolic(m, x, y)?),
@@ -5897,7 +6036,7 @@ priv fn values_all_strs(v: view Value) -> bool {
     }
 }
 
-priv fn set_union_value(m: Module, a: Value, b: Value) -> Value fails { EvalError } {
+priv fn set_union_value(m: view Module, a: Value, b: Value) -> Value fails { EvalError } {
     match (a.clone(), b.clone()) {
         (Value.Set(xs), Value.Set(ys)) => Value.Set(merge_sorted_values(xs, ys)),
         (Value.IntSet, _) => if values_all_ints(b.clone()) { Value.IntSet } else { Value.UnionSet(a.clone(), b.clone()) },
@@ -5917,7 +6056,7 @@ priv fn set_union_value(m: Module, a: Value, b: Value) -> Value fails { EvalErro
     }
 }
 
-priv fn set_diff_value(m: Module, a: Value, b: Value) -> Value fails { EvalError } {
+priv fn set_diff_value(m: view Module, a: Value, b: Value) -> Value fails { EvalError } {
     match (a.clone(), b.clone()) {
         (Value.Set(xs), Value.Set(ys)) => Value.Set(diff_sorted_values(xs, ys)),
         (Value.Set(xs), _) => {
@@ -6009,7 +6148,7 @@ priv fn op_local_arity(env: view Env, name: str, n: u64) -> Option<Expr> {
     .None
 }
 
-priv fn eval_local_let(m: Module, defs: view Vec<(str, Vec<str>, Expr)>, body: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_local_let(m: view Module, defs: view Vec<(str, Vec<str>, Expr)>, body: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     let base = env.oplocals.len()
     let base_aliases = env.aliases.len()
     let saved_locals = env.locals.clone()
@@ -6075,7 +6214,7 @@ priv fn eval_local_let(m: Module, defs: view Vec<(str, Vec<str>, Expr)>, body: v
     out
 }
 
-priv fn eval_let_module(m: Module, defs: Vec<(str, Vec<str>, Expr)>, body: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_let_module(m: view Module, defs: Vec<(str, Vec<str>, Expr)>, body: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     let local_defs: Vec<Def> = []
     for d in defs {
         local_defs.push(Def { name: d.0.clone(), params: d.1.clone(), body: d.2.clone() })
@@ -6092,7 +6231,7 @@ priv fn eval_let_module(m: Module, defs: Vec<(str, Vec<str>, Expr)>, body: view 
             }
         }
     }
-    let extended = Module { name: m.name.clone(), vars: m.vars.clone(), defs: local_defs, extends: [], instances: [], constants: m.constants.clone(), intern_marks: m.intern_marks.clone(), index: idx, tok_index: m.tok_index.clone(), assumes: m.assumes.clone(), binop_aliases: m.binop_aliases.clone(), plan_fg: m.plan_fg.clone(), plan_gd: m.plan_gd.clone(), plan_fg_v: m.plan_fg_v.clone(), plan_gd_v: m.plan_gd_v.clone(), def_binds_next: m.def_binds_next.clone(), def_has_prime: m.def_has_prime.clone() }
+    let extended = Module { name: m.name.clone(), vars: m.vars.clone(), var_index: m.var_index.clone(), defs: local_defs, extends: [], instances: [], constants: m.constants.clone(), intern_marks: m.intern_marks.clone(), index: idx, tok_index: m.tok_index.clone(), assumes: m.assumes.clone(), binop_aliases: m.binop_aliases.clone(), plan_fg: m.plan_fg.clone(), plan_gd: m.plan_gd.clone(), plan_fg_v: m.plan_fg_v.clone(), plan_gd_v: m.plan_gd_v.clone(), def_binds_next: m.def_binds_next.clone(), def_has_prime: m.def_has_prime.clone(), def_single: m.def_single.clone() }
     let extended = with_arity_indexes(extended)
     extended.def_writes_next = compute_writes_next_flags(extended)
     match m.index.lookup(STACK_BUDGET_KEY) {
@@ -6156,7 +6295,7 @@ priv fn last_segment(name: str) -> str {
     out.clone()
 }
 
-priv fn alias_module_name(m: Module, base: str) -> Option<str> {
+priv fn alias_module_name(m: view Module, base: str) -> Option<str> {
     for inst in m.instances {
         if inst.alias == base {
             return .Some(inst.module.clone())
@@ -6169,14 +6308,14 @@ priv fn is_standard_base(name: str) -> bool {
     is_standard_module_name(name.clone())
 }
 
-priv fn module_def_is_user(m: Module, name: str, arity: u64) -> bool {
+priv fn module_def_is_user(m: view Module, name: str, arity: u64) -> bool {
     match find_with_arity_idx(m, name, arity) {
         .Some(i) => !m.defs[i].stdlib,
         .None => false,
     }
 }
 
-priv fn eval_qualified_call(m: Module, head: view Expr, field: str, args: view Vec<Expr>, move env: Env) -> Option<Vec<Outcome>> fails { EvalError } {
+priv fn eval_qualified_call(m: view Module, head: view Expr, field: str, args: view Vec<Expr>, move env: Env) -> Option<Vec<Outcome>> fails { EvalError } {
     let full = Expr.OpCall("!".clone(), [head.to_owned(), Expr.Str(field.clone())])
     match flatten_qual_call(full) {
         .Some((name, fargs)) => {
@@ -6390,7 +6529,7 @@ priv fn find_local_op_lambda(e: view Expr, sel: str) -> Option<Expr> {
     }
 }
 
-priv fn lift_selector_operator(m: Module, x: Expr) -> Option<Expr> {
+priv fn lift_selector_operator(m: view Module, x: Expr) -> Option<Expr> {
     match x.clone() {
         Expr.Lambda(_, _) => .Some(x.clone()),
         Expr.FuncCtor(binders, body) => .Some(Expr.Lambda(binder_names(binders), body.clone())),
@@ -6407,7 +6546,7 @@ priv fn prefix_names(pre: Vec<str>, rest: Vec<str>) -> Vec<str> {
     out
 }
 
-priv fn strip_to_lambda(m: Module, e: view Expr, depth: u64) -> (Vec<str>, Expr) {
+priv fn strip_to_lambda(m: view Module, e: view Expr, depth: u64) -> (Vec<str>, Expr) {
     if depth > 24 { return ([], e.to_owned()) }
     match e {
         Expr.OpCall(n, a) => {
@@ -6502,7 +6641,7 @@ priv fn flatten_sel_chain(e: view Expr) -> Option<(Expr, Vec<str>)> {
     }
 }
 
-priv fn finish_lambda_expr(m: Module, e: view Expr, names: view Vec<str>, depth: u64) -> (Vec<str>, Expr) {
+priv fn finish_lambda_expr(m: view Module, e: view Expr, names: view Vec<str>, depth: u64) -> (Vec<str>, Expr) {
     let out: Vec<str> = []
     for x in names { out.push(x.clone()) }
     let cur = e.to_owned()
@@ -6535,7 +6674,7 @@ priv fn finish_lambda_expr(m: Module, e: view Expr, names: view Vec<str>, depth:
     (out, cur)
 }
 
-priv fn traverse_sel_lambda(m: Module, e: view Expr, sels: view Vec<str>, names: view Vec<str>, depth: u64) -> Option<(Vec<str>, Expr)> {
+priv fn traverse_sel_lambda(m: view Module, e: view Expr, sels: view Vec<str>, names: view Vec<str>, depth: u64) -> Option<(Vec<str>, Expr)> {
     if depth > 32 { return .None }
     if sels.len() == 0 {
         let fin = finish_lambda_expr(m, e, names, 0)
@@ -6625,7 +6764,7 @@ priv fn expand_lambda_def(d: Def, bargs: view Vec<Expr>) -> (Vec<str>, Expr) {
     (params, body)
 }
 
-priv fn chain_lambda(m: Module, a: view Expr) -> Option<Expr> {
+priv fn chain_lambda(m: view Module, a: view Expr) -> Option<Expr> {
     let flat = flatten_sel_chain(a)?
     let (base, sels) = flat
     if sels.len() < 1 { return .None }
@@ -6690,7 +6829,7 @@ priv fn chain_lambda(m: Module, a: view Expr) -> Option<Expr> {
     .None
 }
 
-priv fn selector_operator_arg(m: Module, a: view Expr) -> Option<Expr> {
+priv fn selector_operator_arg(m: view Module, a: view Expr) -> Option<Expr> {
     match a {
         Expr.OpCall(n, args) => {
             if n == "!" && args.len() == 2 {
@@ -7181,7 +7320,7 @@ priv fn simple_arg_value(m: view Module, env: view Env, a: view Expr) -> Option<
     }
 }
 
-priv fn eval_op_call_generic(m: Module, name: str, args: view Vec<Expr>, move env: Env) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_op_call_generic(m: view Module, name: str, args: view Vec<Expr>, move env: Env) -> Vec<Outcome> fails { EvalError } {
     if (name == "\\land" || name == "/\\") && args.len() == 2 {
         let lo = eval_single(m, args[0], env)?
         if lo.value is Value.Bool(false) { return outcome(Value.Bool(false), lo.env) }
@@ -7421,7 +7560,7 @@ priv fn is_builtin_op_name(name: str) -> bool {
 }
 
 
-priv fn tlc_cache_const(m: Module, e: view Expr, env: view Env, depth: u64) -> bool {
+priv fn tlc_cache_const(m: view Module, e: view Expr, env: view Env, depth: u64) -> bool {
     if depth > 8 { return false }
     match e {
         Expr.Int(_) | Expr.Bool(_) | Expr.Str(_) => true,
@@ -7753,7 +7892,7 @@ priv fn scope_wrap(enc: view Expr, move body: Expr) -> Expr {
     Expr.OpCall("__SCOPE__", [enc.to_owned(), body])
 }
 
-priv fn select_pos_expr(m: Module, e: view Expr, sel: str) -> Option<Expr> {
+priv fn select_pos_expr(m: view Module, e: view Expr, sel: str) -> Option<Expr> {
     match e {
         Expr.OpCall(n, a) => {
             if n == "__LABEL__" && a.len() == 2 {
@@ -7938,7 +8077,7 @@ priv fn select_pos_expr(m: Module, e: view Expr, sel: str) -> Option<Expr> {
     }
 }
 
-priv fn select_label_or_name(m: Module, e: view Expr, sel: str) -> Option<Expr> {
+priv fn select_label_or_name(m: view Module, e: view Expr, sel: str) -> Option<Expr> {
     match e {
         Expr.OpCall(n, a) => {
             if n == "__SCOPE__" && a.len() == 2 {
@@ -7992,7 +8131,7 @@ priv fn binder_names(binders: view Vec<Binder>) -> Vec<str> {
     names
 }
 
-priv fn select_with_args(m: Module, e: view Expr, args: view Vec<Expr>) -> Option<Expr> {
+priv fn select_with_args(m: view Module, e: view Expr, args: view Vec<Expr>) -> Option<Expr> {
     match e {
         Expr.OpCall(n, a) => {
             if n == "__LABEL__" && a.len() == 2 {
@@ -8055,7 +8194,7 @@ priv fn match_local_def_args(defs: view Vec<(str, Vec<str>, Expr)>, sel: str, ar
     .None
 }
 
-priv fn select_local_op_with_args(m: Module, e: view Expr, sel: str, args: view Vec<Expr>) -> Option<Expr> {
+priv fn select_local_op_with_args(m: view Module, e: view Expr, sel: str, args: view Vec<Expr>) -> Option<Expr> {
     match e {
         Expr.OpCall(n, a) => {
             if n == "__LABEL__" && a.len() == 2 {
@@ -8156,7 +8295,7 @@ priv fn select_local_op_with_args(m: Module, e: view Expr, sel: str, args: view 
     }
 }
 
-priv fn resolve_sel_target(m: Module, e: view Expr, depth: u64) -> Expr {
+priv fn resolve_sel_target(m: view Module, e: view Expr, depth: u64) -> Expr {
     if depth > 24 { return e.to_owned() }
     match e {
         Expr.Var(n) => {
@@ -8238,7 +8377,7 @@ priv fn resolve_sel_target(m: Module, e: view Expr, depth: u64) -> Expr {
     }
 }
 
-priv fn resolve_sel_head(m: Module, e: view Expr, depth: u64) -> Expr {
+priv fn resolve_sel_head(m: view Module, e: view Expr, depth: u64) -> Expr {
     if depth > 24 { return e.to_owned() }
     match e {
         Expr.Var(n) => {
@@ -8262,7 +8401,7 @@ priv fn resolve_sel_head(m: Module, e: view Expr, depth: u64) -> Expr {
     }
 }
 
-priv fn find_qualified_variants(m: Module, name: str) -> Option<Def> {
+priv fn find_qualified_variants(m: view Module, name: str) -> Option<Def> {
     match m.find(name.clone()) {
         .Some(d) => return .Some(d),
         .None => (),
@@ -8290,7 +8429,7 @@ priv fn find_qualified_variants(m: Module, name: str) -> Option<Def> {
     .None
 }
 
-priv fn resolve_qualified_flat(m: Module, e: view Expr) -> Option<Expr> {
+priv fn resolve_qualified_flat(m: view Module, e: view Expr) -> Option<Expr> {
     match flatten_qual_call(e) {
         .Some((qname, qargs)) => {
             if qname.ends_with("!TLCGet") || qname.ends_with("!TLCSet") || qname.ends_with("!TLCGetAndSet") || qname.ends_with("!TLCGetOrDefault") || qname.ends_with("!TLCCache") {
@@ -8316,7 +8455,7 @@ priv fn resolve_qualified_flat(m: Module, e: view Expr) -> Option<Expr> {
     }
 }
 
-priv fn resolve_selector_expr(m: Module, e: view Expr, depth: u64) -> Option<Expr> {
+priv fn resolve_selector_expr(m: view Module, e: view Expr, depth: u64) -> Option<Expr> {
     if depth > 32 { return .None }
     match e {
         Expr.OpCall(nm, a) => {
@@ -8411,7 +8550,7 @@ priv fn resolve_selector_expr(m: Module, e: view Expr, depth: u64) -> Option<Exp
     }
 }
 
-priv fn eval_op_call(m: Module, name: str, args: view Vec<Expr>, move env: Env) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_op_call(m: view Module, name: str, args: view Vec<Expr>, move env: Env) -> Vec<Outcome> fails { EvalError } {
     if name == "__ACTION_SUB__" && args.len() == 2 {
         return eval_action_sub(m, args[0], args[1], move env)?
     }
@@ -8589,8 +8728,40 @@ priv fn eval_op_call(m: Module, name: str, args: view Vec<Expr>, move env: Env) 
                     let has_gd = fi < m.plan_gd.len() && m.plan_gd[fi]
                     if has_gd && fi < m.plan_gd_v.len() {
                         let dplan = m.plan_gd_v[fi]
-                        match eval_disjunction_plan(m, dplan, name.clone(), args, env)? {
-                            .Some(outs) => return outs,
+                        match disjunction_plan_slots(m, dplan, args, env) {
+                            .Some(slots) => {
+                                if slots.len() == 0 { return outcome(Value.Bool(false), move env) }
+                                if slots.len() == 1 {
+                                    let cname = m.defs[slots[0]].name.clone()
+                                    let sub = eval_op_call(m, cname, args, move env)?
+                                    let outs: Vec<Outcome> = []
+                                    let fenv: Option<Env> = .None
+                                    for o in move sub {
+                                        match o.value {
+                                            Value.Bool(true) => outs.push(o),
+                                            _ => { fenv = .Some(o.env) },
+                                        }
+                                    }
+                                    if outs.len() > 0 { return outs }
+                                    match fenv {
+                                        .Some(e) => return outcome(Value.Bool(false), e),
+                                        .None => fail EvalError { message: "disjunction candidate produced no outcome" },
+                                    }
+                                }
+                                let outs: Vec<Outcome> = []
+                                for si in slots {
+                                    let cname = m.defs[si].name.clone()
+                                    let sub = eval_op_call(m, cname, args, env.clone())?
+                                    for o in move sub {
+                                        match o.value {
+                                            Value.Bool(true) => outs.push(o),
+                                            _ => (),
+                                        }
+                                    }
+                                }
+                                if outs.len() == 0 { return outcome(Value.Bool(false), move env) }
+                                return outs
+                            },
                             .None => (),
                         }
                     }
@@ -9377,7 +9548,7 @@ priv fn lambda_singleton_union(e: view Expr) -> Option<(str, str)> {
     }
 }
 
-priv fn prop_random_set_value(m: Module, sv: Value, idx: i64) -> Option<Value> fails { EvalError } {
+priv fn prop_random_set_value(m: view Module, sv: Value, idx: i64) -> Option<Value> fails { EvalError } {
     match sv.clone() {
         Value.Set(items) => {
             if idx >= 0 && idx < items.len().to_i64() {
@@ -9462,7 +9633,7 @@ priv fn prop_random_set_value(m: Module, sv: Value, idx: i64) -> Option<Value> f
     }
 }
 
-priv fn prop_card_i64(m: Module, v: Value) -> Option<i64> fails { EvalError } {
+priv fn prop_card_i64(m: view Module, v: Value) -> Option<i64> fails { EvalError } {
     match v.clone() {
         Value.Set(items) => .Some(items.len().to_i64()),
         Value.Interval(lo, hi) => .Some(if hi < lo { 0 } else { hi - lo + 1 }),
@@ -9524,7 +9695,7 @@ priv fn prop_card_i64(m: Module, v: Value) -> Option<i64> fails { EvalError } {
     }
 }
 
-priv fn prop_random_subset_values(m: Module, k: i64, sv: Value) -> Vec<Value> fails { EvalError } {
+priv fn prop_random_subset_values(m: view Module, k: i64, sv: Value) -> Vec<Value> fails { EvalError } {
     let out: Vec<Value> = []
     if k <= 0 || set_known_empty(sv) {
         return out
@@ -9548,7 +9719,7 @@ priv fn prop_random_subset_values(m: Module, k: i64, sv: Value) -> Vec<Value> fa
     out
 }
 
-priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move env: Env) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_builtin_op_call(m: view Module, name: str, args: view Vec<Expr>, move env: Env) -> Vec<Outcome> fails { EvalError } {
     if name == "RandomSubset" && args.len() == 2 {
         let ko = eval_single(m, args[0], env)?
         let k = match ko.value {
@@ -11864,7 +12035,7 @@ priv fn local_thunk_at(env: view Env, a: view Expr) -> Option<Value> {
     }
 }
 
-priv fn bind_call_args(m: Module, idx: u64, args: view Vec<Expr>, move env: Env) -> Env fails { EvalError } {
+priv fn bind_call_args(m: view Module, idx: u64, args: view Vec<Expr>, move env: Env) -> Env fails { EvalError } {
     let nparams = m.defs[idx].params.len()
     let simple = args.len() == nparams
     if simple {
@@ -12009,7 +12180,7 @@ priv fn bind_call_args(m: Module, idx: u64, args: view Vec<Expr>, move env: Env)
     cur
 }
 
-fn eval_single(m: Module, e: view Expr, move env: Env) -> Outcome fails { EvalError } {
+fn eval_single(m: view Module, e: view Expr, move env: Env) -> Outcome fails { EvalError } {
     match e {
         Expr.Int(n) => Outcome { value: Value.Int(n), env },
         Expr.Bool(b) => Outcome { value: Value.Bool(b), env },
@@ -12028,12 +12199,12 @@ fn eval_single(m: Module, e: view Expr, move env: Env) -> Outcome fails { EvalEr
         Expr.Tuple(items) => eval_single_tuple(m, items, move env)?,
         Expr.SetEnum(items) => eval_single_setenum(m, items, move env)?,
         Expr.Record(fields) => eval_single_record(m, fields, move env)?,
-        Expr.Except(base, updates) => eval_except_single(m, base, updates, env)?,
+        Expr.Except(base, updates) => eval_except_single(m, base, updates, move env)?,
         other => eval_single_slow(m, other, move env)?,
     }
 }
 
-priv fn eval_single_str(m: Module, s: str, move env: Env) -> Outcome fails { EvalError } {
+priv fn eval_single_str(m: view Module, s: str, move env: Env) -> Outcome fails { EvalError } {
     match tok_of(m, s) {
         .Some(t) => Outcome { value: Value.Str(s.clone(), t), env },
         .None => {
@@ -12043,7 +12214,7 @@ priv fn eval_single_str(m: Module, s: str, move env: Env) -> Outcome fails { Eva
     }
 }
 
-priv fn eval_single_var(m: Module, name: str, move env: Env) -> Outcome fails { EvalError } {
+priv fn eval_single_var(m: view Module, name: str, move env: Env) -> Outcome fails { EvalError } {
     let nm = name
     if local_index(env, nm) is .Some(li) {
         return local_value(m, li, move env)?
@@ -12064,7 +12235,7 @@ priv fn eval_single_var(m: Module, name: str, move env: Env) -> Outcome fails { 
     eval_single_slow(m, Expr.Var(nm.clone()), move env)?
 }
 
-priv fn eval_single_prime(m: Module, name: str, move env: Env) -> Outcome fails { EvalError } {
+priv fn eval_single_prime(m: view Module, name: str, move env: Env) -> Outcome fails { EvalError } {
     let nm = canonical_name(env, resolve_prime_env(m, env, name))
     if is_module_var(m, nm) || env.next.contains(nm) {
         match env.next.lookup(nm) {
@@ -12075,7 +12246,7 @@ priv fn eval_single_prime(m: Module, name: str, move env: Env) -> Outcome fails 
         match m.find(name) {
             .Some(d) => if d.params.len() == 0 {
                 let primed = prime_subst(m, [], d.body);
-                eval_single(m, primed, env)?
+                eval_single(m, primed, move env)?
             } else {
                 fail EvalError { message: "primed variable '$nm' is not bound" }
             },
@@ -12084,7 +12255,7 @@ priv fn eval_single_prime(m: Module, name: str, move env: Env) -> Outcome fails 
     }
 }
 
-priv fn eval_single_unary(m: Module, op: UnOp, inner: view Expr, move env: Env) -> Outcome fails { EvalError } {
+priv fn eval_single_unary(m: view Module, op: UnOp, inner: view Expr, move env: Env) -> Outcome fails { EvalError } {
     let o = eval_single(m, inner, move env)?
     let v = match op {
         UnOp.Neg => match o.value {
@@ -12099,7 +12270,7 @@ priv fn eval_single_unary(m: Module, op: UnOp, inner: view Expr, move env: Env) 
     Outcome { value: v, env: o.env }
 }
 
-priv fn eval_single_binary(m: Module, op: BinOp, left: view Expr, right: view Expr, e: view Expr, move env: Env) -> Outcome fails { EvalError } {
+priv fn eval_single_binary(m: view Module, op: BinOp, left: view Expr, right: view Expr, e: view Expr, move env: Env) -> Outcome fails { EvalError } {
     match binop_alias_def(m, op) {
         .Some(idx) => {
             let a: Vec<Expr> = []
@@ -12125,16 +12296,38 @@ priv fn eval_single_binary(m: Module, op: BinOp, left: view Expr, right: view Ex
             .None => (),
         }
     }
+    if op is .And && expr_single_outcome(m, env, left, 0) && expr_single_outcome(m, env, right, 0) {
+        let lo = eval_single(m, left, move env)?
+        match lo.value {
+            Value.Bool(false) => return Outcome { value: Value.Bool(false), env: lo.env },
+            Value.Bool(true) => {
+                let ro = eval_single(m, right, lo.env)?
+                match ro.value {
+                    Value.Bool(_) => return Outcome { value: ro.value, env: ro.env },
+                    _ => fail EvalError { message: "/\\ requires booleans" },
+                }
+            },
+            _ => fail EvalError { message: "/\\ requires booleans" },
+        }
+    }
+    if op is .Implies && expr_single_outcome(m, env, left, 0) && expr_single_outcome(m, env, right, 0) {
+        let lo = eval_single(m, left, move env)?
+        match lo.value {
+            Value.Bool(false) => return Outcome { value: Value.Bool(true), env: lo.env },
+            Value.Bool(true) => {
+                let ro = eval_single(m, right, lo.env)?
+                match ro.value {
+                    Value.Bool(_) => return Outcome { value: ro.value, env: ro.env },
+                    _ => fail EvalError { message: "=> requires booleans" },
+                }
+            },
+            _ => fail EvalError { message: "=> requires booleans" },
+        }
+    }
     if op is .Add || op is .Sub || op is .Mul || op is .Div || op is .Mod
        || op is .Lt || op is .Le || op is .Gt || op is .Ge {
-        match fast_operand_value(m, env, left) {
-            .Some(lv) => match fast_operand_value(m, env, right) {
-                .Some(rv) => match fast_binop_value(op, lv, rv) {
-                    .Some(v) => return Outcome { value: v, env },
-                    .None => (),
-                },
-                .None => (),
-            },
+        match fast_binop_operands(m, env, op, left, right) {
+            .Some(v) => return Outcome { value: v, env },
             .None => (),
         }
     }
@@ -12203,7 +12396,7 @@ priv fn eval_single_binary(m: Module, op: BinOp, left: view Expr, right: view Ex
     }
 }
 
-priv fn eval_single_field(m: Module, base: view Expr, name: str, e: view Expr, move env: Env) -> Outcome fails { EvalError } {
+priv fn eval_single_field(m: view Module, base: view Expr, name: str, e: view Expr, move env: Env) -> Outcome fails { EvalError } {
     match fast_operand_value(m, env, e) {
         .Some(fv) => return Outcome { value: fv, env },
         .None => (),
@@ -12237,7 +12430,7 @@ priv fn eval_single_field(m: Module, base: view Expr, name: str, e: view Expr, m
     Outcome { value: v, env: bo.env }
 }
 
-priv fn eval_single_apply(m: Module, f: view Expr, args: view Vec<Expr>, e: view Expr, move env: Env) -> Outcome fails { EvalError } {
+priv fn eval_single_apply(m: view Module, f: view Expr, args: view Vec<Expr>, e: view Expr, move env: Env) -> Outcome fails { EvalError } {
     match fast_operand_value(m, env, e) {
         .Some(av) => return Outcome { value: av, env },
         .None => (),
@@ -12283,7 +12476,7 @@ priv fn eval_single_apply(m: Module, f: view Expr, args: view Vec<Expr>, e: view
     eval_single_slow(m, e, move env)?
 }
 
-priv fn eval_single_if(m: Module, cond: view Expr, then_e: view Expr, else_e: view Expr, move env: Env) -> Outcome fails { EvalError } {
+priv fn eval_single_if(m: view Module, cond: view Expr, then_e: view Expr, else_e: view Expr, move env: Env) -> Outcome fails { EvalError } {
     let c = eval_single(m, cond, move env)?
     match c.value {
         Value.Bool(true) => eval_single(m, then_e, c.env)?,
@@ -12292,7 +12485,7 @@ priv fn eval_single_if(m: Module, cond: view Expr, then_e: view Expr, else_e: vi
     }
 }
 
-priv fn eval_single_tuple(m: Module, items: view Vec<Expr>, move env: Env) -> Outcome fails { EvalError } {
+priv fn eval_single_tuple(m: view Module, items: view Vec<Expr>, move env: Env) -> Outcome fails { EvalError } {
     let vals: Vec<Value> = []
     let cur = env
     for i in 0..items.len() {
@@ -12303,7 +12496,7 @@ priv fn eval_single_tuple(m: Module, items: view Vec<Expr>, move env: Env) -> Ou
     Outcome { value: Value.Tuple(vals), env: cur }
 }
 
-priv fn eval_single_setenum(m: Module, items: view Vec<Expr>, move env: Env) -> Outcome fails { EvalError } {
+priv fn eval_single_setenum(m: view Module, items: view Vec<Expr>, move env: Env) -> Outcome fails { EvalError } {
     let vals: Vec<Value> = []
     let cur = env
     for i in 0..items.len() {
@@ -12314,7 +12507,7 @@ priv fn eval_single_setenum(m: Module, items: view Vec<Expr>, move env: Env) -> 
     Outcome { value: make_set(vals), env: cur }
 }
 
-priv fn eval_single_record(m: Module, fields: view Vec<(str, Expr)>, move env: Env) -> Outcome fails { EvalError } {
+priv fn eval_single_record(m: view Module, fields: view Vec<(str, Expr)>, move env: Env) -> Outcome fails { EvalError } {
     let vals: Vec<(str, Value)> = []
     let cur = env
     for i in 0..fields.len() {
@@ -12467,13 +12660,17 @@ priv fn expr_writes_next(m: view Module, e: view Expr, depth: u64) -> bool {
         Expr.Int(_) | Expr.Bool(_) | Expr.Str(_) | Expr.At => false,
         Expr.Prime(_) => true,
         Expr.Var(n) => match m.index.lookup(n) {
-            .Some(i) => if m.defs[i].params.len() == 0 { expr_writes_next(m, m.defs[i].body, depth + 1) } else { false },
+            .Some(i) => if m.defs[i].params.len() == 0 {
+                if i < m.def_writes_next.len() { m.def_writes_next[i] } else { expr_writes_next(m, m.defs[i].body, depth + 1) }
+            } else { false },
             .None => false,
         },
         Expr.OpCall(n, args) => {
             for a in args { if expr_writes_next(m, a, depth + 1) { return true } }
             match find_with_arity_idx(m, n, args.len()) {
-                .Some(i) => if i < m.defs.len() && m.defs[i].params.len() == args.len() { expr_writes_next(m, m.defs[i].body, depth + 1) } else { false },
+                .Some(i) => if i < m.defs.len() && m.defs[i].params.len() == args.len() {
+                    if i < m.def_writes_next.len() { m.def_writes_next[i] } else { expr_writes_next(m, m.defs[i].body, depth + 1) }
+                } else { false },
                 .None => false,
             }
         },
@@ -12769,10 +12966,10 @@ priv fn resolve_prime_env(m: view Module, env: view Env, name: str) -> str {
             cur = nxt
             guard += 1
         } else {
-            match op_local_lookup(env, cur) {
+            match op_local_view(env, cur) {
                 .Some(op) => match op {
                     Expr.Var(v) => {
-                        cur = v
+                        cur = v.clone()
                         guard += 1
                     },
                     _ => {
@@ -12788,7 +12985,7 @@ priv fn resolve_prime_env(m: view Module, env: view Env, name: str) -> str {
     cur
 }
 
-priv fn may_bind(m: Module, env: Env, e: view Expr) -> bool {
+priv fn may_bind(m: view Module, env: view Env, e: view Expr) -> bool {
     match e {
         Expr.Int(_) => false,
         Expr.Bool(_) => false,
@@ -12806,21 +13003,21 @@ priv fn may_bind(m: Module, env: Env, e: view Expr) -> bool {
         },
         Expr.OpCall(_, args) => {
             for a in args {
-                if may_bind(m, env, a.clone()) { return true }
+                if may_bind(m, env, a) { return true }
             }
             false
         },
         Expr.Field(b, _) => may_bind(m, env, b),
         Expr.Apply(f, args) => {
-            if may_bind(m, env, f.clone()) { return true }
+            if may_bind(m, env, f) { return true }
             for a in args {
-                if may_bind(m, env, a.clone()) { return true }
+                if may_bind(m, env, a) { return true }
             }
             false
         },
         Expr.Tuple(items) => {
             for a in items {
-                if may_bind(m, env, a.clone()) { return true }
+                if may_bind(m, env, a) { return true }
             }
             false
         },
@@ -12828,7 +13025,7 @@ priv fn may_bind(m: Module, env: Env, e: view Expr) -> bool {
     }
 }
 
-priv fn eval_single_slow(m: Module, e: view Expr, move env: Env) -> Outcome fails { EvalError } {
+priv fn eval_single_slow(m: view Module, e: view Expr, move env: Env) -> Outcome fails { EvalError } {
     let outs = eval_expr(m, e, move env)?
     if outs.len() == 0 {
         fail EvalError { message: "expression produced no value" }
@@ -13110,7 +13307,7 @@ priv fn view_field(v: view Value, name: str) -> Option<Value> fails { EvalError 
     }
 }
 
-priv fn eval_arg_keys(m: Module, args: view Vec<Expr>, move env: Env) -> (Vec<Value>, Env) fails { EvalError } {
+priv fn eval_arg_keys(m: view Module, args: view Vec<Expr>, move env: Env) -> (Vec<Value>, Env) fails { EvalError } {
     let keys: Vec<Value> = []
     let cur = env
     for i in 0..args.len() {
@@ -13122,7 +13319,7 @@ priv fn eval_arg_keys(m: Module, args: view Vec<Expr>, move env: Env) -> (Vec<Va
     (keys, cur)
 }
 
-priv fn eval_apply(m: Module, f: view Expr, args: view Vec<Expr>, move env: Env) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_apply(m: view Module, f: view Expr, args: view Vec<Expr>, move env: Env) -> Vec<Outcome> fails { EvalError } {
     match resolve_selector_expr(m, Expr.Apply(f.to_owned(), owned_exprs(args)), 0) {
         .Some(resolved) => return eval_expr(m, resolved, move env)?,
         .None => (),
@@ -13293,7 +13490,7 @@ priv fn eval_apply(m: Module, f: view Expr, args: view Vec<Expr>, move env: Env)
     }
 }
 
-priv fn apply_func_action(m: Module, fval: Value, key: Value, move env: Env) -> Option<Vec<Outcome>> fails { EvalError } {
+priv fn apply_func_action(m: view Module, fval: Value, key: Value, move env: Env) -> Option<Vec<Outcome>> fails { EvalError } {
     match fval.clone() {
         Value.LazyFunc(dom, name, body, cap, ovs, lk) => {
             let body_owned = body.clone();
@@ -13329,7 +13526,7 @@ priv fn apply_func_action(m: Module, fval: Value, key: Value, move env: Env) -> 
     }
 }
 
-priv fn eval_field(m: Module, base: view Expr, name: str, move env: Env) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_field(m: view Module, base: view Expr, name: str, move env: Env) -> Vec<Outcome> fails { EvalError } {
     match base.clone() {
         Expr.Var(vn) => {
             if !has_local(env, vn.clone()) && !op_local_has(env, vn) {
@@ -13366,7 +13563,7 @@ priv fn eval_field(m: Module, base: view Expr, name: str, move env: Env) -> Vec<
     }
 }
 
-priv fn eval_unary(m: Module, op: UnOp, inner: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_unary(m: view Module, op: UnOp, inner: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     let o = eval_single(m, inner, move env)?
     match op {
         UnOp.Neg => match o.value {
@@ -13398,7 +13595,7 @@ priv fn is_symbolic_set(v: Value) -> bool {
     }
 }
 
-pub fn un_lazy(m: Module, v: Value) -> Value fails { EvalError } {
+pub fn un_lazy(m: view Module, v: Value) -> Value fails { EvalError } {
     match v {
         Value.LazyFunc(_, _, _, _, _, _) => force_value(m, v.clone())?,
         _ => v,
@@ -13462,7 +13659,7 @@ priv fn value_compact(v: view Value, depth: u64) -> bool {
     }
 }
 
-pub fn force_value(m: Module, move v: Value) -> Value fails { EvalError } {
+pub fn force_value(m: view Module, move v: Value) -> Value fails { EvalError } {
     if !value_has_lazy(v) {
         return v
     }
@@ -14555,7 +14752,7 @@ priv fn eval_value_in(m: view Module, left: view Expr, right: view Expr, mut env
         _ => (),
     }
     let needle = force_value(m, eval_value_walk(m, left, mut env)?)?
-    match member_in_expr_fast(m, needle.clone(), right, env)? {
+    match member_in_expr_fast(m, needle, right, env)? {
         .Some(Value.Bool(inside)) => {
             if negated { Value.Bool(!inside) } else { Value.Bool(inside) }
         },
@@ -14877,6 +15074,100 @@ priv fn fast_operand_value(m: view Module, env: view Env, e: view Expr) -> Optio
     }
 }
 
+priv fn fast_binop_view(op: BinOp, a: view Value, b: view Value) -> Option<Value> {
+    if op is .Eq || op is .Neq {
+        let eq = match a {
+            Value.Int(x) => match b {
+                Value.Int(y) => x == y,
+                _ => return .None,
+            },
+            Value.Str(x, _) => match b {
+                Value.Str(y, _) => x == y,
+                _ => return .None,
+            },
+            Value.Bool(x) => match b {
+                Value.Bool(y) => x == y,
+                _ => return .None,
+            },
+            _ => return .None,
+        }
+        if op is .Neq { return .Some(Value.Bool(!eq)) }
+        return .Some(Value.Bool(eq))
+    }
+    match a {
+        Value.Int(x) => match b {
+            Value.Int(y) => {
+                if op is .Add { .Some(Value.Int(x + y)) }
+                else if op is .Sub { .Some(Value.Int(x - y)) }
+                else if op is .Mul { .Some(Value.Int(x * y)) }
+                else if op is .Div { if y == 0 { .None } else { .Some(Value.Int(euclid_div(x, y))) } }
+                else if op is .Mod { if y == 0 { .None } else { .Some(Value.Int(euclid_mod(x, y))) } }
+                else if op is .Lt { .Some(Value.Bool(x < y)) }
+                else if op is .Le { .Some(Value.Bool(x <= y)) }
+                else if op is .Gt { .Some(Value.Bool(x > y)) }
+                else if op is .Ge { .Some(Value.Bool(x >= y)) }
+                else { .None }
+            },
+            _ => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn fast_binop_operands(m: view Module, env: view Env, op: BinOp, l: view Expr, r: view Expr) -> Option<Value> {
+    match l {
+        Expr.Int(x) => {
+            match r {
+                Expr.Int(y) => return fast_binop_view(op, Value.Int(x), Value.Int(y)),
+                _ => match fast_operand_view(m, env, r) {
+                    .Some(rv) => return fast_binop_view(op, Value.Int(x), rv),
+                    .None => return .None,
+                },
+            }
+        },
+        Expr.Bool(x) => {
+            match r {
+                Expr.Bool(y) => return fast_binop_view(op, Value.Bool(x), Value.Bool(y)),
+                _ => match fast_operand_view(m, env, r) {
+                    .Some(rv) => return fast_binop_view(op, Value.Bool(x), rv),
+                    .None => return .None,
+                },
+            }
+        },
+        Expr.Str(st) => match tok_of(m, st) {
+            .Some(t) => {
+                match r {
+                    Expr.Str(st2) => match tok_of(m, st2) {
+                        .Some(t2) => return fast_binop_view(op, Value.Str(st.clone(), t), Value.Str(st2.clone(), t2)),
+                        .None => return .None,
+                    },
+                    _ => match fast_operand_view(m, env, r) {
+                        .Some(rv) => return fast_binop_view(op, Value.Str(st.clone(), t), rv),
+                        .None => return .None,
+                    },
+                }
+            },
+            .None => return .None,
+        },
+        _ => (),
+    }
+    match fast_operand_view(m, env, l) {
+        .Some(lv) => match r {
+            Expr.Int(y) => fast_binop_view(op, lv, Value.Int(y)),
+            Expr.Bool(y) => fast_binop_view(op, lv, Value.Bool(y)),
+            Expr.Str(st2) => match tok_of(m, st2) {
+                .Some(t2) => fast_binop_view(op, lv, Value.Str(st2.clone(), t2)),
+                .None => .None,
+            },
+            _ => match fast_operand_view(m, env, r) {
+                .Some(rv) => fast_binop_view(op, lv, rv),
+                .None => .None,
+            },
+        },
+        .None => .None,
+    }
+}
+
 priv fn fast_binop_value(op: BinOp, a: Value, b: Value) -> Option<Value> {
     if op is .Eq || op is .Neq {
         let eq = match a {
@@ -14919,7 +15210,7 @@ priv fn fast_binop_value(op: BinOp, a: Value, b: Value) -> Option<Value> {
     }
 }
 
-priv fn eval_bool_rhs(m: Module, right: view Expr, move env: Env, msg: str) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_bool_rhs(m: view Module, right: view Expr, move env: Env, msg: str) -> Vec<Outcome> fails { EvalError } {
     let outs: Vec<Outcome> = []
     let fallback: Option<Env> = .None
     let rights = eval_expr(m, right, env)?
@@ -15147,7 +15438,7 @@ priv fn expr_may_multi_outcome(e: view Expr, depth: u64) -> bool {
     }
 }
 
-priv fn eval_binary(m: Module, op: BinOp, left: view Expr, right: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_binary(m: view Module, op: BinOp, left: view Expr, right: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     match binop_alias_def(m, op) {
         .Some(idx) => {
             let a: Vec<Expr> = []
@@ -15168,7 +15459,34 @@ priv fn eval_binary(m: Module, op: BinOp, left: view Expr, right: view Expr, mov
             _ => (),
         }
     }
-    let multi_left = (op is .And || op is .Implies) && expr_may_multi_outcome(left, 0)
+    if (op is .And || op is .Implies) && expr_single_outcome(m, env, left, 0) && expr_single_outcome(m, env, right, 0) {
+        let lo = eval_single(m, left, move env)?
+        match op {
+            BinOp.And => match lo.value {
+                Value.Bool(false) => return outcome(Value.Bool(false), lo.env),
+                Value.Bool(true) => {
+                    let ro = eval_single(m, right, lo.env)?
+                    match ro.value {
+                        Value.Bool(_) => return outcome(ro.value, ro.env),
+                        _ => fail EvalError { message: "/\\ requires booleans" },
+                    }
+                },
+                _ => fail EvalError { message: "/\\ requires booleans" },
+            },
+            _ => match lo.value {
+                Value.Bool(false) => return outcome(Value.Bool(true), lo.env),
+                Value.Bool(true) => {
+                    let ro = eval_single(m, right, lo.env)?
+                    match ro.value {
+                        Value.Bool(_) => return outcome(ro.value, ro.env),
+                        _ => fail EvalError { message: "=> requires booleans" },
+                    }
+                },
+                _ => fail EvalError { message: "=> requires booleans" },
+            },
+        }
+    }
+    let multi_left = (op is .And || op is .Implies) && !expr_single_outcome(m, env, left, 0) && expr_may_multi_outcome(left, 0)
     let all_assigned = m.vars.len() > 0 && env.next.len() >= m.vars.len()
     let skip_bool_fast = multi_left || ((op is .Or) && !all_assigned)
     if op is .And || op is .Or || op is .Implies || op is .Iff {
@@ -15225,21 +15543,15 @@ priv fn eval_binary(m: Module, op: BinOp, left: view Expr, right: view Expr, mov
     }
     if op is .Add || op is .Sub || op is .Mul || op is .Div || op is .Mod
        || op is .Lt || op is .Le || op is .Gt || op is .Ge {
-        match fast_operand_value(m, env, left) {
-            .Some(lv) => match fast_operand_value(m, env, right) {
-                .Some(rv) => match fast_binop_value(op, lv, rv) {
-                    .Some(v) => return outcome(v, env),
-                    .None => (),
-                },
-                .None => (),
-            },
+        match fast_binop_operands(m, env, op, left, right) {
+            .Some(v) => return outcome(v, env),
             .None => (),
         }
     }
-    eval_binary_slow(m, op, left, right, env)?
+    eval_binary_slow(m, op, left, right, move env)?
 }
 
-priv fn eval_binary_slow(m: Module, op: BinOp, left: view Expr, right: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_binary_slow(m: view Module, op: BinOp, left: view Expr, right: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     if op is .SeqConcat && find_with_arity_idx(m, "\\o".clone(), 2) is .Some(_) {
         let args: Vec<Expr> = []
         args.push(left.to_owned())
@@ -15247,26 +15559,26 @@ priv fn eval_binary_slow(m: Module, op: BinOp, left: view Expr, right: view Expr
         return eval_op_call(m, "\\o".clone(), args, move env)?
     }
     match op {
-        BinOp.And => eval_and_slow(m, left, right, env)?,
-        BinOp.Or => eval_or_slow(m, left, right, env)?,
-        BinOp.Implies => eval_implies_slow(m, left, right, env)?,
-        BinOp.Iff => eval_binary_iff(m, left, right, env)?,
-        BinOp.Eq => eval_eq(m, left, right, env)?,
-        BinOp.Neq => eval_binary_neq(m, left, right, env)?,
-        BinOp.In => eval_in(m, left, right, env, false)?,
-        BinOp.NotIn => eval_in(m, left, right, env, true)?,
-        BinOp.Subseteq => eval_binary_subseteq(m, left, right, env)?,
-        BinOp.Union => eval_binary_union(m, left, right, env)?,
-        BinOp.Inter => eval_binary_inter(m, left, right, env)?,
-        BinOp.Diff => eval_binary_diff(m, left, right, env)?,
-        BinOp.Cartesian => eval_binary_cartesian(m, left, right, env)?,
-        BinOp.SeqConcat => eval_binary_seqconcat(m, left, right, env)?,
+        BinOp.And => eval_and_slow(m, left, right, move env)?,
+        BinOp.Or => eval_or_slow(m, left, right, move env)?,
+        BinOp.Implies => eval_implies_slow(m, left, right, move env)?,
+        BinOp.Iff => eval_binary_iff(m, left, right, move env)?,
+        BinOp.Eq => eval_eq(m, left, right, move env)?,
+        BinOp.Neq => eval_binary_neq(m, left, right, move env)?,
+        BinOp.In => eval_in(m, left, right, move env, false)?,
+        BinOp.NotIn => eval_in(m, left, right, move env, true)?,
+        BinOp.Subseteq => eval_binary_subseteq(m, left, right, move env)?,
+        BinOp.Union => eval_binary_union(m, left, right, move env)?,
+        BinOp.Inter => eval_binary_inter(m, left, right, move env)?,
+        BinOp.Diff => eval_binary_diff(m, left, right, move env)?,
+        BinOp.Cartesian => eval_binary_cartesian(m, left, right, move env)?,
+        BinOp.SeqConcat => eval_binary_seqconcat(m, left, right, move env)?,
         BinOp.LeadsTo => fail EvalError { message: "temporal operator '~>' cannot be evaluated" },
-        _ => eval_arith_cmp(m, op, left, right, env)?,
+        _ => eval_arith_cmp(m, op, left, right, move env)?,
     }
 }
 
-priv fn eval_binary_iff(m: Module, left: view Expr, right: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_binary_iff(m: view Module, left: view Expr, right: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     let lo = eval_single(m, left, move env)?
     let lv = lo.value
     let ro = eval_single(m, right, lo.env)?
@@ -15279,14 +15591,14 @@ priv fn eval_binary_iff(m: Module, left: view Expr, right: view Expr, move env: 
     }
 }
 
-priv fn eval_binary_neq(m: Module, left: view Expr, right: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_binary_neq(m: view Module, left: view Expr, right: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     let lo = eval_single(m, left, move env)?
     let lv = lo.value
     let ro = eval_single(m, right, lo.env)?
     outcome(Value.Bool(!value_eq(lv, ro.value)), ro.env)
 }
 
-priv fn eval_binary_subseteq(m: Module, left: view Expr, right: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_binary_subseteq(m: view Module, left: view Expr, right: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     let left_dl = normalize_prime_expr(m, deref_def_expr(m, reduce_let_alias(left.to_owned()), 0))
     let bind_kind = match left_dl.clone() {
         Expr.Var(name) => if is_unbound_var(m, env, name.clone()) { 1u64 } else { 0u64 },
@@ -15347,7 +15659,7 @@ priv fn eval_binary_subseteq(m: Module, left: view Expr, right: view Expr, move 
     outcome(Value.Bool(res), ro.env)
 }
 
-priv fn eval_binary_union(m: Module, left: view Expr, right: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_binary_union(m: view Module, left: view Expr, right: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     let lo = eval_single(m, left, move env)?
     let lv = lo.value
     let ro = eval_single(m, right, lo.env)?
@@ -15355,7 +15667,7 @@ priv fn eval_binary_union(m: Module, left: view Expr, right: view Expr, move env
     outcome(res, ro.env)
 }
 
-priv fn eval_binary_inter(m: Module, left: view Expr, right: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_binary_inter(m: view Module, left: view Expr, right: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     let lo = eval_single(m, left, move env)?
     let lv = lo.value
     let ro = eval_single(m, right, lo.env)?
@@ -15363,7 +15675,7 @@ priv fn eval_binary_inter(m: Module, left: view Expr, right: view Expr, move env
     outcome(res, ro.env)
 }
 
-priv fn eval_binary_diff(m: Module, left: view Expr, right: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_binary_diff(m: view Module, left: view Expr, right: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     let lo = eval_single(m, left, move env)?
     let lv = lo.value
     let ro = eval_single(m, right, lo.env)?
@@ -15371,7 +15683,7 @@ priv fn eval_binary_diff(m: Module, left: view Expr, right: view Expr, move env:
     outcome(res, ro.env)
 }
 
-priv fn eval_binary_cartesian(m: Module, left: view Expr, right: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_binary_cartesian(m: view Module, left: view Expr, right: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     match right.clone() {
         Expr.SetEnum(items) => if items.len() == 0 { return outcome(make_set([]), env) },
         _ => (),
@@ -15419,7 +15731,7 @@ priv fn eval_binary_cartesian(m: Module, left: view Expr, right: view Expr, move
     }
 }
 
-priv fn eval_binary_seqconcat(m: Module, left: view Expr, right: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_binary_seqconcat(m: view Module, left: view Expr, right: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     let lo = eval_single(m, left, move env)?
     let lv = force_value(m, lo.value)?
     let ro = eval_single(m, right, lo.env)?
@@ -15472,7 +15784,21 @@ priv fn take_single_outcome(move xs: Vec<Outcome>) -> Outcome fails { EvalError 
     }
 }
 
-priv fn eval_and_slow(m: Module, left: view Expr, right: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_and_slow(m: view Module, left: view Expr, right: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+    if expr_single_outcome(m, env, left, 0) && expr_single_outcome(m, env, right, 0) {
+        let lo = eval_single(m, left, move env)?
+        match lo.value {
+            Value.Bool(false) => return outcome(Value.Bool(false), lo.env),
+            Value.Bool(true) => {
+                let ro = eval_single(m, right, lo.env)?
+                match ro.value {
+                    Value.Bool(_) => return outcome(ro.value, ro.env),
+                    _ => fail EvalError { message: "/\\ requires booleans" },
+                }
+            },
+            _ => fail EvalError { message: "/\\ requires booleans" },
+        }
+    }
     let lefts = eval_expr(m, left, move env)?
     if lefts.len() == 1 {
         let lo = take_single_outcome(move lefts)?
@@ -15485,7 +15811,7 @@ priv fn eval_and_slow(m: Module, left: view Expr, right: view Expr, move env: En
     eval_and_multi(m, right, move lefts)?
 }
 
-priv fn eval_and_multi(m: Module, right: view Expr, move lefts: Vec<Outcome>) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_and_multi(m: view Module, right: view Expr, move lefts: Vec<Outcome>) -> Vec<Outcome> fails { EvalError } {
     let outs: Vec<Outcome> = []
     let fallback: Option<Env> = .None
     for lo in move lefts {
@@ -15521,7 +15847,7 @@ priv fn eval_and_multi(m: Module, right: view Expr, move lefts: Vec<Outcome>) ->
     }
 }
 
-priv fn eval_or_slow(m: Module, left: view Expr, right: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_or_slow(m: view Module, left: view Expr, right: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     let fast = m.vars.len() > 0 && env.vars.len() >= m.vars.len()
     if fast {
         return eval_or_fast(m, left, right, move env)?
@@ -15529,7 +15855,7 @@ priv fn eval_or_slow(m: Module, left: view Expr, right: view Expr, move env: Env
     eval_or_general(m, left, right, move env)?
 }
 
-priv fn eval_or_general(m: Module, left: view Expr, right: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_or_general(m: view Module, left: view Expr, right: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     let outs: Vec<Outcome> = []
     let fallback: Option<Env> = .None
     let lefts = eval_expr(m, left, env.clone())?
@@ -15572,7 +15898,7 @@ priv fn eval_or_general(m: Module, left: view Expr, right: view Expr, move env: 
     }
 }
 
-priv fn eval_or_fast(m: Module, left: view Expr, right: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_or_fast(m: view Module, left: view Expr, right: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     let has_next = env.next.len() > 0
     let saved_next: Map<str, Value> = if has_next { env.next.clone() } else { Map.new() }
     let sl = env.locals.len()
@@ -15632,7 +15958,7 @@ priv fn eval_or_fast(m: Module, left: view Expr, right: view Expr, move env: Env
     eval_or_fast_multi(m, right, move lefts, move saved_next, has_next, sl, so, sa)?
 }
 
-priv fn eval_or_fast_multi(m: Module, right: view Expr, move lefts: Vec<Outcome>, move saved_next: Map<str, Value>, has_next: bool, sl: u64, so: u64, sa: u64) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_or_fast_multi(m: view Module, right: view Expr, move lefts: Vec<Outcome>, move saved_next: Map<str, Value>, has_next: bool, sl: u64, so: u64, sa: u64) -> Vec<Outcome> fails { EvalError } {
     let outs: Vec<Outcome> = []
     let fallback: Option<Env> = .None
     for lo in move lefts {
@@ -15696,7 +16022,21 @@ priv fn eval_or_fast_multi(m: Module, right: view Expr, move lefts: Vec<Outcome>
     }
 }
 
-priv fn eval_implies_slow(m: Module, left: view Expr, right: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_implies_slow(m: view Module, left: view Expr, right: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+    if expr_single_outcome(m, env, left, 0) && expr_single_outcome(m, env, right, 0) {
+        let lo = eval_single(m, left, move env)?
+        match lo.value {
+            Value.Bool(false) => return outcome(Value.Bool(true), lo.env),
+            Value.Bool(true) => {
+                let ro = eval_single(m, right, lo.env)?
+                match ro.value {
+                    Value.Bool(_) => return outcome(ro.value, ro.env),
+                    _ => fail EvalError { message: "=> requires booleans" },
+                }
+            },
+            _ => fail EvalError { message: "=> requires booleans" },
+        }
+    }
     let outs: Vec<Outcome> = []
     let fallback: Option<Env> = .None
     let lefts = eval_expr(m, left, move env)?
@@ -15800,7 +16140,7 @@ priv fn try_int_range_bounds(m: view Module, e: view Expr, env: view Env) -> Opt
     }
 }
 
-priv fn quantify_large_range(m: Module, pred: view Expr, a: i64, b: i64, move env: Env) -> Vec<Outcome> fails { EvalError } {
+priv fn quantify_large_range(m: view Module, pred: view Expr, a: i64, b: i64, move env: Env) -> Vec<Outcome> fails { EvalError } {
     let total: i64 = if b < a { 0 } else { b - a + 1 }
     let const_bool: Option<bool> = match pred {
         Expr.Lambda(ps, body) => if ps.len() == 1 {
@@ -15841,7 +16181,7 @@ priv fn range_too_large(a: i64, b: i64) -> bool {
     b > lim || a < 0 - lim || b - a > lim
 }
 
-priv fn eval_arith_cmp(m: Module, op: BinOp, left: view Expr, right: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_arith_cmp(m: view Module, op: BinOp, left: view Expr, right: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     let lo = eval_single(m, left, move env)?
     let lv = lo.value
     let ro = eval_single(m, right, lo.env)?
@@ -15923,7 +16263,7 @@ priv fn is_tlc_level_read(e: view Expr) -> bool {
     }
 }
 
-priv fn normalize_prime_expr(m: Module, e: view Expr) -> Expr {
+priv fn normalize_prime_expr(m: view Module, e: view Expr) -> Expr {
     match e {
         Expr.PrimeExpr(inner) => {
             if is_tlc_level_read(inner.clone()) {
@@ -15936,7 +16276,7 @@ priv fn normalize_prime_expr(m: Module, e: view Expr) -> Expr {
     }
 }
 
-priv fn deref_def_expr(m: Module, e: view Expr, depth: u64) -> Expr {
+priv fn deref_def_expr(m: view Module, e: view Expr, depth: u64) -> Expr {
     if depth > 6 { return e.to_owned() }
     match e {
         Expr.Var(n) => match m.find(n.clone()) {
@@ -16031,7 +16371,7 @@ priv fn eq_side_special(m: view Module, env: view Env, e: view Expr, depth: u64)
     }
 }
 
-priv fn eval_eq(m: Module, left0: view Expr, right0: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_eq(m: view Module, left0: view Expr, right0: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     let left = reduce_let_alias(left0.to_owned())
     let right = reduce_let_alias(right0.to_owned())
     if !eq_side_special(m, env, left, 0) && !eq_side_special(m, env, right, 0) {
@@ -16104,7 +16444,7 @@ priv fn eval_eq(m: Module, left0: view Expr, right0: view Expr, move env: Env) -
     eval_eq_plain(m, left, right, move env)?
 }
 
-fn bind_next(m: Module, move env: Env, name: str, move value: Value) -> Vec<Outcome> fails { EvalError } {
+fn bind_next(m: view Module, move env: Env, name: str, move value: Value) -> Vec<Outcome> fails { EvalError } {
     let fast: Option<bool> = .None
     match env.next.get_view_str(name) {
         .Some(ovv) => {
@@ -16176,7 +16516,7 @@ priv fn value_eq_relaxed(a: view Value, b: view Value) -> bool {
     value_eq(a, b)
 }
 
-priv fn eval_eq_plain(m: Module, left: view Expr, right: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_eq_plain(m: view Module, left: view Expr, right: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     match fast_equal_exprs(m, env, left, right) {
         .Some(eq) => return outcome(Value.Bool(eq), env),
         .None => (),
@@ -16190,10 +16530,46 @@ priv fn eval_eq_plain(m: Module, left: view Expr, right: view Expr, move env: En
     outcome(Value.Bool(value_eq_relaxed(lv, rv)), ro.env)
 }
 
-priv fn eval_in(m: Module, left: view Expr, right: view Expr, move env: Env, negated: bool) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_in(m: view Module, left: view Expr, right: view Expr, move env: Env, negated: bool) -> Vec<Outcome> fails { EvalError } {
     match right {
         Expr.OpCall(nm, sargs) => {
             if nm == "kSubset" && sargs.len() == 2 {
+                let sym_name = match sargs[1] {
+                    Expr.Var(sv) => sv,
+                    _ => "",
+                }
+                let static_sym = sym_name == "Nat" || sym_name == "Int" || sym_name == "STRING"
+                if static_sym {
+                    let none_local = local_index(env, sym_name) is .None
+                    let none_op = !op_local_has(env, sym_name)
+                    let none_var = !env.vars.contains(sym_name)
+                    let none_cached = m.cached.get_view_str(sym_name) is .None
+                    let none_def = m.find(sym_name.clone()) is .None
+                    if none_local && none_op && none_var && none_cached && none_def {
+                        let ko = eval_single(m, sargs[0], move env)?
+                        let k = match ko.value { Value.Int(n) => n, _ => fail EvalError { message: "kSubset requires an integer" } }
+                        let lo = eval_single(m, left, ko.env)?
+                        let ok = match lo.value {
+                            Value.Set(xs) => {
+                                let all_ok = xs.len().to_i64() == k
+                                if all_ok {
+                                    for x in xs {
+                                        let member = match x {
+                                            Value.Int(v) => if sym_name == "STRING" { false } else if sym_name == "Nat" { v >= 0 } else { true },
+                                            Value.Str(_, _) => sym_name == "STRING",
+                                            _ => false,
+                                        }
+                                        if !member { all_ok = false }
+                                    }
+                                }
+                                all_ok
+                            },
+                            _ => false,
+                        }
+                        let res = if negated { !ok } else { ok }
+                        return outcome(Value.Bool(res), lo.env)
+                    }
+                }
                 let ko = eval_single(m, sargs[0], env.clone())?
                 let so = eval_single(m, sargs[1], ko.env.clone())?
                 let symbolic = match so.value {
@@ -16337,6 +16713,17 @@ priv fn eval_in(m: Module, left: view Expr, right: view Expr, move env: Env, neg
         },
         _ => (),
     }
+    let maybe_bind_left = match left {
+        Expr.Var(_) | Expr.Prime(_) | Expr.PrimeExpr(_) | Expr.Let(_, _) | Expr.OpCall(_, _) => true,
+        _ => false,
+    }
+    if !maybe_bind_left {
+        let ro = eval_single(m, right, move env)?
+        let lo = eval_single(m, left, ro.env)?
+        let inside = set_member(m, lo.value, ro.value)?
+        let res = if negated { !inside } else { inside }
+        return outcome(Value.Bool(res), lo.env)
+    }
     let left_dl = normalize_prime_expr(m, deref_def_expr(m, reduce_let_alias(left.to_owned()), 0))
     let ro = eval_single(m, right, move env)?
     let must_bind = match left_dl {
@@ -16436,7 +16823,7 @@ priv fn eval_in(m: Module, left: view Expr, right: view Expr, move env: Env, neg
     }
 }
 
-priv fn enumerable_funcset_big(m: Module, dom: Value, cod: Value) -> Option<Vec<Value>> fails { EvalError } {
+priv fn enumerable_funcset_big(m: view Module, dom: Value, cod: Value) -> Option<Vec<Value>> fails { EvalError } {
     let ds = enumerable_set(m, dom.clone())?
     let cs = enumerable_set(m, cod.clone())?
     match (ds, cs) {
@@ -16509,7 +16896,7 @@ priv fn card_pow(base: i64, exp: i64) -> Option<i64> {
     .Some(res)
 }
 
-priv fn sets_disjoint(m: Module, a: Value, b: Value) -> bool fails { EvalError } {
+priv fn sets_disjoint(m: view Module, a: Value, b: Value) -> bool fails { EvalError } {
     match a.clone() {
         Value.Set(xs) => {
             for x in xs {
@@ -16548,7 +16935,7 @@ priv fn sets_disjoint(m: Module, a: Value, b: Value) -> bool fails { EvalError }
     }
 }
 
-priv fn value_card_opt(m: Module, v: Value) -> Option<i64> fails { EvalError } {
+priv fn value_card_opt(m: view Module, v: Value) -> Option<i64> fails { EvalError } {
     match v {
         Value.Set(items) => .Some(items.len().to_i64()),
         Value.Func(pairs) => .Some(pairs.len().to_i64()),
@@ -16630,7 +17017,7 @@ priv struct FilterCond {
     cap: Env
 }
 
-priv fn filter_conds_pass(m: Module, item: Value, conds: Vec<FilterCond>) -> bool fails { EvalError } {
+priv fn filter_conds_pass(m: view Module, item: Value, conds: Vec<FilterCond>) -> bool fails { EvalError } {
     let ok = true
     for c in conds {
         let e2 = bind_binder(c.cap, c.name.clone(), item.clone())
@@ -16662,7 +17049,7 @@ priv fn filter_conds_pass(m: Module, item: Value, conds: Vec<FilterCond>) -> boo
     ok
 }
 
-priv fn collect_funcset_filtered(m: Module, ds: Vec<Value>, cs: Vec<Value>, idx: u64, partial: Vec<(Value, Value)>, conds: Vec<FilterCond>, mut out: Vec<Value>) -> bool fails { EvalError } {
+priv fn collect_funcset_filtered(m: view Module, ds: Vec<Value>, cs: Vec<Value>, idx: u64, partial: Vec<(Value, Value)>, conds: Vec<FilterCond>, mut out: Vec<Value>) -> bool fails { EvalError } {
     if idx >= ds.len() {
         let f = make_func(partial.clone())
         if filter_conds_pass(m, f.clone(), conds)? {
@@ -16685,7 +17072,7 @@ priv fn collect_funcset_filtered(m: Module, ds: Vec<Value>, cs: Vec<Value>, idx:
 /// Enumerate `v` and collect only the elements that satisfy every filter condition,
 /// without materialising intermediate sets (unions, function sets, nested filters).
 /// Returns false when `v` cannot be streamed.
-priv fn collect_filtered(m: Module, v: Value, conds: Vec<FilterCond>, mut out: Vec<Value>) -> bool fails { EvalError } {
+priv fn collect_filtered(m: view Module, v: Value, conds: Vec<FilterCond>, mut out: Vec<Value>) -> bool fails { EvalError } {
     match v {
         Value.Set(items) => {
             for item in items {
@@ -16754,7 +17141,7 @@ priv fn collect_filtered(m: Module, v: Value, conds: Vec<FilterCond>, mut out: V
     }
 }
 
-priv fn enumerable_set(m: Module, move v: Value) -> Option<Vec<Value>> fails { EvalError } {
+priv fn enumerable_set(m: view Module, move v: Value) -> Option<Vec<Value>> fails { EvalError } {
     match v {
         Value.Set(items) => .Some(items),
         Value.Interval(lo, hi) => {
@@ -17086,7 +17473,7 @@ priv fn binders_reverse_order(binders: view Vec<Binder>) -> bool {
     true
 }
 
-priv fn quant_bind_next(m: Module, b: Binder, env: Env) -> (Vec<Value>, Env) fails { EvalError } {
+priv fn quant_bind_next(m: view Module, b: Binder, env: Env) -> (Vec<Value>, Env) fails { EvalError } {
     let dom = eval_single(m, b.domain, env.clone())?
     let items = match enumerable_set(m, move dom.value)? {
         .Some(items) => items,
@@ -17095,7 +17482,7 @@ priv fn quant_bind_next(m: Module, b: Binder, env: Env) -> (Vec<Value>, Env) fai
     (items, dom.env)
 }
 
-priv fn set_map_multi_rec(m: Module, body: view Expr, binders: view Vec<Binder>, rev: bool, idx: u64, env: Env, mut items: Vec<Value>, mut count: u64) fails { EvalError } {
+priv fn set_map_multi_rec(m: view Module, body: view Expr, binders: view Vec<Binder>, rev: bool, idx: u64, env: Env, mut items: Vec<Value>, mut count: u64) fails { EvalError } {
     if idx >= binders.len() {
         count += 1
         if count > MAX_ENUM_SET {
@@ -17121,7 +17508,7 @@ priv fn set_map_multi_rec(m: Module, body: view Expr, binders: view Vec<Binder>,
     }
 }
 
-priv fn choose_funcset_rec(m: Module, ds: view Vec<Value>, cs: view Vec<Value>, idx: u64, partial: Vec<(Value, Value)>, env: Env, bname: str, body: view Expr, mut picked: Option<Value>, mut count: u64) -> bool fails { EvalError } {
+priv fn choose_funcset_rec(m: view Module, ds: view Vec<Value>, cs: view Vec<Value>, idx: u64, partial: Vec<(Value, Value)>, env: Env, bname: str, body: view Expr, mut picked: Option<Value>, mut count: u64) -> bool fails { EvalError } {
     if idx >= ds.len() {
         count += 1
         if count > MAX_ENUM_SET {
@@ -17150,7 +17537,7 @@ priv fn choose_funcset_rec(m: Module, ds: view Vec<Value>, cs: view Vec<Value>, 
     false
 }
 
-priv fn choose_powerset_value(m: Module, base: Value, env: Env, bname: str, body: view Expr) -> Option<Value> fails { EvalError } {
+priv fn choose_powerset_value(m: view Module, base: Value, env: Env, bname: str, body: view Expr) -> Option<Value> fails { EvalError } {
     let items = match enumerable_set(m, base.clone())? {
         .Some(xs) => xs,
         .None => return .None,
@@ -17234,7 +17621,7 @@ priv fn choose_powerset_value(m: Module, base: Value, env: Env, bname: str, body
     .None
 }
 
-priv fn choose_multi_rec(m: Module, body: view Expr, binders: view Vec<Binder>, rev: bool, idx: u64, env: Env, names: view Vec<str>, mut picked: Option<Value>, mut count: u64) fails { EvalError } {
+priv fn choose_multi_rec(m: view Module, body: view Expr, binders: view Vec<Binder>, rev: bool, idx: u64, env: Env, names: view Vec<str>, mut picked: Option<Value>, mut count: u64) fails { EvalError } {
     if idx >= binders.len() {
         count += 1
         if count > MAX_ENUM_SET {
@@ -17284,7 +17671,7 @@ priv fn choose_multi_rec(m: Module, body: view Expr, binders: view Vec<Binder>, 
     }
 }
 
-priv fn filter_multi_rec(m: Module, body: view Expr, binders: view Vec<Binder>, rev: bool, idx: u64, env: Env, first_name: str, mut out: Vec<Value>, mut count: u64) fails { EvalError, NotPure } {
+priv fn filter_multi_rec(m: view Module, body: view Expr, binders: view Vec<Binder>, rev: bool, idx: u64, env: Env, first_name: str, mut out: Vec<Value>, mut count: u64) fails { EvalError, NotPure } {
     if idx >= binders.len() {
         count += 1
         if count > MAX_ENUM_SET {
@@ -17329,7 +17716,7 @@ priv fn filter_multi_rec(m: Module, body: view Expr, binders: view Vec<Binder>, 
 }
 
 
-priv fn set_filter_multi_rec(m: Module, body: view Expr, binders: view Vec<Binder>, rev: bool, idx: u64, env: Env, first_name: str, mut items: Vec<Value>, mut count: u64) fails { EvalError } {
+priv fn set_filter_multi_rec(m: view Module, body: view Expr, binders: view Vec<Binder>, rev: bool, idx: u64, env: Env, first_name: str, mut items: Vec<Value>, mut count: u64) fails { EvalError } {
     if idx >= binders.len() {
         count += 1
         if count > MAX_ENUM_SET {
@@ -17375,7 +17762,7 @@ priv fn set_filter_multi_rec(m: Module, body: view Expr, binders: view Vec<Binde
     }
 }
 
-priv fn func_ctor_multi_rec(m: Module, body: view Expr, binders: view Vec<Binder>, rev: bool, idx: u64, env: Env, names: view Vec<str>, mut pairs: Vec<(Value, Value)>, mut updated: Env, mut count: u64) fails { EvalError } {
+priv fn func_ctor_multi_rec(m: view Module, body: view Expr, binders: view Vec<Binder>, rev: bool, idx: u64, env: Env, names: view Vec<str>, mut pairs: Vec<(Value, Value)>, mut updated: Env, mut count: u64) fails { EvalError } {
     if idx >= binders.len() {
         count += 1
         if count > MAX_ENUM_SET {
@@ -17541,7 +17928,7 @@ priv fn push_bound_item(mut e: Env, name: str, item: Value) {
     }
 }
 
-priv fn eval_pure_bool_fast(m: Module, body: view Expr, mut env: Env) -> Option<bool> fails { EvalError } {
+priv fn eval_pure_bool_fast(m: view Module, body: view Expr, mut env: Env) -> Option<bool> fails { EvalError } {
     if expr_uses_apply_def(m, body, 0) { return .None }
     let out: Option<bool> = .None
     let bl = env.locals.len()
@@ -17924,11 +18311,11 @@ priv fn quant_forall_indep(m: view Module, binders: view Vec<Binder>, rev: bool,
     c
 }
 
-priv fn eval_quant(m: Module, kind: QuantKind, binders: view Vec<Binder>, body: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_quant(m: view Module, kind: QuantKind, binders: view Vec<Binder>, body: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     eval_quant_raw(m, kind, binders, body, env)?
 }
 
-priv fn eval_quant_raw(m: Module, kind: QuantKind, binders: view Vec<Binder>, body: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_quant_raw(m: view Module, kind: QuantKind, binders: view Vec<Binder>, body: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     if binders.len() > 1 {
         for i in 0..binders.len() {
             let dv: Option<Value> = match fast_operand_value(m, env, binders[i].domain) {
@@ -18318,7 +18705,7 @@ priv fn eval_quant_raw(m: Module, kind: QuantKind, binders: view Vec<Binder>, bo
     }
 }
 
-priv fn target_binds_unbound(m: Module, env: Env, e: view Expr) -> bool {
+priv fn target_binds_unbound(m: view Module, env: Env, e: view Expr) -> bool {
     match e {
         Expr.Var(n) => is_unbound_var(m, env, n.clone()),
         Expr.Prime(n) => {
@@ -18329,7 +18716,7 @@ priv fn target_binds_unbound(m: Module, env: Env, e: view Expr) -> bool {
     }
 }
 
-priv fn expr_may_assign_unbound(m: Module, env: Env, e: view Expr, depth: u64) -> bool {
+priv fn expr_may_assign_unbound(m: view Module, env: Env, e: view Expr, depth: u64) -> bool {
     if depth > 8 { return true }
     match e {
         Expr.Int(_) | Expr.Bool(_) | Expr.Str(_) | Expr.At => false,
@@ -18376,7 +18763,7 @@ priv fn expr_may_assign_unbound(m: Module, env: Env, e: view Expr, depth: u64) -
     }
 }
 
-priv fn eval_set_filter(m: Module, binders: view Vec<Binder>, body: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_set_filter(m: view Module, binders: view Vec<Binder>, body: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     if binders.len() == 1 {
         let bname = binders[0].name.clone()
         let dom = eval_single(m, binders[0].domain, env.clone())?
@@ -18476,7 +18863,7 @@ priv fn eval_set_filter(m: Module, binders: view Vec<Binder>, body: view Expr, m
     outcome(make_set(items), env)
 }
 
-priv fn eval_set_map(m: Module, body: view Expr, binders: view Vec<Binder>, move env: Env) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_set_map(m: view Module, body: view Expr, binders: view Vec<Binder>, move env: Env) -> Vec<Outcome> fails { EvalError } {
     let bnames: Vec<str> = []
     for bi in 0..binders.len() {
         let b = binders[bi]
@@ -18514,7 +18901,7 @@ priv fn eval_set_map(m: Module, body: view Expr, binders: view Vec<Binder>, move
     outcome(make_set(items), env)
 }
 
-priv fn eval_func_ctor(m: Module, binders: view Vec<Binder>, body: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_func_ctor(m: view Module, binders: view Vec<Binder>, body: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     if binders.len() == 1 {
         let b = binders[0].clone()
         let dom = eval_single(m, b.domain.clone(), env.clone())?
@@ -18691,7 +19078,7 @@ priv fn multi_binder_body(syn: str, binders: view Vec<Binder>, body: view Expr) 
     Expr.Let(defs, body.to_owned())
 }
 
-priv fn eval_update_value(m: Module, e: view Expr, move old: Value, move env: Env) -> (Value, Env) fails { EvalError } {
+priv fn eval_update_value(m: view Module, e: view Expr, move old: Value, move env: Env) -> (Value, Env) fails { EvalError } {
     let base_len = env.locals.len()
     env.locals.push(("@", old))
     let o = eval_single(m, e, env)?
@@ -18699,7 +19086,7 @@ priv fn eval_update_value(m: Module, e: view Expr, move old: Value, move env: En
     (o.value, o.env)
 }
 
-priv fn apply_path(move base: Value, path: view Vec<ExceptPath>, pi: u64, value_expr: view Expr, m: Module, move env: Env) -> (Value, Env) fails { EvalError } {
+priv fn apply_path(move base: Value, path: view Vec<ExceptPath>, pi: u64, value_expr: view Expr, m: view Module, move env: Env) -> (Value, Env) fails { EvalError } {
     if pi >= path.len() {
         return eval_update_value(m, value_expr, base, env)?
     }
@@ -18748,7 +19135,7 @@ priv fn apply_path(move base: Value, path: view Vec<ExceptPath>, pi: u64, value_
                         return (Value.Func(pairs), ce)
                     }
                     let idx = mi.to_u64()
-                    let old_v = pairs[idx].1.clone()
+                    let old_v = std.mem.replace(mut pairs[idx].1, Value.Int(0))
                     let (new_v, ce2) = apply_path(old_v, path, pi + 1, value_expr, m, ce)?
                     pairs[idx].1 = new_v
                     (Value.Func(pairs), ce2)
@@ -18763,7 +19150,7 @@ priv fn apply_path(move base: Value, path: view Vec<ExceptPath>, pi: u64, value_
                             return (Value.Rec(fields), ce)
                         }
                         let idx = mi.to_u64()
-                        let old_v = fields[idx].1.clone()
+                        let old_v = std.mem.replace(mut fields[idx].1, Value.Int(0))
                         let (new_v, ce2) = apply_path(old_v, path, pi + 1, value_expr, m, ce)?
                         fields[idx].1 = new_v
                         (Value.Rec(fields), ce2)
@@ -18774,7 +19161,7 @@ priv fn apply_path(move base: Value, path: view Vec<ExceptPath>, pi: u64, value_
                     Value.Int(i) => {
                         if i >= 1 && i <= items.len().to_i64() {
                             let idx = (i - 1).to_u64()
-                            let old_v = items[idx].clone()
+                            let old_v = std.mem.replace(mut items[idx], Value.Int(0))
                             let (new_v, ce2) = apply_path(old_v, path, pi + 1, value_expr, m, ce)?
                             items[idx] = new_v
                             (Value.Seq(items), ce2)
@@ -18788,7 +19175,7 @@ priv fn apply_path(move base: Value, path: view Vec<ExceptPath>, pi: u64, value_
                     Value.Int(i) => {
                         if i >= 1 && i <= items.len().to_i64() {
                             let idx = (i - 1).to_u64()
-                            let old_v = items[idx].clone()
+                            let old_v = std.mem.replace(mut items[idx], Value.Int(0))
                             let (new_v, ce2) = apply_path(old_v, path, pi + 1, value_expr, m, ce)?
                             items[idx] = new_v
                             (Value.Tuple(items), ce2)
@@ -18811,7 +19198,7 @@ priv fn apply_path(move base: Value, path: view Vec<ExceptPath>, pi: u64, value_
                     return (Value.Rec(fields), cur_env)
                 }
                 let idx = mi.to_u64()
-                let old_v = fields[idx].1.clone()
+                let old_v = std.mem.replace(mut fields[idx].1, Value.Int(0))
                 let (new_v, ce2) = apply_path(old_v, path, pi + 1, value_expr, m, cur_env)?
                 fields[idx].1 = new_v
                 (Value.Rec(fields), ce2)
@@ -18837,7 +19224,7 @@ priv fn apply_path(move base: Value, path: view Vec<ExceptPath>, pi: u64, value_
                     return (Value.Func(pairs), cur_env)
                 }
                 let idx = mi.to_u64()
-                let old_v = pairs[idx].1.clone()
+                let old_v = std.mem.replace(mut pairs[idx].1, Value.Int(0))
                 let (new_v, ce2) = apply_path(old_v, path, pi + 1, value_expr, m, cur_env)?
                 pairs[idx].1 = new_v
                 (Value.Func(pairs), ce2)
@@ -18873,7 +19260,7 @@ priv fn apply_path(move base: Value, path: view Vec<ExceptPath>, pi: u64, value_
     }
 }
 
-priv fn eval_except_single(m: Module, base: view Expr, updates: view Vec<ExceptUpdate>, move env: Env) -> Outcome fails { EvalError } {
+priv fn eval_except_single(m: view Module, base: view Expr, updates: view Vec<ExceptUpdate>, move env: Env) -> Outcome fails { EvalError } {
     let bo = eval_single(m, base, env)?
     let result = bo.value
     let cur_env = bo.env
@@ -18886,12 +19273,12 @@ priv fn eval_except_single(m: Module, base: view Expr, updates: view Vec<ExceptU
     Outcome { value: result, env: cur_env }
 }
 
-priv fn eval_except(m: Module, base: view Expr, updates: view Vec<ExceptUpdate>, move env: Env) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_except(m: view Module, base: view Expr, updates: view Vec<ExceptUpdate>, move env: Env) -> Vec<Outcome> fails { EvalError } {
     let o = eval_except_single(m, base, updates, env)?
     outcome(o.value, o.env)
 }
 
-priv fn unchanged_var(m: Module, move env: Env, name: str) -> Vec<Outcome> fails { EvalError } {
+priv fn unchanged_var(m: view Module, move env: Env, name: str) -> Vec<Outcome> fails { EvalError } {
     let real = canonical_name(env, name.clone())
     if !is_module_var(m, real.clone()) {
         fail EvalError { message: "UNCHANGED applies to a state variable" }
@@ -18903,7 +19290,7 @@ priv fn unchanged_var(m: Module, move env: Env, name: str) -> Vec<Outcome> fails
     bind_next(m, move env, real, current)?
 }
 
-fn eval_action_sub(m: Module, inner: view Expr, sub_expr: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+fn eval_action_sub(m: view Module, inner: view Expr, sub_expr: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     let act: Expr = match inner {
         Expr.Tuple(items) => {
             if items.len() == 1 {
@@ -18958,7 +19345,7 @@ fn eval_action_sub(m: Module, inner: view Expr, sub_expr: view Expr, move env: E
     }
 }
 
-fn eval_action_op(m: Module, inner: view Expr, subscript: view Vec<str>, move env: Env) -> Vec<Outcome> fails { EvalError } {
+fn eval_action_op(m: view Module, inner: view Expr, subscript: view Vec<str>, move env: Env) -> Vec<Outcome> fails { EvalError } {
     let act: Expr = match inner {
         Expr.Tuple(items) => {
             if items.len() == 1 {
@@ -19029,7 +19416,7 @@ fn eval_action_op(m: Module, inner: view Expr, subscript: view Vec<str>, move en
 /// subscript can name a zero-argument definition or a tuple alias (for example
 /// `<<A>>_vars` where `vars == <<x, y>>`), so expand every name to its free
 /// state variables before comparing next-state bindings.
-priv fn expand_subscript(m: Module, env: Env, subscript: Vec<str>) -> Vec<str> {
+priv fn expand_subscript(m: view Module, env: Env, subscript: Vec<str>) -> Vec<str> {
     let out: Vec<str> = []
     for n in subscript.clone() {
         let real0 = canonical_name(env, n.clone())
@@ -19048,7 +19435,7 @@ priv fn expand_subscript(m: Module, env: Env, subscript: Vec<str>) -> Vec<str> {
     out
 }
 
-priv fn subscript_explicitly_unchanged(m: Module, env: Env, subscript: Vec<str>) -> bool {
+priv fn subscript_explicitly_unchanged(m: view Module, env: Env, subscript: Vec<str>) -> bool {
     if subscript.len() == 0 { return false }
     for n in subscript {
         let real = canonical_name(env, n.clone())
@@ -19065,7 +19452,7 @@ priv fn subscript_explicitly_unchanged(m: Module, env: Env, subscript: Vec<str>)
     true
 }
 
-priv fn subscript_changed(m: Module, env: Env, subscript: Vec<str>, out_env: Env) -> bool {
+priv fn subscript_changed(m: view Module, env: Env, subscript: Vec<str>, out_env: Env) -> bool {
     for n in subscript {
         let real = canonical_name(env, n.clone())
         match out_env.next.lookup(real) {
@@ -19092,7 +19479,7 @@ priv fn unchanged_vars_only(e: view Expr) -> bool {
     }
 }
 
-priv fn unchanged_vars_module(m: Module, env: view Env, e: view Expr) -> bool {
+priv fn unchanged_vars_module(m: view Module, env: view Env, e: view Expr) -> bool {
     match e {
         Expr.Var(n) => is_module_var(m, canonical_name(env, n.clone())),
         Expr.Tuple(items) => {
@@ -19113,7 +19500,7 @@ priv fn unchanged_var_names(e: view Expr, mut out: Vec<str>) {
     }
 }
 
-priv fn eval_unchanged(m: Module, inner: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_unchanged(m: view Module, inner: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     if unchanged_vars_only(inner) && unchanged_vars_module(m, env, inner) {
         let vars: Vec<str> = []
         unchanged_var_names(inner, mut vars)
@@ -19121,22 +19508,37 @@ priv fn eval_unchanged(m: Module, inner: view Expr, move env: Env) -> Vec<Outcom
         let conflict = false
         for n in vars {
             let real = canonical_name(e2, n.clone())
-            let cur = match e2.vars.lookup(real) {
-                .Some(v) => v,
-                .None => {
+            if e2.next.get_view_str(real) is .Some(_) {
+                let has_cur = e2.vars.get_view_str(real) is .Some(_)
+                if !has_cur {
                     if !is_module_var(m, real.clone()) {
                         fail EvalError { message: "UNCHANGED applies to a state variable" }
                     }
                     fail EvalError { message: "UNCHANGED '${real}' is not bound in the current state" }
-                },
-            }
-            match e2.next.lookup(real) {
-                .Some(old) => {
-                    let ov = force_value(m, old.clone())?
-                    let cv = force_value(m, cur.clone())?
-                    if !value_eq(ov, cv) { conflict = true }
-                },
-                .None => { e2.next.insert(real.clone(), cur) },
+                }
+                let conflict_here = match (e2.next.get_view_str(real), e2.vars.get_view_str(real)) {
+                    (.Some(old), .Some(cur)) => {
+                        if value_has_lazy(old) || value_has_lazy(cur) {
+                            let ov = force_value(m, old.to_owned())?
+                            let cv = force_value(m, cur.to_owned())?
+                            !value_eq(ov, cv)
+                        } else {
+                            !value_eq(old, cur)
+                        }
+                    },
+                    _ => false,
+                }
+                if conflict_here { conflict = true }
+            } else {
+                match e2.vars.lookup(real) {
+                    .Some(cur) => { e2.next.insert(real.clone(), cur) },
+                    .None => {
+                        if !is_module_var(m, real.clone()) {
+                            fail EvalError { message: "UNCHANGED applies to a state variable" }
+                        }
+                        fail EvalError { message: "UNCHANGED '${real}' is not bound in the current state" }
+                    },
+                }
             }
         }
         if conflict {
@@ -19201,7 +19603,7 @@ priv fn vec_u64_copy(v: view Vec<u64>) -> Vec<u64> {
     out
 }
 
-priv fn expr_is_const_def(m: Module, name: str, arity: u64, visiting: view Vec<u64>) -> bool {
+priv fn expr_is_const_def(m: view Module, name: str, arity: u64, visiting: view Vec<u64>) -> bool {
     match find_with_arity_idx(m, name, arity) {
         .Some(idx) => {
             if m.defs[idx].op_params.len() != 0 {
@@ -19224,7 +19626,7 @@ priv fn expr_is_const_def(m: Module, name: str, arity: u64, visiting: view Vec<u
     }
 }
 
-priv fn expr_is_const(m: Module, e: view Expr, bound: view Vec<str>, visiting: view Vec<u64>) -> bool {
+priv fn expr_is_const(m: view Module, e: view Expr, bound: view Vec<str>, visiting: view Vec<u64>) -> bool {
     match e {
         Expr.Int(_) => true,
         Expr.Bool(_) => true,
@@ -19568,7 +19970,7 @@ priv fn collect_ref_names(e: Expr) -> Vec<str> {
     out
 }
 
-priv fn refs_from_roots(m: Module, roots: Vec<str>) -> Vec<str> {
+priv fn refs_from_roots(m: view Module, roots: Vec<str>) -> Vec<str> {
     let names: Vec<str> = []
     let queue: Vec<str> = []
     for r in roots { queue.push(r.clone()) }
@@ -19611,7 +20013,7 @@ priv fn runtime_builtin_op(name: str) -> bool {
         || base == "JavaTime" || base == "RandomElement" || base == "Permutations"
 }
 
-priv fn expr_refs_runtime_builtin(m: Module, e: view Expr, depth: u64) -> bool {
+priv fn expr_refs_runtime_builtin(m: view Module, e: view Expr, depth: u64) -> bool {
     if depth > 32 { return false }
     match e {
         Expr.Int(_) => false,
@@ -19723,7 +20125,7 @@ priv fn tlc_revision_record() -> Value {
     make_rec(rec)
 }
 
-priv fn tlc_config_record(m: Module, move env: Env, deadlock: bool, mode: str, workers: u64) -> (Value, Env) {
+priv fn tlc_config_record(m: view Module, move env: Env, deadlock: bool, mode: str, workers: u64) -> (Value, Env) {
     let e1 = ensure_intern(m, env)
     let (mode_v, e2) = make_str(m, e1, mode.clone())
     let (fp_v, e3) = make_str(m, e2, "default".clone())
@@ -19743,7 +20145,7 @@ priv fn tlc_config_record(m: Module, move env: Env, deadlock: bool, mode: str, w
 /// assumptions share one evaluation environment so TLC registers set by an
 /// earlier ASSUME are visible to later ones, as in TLC. Returns the TLC-style
 /// message for the first assumption that evaluates to FALSE, or None.
-pub fn check_assumptions(m: Module, deadlock: bool, mode: str, workers: u64) -> Option<str> needs { std.sys.Stdio } {
+pub fn check_assumptions(m: view Module, deadlock: bool, mode: str, workers: u64) -> Option<str> needs { std.sys.Stdio } {
     eval_assumptions(m, deadlock, mode, workers).0
 }
 
@@ -19758,7 +20160,7 @@ priv fn assumption_regs(env: Env, cfg_v: view Value, spec_v: view Value, rev_v: 
     out
 }
 
-pub fn eval_assumptions(m: Module, deadlock: bool, mode: str, workers: u64) -> (Option<str>, Vec<(str, Value)>) needs { std.sys.Stdio } {
+pub fn eval_assumptions(m: view Module, deadlock: bool, mode: str, workers: u64) -> (Option<str>, Vec<(str, Value)>) needs { std.sys.Stdio } {
     let env0 = Env.new()
     env0.capture_prints = true
     env0.assume_eval = true
@@ -19804,6 +20206,7 @@ pub fn with_const_cache_roots(move m: Module, roots: Vec<str>) -> Module {
     let work = Module {
         name: m.name.clone(),
         vars: m.vars.clone(),
+        var_index: m.var_index.clone(),
         defs: m.defs.clone(),
         extends: m.extends.clone(),
         instances: m.instances.clone(),
