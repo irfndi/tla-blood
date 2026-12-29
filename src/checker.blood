@@ -631,6 +631,97 @@ priv fn permute_value(v: Value, p: Vec<(Value, Value)>) -> Value {
     }
 }
 
+priv fn perm_key(p: view Vec<(Value, Value)>) -> str {
+    let parts: Vec<str> = []
+    for kv in p {
+        parts.push("${value_key(kv.0.clone())}=>${value_key(kv.1.clone())}")
+    }
+    parts.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let s = ""
+    for x in parts {
+        s.push(x.clone())
+        s.push(";")
+    }
+    s.clone()
+}
+
+priv fn perm_apply(p: view Vec<(Value, Value)>, x: view Value) -> Value {
+    let out = x.to_owned()
+    for kv in p {
+        if value_eq(kv.0.clone(), x.to_owned()) {
+            return kv.1.clone()
+        }
+    }
+    out
+}
+
+priv fn perm_compose(p: view Vec<(Value, Value)>, q: view Vec<(Value, Value)>) -> Vec<(Value, Value)> {
+    let keys: Vec<Value> = []
+    for kv in p {
+        let found = false
+        for k in keys.clone() { if value_eq(k.clone(), kv.0.clone()) { found = true } }
+        if !found { keys.push(kv.0.clone()) }
+    }
+    for kv in q {
+        let found = false
+        for k in keys.clone() { if value_eq(k.clone(), kv.0.clone()) { found = true } }
+        if !found { keys.push(kv.0.clone()) }
+    }
+    let out: Vec<(Value, Value)> = []
+    for x in keys {
+        let y = perm_apply(q.clone(), x.clone())
+        let z = perm_apply(p.clone(), y.clone())
+        if !value_eq(x.clone(), z.clone()) {
+            out.push((x.clone(), z))
+        }
+    }
+    out
+}
+
+priv fn close_perm_group(perms0: Vec<Vec<(Value, Value)>>) -> Vec<Vec<(Value, Value)>> {
+    let limit: u64 = 1000
+    if perms0.len() == 0 || perms0.len() > 256 {
+        return perms0.clone()
+    }
+    let gens: Vec<Vec<(Value, Value)>> = []
+    for g in perms0.clone() {
+        let norm: Vec<(Value, Value)> = []
+        for kv in g.clone() {
+            if !value_eq(kv.0.clone(), kv.1.clone()) { norm.push(kv.clone()) }
+        }
+        gens.push(norm)
+    }
+    let identity: Vec<(Value, Value)> = []
+    let group: Vec<Vec<(Value, Value)>> = []
+    let seen: Vec<str> = []
+    group.push(identity.clone())
+    seen.push(perm_key(identity.clone()))
+    for g0 in gens.clone() {
+        let k = perm_key(g0.clone())
+        if !seen.contains(k.clone()) {
+            seen.push(k)
+            group.push(g0.clone())
+        }
+    }
+    let front: u64 = 0
+    while front < group.len() && group.len() <= limit {
+        let a = group[front].clone()
+        for g0 in gens.clone() {
+            let c = perm_compose(a.clone(), g0.clone())
+            let ck = perm_key(c.clone())
+            if !seen.contains(ck.clone()) {
+                if group.len() >= limit {
+                    return perms0.clone()
+                }
+                seen.push(ck)
+                group.push(c)
+            }
+        }
+        front += 1
+    }
+    group
+}
+
 priv fn symmetry_cfg(m: Module, name: str) -> SymmetryCfg fails { EvalError } {
     if name.len() == 0 {
         return SymmetryCfg { perms: [] }
@@ -647,7 +738,12 @@ priv fn symmetry_cfg(m: Module, name: str) -> SymmetryCfg fails { EvalError } {
         fail EvalError { message: "SYMMETRY set has too many permutations (${elems.len()})" }
     }
     let perms: Vec<Vec<(Value, Value)>> = []
-    for el in elems {
+    for el0 in elems {
+        let el = match el0.clone() {
+            Value.LazyFunc(_, _, _, _, _, _) | Value.Thunk(_) => force_value(m, el0.clone())?,
+            Value.LazySet(_, _, _, _, _) => force_value(m, el0.clone())?,
+            _ => el0.clone(),
+        }
         let pairs: Vec<(Value, Value)> = []
         match el.clone() {
             Value.Seq(items) => {
@@ -677,7 +773,7 @@ priv fn symmetry_cfg(m: Module, name: str) -> SymmetryCfg fails { EvalError } {
         }
         perms.push(pairs)
     }
-    SymmetryCfg { perms }
+    SymmetryCfg { perms: close_perm_group(perms) }
 }
 
 priv fn identity_key(m: Module, st: State, view: str, sym: SymmetryCfg, level: u64) -> str fails { EvalError } {
