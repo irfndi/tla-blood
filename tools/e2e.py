@@ -3290,6 +3290,22 @@ def wave26_error_setup_assume_tail():
     assert r.returncode == 0, (r.returncode, d)
 
 
+@case
+def wave25_deadlock_property_precedence_and_naming():
+    r, d = json_case(SPEC_DIR / 'Wave25DeadlockLiveness.tla',
+                     ['--cfg', str(SPEC_DIR / 'Wave25DeadlockLiveness.cfg')])
+    assert r.returncode == 13, (r.returncode, d)
+    assert d['status'] == 'liveness' and d['name'] == 'Prop', d
+    r, d = json_case(SPEC_DIR / 'Wave25DeadlockInvariant.tla',
+                     ['--cfg', str(SPEC_DIR / 'Wave25DeadlockInvariant.cfg')])
+    assert r.returncode == 12, (r.returncode, d)
+    assert d['status'] == 'invariant' and d['name'] == 'Inv' and d['distinct'] == 3, d
+    r, d = json_case(SPEC_DIR / 'Wave25DeadlockPropHolds.tla',
+                     ['--cfg', str(SPEC_DIR / 'Wave25DeadlockPropHolds.cfg')])
+    assert r.returncode == 11, (r.returncode, d)
+    assert d['status'] == 'deadlock' and d.get('name') in (None, ''), d
+
+
 if __name__ == '__main__':
     sys.exit(main())
 
