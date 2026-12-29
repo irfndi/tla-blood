@@ -3290,6 +3290,14 @@ def wave25_deadlock_property_precedence_and_naming():
     assert d['status'] == 'deadlock' and d.get('name') in (None, ''), d
 
 
+@case
+def wave27_eval_fast_paths():
+    r, d = check_counts(SPEC_DIR / 'Wave27EvalFastPaths.tla',
+                        {'status': 'ok', 'generated': 12, 'distinct': 12},
+                        ['--cfg', str(SPEC_DIR / 'Wave27EvalFastPaths.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
 if __name__ == '__main__':
     sys.exit(main())
 
