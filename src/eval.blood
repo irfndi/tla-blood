@@ -2084,7 +2084,7 @@ priv fn capture_env(m: Module, env: Env, bound: Vec<str>, body: view Expr) -> En
 }
 
 priv fn collect_free_vars(m: Module, env: view Env, bound: view Vec<str>, e: view Expr, mut out: Vec<str>) {
-    match e.clone() {
+    match e {
         Expr.Var(n) => {
             if !name_in(bound, n.clone()) {
                 let real0 = canonical_name(env, n.clone())
@@ -2133,7 +2133,7 @@ priv fn collect_free_vars(m: Module, env: view Env, bound: view Vec<str>, e: vie
         },
         Expr.Int(_) | Expr.Bool(_) | Expr.Str(_) | Expr.At => (),
         Expr.OpCall(n, args) => {
-            for a in args.clone() { collect_free_vars(m, env, bound, a, mut out) }
+            for ai in 0..args.len() { collect_free_vars(m, env, bound, args[ai], mut out) }
             let resolved = m.find(n.clone()) is .Some(_)
             match m.find(n.clone()) {
                 .Some(d) => {
@@ -2169,8 +2169,8 @@ priv fn collect_free_vars(m: Module, env: view Env, bound: view Vec<str>, e: vie
         },
         Expr.Apply(f, args) => {
             collect_free_vars(m, env, bound, f, mut out)
-            for a in args.clone() { collect_free_vars(m, env, bound, a, mut out) }
-            match f.clone() {
+            for ai in 0..args.len() { collect_free_vars(m, env, bound, args[ai], mut out) }
+            match f {
                 Expr.Var(n) => {
                     let resolved = m.find(n.clone()) is .Some(_)
                     match m.find(n) {
@@ -2217,7 +2217,7 @@ priv fn collect_free_vars(m: Module, env: view Env, bound: view Vec<str>, e: vie
         Expr.Quant(_, binders, body) => {
             let nb: Vec<str> = vec_str_copy(bound)
             for b in binders {
-                collect_free_vars(m, env, nb.clone(), b.domain.clone(), mut out)
+                collect_free_vars(m, env, nb.clone(), b.domain, mut out)
                 nb = add_bound(vec_str_copy(nb), b.name.clone())
             }
             collect_free_vars(m, env, nb, body, mut out)
@@ -2233,7 +2233,7 @@ priv fn collect_free_vars(m: Module, env: view Env, bound: view Vec<str>, e: vie
         Expr.SetFilter(binders, body) => {
             let nb: Vec<str> = vec_str_copy(bound)
             for b in binders {
-                collect_free_vars(m, env, nb.clone(), b.domain.clone(), mut out)
+                collect_free_vars(m, env, nb.clone(), b.domain, mut out)
                 nb = add_bound(vec_str_copy(nb), b.name.clone())
             }
             collect_free_vars(m, env, nb, body, mut out)
@@ -2241,7 +2241,7 @@ priv fn collect_free_vars(m: Module, env: view Env, bound: view Vec<str>, e: vie
         Expr.SetMap(body, binders) => {
             let nb: Vec<str> = vec_str_copy(bound)
             for b in binders {
-                collect_free_vars(m, env, nb.clone(), b.domain.clone(), mut out)
+                collect_free_vars(m, env, nb.clone(), b.domain, mut out)
                 nb = add_bound(vec_str_copy(nb), b.name.clone())
             }
             collect_free_vars(m, env, nb, body, mut out)
@@ -2255,7 +2255,7 @@ priv fn collect_free_vars(m: Module, env: view Env, bound: view Vec<str>, e: vie
         Expr.FuncCtor(binders, body) => {
             let nb: Vec<str> = vec_str_copy(bound)
             for b in binders {
-                collect_free_vars(m, env, nb.clone(), b.domain.clone(), mut out)
+                collect_free_vars(m, env, nb.clone(), b.domain, mut out)
                 nb = add_bound(vec_str_copy(nb), b.name.clone())
             }
             collect_free_vars(m, env, nb, body, mut out)
@@ -2263,7 +2263,7 @@ priv fn collect_free_vars(m: Module, env: view Env, bound: view Vec<str>, e: vie
         Expr.Except(base, updates) => {
             collect_free_vars(m, env, bound, base, mut out)
             for u in updates {
-                free_vars_paths(m, env, bound, u.path.clone(), mut out)
+                free_vars_paths(m, env, bound, u.path, mut out)
                 collect_free_vars(m, env, bound, u.value, mut out)
             }
         },
@@ -2271,10 +2271,10 @@ priv fn collect_free_vars(m: Module, env: view Env, bound: view Vec<str>, e: vie
         Expr.ActionOp(inner, _) => collect_free_vars(m, env, bound, inner, mut out),
         Expr.Let(defs, body) => {
             let nb: Vec<str> = vec_str_copy(bound)
-            for d in defs.clone() { nb = add_bound(vec_str_copy(nb), d.0.clone()) }
+            for di in 0..defs.len() { nb = add_bound(vec_str_copy(nb), defs[di].0.clone()) }
             for d in defs {
                 let db = vec_str_copy(nb)
-                for pn in d.1.clone() { db = add_bound(db, pn.clone()) }
+                for pj in 0..d.1.len() { let pn = d.1[pj]; db = add_bound(db, pn.clone()) }
                 collect_free_vars(m, env, db, d.2, mut out)
             }
             collect_free_vars(m, env, nb, body, mut out)
@@ -2304,7 +2304,7 @@ priv fn collect_free_vars(m: Module, env: view Env, bound: view Vec<str>, e: vie
         Expr.Choose(binders, body) => {
             let nb: Vec<str> = vec_str_copy(bound)
             for b in binders {
-                collect_free_vars(m, env, nb.clone(), b.domain.clone(), mut out)
+                collect_free_vars(m, env, nb.clone(), b.domain, mut out)
                 nb = add_bound(vec_str_copy(nb), b.name.clone())
             }
             collect_free_vars(m, env, nb, body, mut out)
@@ -2413,6 +2413,15 @@ priv fn is_pure_guard(e: view Expr) -> bool {
             let ok_op = op is .Eq || op is .Neq || op is .Lt || op is .Le || op is .Gt || op is .Ge || op is .And || op is .Or || op is .Implies || op is .Iff || op is .Add || op is .Sub || op is .Mul || op is .Div || op is .Mod || op is .In || op is .NotIn || op is .Subseteq || op is .Union || op is .Inter || op is .Diff
             ok_op && is_pure_guard(l) && is_pure_guard(r)
         },
+        Expr.OpCall(nm, args) => {
+            if nm != "__JUNC_AND__" && nm != "__JUNC_OR__" { return false }
+            for a in args { if !is_pure_guard(a) { return false } }
+            true
+        },
+        Expr.SetEnum(items) | Expr.Tuple(items) => {
+            for it in items { if !is_pure_guard(it) { return false } }
+            true
+        },
         _ => false,
     }
 }
@@ -2442,6 +2451,14 @@ priv fn expr_mentions_any(e: view Expr, names: Vec<str>) -> bool {
         Expr.Binary(_, l, r) => expr_mentions_any(l, names) || expr_mentions_any(r, names),
         Expr.Prime(_) => false,
         Expr.If(c, a, b) => expr_mentions_any(c, names) || expr_mentions_any(a, names) || expr_mentions_any(b, names),
+        Expr.SetEnum(items) | Expr.Tuple(items) => {
+            for it in items { if expr_mentions_any(it, names) { return true } }
+            false
+        },
+        Expr.Record(fs) => {
+            for f in fs { if expr_mentions_any(f.1, names) { return true } }
+            false
+        },
         _ => true,
     }
 }
@@ -2452,6 +2469,13 @@ priv fn leading_conjunct(e: view Expr) -> Option<Expr> {
             match leading_conjunct(l) {
                 .Some(g) => .Some(g),
                 .None => .Some(l.clone()),
+            }
+        },
+        Expr.OpCall(nm, args) => {
+            if nm != "__JUNC_AND__" || args.len() == 0 { return .None }
+            match leading_conjunct(args[0]) {
+                .Some(g) => .Some(g),
+                .None => .Some(args[0].clone()),
             }
         },
         _ => .None,
@@ -2528,6 +2552,30 @@ priv fn fast_guard_atom(m: Module, e: view Expr, param: str) -> Option<(str, i64
     }
 }
 
+priv fn plan_atom_lits(kind: view Value, lit: view Value) -> Option<Vec<Value>> {
+    match kind {
+        Value.Int(k) => {
+            if k == 0 {
+                let out: Vec<Value> = []
+                out.push(lit.to_owned())
+                return .Some(out)
+            }
+            if k == 2 {
+                match lit {
+                    Value.Set(xs) => {
+                        let out: Vec<Value> = []
+                        for x in xs { out.push(x.clone()) }
+                        return .Some(out)
+                    },
+                    _ => return .None,
+                }
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
 /// If an operator body begins with a pure guard on a state function at the
 /// parameter (the common action-guard shape), return (var, kind, literal).
 priv fn analyze_fast_guard(m: Module, body: view Expr, param: str) -> Option<(str, i64, Value)> {
@@ -2545,10 +2593,21 @@ priv fn analyze_fast_guard(m: Module, body: view Expr, param: str) -> Option<(st
             _ => { more = false },
         }
     }
-    let guard = match cur.clone() {
+    let cj = cur.clone()
+    let guard = match cj {
         Expr.Binary(BinOp.And, _, _) => match leading_conjunct(cur) {
             .Some(g) => g,
             .None => return .None,
+        },
+        Expr.OpCall(nm, _) => {
+            if nm == "__JUNC_AND__" {
+                match leading_conjunct(cur) {
+                    .Some(g) => g,
+                    .None => return .None,
+                }
+            } else {
+                cur.clone()
+            }
         },
         _ => cur.clone(),
     }
@@ -2630,14 +2689,16 @@ pub fn with_fast_guards(move m: Module) -> Module {
                                                                 if vn != gvar {
                                                                     ok = false
                                                                 } else {
-                                                                    match ts[1] {
-                                                                        Value.Int(k) => if k == 0 {
-                                                                            let ent: Vec<Value> = []
-                                                                            ent.push(ts[2].clone())
-                                                                            ent.push(Value.Int(ci.to_i64()))
-                                                                            entries.push(Value.Tuple(ent))
-                                                                        } else { ok = false },
-                                                                        _ => { ok = false },
+                                                                    match plan_atom_lits(ts[1], ts[2]) {
+                                                                        .Some(lits) => {
+                                                                            for lit in lits {
+                                                                                let ent: Vec<Value> = []
+                                                                                ent.push(lit.clone())
+                                                                                ent.push(Value.Int(ci.to_i64()))
+                                                                                entries.push(Value.Tuple(ent))
+                                                                            }
+                                                                        },
+                                                                        .None => { ok = false },
                                                                     }
                                                                 }
                                                             },
@@ -2719,11 +2780,27 @@ pub fn with_fast_guards(move m: Module) -> Module {
     m
 }
 
-priv fn flatten_disjuncts(e: view Expr, out: Vec<Expr>) -> Vec<Expr> {
+priv fn flatten_disjuncts_list(args: view Vec<Expr>, i: u64, move out: Vec<Expr>) -> Vec<Expr> {
+    if i >= args.len() { return out }
+    let a = flatten_disjuncts(args[i], out)
+    flatten_disjuncts_list(args, i + 1, move a)
+}
+
+priv fn flatten_disjuncts(e: view Expr, move out: Vec<Expr>) -> Vec<Expr> {
     match e {
         Expr.Binary(BinOp.Or, l, r) => {
             let a = flatten_disjuncts(l, out)
             flatten_disjuncts(r, a)
+        },
+        Expr.OpCall(nm, args) => {
+            if nm == "__JUNC_OR__" && args.len() > 0 {
+                flatten_disjuncts_list(args, 0, out)
+            } else {
+                let res: Vec<Expr> = []
+                for x in out { res.push(x.clone()) }
+                res.push(e.to_owned())
+                res
+            }
         },
         _ => {
             let res: Vec<Expr> = []
@@ -3082,46 +3159,7 @@ priv fn fast_guard_false_at(m: view Module, env: view Env, args: view Vec<Expr>,
 }
 
 priv fn eval_let_eager(m: Module, defs: view Vec<(str, Vec<str>, Expr)>, body: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
-    let saved = env.clone()
-    let ok: Option<Vec<Outcome>> = try {
-        let e2 = env
-        let base_locals = e2.locals.len()
-        let base_oplocals = e2.oplocals.len()
-        let base_aliases = e2.aliases.len()
-        let saved_next = e2.next.clone()
-        for di in 0..defs.len() {
-            let d = defs[di]
-            match d.2 {
-                Expr.Var(v) => {
-                    e2.oplocals.push((d.0.clone(), Expr.Var(v.clone())))
-                },
-                _ => {
-                    let before_l = e2.locals.len()
-                    let o = eval_single(m, d.2, e2)?
-                    e2 = o.env
-                    e2.next = saved_next.clone()
-                    e2.locals.truncate(before_l)
-                    e2.locals.push((d.0.clone(), o.value))
-                },
-            }
-        }
-        let outs = eval_expr(m, body, e2)?
-        let restored: Vec<Outcome> = []
-        for o in move outs {
-            let oo = o
-            oo.env.locals.truncate(base_locals)
-            oo.env.oplocals.truncate(base_oplocals)
-            oo.env.aliases.truncate(base_aliases)
-            restored.push(oo)
-        }
-        Option.Some(restored)
-    } catch {
-        EvalError { .. } => .None,
-    }
-    match ok {
-        .Some(outs) => outs,
-        .None => eval_local_let(m, defs, body, saved)?,
-    }
+    eval_local_let(m, defs, body, env)?
 }
 
 priv fn eval_expr_str(m: Module, s: str, move env: Env) -> Vec<Outcome> fails { EvalError } {
@@ -19016,31 +19054,42 @@ priv fn unchanged_vars_only(e: view Expr) -> bool {
 }
 
 priv fn unchanged_vars_module(m: Module, env: view Env, e: view Expr) -> bool {
-    match e.clone() {
-        Expr.Var(n) => is_module_var(m, canonical_name(env, n)),
+    match e {
+        Expr.Var(n) => is_module_var(m, canonical_name(env, n.clone())),
         Expr.Tuple(items) => {
-            for x in items { if !unchanged_vars_module(m, env, x.clone()) { return false } }
+            for x in items { if !unchanged_vars_module(m, env, x) { return false } }
             true
         },
         _ => false,
     }
 }
 
-priv fn eval_unchanged(m: Module, inner: view Expr, env: Env) -> Vec<Outcome> fails { EvalError } {
+priv fn unchanged_var_names(e: view Expr, mut out: Vec<str>) {
+    match e {
+        Expr.Var(n) => out.push(n.clone()),
+        Expr.Tuple(items) => {
+            for x in items { unchanged_var_names(x, mut out) }
+        },
+        _ => (),
+    }
+}
+
+priv fn eval_unchanged(m: Module, inner: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     if unchanged_vars_only(inner) && unchanged_vars_module(m, env, inner) {
         let vars: Vec<str> = []
-        let no_bound: Vec<str> = []
-        collect_free_vars(m, env, no_bound, inner.clone(), mut vars)
-        let e2 = env.clone()
+        unchanged_var_names(inner, mut vars)
+        let e2 = env
         let conflict = false
         for n in vars {
-            let real = canonical_name(env, n.clone())
-            if !is_module_var(m, real.clone()) {
-                fail EvalError { message: "UNCHANGED applies to a state variable" }
-            }
+            let real = canonical_name(e2, n.clone())
             let cur = match e2.vars.lookup(real) {
                 .Some(v) => v,
-                .None => fail EvalError { message: "UNCHANGED '${real}' is not bound in the current state" },
+                .None => {
+                    if !is_module_var(m, real.clone()) {
+                        fail EvalError { message: "UNCHANGED applies to a state variable" }
+                    }
+                    fail EvalError { message: "UNCHANGED '${real}' is not bound in the current state" }
+                },
             }
             match e2.next.lookup(real) {
                 .Some(old) => {
