@@ -3159,7 +3159,46 @@ priv fn fast_guard_false_at(m: view Module, env: view Env, args: view Vec<Expr>,
 }
 
 priv fn eval_let_eager(m: Module, defs: view Vec<(str, Vec<str>, Expr)>, body: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
-    eval_local_let(m, defs, body, env)?
+    let saved = env.clone()
+    let ok: Option<Vec<Outcome>> = try {
+        let e2 = env
+        let base_locals = e2.locals.len()
+        let base_oplocals = e2.oplocals.len()
+        let base_aliases = e2.aliases.len()
+        let saved_next = e2.next.clone()
+        for di in 0..defs.len() {
+            let d = defs[di]
+            match d.2 {
+                Expr.Var(v) => {
+                    e2.oplocals.push((d.0.clone(), Expr.Var(v.clone())))
+                },
+                _ => {
+                    let before_l = e2.locals.len()
+                    let o = eval_single(m, d.2, e2)?
+                    e2 = o.env
+                    e2.next = saved_next.clone()
+                    e2.locals.truncate(before_l)
+                    e2.locals.push((d.0.clone(), o.value))
+                },
+            }
+        }
+        let outs = eval_expr(m, body, e2)?
+        let restored: Vec<Outcome> = []
+        for o in move outs {
+            let oo = o
+            oo.env.locals.truncate(base_locals)
+            oo.env.oplocals.truncate(base_oplocals)
+            oo.env.aliases.truncate(base_aliases)
+            restored.push(oo)
+        }
+        Option.Some(restored)
+    } catch {
+        EvalError { .. } => .None,
+    }
+    match ok {
+        .Some(outs) => outs,
+        .None => eval_local_let(m, defs, body, saved)?,
+    }
 }
 
 priv fn eval_expr_str(m: Module, s: str, move env: Env) -> Vec<Outcome> fails { EvalError } {
