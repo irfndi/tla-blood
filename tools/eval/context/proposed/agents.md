@@ -30,7 +30,7 @@ report. If you edit a source file after a build, rebuild before testing; never t
 ## Corpus bench (device shared by all threads)
 
 - Run the bench only when your brief asks for it. Use
-  `python3 tools/bench/run_bench.py --bin ./tla-blood --workers 4 --lock ~/.capy/work/bench.lock --timeout 2 --max-states 20000`
+  `python3 tools/bench/run_bench.py --bin ./tla-blood --workers 4 --lock ~/.capy/work/bench.lock --timeout 2 --max-states 100000`
   — never `--workers 1`, never more than 4 workers, never two benches at once. Start it in the
   background and wait on the operation id; never poll with `sleep`.
 - `run_bench.py` uses the `everystate` oracle only when `which everystate` succeeds. If it is not

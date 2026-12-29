@@ -3,7 +3,7 @@
 Use when your brief asks for bench numbers.
 
 - Command:
-  `python3 tools/bench/run_bench.py --bin ./tla-blood --workers 4 --lock ~/.capy/work/bench.lock --timeout 2 --max-states 20000 --out <path>`
+  `python3 tools/bench/run_bench.py --bin ./tla-blood --workers 4 --lock ~/.capy/work/bench.lock --timeout 2 --max-states 100000 --out <path>`
   Do not use `--workers 1` (serial, ~8× slower) or more than 4 workers; the device is shared by
   the whole crew. One full bench at a time — the `--lock` file serializes concurrent benches.
 - Start the bench in the background and wait for the operation to finish. Do not poll it with

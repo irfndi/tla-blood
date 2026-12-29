@@ -47,7 +47,7 @@ and wall time from both checkers, then groups every `tla-blood` error by
 normalised message with one minimal repro. Differentials are listed separately
 (verdict mismatch, invariant-name mismatch, distinct-count mismatch).
 
-Limits applied per case: `--timeout 2` seconds, `--max-states 20000`, and a
+Limits applied per case: `--timeout 2` seconds, `--max-states 100000`, and a
 per-process address-space cap so one runaway spec cannot OOM the machine.
 
 ## Compute budget and bench protocol
@@ -123,7 +123,7 @@ LICENSE file and commit in `corpus/manifest.json`.
 
 ## Results
 
-Run on a 1-vCPU machine, 2 s timeout per checker, `--max-states 20000`.
+Run on a 1-vCPU machine, 2 s timeout per checker, `--max-states 100000`.
 
 | sweep | binary | raw pass (ok/violated) | notes |
 |---|---|---:|---|
