@@ -3334,6 +3334,14 @@ def wave29_membership_fast_paths():
     assert r.returncode == 0, (r.returncode, d)
 
 
+@case
+def wave31_instance_const_cache():
+    r, d = check_counts(SPEC_DIR / 'Wave31InstanceConst.tla',
+                        {'status': 'ok', 'generated': 10, 'distinct': 4},
+                        ['--cfg', str(SPEC_DIR / 'Wave31InstanceConst.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
 if __name__ == '__main__':
     sys.exit(main())
 
