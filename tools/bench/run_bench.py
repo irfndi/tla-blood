@@ -197,7 +197,7 @@ def norm_err(text):
     return line[:180]
 
 
-def run_case(bin_path, case, timeout, everystate, max_states=20000,
+def run_case(bin_path, case, timeout, everystate, max_states=100000,
              oracle_cache=None, oracle_sink=None, oracle_tag=None):
     out = dict(case)
     if not case["spec"]:
@@ -399,7 +399,7 @@ def main():
     ap.add_argument("--timeout", type=float, default=3)
     ap.add_argument("--workers", type=int, default=0,
                     help="parallel workers (0 = auto: min(4, cpus))")
-    ap.add_argument("--max-states", type=int, default=20000)
+    ap.add_argument("--max-states", type=int, default=100000)
     ap.add_argument("--out", default=str(BENCH / "results"))
     ap.add_argument("--source", default="")
     ap.add_argument("--resume", action="store_true")
