@@ -3857,6 +3857,26 @@ priv fn apply_binop_value(op: str, a: Value, b: Value) -> Value fails { EvalErro
         if op == "-" { return Value.Int(x - y) }
         return Value.Int(x * y)
     }
+    if op == "<" || op == ">" || op == "<=" || op == ">=" || op == "=<" {
+        let x = match a { Value.Int(n) => n, _ => fail EvalError { message: "comparison requires integers" } }
+        let y = match b { Value.Int(n) => n, _ => fail EvalError { message: "comparison requires integers" } }
+        if op == "<" { return Value.Bool(x < y) }
+        if op == ">" { return Value.Bool(x > y) }
+        if op == "<=" || op == "=<" { return Value.Bool(x <= y) }
+        return Value.Bool(x >= y)
+    }
+    if op == "%" || op == "\\bmod" {
+        let x = match a { Value.Int(n) => n, _ => fail EvalError { message: "arithmetic requires integers" } }
+        let y = match b { Value.Int(n) => n, _ => fail EvalError { message: "arithmetic requires integers" } }
+        if y == 0 { fail EvalError { message: "division by zero" } }
+        return Value.Int(x % y)
+    }
+    if op == "/" || op == "\\div" {
+        let x = match a { Value.Int(n) => n, _ => fail EvalError { message: "arithmetic requires integers" } }
+        let y = match b { Value.Int(n) => n, _ => fail EvalError { message: "arithmetic requires integers" } }
+        if y == 0 { fail EvalError { message: "division by zero" } }
+        return Value.Int(x / y)
+    }
     if op == "=" { return Value.Bool(value_eq(a.clone(), b.clone())) }
     if op == "#" || op == "/=" { return Value.Bool(!value_eq(a.clone(), b.clone())) }
     if op == "\\cup" || op == "\\union" {
@@ -4777,7 +4797,7 @@ priv fn eval_case(m: Module, arms: view Vec<(Expr, Expr)>, default: view Option<
     }
     match default {
         .Some(e) => eval_expr(m, e, cur)?,
-        .None => fail EvalError { message: "CASE has no matching arm" },
+        .None => outcome(Value.Bool(false), cur),
     }
 }
 
@@ -7300,7 +7320,7 @@ priv fn is_builtin_op_name(name: str) -> bool {
         return name == "BitwiseAnd" || name == "BitwiseXor" || name == "BoundedSeq" || name == "CSVRecords" || name == "ProductSet" || name == "ShiftRight" || name == "SimplePath"
     }
     if n == 11 {
-        return name == "Cardinality" || name == "IOSerialize" || name == "IsFiniteSet" || name == "IsInjective" || name == "ToJsonArray" || name == "\\sqsubseteq"
+        return name == "Cardinality" || name == "IOSerialize" || name == "IsFiniteSet" || name == "IsInjective" || name == "ToJsonArray" || name == "AssertError" || name == "\\sqsubseteq"
     }
     if n == 12 {
         return name == "Permutations" || name == "RandomSubset" || name == "SetToSortSeq" || name == "TLCGetAndSet" || name == "FoldFunction" || name == "ToJsonObject"
@@ -9651,6 +9671,13 @@ priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move en
     }
     if op_local_lookup(env, name) is .Some(opexpr) {
         let opval = is_operator_expr(opexpr)
+        match opexpr.clone() {
+            Expr.Var(dn) => match m.find(dn.clone()) {
+                .Some(d) => if d.params.len() == 0 { opval = false },
+                .None => (),
+            },
+            _ => (),
+        }
         if opval {
             match opexpr {
                 Expr.Lambda(ps, _) => if ps.len() != args.len() {
@@ -9732,6 +9759,23 @@ priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move en
             return outcome(Value.Bool(true), cur)
         }
         return outcome(last, cur)
+    }
+    if name == "AssertError" && args.len() == 2 {
+        let mo = eval_single(m, args[0], env)?
+        let expected = match mo.value.clone() { Value.Str(s0, _) => s0.clone(), _ => "" }
+        let matched = false
+        let cur = mo.env.clone()
+        let _ = try {
+            let eo = eval_expr(m, args[1].clone(), cur.clone())?
+            if eo.len() > 0 { cur = eo[0].env.clone() }
+        } catch {
+            EvalError { message } => {
+                if expected.len() == 0 || message.starts_with(expected.clone()) {
+                    matched = true
+                }
+            },
+        }
+        return outcome(Value.Bool(matched), cur)
     }
     if name == "Assert" && args.len() >= 1 {
         let o = eval_single(m, args[0], env.clone())?
@@ -10531,9 +10575,36 @@ priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move en
     }
     if name == "SelectSeq" && args.len() == 2 {
         let so = eval_single(m, args[0], env)?
-        let items = match so.value {
+        let sval = match so.value.clone() {
+            Value.LazyFunc(_, _, _, _, _, _) | Value.Thunk(_) => force_value(m, so.value.clone())?,
+            _ => so.value.clone(),
+        }
+        let items = match sval.clone() {
             Value.Tuple(xs) => xs,
             Value.Seq(xs) => xs,
+            Value.Func(pairs) => {
+                let n: i64 = 0
+                let ok = pairs.len() > 0
+                for p in pairs.clone() {
+                    match p.0 {
+                        Value.Int(k) => if k < 1 { ok = false } else { if k > n { n = k } },
+                        _ => { ok = false },
+                    }
+                }
+                if !ok || n != pairs.len().to_i64() {
+                    fail EvalError { message: "SelectSeq requires a sequence" }
+                }
+                let xs: Vec<Value> = []
+                let i: i64 = 1
+                while i <= n {
+                    match func_lookup(pairs.clone(), Value.Int(i)) {
+                        .Some(v) => xs.push(v.clone()),
+                        .None => fail EvalError { message: "SelectSeq requires a sequence" },
+                    }
+                    i += 1
+                }
+                xs
+            },
             _ => fail EvalError { message: "SelectSeq requires a sequence" },
         }
         let out: Vec<Value> = []
@@ -10545,7 +10616,7 @@ priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move en
                 _ => fail EvalError { message: "SelectSeq predicate must be boolean" },
             }
         }
-        let is_seq = match so.value { Value.Seq(_) => true, _ => false }
+        let is_seq = match sval.clone() { Value.Seq(_) | Value.Func(_) => true, _ => false }
         if is_seq { return outcome(Value.Seq(out), so.env) }
         return outcome(Value.Tuple(out), so.env)
     }
@@ -10767,7 +10838,10 @@ priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move en
         let items = match so.value.clone() {
             Value.Seq(xs) => xs,
             Value.Tuple(xs) => xs,
-            _ => fail EvalError { message: "Contains requires a sequence" },
+            _ => match seq_items(so.value.clone()) {
+                .Some(xs) => xs,
+                .None => fail EvalError { message: "Contains requires a sequence" },
+            },
         }
         let found = false
         for x in items {
@@ -11215,7 +11289,20 @@ priv fn eval_builtin_op_call(m: Module, name: str, args: view Vec<Expr>, move en
             Value.LazyFunc(_, _, _, _, _, _) | Value.Thunk(_) => force_value(m, fo.value.clone())?,
             _ => fo.value.clone(),
         }
-        let pairs = match fval { Value.Func(p) => p, _ => fail EvalError { message: "Restrict requires a function" } }
+        let pairs: Vec<(Value, Value)> = match fval.clone() {
+            Value.Func(p) => p,
+            Value.Seq(xs) | Value.Tuple(xs) => {
+                let out: Vec<(Value, Value)> = []
+                for i in 0..xs.len() { out.push((Value.Int((i + 1).to_i64()), xs[i].clone())) }
+                out
+            },
+            Value.Rec(fields) => {
+                let out: Vec<(Value, Value)> = []
+                for f in fields { out.push((Value.Str(f.0.clone(), 0), f.1.clone())) }
+                out
+            },
+            _ => fail EvalError { message: "Restrict requires a function" },
+        }
         let keys = match so.value.clone() { Value.Set(xs) => xs, _ => fail EvalError { message: "Restrict requires a set" } }
         let out: Vec<(Value, Value)> = []
         for k in keys.clone() {
@@ -13015,6 +13102,13 @@ priv fn eval_apply(m: Module, f: view Expr, args: view Vec<Expr>, move env: Env)
         Expr.Var(name) => {
             if op_local_lookup(env, name) is .Some(op) {
                 let opval = is_operator_expr(op)
+                match op.clone() {
+                    Expr.Var(dn) => match m.find(dn.clone()) {
+                        .Some(d) => if d.params.len() == 0 { opval = false },
+                        .None => (),
+                    },
+                    _ => (),
+                }
                 if opval {
                     match op {
                         Expr.Lambda(ps, _) => if ps.len() == args.len() {
