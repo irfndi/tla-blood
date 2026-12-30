@@ -332,20 +332,35 @@ priv fn parse_unary_inner(mut p: Parser) -> Expr fails { SyntaxError } {
             }
         }
     } else if t.kind is .Symbol && t.text == "<>" {
+        let nx = peek_at(p, 1)
+        if nx.kind is .Symbol && (nx.text == ")" || nx.text == "," || nx.text == "]") {
+            p.advance()
+            return op_unary_lambda("<>")
+        }
         p.advance()
         let inner = parse_unary(mut p)?
         Expr.Eventually(inner)
     } else if t.kind is .Ident && t.text == "ENABLED" {
+        let nx = peek_at(p, 1)
+        if nx.kind is .Symbol && (nx.text == ")" || nx.text == "," || nx.text == "]") {
+            p.advance()
+            return op_unary_lambda("ENABLED")
+        }
         p.advance()
         let inner = parse_unary(mut p)?
         Expr.OpCall("ENABLED", [inner])
     } else if t.kind is .Symbol && (t.text == "~" || t.text == "\\lnot") {
+        let nx = peek_at(p, 1)
+        if nx.kind is .Symbol && (nx.text == ")" || nx.text == "," || nx.text == "]") {
+            p.advance()
+            return op_unary_lambda(canonical_sym_text(t.text.clone()))
+        }
         p.advance()
         let inner = parse_unary(mut p)?
         Expr.Unary(UnOp.Not, inner)
     } else if t.kind is .Symbol && t.text == "-" {
         let nxt = peek_at(p, 1)
-        if nxt.kind is .Symbol && (nxt.text == "," || nxt.text == ")") {
+        if nxt.kind is .Symbol && (nxt.text == "," || nxt.text == ")" || nxt.text == "]") {
             p.advance()
             Expr.Var("-")
         } else {
@@ -356,6 +371,8 @@ priv fn parse_unary_inner(mut p: Parser) -> Expr fails { SyntaxError } {
                 p.advance()
                 let rhs = parse_expr(mut p, 91)?
                 Expr.Unary(UnOp.Neg, Expr.Binary(BinOp.Div, inner, rhs))
+            } else if inner is Expr.SetEnum(_) {
+                Expr.OpCall("-.", [inner])
             } else {
                 Expr.Unary(UnOp.Neg, inner)
             }
@@ -638,9 +655,55 @@ priv fn strip_sym_param(name: str) -> str {
     }
 }
 
+priv fn op_unary_lambda(kind: str) -> Expr {
+    let pname = "__op_arg"
+    match kind {
+        "ENABLED" => Expr.Lambda([pname.clone()], Expr.OpCall("ENABLED", [Expr.Var(pname)])),
+        "UNCHANGED" => Expr.Lambda([pname.clone()], Expr.Unchanged(Expr.Var(pname))),
+        "[]" => Expr.Lambda([pname.clone()], Expr.Always(Expr.Var(pname))),
+        "<>" => Expr.Lambda([pname.clone()], Expr.Eventually(Expr.Var(pname))),
+        "~" => Expr.Lambda([pname.clone()], Expr.Unary(UnOp.Not, Expr.Var(pname))),
+        "'" => Expr.Lambda([pname.clone()], Expr.PrimeExpr(Expr.Var(pname))),
+        k => if k == "SUBSET" || k == "UNION" || k == "DOMAIN" { Expr.Lambda([pname.clone()], Expr.OpCall(k.clone(), [Expr.Var(pname)])) } else { Expr.Var(k.clone()) },
+    }
+}
+
+priv fn rewrite_formal_body(e: Expr, params: Vec<str>) -> Expr {
+    let has = false
+    for p in params.clone() { if p == "-." { has = true } }
+    if !has { return e.clone() }
+    match e.clone() {
+        Expr.Unary(UnOp.Neg, x) => Expr.OpCall("-.", [rewrite_formal_body(x.clone(), params.clone())]),
+        Expr.Unary(op, x) => Expr.Unary(op, rewrite_formal_body(x.clone(), params.clone())),
+        Expr.Binary(op, l, r) => Expr.Binary(op, rewrite_formal_body(l.clone(), params.clone()), rewrite_formal_body(r.clone(), params.clone())),
+        Expr.OpCall(n, a) => {
+            let out: Vec<Expr> = []
+            for x in a { out.push(rewrite_formal_body(x.clone(), params.clone())) }
+            Expr.OpCall(n.clone(), out)
+        },
+        Expr.Apply(f, a) => {
+            let out: Vec<Expr> = []
+            for x in a { out.push(rewrite_formal_body(x.clone(), params.clone())) }
+            Expr.Apply(rewrite_formal_body(f.clone(), params.clone()), out)
+        },
+        Expr.If(c, a, b) => Expr.If(rewrite_formal_body(c.clone(), params.clone()), rewrite_formal_body(a.clone(), params.clone()), rewrite_formal_body(b.clone(), params.clone())),
+        Expr.Quant(k, bs, b) => Expr.Quant(k.clone(), bs.clone(), rewrite_formal_body(b.clone(), params.clone())),
+        Expr.Let(ds, b) => {
+            let nd: Vec<(str, Vec<str>, Expr)> = []
+            for d in ds { nd.push((d.0.clone(), d.1.clone(), rewrite_formal_body(d.2.clone(), params.clone()))) }
+            Expr.Let(nd, rewrite_formal_body(b.clone(), params.clone()))
+        },
+        other => other,
+    }
+}
+
 priv fn parse_param_name(mut p: Parser) -> str fails { SyntaxError } {
     let t = p.peek()
-    if t.kind is .Ident && t.text == "_" {
+    if t.kind is .Symbol {
+        let op = p.advance()
+        if p.peek().kind is .Ident && p.peek().text == "_" { p.advance() }
+        canonical_sym_text(op.text.clone())
+    } else if t.kind is .Ident && t.text == "_" {
         p.advance()
         let sym = p.advance()
         if p.peek().text == "_" { p.advance() }
@@ -994,6 +1057,12 @@ priv fn parse_bracket(mut p: Parser) -> Expr fails { SyntaxError } {
     p.stop_bullets = false
     let t0 = p.peek()
     if t0.kind is .Symbol && t0.text == "]" {
+        let after_br = peek_at(p, 1)
+        if after_br.kind is .Symbol && (after_br.text == ")" || after_br.text == "," || after_br.text == "]") {
+            p.advance()
+            p.stop_bullets = saved
+            return op_unary_lambda("[]")
+        }
         // `[]` (always) prefix; parse the operand that follows.
         p.advance()
         let inner = parse_unary(mut p)?
@@ -1180,6 +1249,13 @@ priv fn parse_primary(mut p: Parser) -> Expr fails { SyntaxError } {
             let body = parse_branch_expr(mut p)?
             return Expr.Quant(kind, binders, body)
         }
+        if t.text == "'" || t.text == "~" {
+            let nx2 = peek_at(p, 1)
+            if nx2.kind is .Symbol && (nx2.text == ")" || nx2.text == "," || nx2.text == "]") {
+                p.advance()
+                return op_unary_lambda(canonical_sym_text(t.text.clone()))
+            }
+        }
         fail SyntaxError { line: t.line, message: "unexpected symbol '${t.text}'" }
     }
     if t.kind is .Ident {
@@ -1271,6 +1347,11 @@ priv fn parse_primary(mut p: Parser) -> Expr fails { SyntaxError } {
             return parse_case(mut p)?
         }
         if t.text == "DOMAIN" {
+            let nxd = peek_at(p, 1)
+            if nxd.kind is .Symbol && (nxd.text == ")" || nxd.text == "," || nxd.text == "]") {
+                p.advance()
+                return op_unary_lambda("DOMAIN")
+            }
             p.advance()
             let operand = parse_unary(mut p)?
             let args: Vec<Expr> = []
@@ -1281,7 +1362,7 @@ priv fn parse_primary(mut p: Parser) -> Expr fails { SyntaxError } {
             let nxt = peek_at(p, 1)
             if nxt.kind is .Symbol && (nxt.text == ")" || nxt.text == "," || nxt.text == "]") {
                 p.advance()
-                return Expr.Var(t.text)
+                return op_unary_lambda(t.text.clone())
             }
             p.advance()
             let operand = parse_unary(mut p)?
@@ -1341,6 +1422,11 @@ priv fn parse_primary(mut p: Parser) -> Expr fails { SyntaxError } {
             return Expr.OpCall(fname, fargs)
         }
         if t.text == "UNCHANGED" {
+            let nxu = peek_at(p, 1)
+            if nxu.kind is .Symbol && (nxu.text == ")" || nxu.text == "," || nxu.text == "]") {
+                p.advance()
+                return op_unary_lambda("UNCHANGED")
+            }
             p.advance()
             let operand = parse_unary(mut p)?
             return Expr.Unchanged(operand)
@@ -1692,7 +1778,8 @@ priv fn parse_one_module(mut p: Parser) -> Module fails { SyntaxError } {
                         instances.push(Instance { alias: def_name.text.clone(), module: mn.text.clone(), subs, params: params.clone(), local: local_next })
                         defs.push(Def { name: def_name.text, params, body: Expr.Bool(true) })
                     } else {
-                        let body = parse_expr(mut p, 0)?
+                        let body0 = parse_expr(mut p, 0)?
+                        let body = rewrite_formal_body(body0, params.clone())
                         defs.push(Def { name: def_name.text, params, body })
                     }
                 }
