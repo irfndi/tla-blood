@@ -73,6 +73,50 @@ pub fn func_rec_fields(pairs: view Vec<(Value, Value)>) -> Option<Vec<(str, Valu
     }
 }
 
+priv fn func_seq_ok(pairs: view Vec<(Value, Value)>) -> bool {
+    for i in 0..pairs.len() {
+        match pairs[i].0 {
+            Value.Int(k) => if k != (i + 1).to_i64() { return false },
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn cmp_values_pairs(xs: view Vec<Value>, pairs: view Vec<(Value, Value)>) -> std.Ordering {
+    let i = 0
+    let result: std.Ordering = .Equal
+    let done = false
+    while i < xs.len() && i < pairs.len() && !done {
+        match value_cmp(xs[i], pairs[i].1) {
+            .Equal => { i += 1 },
+            other => { result = other; done = true },
+        }
+    }
+    if done {
+        result
+    } else {
+        cmp_i64(xs.len().to_i64(), pairs.len().to_i64())
+    }
+}
+
+priv fn cmp_pairs_values(xs: view Vec<(Value, Value)>, ys: view Vec<(Value, Value)>) -> std.Ordering {
+    let i = 0
+    let result: std.Ordering = .Equal
+    let done = false
+    while i < xs.len() && i < ys.len() && !done {
+        match value_cmp(xs[i].1, ys[i].1) {
+            .Equal => { i += 1 },
+            other => { result = other; done = true },
+        }
+    }
+    if done {
+        result
+    } else {
+        cmp_i64(xs.len().to_i64(), ys.len().to_i64())
+    }
+}
+
 priv fn value_rank(v: view Value) -> u64 {
     match v {
         Value.Int(_) => 0
@@ -267,28 +311,27 @@ pub fn value_cmp(a: view Value, b: view Value) -> std.Ordering {
             Value.Seq(xs) => match b {
                 Value.Seq(ys) => cmp_values(xs, ys),
                 Value.Tuple(ys) => cmp_values(xs, ys),
-                Value.Func(yp) => match func_seq_values(yp) {
-                    .Some(ys) => cmp_values(xs.clone(), ys),
-                    .None => .Less,
+                Value.Func(yp) => if func_seq_ok(yp) {
+                    cmp_values_pairs(xs, yp)
+                } else {
+                    .Less
                 },
                 _ => .Equal,
             },
             Value.Tuple(xs) => match b {
                 Value.Seq(ys) => cmp_values(xs, ys),
                 Value.Tuple(ys) => cmp_values(xs, ys),
-                Value.Func(yp) => match func_seq_values(yp) {
-                    .Some(ys) => cmp_values(xs.clone(), ys),
-                    .None => .Less,
+                Value.Func(yp) => if func_seq_ok(yp) {
+                    cmp_values_pairs(xs, yp)
+                } else {
+                    .Less
                 },
                 _ => .Equal,
             },
             Value.Func(xs) => match b {
                 Value.Func(ys) => {
-                    let sx = func_seq_values(xs)
-                    let sy = func_seq_values(ys)
-                    match (sx, sy) {
-                        (.Some(xv), .Some(yv)) => return cmp_values(xv, yv),
-                        _ => (),
+                    if func_seq_ok(xs) && func_seq_ok(ys) {
+                        return cmp_pairs_values(xs, ys)
                     }
                     let nx = xs.len().to_i64()
                     let ny = ys.len().to_i64()
@@ -318,13 +361,15 @@ pub fn value_cmp(a: view Value, b: view Value) -> std.Ordering {
                         }
                     }
                 },
-                Value.Seq(ys) => match func_seq_values(xs) {
-                    .Some(xv) => cmp_values(xv, ys.clone()),
-                    .None => .Greater,
+                Value.Seq(ys) => if func_seq_ok(xs) {
+                    cmp_values_pairs(ys, xs)
+                } else {
+                    .Greater
                 },
-                Value.Tuple(ys) => match func_seq_values(xs) {
-                    .Some(xv) => cmp_values(xv, ys.clone()),
-                    .None => .Greater,
+                Value.Tuple(ys) => if func_seq_ok(xs) {
+                    cmp_values_pairs(ys, xs)
+                } else {
+                    .Greater
                 },
                 Value.Rec(ys) => match func_rec_fields(xs) {
                     .Some(xf) => cmp_rec_fields(xf, ys),
@@ -533,7 +578,11 @@ pub fn value_digest(v: view Value) -> str {
     "d$h:$g"
 }
 
-pub fn value_key(v: Value) -> str {
+pub fn value_key(v: view Value) -> str {
+    value_key_view(v)
+}
+
+pub fn value_key_view(v: view Value) -> str {
     let out: str = ""
     value_key_into(v, mut out)
     out
@@ -802,12 +851,12 @@ pub fn value_eq(a: view Value, b: view Value) -> bool {
             _ => false,
         },
         Value.LazySet(d, n, bd, _, k) => match b {
-            Value.LazySet(d2, n2, bd2, _, k2) => k == k2 && n == n2 && value_eq(d, d2) && expr_fingerprint(bd.clone()) == expr_fingerprint(bd2.clone()),
+            Value.LazySet(d2, n2, bd2, _, k2) => k == k2 && n == n2 && value_eq(d, d2) && expr_fingerprint(bd) == expr_fingerprint(bd2),
             _ => false,
         },
         Value.Thunk(_) => false,
         Value.LazyFunc(d, n, bd, _, _, k) => match b {
-            Value.LazyFunc(d2, n2, bd2, _, _, k2) => k == k2 && n == n2 && value_eq(d, d2) && expr_fingerprint(bd.clone()) == expr_fingerprint(bd2.clone()),
+            Value.LazyFunc(d2, n2, bd2, _, _, k2) => k == k2 && n == n2 && value_eq(d, d2) && expr_fingerprint(bd) == expr_fingerprint(bd2),
             _ => false,
         },
         Value.ConstFunc(x, y) => match b {
@@ -1039,12 +1088,13 @@ pub fn make_set(move items: Vec<Value>) -> Value {
     let sorted = items
     sorted.sort_by { a, b => value_cmp(a, b) }
     let out: Vec<Value> = []
-    let has_last = false
-    let last: Value = Value.Int(0)
     for x in move sorted {
-        if !has_last || !value_eq(last, x) {
-            has_last = true
-            last = x.clone()
+        let dup = false
+        if out.len() > 0 {
+            let m = out.len() - 1
+            if value_eq(out[m], x) { dup = true }
+        }
+        if !dup {
             out.push(move x)
         }
     }
@@ -1084,20 +1134,20 @@ pub fn make_func(move pairs: Vec<(Value, Value)>) -> Value {
         } }
         let out: Vec<(Value, Value)> = []
         for it in move items {
-            let replaced = false
-            if out.len() > 0 {
+            let same = if out.len() > 0 {
                 let m = out.len()
-                let same = match (out[m - 1].0, it.0) {
+                match (out[m - 1].0, it.0) {
                     (Value.Int(x), Value.Int(y)) => x == y,
                     _ => false,
                 }
-                if same {
-                    out[m - 1].1 = it.1.clone()
-                    replaced = true
-                }
+            } else {
+                false
             }
-            if !replaced {
-                out.push((move it.0, move it.1))
+            if same {
+                let m = out.len() - 1
+                out[m] = it
+            } else {
+                out.push(it)
             }
         }
         return Value.Func(out)
@@ -1118,16 +1168,16 @@ pub fn make_func(move pairs: Vec<(Value, Value)>) -> Value {
     items.sort_by { a, b => value_cmp(a.0, b.0) }
     let out: Vec<(Value, Value)> = []
     for it in move items {
-        let replaced = false
-        if out.len() > 0 {
-            let n = out.len()
-            if value_eq(out[n - 1].0, it.0) {
-                out[n - 1].1 = it.1.clone()
-                replaced = true
-            }
+        let same = if out.len() > 0 {
+            value_eq(out[out.len() - 1].0, it.0)
+        } else {
+            false
         }
-        if !replaced {
-            out.push((move it.0, move it.1))
+        if same {
+            let n = out.len() - 1
+            out[n] = it
+        } else {
+            out.push(it)
         }
     }
     Value.Func(out)
