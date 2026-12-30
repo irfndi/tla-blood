@@ -87,38 +87,48 @@ test "parser reads store actions, function constructors, EXCEPT and quantifiers"
     assert m.find("Next") is .Some(next) && next.params.len() == 0
 }
 
+priv fn val_mod() -> Module {
+    let m = Module { name: "T", vars: [], defs: [] }
+    m.tok_texts = ["x".clone(), "a".clone(), "b".clone()]
+    for i in 0..m.tok_texts.len() { m.tok_index.insert(m.tok_texts[i].clone(), i + 1) }
+    m
+}
+
 test "sets dedupe and order canonically; equality ignores order" {
-    let a = make_set([Value.Int(2), Value.Int(1), Value.Int(2)])
-    let b = make_set([Value.Int(1), Value.Int(2)])
-    assert value_eq(a.clone(), b.clone())
-    assert value_key(a) == value_key(b)
-    assert value_show(a) == "{1, 2}"
+    let m = val_mod()
+    let a = make_set(m, [Value.Int(2), Value.Int(1), Value.Int(2)])
+    let b = make_set(m, [Value.Int(1), Value.Int(2)])
+    assert value_eq(m, a.clone(), b.clone())
+    assert value_key(m, a) == value_key(m, b)
+    assert value_show(m, a) == "{1, 2}"
 }
 
 test "records, tuples, sequences, functions and their canonical keys" {
-    let r = make_rec([("b", Value.Int(2)), ("a", Value.Str("x", 1))])
-    assert value_show(r.clone()) == "[b |-> 2, a |-> \"x\"]"
+    let m = val_mod()
+    let r = make_rec(m, [("b", Value.Int(2)), ("a", Value.Str(1))])
+    assert value_show(m, r.clone()) == "[b |-> 2, a |-> \"x\"]"
     let tup = Value.Tuple([Value.Int(1), Value.Bool(true)])
-    assert value_show(tup.clone()) == "<<1, TRUE>>"
-    let seq = Value.Seq([Value.Str("a", 1), Value.Str("b", 2)])
-    assert value_show(seq.clone()) == "<<\"a\", \"b\">>"
-    let f = make_func([(Value.Str("a", 1), Value.Int(1)), (Value.Str("b", 2), Value.Int(2))])
-    assert value_show(f.clone()) == "[a |-> 1, b |-> 2]"
-    assert value_key(r) != value_key(f)
+    assert value_show(m, tup.clone()) == "<<1, TRUE>>"
+    let seq = Value.Seq([Value.Str(2), Value.Str(3)])
+    assert value_show(m, seq.clone()) == "<<\"a\", \"b\">>"
+    let f = make_func(m, [(Value.Str(2), Value.Int(1)), (Value.Str(3), Value.Int(2))])
+    assert value_show(m, f.clone()) == "[a |-> 1, b |-> 2]"
+    assert value_key(m, r) != value_key(m, f)
 }
 
 test "function ranks keep seq-like, rec-like and general function ordering" {
-    let seqf = make_func([(Value.Int(1), Value.Int(10)), (Value.Int(2), Value.Int(20))])
-    let recf = make_func([(Value.Str("a", 1), Value.Int(1)), (Value.Str("b", 2), Value.Int(2))])
-    let genf = make_func([(Value.Bool(false), Value.Int(1)), (Value.Bool(true), Value.Int(2))])
-    let empty = make_func([])
-    assert value_cmp(Value.Int(1), seqf.clone()) is .Less
-    assert value_cmp(seqf.clone(), genf.clone()) is .Less
-    assert value_cmp(genf.clone(), recf.clone()) is .Less
-    assert value_cmp(empty.clone(), seqf.clone()) is .Less
+    let m = val_mod()
+    let seqf = make_func(m, [(Value.Int(1), Value.Int(10)), (Value.Int(2), Value.Int(20))])
+    let recf = make_func(m, [(Value.Str(2), Value.Int(1)), (Value.Str(3), Value.Int(2))])
+    let genf = make_func(m, [(Value.Bool(false), Value.Int(1)), (Value.Bool(true), Value.Int(2))])
+    let empty = make_func(m, [])
+    assert value_cmp(m, Value.Int(1), seqf.clone()) is .Less
+    assert value_cmp(m, seqf.clone(), genf.clone()) is .Less
+    assert value_cmp(m, genf.clone(), recf.clone()) is .Less
+    assert value_cmp(m, empty.clone(), seqf.clone()) is .Less
     let tup = Value.Tuple([Value.Int(10), Value.Int(20)])
-    assert value_cmp(seqf.clone(), tup.clone()) is .Equal
-    assert value_cmp(tup, seqf) is .Equal
+    assert value_cmp(m, seqf.clone(), tup.clone()) is .Equal
+    assert value_cmp(m, tup, seqf) is .Equal
 }
 
 test "evaluator handles arithmetic, IF, quantifiers and set operators" {
@@ -134,11 +144,11 @@ Step == x < 3 /\ x' = x + 1
 ===="#)?
     let env = Env.new()
     env = env_set_var(m, env, "x", Value.Int(1))
-    env = env_set_var(m, env, "s", make_set([Value.Int(1), Value.Int(2), Value.Int(3)]))
-    assert value_eq(eval_named(m.clone(), "Sum", env.clone())?.value, Value.Int(15))
-    assert value_eq(eval_named(m.clone(), "All", env.clone())?.value, Value.Bool(true))
-    assert value_eq(eval_named(m.clone(), "Some", env.clone())?.value, Value.Bool(true))
-    assert value_eq(eval_named(m.clone(), "Both", env.clone())?.value, Value.Bool(true))
+    env = env_set_var(m, env, "s", make_set(m, [Value.Int(1), Value.Int(2), Value.Int(3)]))
+    assert value_eq(m, eval_named(m.clone(), "Sum", env.clone())?.value, Value.Int(15))
+    assert value_eq(m, eval_named(m.clone(), "All", env.clone())?.value, Value.Bool(true))
+    assert value_eq(m, eval_named(m.clone(), "Some", env.clone())?.value, Value.Bool(true))
+    assert value_eq(m, eval_named(m.clone(), "Both", env.clone())?.value, Value.Bool(true))
 }
 
 test "checker explores Counter and finds no violation" {
@@ -159,7 +169,7 @@ test "checker reports NeverFour with a five-state trace" {
     assert res.status is .Invariant
     assert res.invariant == "NeverFour"
     assert res.trace.len() == 5
-    assert value_eq(res.trace[4].values[0].clone(), Value.Int(4))
+    assert value_eq(m, res.trace[4].values[0].clone(), Value.Int(4))
 }
 
 test "checker reports the lost-update invariant in Store" {
@@ -169,7 +179,7 @@ test "checker reports the lost-update invariant in Store" {
     assert res.status is .Invariant
     assert res.invariant == "NoLostUpdates"
     assert res.trace.len() == 5
-    assert value_eq(res.trace[4].values[0].clone(), Value.Int(1))
+    assert value_eq(m, res.trace[4].values[0].clone(), Value.Int(1))
     assert res.distinct > 10
 }
 

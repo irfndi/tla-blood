@@ -4,16 +4,22 @@
 /// so equality and serialization only need a linear scan.
 namespace tla_blood
 
+pub enum RecName {
+    Tok(u64)
+    Raw(str)
+}
+
 pub enum Value {
     Int(i64)
     Bool(bool)
     Model(str, u64)
-    Str(str, u64)
+    Str(u64)
+    DynStr(u64, str)
     Set(Vec<Value>)
     Seq(Vec<Value>)
     Tuple(Vec<Value>)
     Func(Vec<(Value, Value)>)
-    Rec(Vec<(str, Value)>)
+    Rec(Vec<(RecName, Value)>)
     NatSet
     IntSet
     StrSet
@@ -29,6 +35,98 @@ pub enum Value {
     LazyFunc(Value, str, Expr, Env, Vec<(Value, Value)>, str)
     ConstFunc(Value, Value)
     Thunk(Vec<(Expr, Env)>)
+}
+
+/// Text of an interned string token in the module's literal table.
+@inline(always)
+pub fn tok_text(m: view Module, tok: u64) -> str {
+    if tok >= 1 && tok <= m.tok_texts.len() {
+        m.tok_texts[tok - 1].clone()
+    } else {
+        ""
+    }
+}
+
+@inline(always)
+pub fn tok_text_v(m: view Module, tok: u64) -> view str {
+    if tok >= 1 && tok <= m.tok_texts.len() {
+        m.tok_texts[tok - 1]
+    } else {
+        ""
+    }
+}
+
+pub fn rec_name_text(m: view Module, n: view RecName) -> str {
+    match n {
+        RecName.Tok(t) => tok_text(m, t),
+        RecName.Raw(s) => s.clone(),
+    }
+}
+
+@inline(always)
+pub fn rec_name_v(m: view Module, n: view RecName) -> view str {
+    match n {
+        RecName.Tok(t) => tok_text_v(m, t),
+        RecName.Raw(s) => s,
+    }
+}
+
+pub fn rec_name_eq(m: view Module, n: view RecName, s: str) -> bool {
+    rec_name_v(m, n) == s
+}
+
+pub fn mk_rec_name(m: view Module, move s: str) -> RecName {
+    match tok_of(m, s.clone()) {
+        .Some(t) => RecName.Tok(t),
+        .None => RecName.Raw(s),
+    }
+}
+
+pub fn rec_names_eq(m: view Module, a: view RecName, b: view RecName) -> bool {
+    rec_name_v(m, a) == rec_name_v(m, b)
+}
+
+pub fn cmp_rec_names(m: view Module, a: view RecName, b: view RecName) -> std.Ordering {
+    rec_name_v(m, a).cmp(rec_name_v(m, b).clone())
+}
+
+@inline(always)
+pub fn str_val_text(m: view Module, v: view Value) -> str {
+    match v {
+        Value.Str(t) => tok_text(m, t),
+        Value.DynStr(_, s) => s.clone(),
+        _ => "",
+    }
+}
+
+@inline(always)
+pub fn is_str_value(v: view Value) -> bool {
+    match v {
+        Value.Str(_) | Value.DynStr(_, _) => true,
+        _ => false,
+    }
+}
+
+/// Canonical string value: interned literal token when the text is in the
+/// module table, otherwise an inline dynamic string with token 0.
+pub fn mk_str_val(m: view Module, move s: str) -> Value {
+    match tok_of(m, s.clone()) {
+        .Some(t) => Value.Str(t),
+        .None => Value.DynStr(0, s),
+    }
+}
+
+/// String value carrying a runtime token (from `intern_tok`); literal hits
+/// canonicalise to the token-only form.
+pub fn mk_dyn_str_val(m: view Module, t: u64, move s: str) -> Value {
+    if t == 0 {
+        mk_str_val(m, s)
+    } else {
+        match tok_of(m, s.clone()) {
+            .Some(tl) => Value.Str(tl),
+            .None => Value.DynStr(t, s),
+        }
+    }
 }
 
 pub fn func_seq_values(pairs: view Vec<(Value, Value)>) -> Option<Vec<Value>> {
@@ -54,13 +152,14 @@ pub fn func_seq_values(pairs: view Vec<(Value, Value)>) -> Option<Vec<Value>> {
     }
 }
 
-pub fn func_rec_fields(pairs: view Vec<(Value, Value)>) -> Option<Vec<(str, Value)>> {
+pub fn func_rec_fields(m: view Module, pairs: view Vec<(Value, Value)>) -> Option<Vec<(RecName, Value)>> {
     let ok = true
-    let fields: Vec<(str, Value)> = []
+    let fields: Vec<(RecName, Value)> = []
     for i in 0..pairs.len() {
         let p = pairs[i]
         match p.0 {
-            Value.Str(s, _) => fields.push((s.clone(), p.1.clone())),
+            Value.Str(t) => fields.push((RecName.Tok(t), p.1.clone())),
+            Value.DynStr(t, s) => fields.push((if t > 0 { RecName.Raw(s.clone()) } else { mk_rec_name(m, s.clone()) }, p.1.clone())),
             _ => {
                 ok = false
             },
@@ -83,12 +182,12 @@ priv fn func_seq_ok(pairs: view Vec<(Value, Value)>) -> bool {
     true
 }
 
-priv fn cmp_values_pairs(xs: view Vec<Value>, pairs: view Vec<(Value, Value)>) -> std.Ordering {
+priv fn cmp_values_pairs(m: view Module, xs: view Vec<Value>, pairs: view Vec<(Value, Value)>) -> std.Ordering {
     let i = 0
     let result: std.Ordering = .Equal
     let done = false
     while i < xs.len() && i < pairs.len() && !done {
-        match value_cmp(xs[i], pairs[i].1) {
+        match value_cmp(m, xs[i], pairs[i].1) {
             .Equal => { i += 1 },
             other => { result = other; done = true },
         }
@@ -100,12 +199,12 @@ priv fn cmp_values_pairs(xs: view Vec<Value>, pairs: view Vec<(Value, Value)>) -
     }
 }
 
-priv fn cmp_pairs_values(xs: view Vec<(Value, Value)>, ys: view Vec<(Value, Value)>) -> std.Ordering {
+priv fn cmp_pairs_values(m: view Module, xs: view Vec<(Value, Value)>, ys: view Vec<(Value, Value)>) -> std.Ordering {
     let i = 0
     let result: std.Ordering = .Equal
     let done = false
     while i < xs.len() && i < ys.len() && !done {
-        match value_cmp(xs[i].1, ys[i].1) {
+        match value_cmp(m, xs[i].1, ys[i].1) {
             .Equal => { i += 1 },
             other => { result = other; done = true },
         }
@@ -122,7 +221,8 @@ priv fn value_rank(v: view Value) -> u64 {
         Value.Int(_) => 0
         Value.Bool(_) => 1
         Value.Model(_, _) => 2
-        Value.Str(_, _) => 3
+        Value.Str(_) => 3
+        Value.DynStr(_, _) => 3
         Value.Set(_) => 4
         Value.Seq(_) => 5
         Value.Tuple(_) => 5
@@ -135,7 +235,8 @@ priv fn value_rank(v: view Value) -> u64 {
                         rec_ok = false
                         if k != (i + 1).to_i64() { seq_ok = false }
                     },
-                    Value.Str(_, _) => { seq_ok = false },
+                    Value.Str(_) => { seq_ok = false },
+                    Value.DynStr(_, _) => { seq_ok = false },
                     _ => {
                         seq_ok = false
                         rec_ok = false
@@ -180,12 +281,43 @@ priv fn cmp_interned(x: str, tx: u64, y: str, ty: u64) -> std.Ordering {
     }
 }
 
-priv fn cmp_values(xs: view Vec<Value>, ys: view Vec<Value>) -> std.Ordering {
+/// Compare two string values with TLC's token-first order. Interned literals
+/// live in a canonical table so equal tokens mean equal text; dynamic strings
+/// carry their text and follow the textual order when tokens collide.
+priv fn cmp_u64(a: u64, b: u64) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+pub fn cmp_str_pair(a: view Value, b: view Value) -> std.Ordering {
+    match a {
+        Value.Str(tx) => match b {
+            Value.Str(ty) => cmp_u64(tx, ty),
+            Value.DynStr(ty, _) => cmp_u64(tx, ty),
+            _ => .Equal,
+        },
+        Value.DynStr(tx, sx) => match b {
+            Value.Str(ty) => cmp_u64(tx, ty),
+            Value.DynStr(ty, sy) => {
+                if tx != ty {
+                    cmp_u64(tx, ty)
+                } else if sx == sy {
+                    .Equal
+                } else {
+                    sx.cmp(sy.clone())
+                }
+            },
+            _ => .Equal,
+        },
+        _ => .Equal,
+    }
+}
+
+priv fn cmp_values(m: view Module, xs: view Vec<Value>, ys: view Vec<Value>) -> std.Ordering {
     let i = 0
     let result: std.Ordering = .Equal
     let done = false
     while i < xs.len() && i < ys.len() && !done {
-        match value_cmp(xs[i], ys[i]) {
+        match value_cmp(m, xs[i], ys[i]) {
             .Equal => { i += 1 },
             other => {
                 result = other
@@ -200,39 +332,48 @@ priv fn cmp_values(xs: view Vec<Value>, ys: view Vec<Value>) -> std.Ordering {
     }
 }
 
-priv fn fs_values(fields: view Vec<(str, Value)>) -> Vec<Value> {
-    let out: Vec<Value> = []
-    for i in 0..fields.len() {
-        out.push(Value.Str(fields[i].0.clone(), 0))
-        out.push(fields[i].1.clone())
+priv fn cmp_record_set_fields(m: view Module, xs: view Vec<(str, Value)>, ys: view Vec<(str, Value)>) -> std.Ordering {
+    let i = 0
+    let result: std.Ordering = .Equal
+    let done = false
+    while i < xs.len() && i < ys.len() && !done {
+        match xs[i].0.cmp(ys[i].0.clone()) {
+            .Equal => match value_cmp(m, xs[i].1, ys[i].1) {
+                .Equal => { i += 1 },
+                other => { result = other; done = true },
+            },
+            other => { result = other; done = true },
+        }
     }
+    if done {
+        result
+    } else {
+        cmp_i64(xs.len().to_i64(), ys.len().to_i64())
+    }
+}
+
+priv fn sorted_rec_order(m: view Module, fields: view Vec<(RecName, Value)>) -> Vec<u64> {
+    let out: Vec<u64> = Vec.with_capacity(fields.len())
+    for i in 0..fields.len() { out.push(i) }
+    out.sort_by { a, b => cmp_rec_names(m, fields[a].0, fields[b].0) }
     out
 }
 
-priv fn sorted_rec_fields(fields: view Vec<(str, Value)>) -> Vec<(str, Value)> {
-    let out: Vec<(str, Value)> = []
-    for f in fields {
-        out.push((f.0.clone(), f.1.clone()))
-    }
-    out.sort_by { a, b => a.0.cmp(b.0.clone()) }
-    out
-}
-
-priv fn cmp_rec_fields(xs: view Vec<(str, Value)>, ys: view Vec<(str, Value)>) -> std.Ordering {
+priv fn cmp_rec_fields(m: view Module, xs: view Vec<(RecName, Value)>, ys: view Vec<(RecName, Value)>) -> std.Ordering {
     let same_order = xs.len() == ys.len()
     if same_order {
         for i in 0..xs.len() {
-            if xs[i].0 != ys[i].0 { same_order = false }
+            if !rec_names_eq(m, xs[i].0, ys[i].0) { same_order = false }
         }
         if same_order {
             for i in 0..xs.len() {
-                match xs[i].0.cmp(ys[i].0.clone()) {
+                match cmp_rec_names(m, xs[i].0, ys[i].0) {
                     .Equal => (),
                     other => return other,
                 }
             }
             for i in 0..xs.len() {
-                match value_cmp(xs[i].1, ys[i].1) {
+                match value_cmp(m, xs[i].1, ys[i].1) {
                     .Equal => (),
                     other => return other,
                 }
@@ -240,8 +381,8 @@ priv fn cmp_rec_fields(xs: view Vec<(str, Value)>, ys: view Vec<(str, Value)>) -
             return .Equal
         }
     }
-    let a = sorted_rec_fields(xs)
-    let b = sorted_rec_fields(ys)
+    let a = sorted_rec_order(m, xs)
+    let b = sorted_rec_order(m, ys)
     let nx = a.len().to_i64()
     let ny = b.len().to_i64()
     if nx != ny { return cmp_i64(nx, ny) }
@@ -249,7 +390,7 @@ priv fn cmp_rec_fields(xs: view Vec<(str, Value)>, ys: view Vec<(str, Value)>) -
     let result: std.Ordering = .Equal
     let done = false
     while i < a.len() && !done {
-        match a[i].0.cmp(b[i].0.clone()) {
+        match cmp_rec_names(m, xs[a[i]].0, ys[b[i]].0) {
             .Equal => { i += 1 },
             other => { result = other; done = true },
         }
@@ -257,7 +398,7 @@ priv fn cmp_rec_fields(xs: view Vec<(str, Value)>, ys: view Vec<(str, Value)>) -
     if done { return result }
     let j = 0
     while j < a.len() && !done {
-        match value_cmp(a[j].1, b[j].1) {
+        match value_cmp(m, xs[a[j]].1, ys[b[j]].1) {
             .Equal => { j += 1 },
             other => { result = other; done = true },
         }
@@ -265,7 +406,7 @@ priv fn cmp_rec_fields(xs: view Vec<(str, Value)>, ys: view Vec<(str, Value)>) -
     result
 }
 
-pub fn value_cmp(a: view Value, b: view Value) -> std.Ordering {
+pub fn value_cmp(m: view Module, a: view Value, b: view Value) -> std.Ordering {
     let ra = value_rank(a)
     let rb = value_rank(b)
     if ra < rb {
@@ -290,8 +431,12 @@ pub fn value_cmp(a: view Value, b: view Value) -> std.Ordering {
                 Value.Model(y, ty) => cmp_interned(x, tx, y, ty),
                 _ => .Equal,
             },
-            Value.Str(x, tx) => match b {
-                Value.Str(y, ty) => cmp_interned(x, tx, y, ty),
+            Value.Str(_) => match b {
+                Value.Str(_) | Value.DynStr(_, _) => cmp_str_pair(a, b),
+                _ => .Equal,
+            },
+            Value.DynStr(_, _) => match b {
+                Value.Str(_) | Value.DynStr(_, _) => cmp_str_pair(a, b),
                 _ => .Equal,
             },
             Value.Set(xs) => match b {
@@ -303,26 +448,26 @@ pub fn value_cmp(a: view Value, b: view Value) -> std.Ordering {
                     } else if nx > ny {
                         .Greater
                     } else {
-                        cmp_values(xs, ys)
+                        cmp_values(m, xs, ys)
                     }
                 },
                 _ => .Equal,
             },
             Value.Seq(xs) => match b {
-                Value.Seq(ys) => cmp_values(xs, ys),
-                Value.Tuple(ys) => cmp_values(xs, ys),
+                Value.Seq(ys) => cmp_values(m, xs, ys),
+                Value.Tuple(ys) => cmp_values(m, xs, ys),
                 Value.Func(yp) => if rb == 5 {
-                    cmp_values_pairs(xs, yp)
+                    cmp_values_pairs(m, xs, yp)
                 } else {
                     .Less
                 },
                 _ => .Equal,
             },
             Value.Tuple(xs) => match b {
-                Value.Seq(ys) => cmp_values(xs, ys),
-                Value.Tuple(ys) => cmp_values(xs, ys),
+                Value.Seq(ys) => cmp_values(m, xs, ys),
+                Value.Tuple(ys) => cmp_values(m, xs, ys),
                 Value.Func(yp) => if rb == 5 {
-                    cmp_values_pairs(xs, yp)
+                    cmp_values_pairs(m, xs, yp)
                 } else {
                     .Less
                 },
@@ -331,7 +476,7 @@ pub fn value_cmp(a: view Value, b: view Value) -> std.Ordering {
             Value.Func(xs) => match b {
                 Value.Func(ys) => {
                     if ra == 5 {
-                        return cmp_pairs_values(xs, ys)
+                        return cmp_pairs_values(m, xs, ys)
                     }
                     let nx = xs.len().to_i64()
                     let ny = ys.len().to_i64()
@@ -342,7 +487,7 @@ pub fn value_cmp(a: view Value, b: view Value) -> std.Ordering {
                         let result: std.Ordering = .Equal
                         let done = false
                         while i < xs.len() && i < ys.len() && !done {
-                            match value_cmp(xs[i].0, ys[i].0) {
+                            match value_cmp(m, xs[i].0, ys[i].0) {
                                 .Equal => { i += 1 },
                                 other => { result = other; done = true },
                             }
@@ -352,7 +497,7 @@ pub fn value_cmp(a: view Value, b: view Value) -> std.Ordering {
                         } else {
                             let j = 0
                             while j < xs.len() && j < ys.len() && !done {
-                                match value_cmp(xs[j].1, ys[j].1) {
+                                match value_cmp(m, xs[j].1, ys[j].1) {
                                     .Equal => { j += 1 },
                                     other => { result = other; done = true },
                                 }
@@ -362,17 +507,17 @@ pub fn value_cmp(a: view Value, b: view Value) -> std.Ordering {
                     }
                 },
                 Value.Seq(ys) => if ra == 5 {
-                    cmp_values_pairs(ys, xs)
+                    cmp_values_pairs(m, ys, xs)
                 } else {
                     .Greater
                 },
                 Value.Tuple(ys) => if ra == 5 {
-                    cmp_values_pairs(ys, xs)
+                    cmp_values_pairs(m, ys, xs)
                 } else {
                     .Greater
                 },
-                Value.Rec(ys) => match func_rec_fields(xs) {
-                    .Some(xf) => cmp_rec_fields(xf, ys),
+                Value.Rec(ys) => match func_rec_fields(m, xs) {
+                    .Some(xf) => cmp_rec_fields(m, xf, ys),
                     .None => .Greater,
                 },
                 _ => .Equal,
@@ -406,8 +551,8 @@ pub fn value_cmp(a: view Value, b: view Value) -> std.Ordering {
             },
             Value.Product(x, y) => match b {
                 Value.Product(x2, y2) => {
-                    match value_cmp(x, x2) {
-                        .Equal => value_cmp(y, y2),
+                    match value_cmp(m, x, x2) {
+                        .Equal => value_cmp(m, y, y2),
                         other => other,
                     }
                 },
@@ -415,29 +560,29 @@ pub fn value_cmp(a: view Value, b: view Value) -> std.Ordering {
             },
             Value.FuncSet(x, y) => match b {
                 Value.FuncSet(x2, y2) => {
-                    match value_cmp(x, x2) {
-                        .Equal => value_cmp(y, y2),
+                    match value_cmp(m, x, x2) {
+                        .Equal => value_cmp(m, y, y2),
                         other => other,
                     }
                 },
                 _ => .Equal,
             },
             Value.RecordSet(fs) => match b {
-                Value.RecordSet(fs2) => cmp_values(fs_values(fs), fs_values(fs2)),
+                Value.RecordSet(fs2) => cmp_record_set_fields(m, fs, fs2),
                 _ => .Equal,
             },
             Value.Powerset(x) => match b {
-                Value.Powerset(x2) => value_cmp(x, x2),
+                Value.Powerset(x2) => value_cmp(m, x, x2),
                 _ => .Equal,
             },
             Value.SeqSet(x) => match b {
-                Value.SeqSet(x2) => value_cmp(x, x2),
+                Value.SeqSet(x2) => value_cmp(m, x, x2),
                 _ => .Equal,
             },
             Value.UnionSet(x, y) => match b {
                 Value.UnionSet(x2, y2) => {
-                    match value_cmp(x, x2) {
-                        .Equal => value_cmp(y, y2),
+                    match value_cmp(m, x, x2) {
+                        .Equal => value_cmp(m, y, y2),
                         other => other,
                     }
                 },
@@ -445,8 +590,8 @@ pub fn value_cmp(a: view Value, b: view Value) -> std.Ordering {
             },
             Value.DiffSet(x, y) => match b {
                 Value.DiffSet(x2, y2) => {
-                    match value_cmp(x, x2) {
-                        .Equal => value_cmp(y, y2),
+                    match value_cmp(m, x, x2) {
+                        .Equal => value_cmp(m, y, y2),
                         other => other,
                     }
                 },
@@ -466,17 +611,17 @@ pub fn value_cmp(a: view Value, b: view Value) -> std.Ordering {
             },
             Value.ConstFunc(d, v) => match b {
                 Value.ConstFunc(d2, v2) => {
-                    match value_cmp(d, d2) {
-                        .Equal => value_cmp(v, v2),
+                    match value_cmp(m, d, d2) {
+                        .Equal => value_cmp(m, v, v2),
                         other => other,
                     }
                 },
                 _ => .Equal,
             },
             Value.Rec(xs) => match b {
-                Value.Rec(ys) => cmp_rec_fields(xs, ys),
-                Value.Func(ypairs) => match func_rec_fields(ypairs) {
-                    .Some(yf) => cmp_rec_fields(xs, yf),
+                Value.Rec(ys) => cmp_rec_fields(m, xs, ys),
+                Value.Func(ypairs) => match func_rec_fields(m, ypairs) {
+                    .Some(yf) => cmp_rec_fields(m, xs, yf),
                     .None => .Less,
                 },
                 _ => .Equal,
@@ -503,33 +648,34 @@ priv fn dg_str(h: u64, s: str) -> u64 {
     x
 }
 
-priv fn digest_into(v: view Value, h: u64) -> u64 {
+priv fn digest_into(m: view Module, v: view Value, h: u64) -> u64 {
     let x = h
     match v {
         Value.Int(n) => dg_u64(dg_u64(x, 1), n.to_u64()),
         Value.Bool(b) => dg_u64(x, if b { 3 } else { 2 }),
         Value.Model(s, _) => dg_str(dg_u64(x, 4), s),
-        Value.Str(s, _) => dg_str(dg_u64(x, 5), s),
+        Value.Str(t) => dg_str(dg_u64(x, 5), tok_text(m, t)),
+        Value.DynStr(_, s) => dg_str(dg_u64(x, 5), s),
         Value.Set(items) => {
             x = dg_u64(dg_u64(x, 6), items.len())
-            for i in 0..items.len() { x = digest_into(items[i], x) }
+            for i in 0..items.len() { x = digest_into(m, items[i], x) }
             x
         },
         Value.Seq(items) => {
             x = dg_u64(dg_u64(x, 7), items.len())
-            for i in 0..items.len() { x = digest_into(items[i], x) }
+            for i in 0..items.len() { x = digest_into(m, items[i], x) }
             x
         },
         Value.Tuple(items) => {
             x = dg_u64(dg_u64(x, 8), items.len())
-            for i in 0..items.len() { x = digest_into(items[i], x) }
+            for i in 0..items.len() { x = digest_into(m, items[i], x) }
             x
         },
         Value.Func(pairs) => {
             x = dg_u64(dg_u64(x, 9), pairs.len())
             for i in 0..pairs.len() {
-                x = digest_into(pairs[i].0, x)
-                x = digest_into(pairs[i].1, x)
+                x = digest_into(m, pairs[i].0, x)
+                x = digest_into(m, pairs[i].1, x)
             }
             x
         },
@@ -538,8 +684,8 @@ priv fn digest_into(v: view Value, h: u64) -> u64 {
             let acc1: u64 = 0
             let acc2: u64 = 0
             for i in 0..fields.len() {
-                let fh = dg_str(1469598103934665603u64, fields[i].0)
-                let fv = digest_into(fields[i].1, fh)
+                let fh = dg_str(1469598103934665603u64, rec_name_text(m, fields[i].0))
+                let fv = digest_into(m, fields[i].1, fh)
                 acc1 = acc1 ^ dg_rotl(fv, 17)
                 acc2 = std.u64.wrapping_add(acc2, fv ^ 0x9e3779b97f4a7c15u64)
             }
@@ -549,46 +695,46 @@ priv fn digest_into(v: view Value, h: u64) -> u64 {
         Value.IntSet => dg_u64(x, 12),
         Value.StrSet => dg_u64(x, 13),
         Value.Interval(lo, hi) => dg_u64(dg_u64(x, 25), dg_u64(lo.to_u64(), hi.to_u64())),
-        Value.Product(a, b) => digest_into(b, digest_into(a, dg_u64(x, 14))),
-        Value.FuncSet(a, b) => digest_into(b, digest_into(a, dg_u64(x, 15))),
+        Value.Product(a, b) => digest_into(m, b, digest_into(m, a, dg_u64(x, 14))),
+        Value.FuncSet(a, b) => digest_into(m, b, digest_into(m, a, dg_u64(x, 15))),
         Value.RecordSet(fs) => {
             x = dg_u64(dg_u64(x, 16), fs.len())
             for i in 0..fs.len() {
                 x = dg_str(x, fs[i].0)
-                x = digest_into(fs[i].1, x)
+                x = digest_into(m, fs[i].1, x)
             }
             x
         },
-        Value.Powerset(a) => digest_into(a, dg_u64(x, 17)),
-        Value.SeqSet(a) => digest_into(a, dg_u64(x, 18)),
-        Value.UnionSet(a, b) => digest_into(b, digest_into(a, dg_u64(x, 19))),
-        Value.DiffSet(a, b) => digest_into(b, digest_into(a, dg_u64(x, 20))),
+        Value.Powerset(a) => digest_into(m, a, dg_u64(x, 17)),
+        Value.SeqSet(a) => digest_into(m, a, dg_u64(x, 18)),
+        Value.UnionSet(a, b) => digest_into(m, b, digest_into(m, a, dg_u64(x, 19))),
+        Value.DiffSet(a, b) => digest_into(m, b, digest_into(m, a, dg_u64(x, 20))),
         Value.LazySet(_, _, _, _, k) => dg_str(dg_u64(x, 21), k),
         Value.LazyFunc(_, _, _, _, _, k) => dg_str(dg_u64(x, 22), k),
-        Value.ConstFunc(a, b) => digest_into(b, digest_into(a, dg_u64(x, 23))),
+        Value.ConstFunc(a, b) => digest_into(m, b, digest_into(m, a, dg_u64(x, 23))),
         Value.Thunk(_) => dg_u64(x, 24),
     }
 }
 
 /// Compact structural digest (two accumulated 64-bit lanes) used for lazy
 /// value cache keys instead of materialising a full value_key string.
-pub fn value_digest(v: view Value) -> str {
-    let h = digest_into(v, 1469598103934665603u64)
-    let g = digest_into(v, 0x9e3779b97f4a7c15u64)
+pub fn value_digest(m: view Module, v: view Value) -> str {
+    let h = digest_into(m, v, 1469598103934665603u64)
+    let g = digest_into(m, v, 0x9e3779b97f4a7c15u64)
     "d$h:$g"
 }
 
-pub fn value_key(v: view Value) -> str {
-    value_key_view(v)
+pub fn value_key(m: view Module, v: view Value) -> str {
+    value_key_view(m, v)
 }
 
-pub fn value_key_view(v: view Value) -> str {
+pub fn value_key_view(m: view Module, v: view Value) -> str {
     let out: str = ""
-    value_key_into(v, mut out)
+    value_key_into(m, v, mut out)
     out
 }
 
-priv fn value_key_into(v: view Value, mut out: str) {
+priv fn value_key_into(m: view Module, v: view Value, mut out: str) {
     match v {
         Value.Int(n) => out.push("i$n;"),
         Value.Bool(b) => if b { out.push("b1;") } else { out.push("b0;") },
@@ -597,24 +743,30 @@ priv fn value_key_into(v: view Value, mut out: str) {
             out.push(s)
             out.push(";")
         },
-        Value.Str(s, _) => {
+        Value.Str(t) => {
+            let s = tok_text(m, t)
+            out.push("s${s.len()}:")
+            out.push(s)
+            out.push(";")
+        },
+        Value.DynStr(_, s) => {
             out.push("s${s.len()}:")
             out.push(s)
             out.push(";")
         },
         Value.Set(items) => {
             out.push("set{")
-            for x in items { value_key_into(x, mut out) }
+            for x in items { value_key_into(m, x, mut out) }
             out.push("}")
         },
         Value.Seq(items) => {
             out.push("seq<")
-            for x in items { value_key_into(x, mut out) }
+            for x in items { value_key_into(m, x, mut out) }
             out.push(">")
         },
         Value.Tuple(items) => {
             out.push("seq<")
-            for x in items { value_key_into(x, mut out) }
+            for x in items { value_key_into(m, x, mut out) }
             out.push(">")
         },
         Value.Func(pairs) => {
@@ -626,24 +778,31 @@ priv fn value_key_into(v: view Value, mut out: str) {
                     _ => { seq_ok = false },
                 }
                 match pairs[i].0 {
-                    Value.Str(_, _) => (),
+                    Value.Str(_) | Value.DynStr(_, _) => (),
                     _ => { rec_ok = false },
                 }
             }
             if seq_ok {
                 out.push("seq<")
-                for i in 0..pairs.len() { value_key_into(pairs[i].1, mut out) }
+                for i in 0..pairs.len() { value_key_into(m, pairs[i].1, mut out) }
                 out.push(">")
             } else if rec_ok {
                 out.push("rec{")
                 for i in 0..pairs.len() {
                     let p = pairs[i]
                     match p.0 {
-                        Value.Str(k, _) => {
+                        Value.Str(t) => {
+                            let k = tok_text(m, t)
                             out.push("${k.len()}:")
                             out.push(k)
                             out.push("=>")
-                            value_key_into(p.1, mut out)
+                            value_key_into(m, p.1, mut out)
+                        },
+                        Value.DynStr(_, k) => {
+                            out.push("${k.len()}:")
+                            out.push(k)
+                            out.push("=>")
+                            value_key_into(m, p.1, mut out)
                         },
                         _ => (),
                     }
@@ -653,24 +812,23 @@ priv fn value_key_into(v: view Value, mut out: str) {
                 out.push("fn{")
                 for i in 0..pairs.len() {
                     let p = pairs[i]
-                    value_key_into(p.0, mut out)
+                    value_key_into(m, p.0, mut out)
                     out.push("=>")
-                    value_key_into(p.1, mut out)
+                    value_key_into(m, p.1, mut out)
                 }
                 out.push("}")
             }
         },
         Value.Rec(fields) => {
-            let order: Vec<u64> = []
-            for i in 0..fields.len() { order.push(i) }
-            order.sort_by { a, b => fields[a].0.cmp(fields[b].0) }
+            let order = sorted_rec_order(m, fields)
             out.push("rec{")
             for j in 0..order.len() {
                 let k = order[j]
-                out.push("${fields[k].0.len()}:")
-                out.push(fields[k].0)
+                let nm = rec_name_text(m, fields[k].0)
+                out.push("${nm.len()}:")
+                out.push(nm)
                 out.push("=>")
-                value_key_into(fields[k].1, mut out)
+                value_key_into(m, fields[k].1, mut out)
             }
             out.push("}")
         },
@@ -680,16 +838,16 @@ priv fn value_key_into(v: view Value, mut out: str) {
         Value.Interval(lo, hi) => out.push("iv$lo..$hi;"),
         Value.Product(a, b) => {
             out.push("prod(")
-            value_key_into(a, mut out)
+            value_key_into(m, a, mut out)
             out.push(",")
-            value_key_into(b, mut out)
+            value_key_into(m, b, mut out)
             out.push(");")
         },
         Value.FuncSet(a, b) => {
             out.push("fset(")
-            value_key_into(a, mut out)
+            value_key_into(m, a, mut out)
             out.push(",")
-            value_key_into(b, mut out)
+            value_key_into(m, b, mut out)
             out.push(");")
         },
         Value.RecordSet(fs) => {
@@ -698,32 +856,32 @@ priv fn value_key_into(v: view Value, mut out: str) {
                 out.push("${f.0.len()}:")
                 out.push(f.0)
                 out.push("=>")
-                value_key_into(f.1, mut out)
+                value_key_into(m, f.1, mut out)
             }
             out.push("}")
         },
         Value.Powerset(a) => {
             out.push("pow(")
-            value_key_into(a, mut out)
+            value_key_into(m, a, mut out)
             out.push(");")
         },
         Value.SeqSet(a) => {
             out.push("seqset(")
-            value_key_into(a, mut out)
+            value_key_into(m, a, mut out)
             out.push(");")
         },
         Value.UnionSet(a, b) => {
             out.push("union(")
-            value_key_into(a, mut out)
+            value_key_into(m, a, mut out)
             out.push(",")
-            value_key_into(b, mut out)
+            value_key_into(m, b, mut out)
             out.push(");")
         },
         Value.DiffSet(a, b) => {
             out.push("diff(")
-            value_key_into(a, mut out)
+            value_key_into(m, a, mut out)
             out.push(",")
-            value_key_into(b, mut out)
+            value_key_into(m, b, mut out)
             out.push(");")
         },
         Value.LazySet(_, _, _, _, k) => {
@@ -734,30 +892,46 @@ priv fn value_key_into(v: view Value, mut out: str) {
         },
         Value.ConstFunc(a, b) => {
             out.push("cfunc(")
-            value_key_into(a, mut out)
+            value_key_into(m, a, mut out)
             out.push("=")
-            value_key_into(b, mut out)
+            value_key_into(m, b, mut out)
             out.push(");")
         },
         Value.Thunk(_) => out.push("thunk;"),
     }
 }
 
-pub fn seq_eq_func(seq: Vec<Value>, pairs: Vec<(Value, Value)>) -> bool {
+pub fn seq_eq_func(m: view Module, seq: Vec<Value>, pairs: Vec<(Value, Value)>) -> bool {
     if seq.len() != pairs.len() {
         return false
     }
     let same = true
     for i in 0..seq.len() {
-        match func_lookup(pairs.clone(), Value.Int((i + 1).to_i64())) {
-            .Some(v) => if !value_eq(v, seq[i].clone()) { same = false },
+        match func_lookup(m, pairs.clone(), Value.Int((i + 1).to_i64())) {
+            .Some(v) => if !value_eq(m, v, seq[i].clone()) { same = false },
             .None => { same = false },
         }
     }
     same
 }
 
-pub fn value_eq(a: view Value, b: view Value) -> bool {
+pub fn str_vals_eq(m: view Module, a: view Value, b: view Value) -> bool {
+    match a {
+        Value.Str(x) => match b {
+            Value.Str(y) => x == y,
+            Value.DynStr(_, y) => tok_text(m, x) == y,
+            _ => false,
+        },
+        Value.DynStr(_, x) => match b {
+            Value.DynStr(_, y) => x == y,
+            Value.Str(y) => x == tok_text(m, y),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+pub fn value_eq(m: view Module, a: view Value, b: view Value) -> bool {
     match a {
         Value.Int(x) => match b {
             Value.Int(y) => x == y,
@@ -771,36 +945,34 @@ pub fn value_eq(a: view Value, b: view Value) -> bool {
             Value.Model(y, _) => x == y,
             _ => false,
         },
-        Value.Str(x, _) => match b {
-            Value.Str(y, _) => x == y,
-            _ => false,
-        },
+        Value.Str(_) => str_vals_eq(m, a, b),
+        Value.DynStr(_, _) => str_vals_eq(m, a, b),
         Value.Set(xs) => match b {
-            Value.Set(ys) => sets_eq(xs, ys),
+            Value.Set(ys) => sets_eq(m, xs, ys),
             _ => false,
         },
         Value.Seq(xs) => match b {
-            Value.Seq(ys) => keys_eq_seq(xs, ys),
-            Value.Tuple(ys) => keys_eq_seq(xs, ys),
-            Value.Func(yp) => func_seq_eq(yp, xs),
+            Value.Seq(ys) => keys_eq_seq(m, xs, ys),
+            Value.Tuple(ys) => keys_eq_seq(m, xs, ys),
+            Value.Func(yp) => func_seq_eq(m, yp, xs),
             _ => false,
         },
         Value.Tuple(xs) => match b {
-            Value.Seq(ys) => keys_eq_seq(xs, ys),
-            Value.Tuple(ys) => keys_eq_seq(xs, ys),
-            Value.Func(yp) => func_seq_eq(yp, xs),
+            Value.Seq(ys) => keys_eq_seq(m, xs, ys),
+            Value.Tuple(ys) => keys_eq_seq(m, xs, ys),
+            Value.Func(yp) => func_seq_eq(m, yp, xs),
             _ => false,
         },
         Value.Func(xs) => match b {
-            Value.Func(ys) => pairs_eq(xs, ys),
-            Value.Seq(ys) => func_seq_eq(xs, ys),
-            Value.Tuple(ys) => func_seq_eq(xs, ys),
-            Value.Rec(ys) => func_rec_eq(xs, ys),
+            Value.Func(ys) => pairs_eq(m, xs, ys),
+            Value.Seq(ys) => func_seq_eq(m, xs, ys),
+            Value.Tuple(ys) => func_seq_eq(m, xs, ys),
+            Value.Rec(ys) => func_rec_eq(m, xs, ys),
             _ => false,
         },
         Value.Rec(xs) => match b {
-            Value.Rec(ys) => rec_fields_eq(xs, ys),
-            Value.Func(ypairs) => func_rec_eq(ypairs, xs),
+            Value.Rec(ys) => rec_fields_eq(m, xs, ys),
+            Value.Func(ypairs) => func_rec_eq(m, ypairs, xs),
             _ => false,
         },
         Value.NatSet => match b { Value.NatSet => true, _ => false },
@@ -811,11 +983,11 @@ pub fn value_eq(a: view Value, b: view Value) -> bool {
             _ => false,
         },
         Value.Product(x, y) => match b {
-            Value.Product(x2, y2) => value_eq(x, x2) && value_eq(y, y2),
+            Value.Product(x2, y2) => value_eq(m, x, x2) && value_eq(m, y, y2),
             _ => false,
         },
         Value.FuncSet(x, y) => match b {
-            Value.FuncSet(x2, y2) => value_eq(x, x2) && value_eq(y, y2),
+            Value.FuncSet(x2, y2) => value_eq(m, x, x2) && value_eq(m, y, y2),
             _ => false,
         },
         Value.RecordSet(fs) => match b {
@@ -825,7 +997,7 @@ pub fn value_eq(a: view Value, b: view Value) -> bool {
                 } else {
                     let same = true
                     for i in 0..fs.len() {
-                        if fs[i].0 != fs2[i].0 || !value_eq(fs[i].1, fs2[i].1) {
+                        if fs[i].0 != fs2[i].0 || !value_eq(m, fs[i].1, fs2[i].1) {
                             same = false
                         }
                     }
@@ -835,38 +1007,38 @@ pub fn value_eq(a: view Value, b: view Value) -> bool {
             _ => false,
         },
         Value.Powerset(x) => match b {
-            Value.Powerset(x2) => value_eq(x, x2),
+            Value.Powerset(x2) => value_eq(m, x, x2),
             _ => false,
         },
         Value.SeqSet(x) => match b {
-            Value.SeqSet(x2) => value_eq(x, x2),
+            Value.SeqSet(x2) => value_eq(m, x, x2),
             _ => false,
         },
         Value.UnionSet(x, y) => match b {
-            Value.UnionSet(x2, y2) => value_eq(x, x2) && value_eq(y, y2),
+            Value.UnionSet(x2, y2) => value_eq(m, x, x2) && value_eq(m, y, y2),
             _ => false,
         },
         Value.DiffSet(x, y) => match b {
-            Value.DiffSet(x2, y2) => value_eq(x, x2) && value_eq(y, y2),
+            Value.DiffSet(x2, y2) => value_eq(m, x, x2) && value_eq(m, y, y2),
             _ => false,
         },
         Value.LazySet(d, n, bd, _, k) => match b {
-            Value.LazySet(d2, n2, bd2, _, k2) => k == k2 && n == n2 && value_eq(d, d2) && expr_fingerprint(bd) == expr_fingerprint(bd2),
+            Value.LazySet(d2, n2, bd2, _, k2) => k == k2 && n == n2 && value_eq(m, d, d2) && expr_fingerprint(bd) == expr_fingerprint(bd2),
             _ => false,
         },
         Value.Thunk(_) => false,
         Value.LazyFunc(d, n, bd, _, _, k) => match b {
-            Value.LazyFunc(d2, n2, bd2, _, _, k2) => k == k2 && n == n2 && value_eq(d, d2) && expr_fingerprint(bd) == expr_fingerprint(bd2),
+            Value.LazyFunc(d2, n2, bd2, _, _, k2) => k == k2 && n == n2 && value_eq(m, d, d2) && expr_fingerprint(bd) == expr_fingerprint(bd2),
             _ => false,
         },
         Value.ConstFunc(x, y) => match b {
-            Value.ConstFunc(x2, y2) => value_eq(x, x2) && value_eq(y, y2),
+            Value.ConstFunc(x2, y2) => value_eq(m, x, x2) && value_eq(m, y, y2),
             _ => false,
         },
     }
 }
 
-priv fn func_seq_eq(pairs: view Vec<(Value, Value)>, ys: view Vec<Value>) -> bool {
+priv fn func_seq_eq(m: view Module, pairs: view Vec<(Value, Value)>, ys: view Vec<Value>) -> bool {
     if pairs.len() != ys.len() {
         return false
     }
@@ -875,29 +1047,25 @@ priv fn func_seq_eq(pairs: view Vec<(Value, Value)>, ys: view Vec<Value>) -> boo
             Value.Int(k) => if k != (i + 1).to_i64() { return false },
             _ => return false,
         }
-        if !value_eq(pairs[i].1, ys[i]) { return false }
+        if !value_eq(m, pairs[i].1, ys[i]) { return false }
     }
     true
 }
 
-priv fn func_rec_eq(pairs: view Vec<(Value, Value)>, fields: view Vec<(str, Value)>) -> bool {
+priv fn func_rec_eq(m: view Module, pairs: view Vec<(Value, Value)>, fields: view Vec<(RecName, Value)>) -> bool {
     if pairs.len() != fields.len() {
         return false
     }
     for i in 0..pairs.len() {
-        match pairs[i].0 {
-            Value.Str(_, _) => (),
-            _ => return false,
+        if !is_str_value(pairs[i].0) {
+            return false
         }
     }
     for i in 0..fields.len() {
         let found = false
         for j in 0..pairs.len() {
             if !found {
-                match pairs[j].0 {
-                    Value.Str(s, _) => if s == fields[i].0 && value_eq(pairs[j].1, fields[i].1) { found = true },
-                    _ => (),
-                }
+                if is_str_value(pairs[j].0) && rec_name_eq(m, fields[i].0, str_val_text(m, pairs[j].0)) && value_eq(m, pairs[j].1, fields[i].1) { found = true }
             }
         }
         if !found { return false }
@@ -905,22 +1073,22 @@ priv fn func_rec_eq(pairs: view Vec<(Value, Value)>, fields: view Vec<(str, Valu
     true
 }
 
-priv fn rec_fields_eq(xs: view Vec<(str, Value)>, ys: view Vec<(str, Value)>) -> bool {
+priv fn rec_fields_eq(m: view Module, xs: view Vec<(RecName, Value)>, ys: view Vec<(RecName, Value)>) -> bool {
     if xs.len() != ys.len() { return false }
     let ordered = true
     for i in 0..xs.len() {
-        if xs[i].0 != ys[i].0 { ordered = false }
+        if !rec_names_eq(m, xs[i].0, ys[i].0) { ordered = false }
     }
     if ordered {
         for i in 0..xs.len() {
-            if !value_eq(xs[i].1, ys[i].1) { return false }
+            if !value_eq(m, xs[i].1, ys[i].1) { return false }
         }
         return true
     }
     for i in 0..xs.len() {
         let found = false
         for j in 0..ys.len() {
-            if !found && xs[i].0 == ys[j].0 && value_eq(xs[i].1, ys[j].1) {
+            if !found && rec_names_eq(m, xs[i].0, ys[j].0) && value_eq(m, xs[i].1, ys[j].1) {
                 found = true
             }
         }
@@ -929,9 +1097,9 @@ priv fn rec_fields_eq(xs: view Vec<(str, Value)>, ys: view Vec<(str, Value)>) ->
     true
 }
 
-priv fn value_sorted_asc(xs: view Vec<Value>) -> bool {
+priv fn value_sorted_asc(m: view Module, xs: view Vec<Value>) -> bool {
     for i in 1..xs.len() {
-        match value_cmp(xs[i - 1], xs[i]) {
+        match value_cmp(m, xs[i - 1], xs[i]) {
             .Less | .Equal => (),
             .Greater => return false,
         }
@@ -941,7 +1109,7 @@ priv fn value_sorted_asc(xs: view Vec<Value>) -> bool {
 
 priv fn value_cmp_scalar(v: view Value) -> bool {
     match v {
-        Value.Int(_) | Value.Bool(_) | Value.Str(_, _) | Value.Model(_, _) => true,
+        Value.Int(_) | Value.Bool(_) | Value.Str(_) | Value.DynStr(_, _) | Value.Model(_, _) => true,
         _ => false,
     }
 }
@@ -953,17 +1121,17 @@ priv fn all_value_cmp_scalar(xs: view Vec<Value>) -> bool {
     true
 }
 
-pub fn sets_eq(xs: view Vec<Value>, ys: view Vec<Value>) -> bool {
+pub fn sets_eq(m: view Module, xs: view Vec<Value>, ys: view Vec<Value>) -> bool {
     if xs.len() != ys.len() {
         return false
     }
-    if keys_eq_seq(xs, ys) {
+    if keys_eq_seq(m, xs, ys) {
         return true
     }
-    if xs.len() >= 8 && all_value_cmp_scalar(xs) && all_value_cmp_scalar(ys) && value_sorted_asc(xs) && value_sorted_asc(ys) {
+    if xs.len() >= 8 && all_value_cmp_scalar(xs) && all_value_cmp_scalar(ys) && value_sorted_asc(m, xs) && value_sorted_asc(m, ys) {
         for i in 0..xs.len() {
-            match value_cmp(xs[i], ys[i]) {
-                .Equal => if !value_eq(xs[i], ys[i]) { return false },
+            match value_cmp(m, xs[i], ys[i]) {
+                .Equal => if !value_eq(m, xs[i], ys[i]) { return false },
                 _ => return false,
             }
         }
@@ -984,15 +1152,12 @@ pub fn sets_eq(xs: view Vec<Value>, ys: view Vec<Value>) -> bool {
                         Value.Bool(y) => if x == y { found = true },
                         _ => (),
                     },
-                    Value.Str(x, _) => match b {
-                        Value.Str(y, _) => if x == y { found = true },
-                        _ => (),
-                    },
+                    Value.Str(_) | Value.DynStr(_, _) => if is_str_value(b) && str_vals_eq(m, a, b) { found = true },
                     Value.Set(x) => match b {
-                        Value.Set(y) => if sets_eq(x, y) { found = true },
+                        Value.Set(y) => if sets_eq(m, x, y) { found = true },
                         _ => (),
                     },
-                    _ => if value_eq(a, b) { found = true },
+                    _ => if value_eq(m, a, b) { found = true },
                 }
             }
         }
@@ -1001,7 +1166,7 @@ pub fn sets_eq(xs: view Vec<Value>, ys: view Vec<Value>) -> bool {
     true
 }
 
-priv fn keys_eq_seq(xs: view Vec<Value>, ys: view Vec<Value>) -> bool {
+priv fn keys_eq_seq(m: view Module, xs: view Vec<Value>, ys: view Vec<Value>) -> bool {
     if xs.len() != ys.len() {
         return false
     }
@@ -1017,33 +1182,30 @@ priv fn keys_eq_seq(xs: view Vec<Value>, ys: view Vec<Value>) -> bool {
                 Value.Bool(y) => if x != y { return false },
                 _ => return false,
             },
-            Value.Str(x, _) => match b {
-                Value.Str(y, _) => if x != y { return false },
-                _ => return false,
-            },
+            Value.Str(_) | Value.DynStr(_, _) => if !is_str_value(b) || !str_vals_eq(m, a, b) { return false },
             Value.Set(x) => match b {
-                Value.Set(y) => if !sets_eq(x, y) { return false },
+                Value.Set(y) => if !sets_eq(m, x, y) { return false },
                 _ => return false,
             },
-            _ => if !value_eq(a, b) { return false },
+            _ => if !value_eq(m, a, b) { return false },
         }
     }
     true
 }
 
-priv fn pairs_eq(xs: view Vec<(Value, Value)>, ys: view Vec<(Value, Value)>) -> bool {
+priv fn pairs_eq(m: view Module, xs: view Vec<(Value, Value)>, ys: view Vec<(Value, Value)>) -> bool {
     if xs.len() != ys.len() {
         return false
     }
     for i in 0..xs.len() {
-        if !value_eq(xs[i].0, ys[i].0) || !value_eq(xs[i].1, ys[i].1) {
+        if !value_eq(m, xs[i].0, ys[i].0) || !value_eq(m, xs[i].1, ys[i].1) {
             return false
         }
     }
     true
 }
 
-pub fn make_set(move items: Vec<Value>) -> Value {
+pub fn make_set(m: view Module, move items: Vec<Value>) -> Value {
     let n = items.len()
     if n <= 1 {
         return Value.Set(items)
@@ -1089,7 +1251,7 @@ pub fn make_set(move items: Vec<Value>) -> Value {
     }
     let ordered = true
     for i in 1..n {
-        match value_cmp(items[i - 1], items[i]) {
+        match value_cmp(m, items[i - 1], items[i]) {
             .Less => (),
             _ => {
                 ordered = false
@@ -1100,13 +1262,13 @@ pub fn make_set(move items: Vec<Value>) -> Value {
         return Value.Set(items)
     }
     let sorted = items
-    sorted.sort_by { a, b => value_cmp(a, b) }
+    sorted.sort_by { a, b => value_cmp(m, a, b) }
     let out: Vec<Value> = []
     for x in move sorted {
         let dup = false
         if out.len() > 0 {
-            let m = out.len() - 1
-            if value_eq(out[m], x) { dup = true }
+            let mi = out.len() - 1
+            if value_eq(m, out[mi], x) { dup = true }
         }
         if !dup {
             out.push(move x)
@@ -1115,7 +1277,7 @@ pub fn make_set(move items: Vec<Value>) -> Value {
     Value.Set(out)
 }
 
-pub fn make_func(move pairs: Vec<(Value, Value)>) -> Value {
+pub fn make_func(m: view Module, move pairs: Vec<(Value, Value)>) -> Value {
     let n = pairs.len()
     if n <= 1 {
         return Value.Func(pairs)
@@ -1168,7 +1330,7 @@ pub fn make_func(move pairs: Vec<(Value, Value)>) -> Value {
     }
     let ordered = true
     for i in 1..n {
-        match value_cmp(pairs[i - 1].0, pairs[i].0) {
+        match value_cmp(m, pairs[i - 1].0, pairs[i].0) {
             .Less => (),
             _ => {
                 ordered = false
@@ -1179,11 +1341,11 @@ pub fn make_func(move pairs: Vec<(Value, Value)>) -> Value {
         return Value.Func(pairs)
     }
     let items = pairs
-    items.sort_by { a, b => value_cmp(a.0, b.0) }
+    items.sort_by { a, b => value_cmp(m, a.0, b.0) }
     let out: Vec<(Value, Value)> = []
     for it in move items {
         let same = if out.len() > 0 {
-            value_eq(out[out.len() - 1].0, it.0)
+            value_eq(m, out[out.len() - 1].0, it.0)
         } else {
             false
         }
@@ -1197,25 +1359,26 @@ pub fn make_func(move pairs: Vec<(Value, Value)>) -> Value {
     Value.Func(out)
 }
 
-pub fn make_rec(move fields: Vec<(str, Value)>) -> Value {
-    let items: Vec<(str, Value)> = []
+pub fn make_rec(m: view Module, move fields: Vec<(str, Value)>) -> Value {
+    let items: Vec<(RecName, Value)> = []
     for f in move fields {
+        let nm = mk_rec_name(m, f.0)
         let dup = false
         for i in 0..items.len() {
-            if items[i].0 == f.0 { dup = true }
+            if rec_names_eq(m, items[i].0, nm) { dup = true }
         }
-        if !dup { items.push(f) }
+        if !dup { items.push((nm, f.1)) }
     }
     Value.Rec(items)
 }
 
-pub fn func_lookup(pairs: view Vec<(Value, Value)>, key: Value) -> Option<Value> {
+pub fn func_lookup(m: view Module, pairs: view Vec<(Value, Value)>, key: Value) -> Option<Value> {
     match key {
-        Value.Int(_) | Value.Bool(_) | Value.Str(_, 0) => (),
+        Value.Int(_) | Value.Bool(_) | Value.Str(_) | Value.DynStr(_, _) => (),
         _ => {
             let found: Option<Value> = .None
             for i in 0..pairs.len() {
-                if value_eq(pairs[i].0, key) {
+                if value_eq(m, pairs[i].0, key) {
                     found = .Some(pairs[i].1.clone())
                     break
                 }
@@ -1227,7 +1390,7 @@ pub fn func_lookup(pairs: view Vec<(Value, Value)>, key: Value) -> Option<Value>
     let hi = pairs.len().to_i64() - 1
     while lo <= hi {
         let mid = (lo + hi) / 2
-        match value_cmp(pairs[mid.to_u64()].0, key) {
+        match value_cmp(m, pairs[mid.to_u64()].0, key) {
             .Less => lo = mid + 1,
             .Greater => hi = mid - 1,
             .Equal => return .Some(pairs[mid.to_u64()].1.clone()),
@@ -1235,7 +1398,7 @@ pub fn func_lookup(pairs: view Vec<(Value, Value)>, key: Value) -> Option<Value>
     }
     let found: Option<Value> = .None
     for i in 0..pairs.len() {
-        if value_eq(pairs[i].0, key) {
+        if value_eq(m, pairs[i].0, key) {
             found = .Some(pairs[i].1.clone())
             break
         }
@@ -1243,7 +1406,7 @@ pub fn func_lookup(pairs: view Vec<(Value, Value)>, key: Value) -> Option<Value>
     found
 }
 
-pub fn rec_lookup(fields: view Vec<(str, Value)>, name: str) -> Option<Value> {
+pub fn rec_lookup_str(fields: view Vec<(str, Value)>, name: str) -> Option<Value> {
     let found: Option<Value> = .None
     for i in 0..fields.len() {
         if fields[i].0 == name {
@@ -1254,10 +1417,21 @@ pub fn rec_lookup(fields: view Vec<(str, Value)>, name: str) -> Option<Value> {
     found
 }
 
-pub fn set_contains(items: view Vec<Value>, value: Value) -> bool {
+pub fn rec_lookup(m: view Module, fields: view Vec<(RecName, Value)>, name: str) -> Option<Value> {
+    let found: Option<Value> = .None
+    for i in 0..fields.len() {
+        if rec_name_eq(m, fields[i].0, name) {
+            found = .Some(fields[i].1.clone())
+            break
+        }
+    }
+    found
+}
+
+pub fn set_contains(m: view Module, items: view Vec<Value>, value: Value) -> bool {
     let found = false
     for i in 0..items.len() {
-        if value_eq(items[i], value) {
+        if value_eq(m, items[i], value) {
             found = true
             break
         }
@@ -1265,47 +1439,50 @@ pub fn set_contains(items: view Vec<Value>, value: Value) -> bool {
     found
 }
 
-pub fn value_show(v: Value) -> str {
+pub fn value_show(m: view Module, v: Value) -> str {
     match v {
         Value.Int(n) => "$n",
         Value.Bool(b) => if b { "TRUE" } else { "FALSE" },
         Value.Model(s, _) => s.clone(),
-        Value.Str(s, _) => "\"$s\"",
+        Value.Str(t) => "\"${tok_text(m, t)}\"",
+        Value.DynStr(_, s) => "\"$s\"",
         Value.Set(items) => {
             let out: str = "{"
             for i in 0..items.len() {
                 if i > 0 {
                     out.push(", ")
                 }
-                out.push(value_show(items[i]))
+                out.push(value_show(m, items[i]))
             }
             out.push("}")
             out
         },
-        Value.Seq(items) => show_items_angle(items),
-        Value.Tuple(items) => show_items_angle(items),
+        Value.Seq(items) => show_items_angle(m, items),
+        Value.Tuple(items) => show_items_angle(m, items),
         Value.Func(pairs) => {
             let all_names = true
             let all_str = true
             for p in pairs {
-                match p.0 {
-                    Value.Str(s, _) => if !tlc_name(s) { all_names = false },
-                    _ => { all_str = false; all_names = false },
+                if is_str_value(p.0) {
+                    if !tlc_name(str_val_text(m, p.0)) { all_names = false }
+                } else {
+                    all_str = false
+                    all_names = false
                 }
             }
             if all_names {
-                show_record_fields(pairs)
+                show_record_fields(m, pairs)
             } else if all_str {
-                show_string_func(pairs)
+                show_string_func(m, pairs)
             } else {
                 let out: str = "["
                 for i in 0..pairs.len() {
                     if i > 0 {
                         out.push(", ")
                     }
-                    out.push(value_show(pairs[i].0))
+                    out.push(value_show(m, pairs[i].0))
                     out.push(" |-> ")
-                    out.push(value_show(pairs[i].1))
+                    out.push(value_show(m, pairs[i].1))
                 }
                 out.push("]")
                 out
@@ -1317,9 +1494,9 @@ pub fn value_show(v: Value) -> str {
                 if i > 0 {
                     out.push(", ")
                 }
-                out.push(fields[i].0)
+                out.push(rec_name_text(m, fields[i].0))
                 out.push(" |-> ")
-                out.push(value_show(fields[i].1))
+                out.push(value_show(m, fields[i].1))
             }
             out.push("]")
             out
@@ -1328,27 +1505,27 @@ pub fn value_show(v: Value) -> str {
         Value.IntSet => "Int",
         Value.StrSet => "STRING",
         Value.Interval(lo, hi) => "${lo}..${hi}",
-        Value.Product(a, b) => "[${value_show(a)} \\X ${value_show(b)}]",
-        Value.FuncSet(a, b) => "[${value_show(a)} -> ${value_show(b)}]",
+        Value.Product(a, b) => "[${value_show(m, a)} \\X ${value_show(m, b)}]",
+        Value.FuncSet(a, b) => "[${value_show(m, a)} -> ${value_show(m, b)}]",
         Value.RecordSet(fs) => {
             let out: str = "["
             for i in 0..fs.len() {
                 if i > 0 { out.push(", ") }
                 out.push(fs[i].0.clone())
                 out.push(" : ")
-                out.push(value_show(fs[i].1.clone()))
+                out.push(value_show(m, fs[i].1.clone()))
             }
             out.push("]")
             out
         },
-        Value.Powerset(a) => "SUBSET ${value_show(a)}",
-        Value.SeqSet(a) => "Seq(${value_show(a)})",
-        Value.UnionSet(a, b) => "${value_show(a)} \\cup ${value_show(b)}",
-        Value.DiffSet(a, b) => "${value_show(a)} \\ ${value_show(b)}",
+        Value.Powerset(a) => "SUBSET ${value_show(m, a)}",
+        Value.SeqSet(a) => "Seq(${value_show(m, a)})",
+        Value.UnionSet(a, b) => "${value_show(m, a)} \\cup ${value_show(m, b)}",
+        Value.DiffSet(a, b) => "${value_show(m, a)} \\ ${value_show(m, b)}",
         Value.LazySet(_, _, _, _, k) => "lazy(${k})",
         Value.LazyFunc(_, _, _, _, _, k) => "func(${k})",
         Value.Thunk(_) => "thunk",
-        Value.ConstFunc(a, b) => "[${value_show(a)} |-> ${value_show(b)}]",
+        Value.ConstFunc(a, b) => "[${value_show(m, a)} |-> ${value_show(m, b)}]",
     }
 }
 
@@ -1363,61 +1540,62 @@ priv fn tlc_name(s: str) -> bool {
     ok
 }
 
-priv fn show_record_fields(pairs: view Vec<(Value, Value)>) -> str {
+priv fn show_record_fields(m: view Module, pairs: view Vec<(Value, Value)>) -> str {
     let out: str = "["
     for i in 0..pairs.len() {
         if i > 0 {
             out.push(", ")
         }
-        match pairs[i].0 {
-            Value.Str(s, _) => out.push(s),
-            _ => out.push(value_show(pairs[i].0)),
+        if is_str_value(pairs[i].0) {
+            out.push(str_val_text(m, pairs[i].0))
+        } else {
+            out.push(value_show(m, pairs[i].0))
         }
         out.push(" |-> ")
-        out.push(value_show(pairs[i].1))
+        out.push(value_show(m, pairs[i].1))
     }
     out.push("]")
     out
 }
 
-priv fn show_string_func(pairs: view Vec<(Value, Value)>) -> str {
+priv fn show_string_func(m: view Module, pairs: view Vec<(Value, Value)>) -> str {
     let out: str = "("
     for i in 0..pairs.len() {
         if i > 0 {
             out.push(" @@ ")
         }
-        out.push(value_show(pairs[i].0))
+        out.push(value_show(m, pairs[i].0))
         out.push(" :> ")
-        out.push(value_show(pairs[i].1))
+        out.push(value_show(m, pairs[i].1))
     }
     out.push(")")
     out
 }
 
-pub fn value_to_string(v: Value) -> str {
+pub fn value_to_string(m: view Module, v: Value) -> str {
     match v.clone() {
         Value.Func(pairs) => match func_seq_values(pairs) {
-            .Some(items) => show_items_angle(items),
-            .None => value_show(v),
+            .Some(items) => show_items_angle(m, items),
+            .None => value_show(m, v),
         },
-        _ => value_show(v),
+        _ => value_show(m, v),
     }
 }
 
-priv fn show_items_angle(items: Vec<Value>) -> str {
+priv fn show_items_angle(m: view Module, items: Vec<Value>) -> str {
     let out: str = "<<"
     for i in 0..items.len() {
         if i > 0 {
             out.push(", ")
         }
-        out.push(value_show(items[i]))
+        out.push(value_show(m, items[i]))
     }
     out.push(">>")
     out
 }
 
 /// TLC's value order, used to pick the least image of a SYMMETRY orbit for a VIEW.
-pub fn tlc_compare(a: view Value, b: view Value) -> std.Ordering {
+pub fn tlc_compare(m: view Module, a: view Value, b: view Value) -> std.Ordering {
     match a {
         Value.Int(x) => match b {
             Value.Int(y) => cmp_i64(x, y),
@@ -1435,8 +1613,13 @@ pub fn tlc_compare(a: view Value, b: view Value) -> std.Ordering {
             Value.Model(y, ty) => cmp_interned(x, tx, y, ty),
             _ => .Less,
         },
-        Value.Str(x, tx) => match b {
-            Value.Str(y, ty) => cmp_interned(x, tx, y, ty),
+        Value.Str(_) => match b {
+            Value.Str(_) | Value.DynStr(_, _) => cmp_str_pair(a, b),
+            Value.Model(_, _) => .Greater,
+            _ => .Less,
+        },
+        Value.DynStr(_, _) => match b {
+            Value.Str(_) | Value.DynStr(_, _) => cmp_str_pair(a, b),
             Value.Model(_, _) => .Greater,
             _ => .Less,
         },
@@ -1455,7 +1638,7 @@ pub fn tlc_compare(a: view Value, b: view Value) -> std.Ordering {
                         let j = i
                         let go = true
                         while j > 0 && go {
-                            match tlc_compare(sa[j - 1], x) {
+                            match tlc_compare(m, sa[j - 1], x) {
                                 .Greater => {
                                     sa[j] = sa[j - 1].clone()
                                     j -= 1
@@ -1472,7 +1655,7 @@ pub fn tlc_compare(a: view Value, b: view Value) -> std.Ordering {
                         let j = k
                         let go = true
                         while j > 0 && go {
-                            match tlc_compare(sb[j - 1], x) {
+                            match tlc_compare(m, sb[j - 1], x) {
                                 .Greater => {
                                     sb[j] = sb[j - 1].clone()
                                     j -= 1
@@ -1483,11 +1666,11 @@ pub fn tlc_compare(a: view Value, b: view Value) -> std.Ordering {
                         sb[j] = x
                         k += 1
                     }
-                    let m = 0
+                    let mi = 0
                     let r: std.Ordering = .Equal
-                    while m < sa.len() && r is .Equal {
-                        r = tlc_compare(sa[m], sb[m])
-                        m += 1
+                    while mi < sa.len() && r is .Equal {
+                        r = tlc_compare(m, sa[mi], sb[mi])
+                        mi += 1
                     }
                     r
                 }
@@ -1505,46 +1688,262 @@ pub fn tlc_compare(a: view Value, b: view Value) -> std.Ordering {
             if nx != ny {
                 cmp_i64(nx, ny)
             } else {
-                let m = 0
+                let mi = 0
                 let r: std.Ordering = .Equal
-                while m < xs.len() && r is .Equal {
-                    r = tlc_compare(xs[m], ys[m])
-                    m += 1
+                while mi < xs.len() && r is .Equal {
+                    r = tlc_compare(m, xs[mi], ys[mi])
+                    mi += 1
                 }
                 r
             }
         },
         Value.Func(xs) => {
-            let pb: Vec<(Value, Value)> = match b {
-                Value.Func(t) => t.clone(),
-                Value.Rec(fs) => {
-                    let o: Vec<(Value, Value)> = []
-                    for f in fs { o.push((Value.Str(f.0.clone(), 0), f.1.clone())) }
-                    o
+            match b {
+                Value.Rec(gs) => tlc_compare_func_rec(m, xs.clone(), gs.clone()),
+                _ => {
+                    let pb: Vec<(Value, Value)> = match b {
+                        Value.Func(t) => t.clone(),
+                        _ => [],
+                    }
+                    tlc_compare_pairs_fn(m, xs.clone(), pb)
                 },
-                _ => [],
             }
-            tlc_compare_pairs_fn(xs.clone(), pb)
         },
         Value.Rec(fs) => {
-            let pa: Vec<(Value, Value)> = []
-            for f in fs { pa.push((Value.Str(f.0.clone(), 0), f.1.clone())) }
-            let pb: Vec<(Value, Value)> = match b {
-                Value.Rec(gs) => {
-                    let o: Vec<(Value, Value)> = []
-                    for f in gs { o.push((Value.Str(f.0.clone(), 0), f.1.clone())) }
-                    o
-                },
-                Value.Func(t) => t.clone(),
-                _ => [],
+            match b {
+                Value.Rec(gs) => tlc_compare_rec_fields(m, fs.clone(), gs.clone()),
+                Value.Func(t) => tlc_compare_rec_func(m, fs.clone(), t.clone()),
+                _ => cmp_i64(fs.len().to_i64(), 0),
             }
-            tlc_compare_pairs_fn(pa.clone(), pb)
         },
         _ => .Equal,
     }
 }
 
-pub fn tlc_compare_pairs_fn(move pa0: Vec<(Value, Value)>, move pb0: Vec<(Value, Value)>) -> std.Ordering {
+priv fn tlc_cmp_name_v(m: view Module, nm: view str, b: view Value) -> std.Ordering {
+    match b {
+        Value.Str(tg) => {
+            if nm == tok_text_v(m, tg) {
+                .Equal
+            } else if tg > 0 {
+                .Less
+            } else {
+                nm.cmp(tok_text(m, tg))
+            }
+        },
+        Value.DynStr(tg, sg) => {
+            if nm == sg {
+                .Equal
+            } else if tg > 0 {
+                .Less
+            } else {
+                nm.cmp(sg.clone())
+            }
+        },
+        Value.Model(_, _) => .Greater,
+        _ => .Less,
+    }
+}
+
+priv fn tlc_cmp_v_name(m: view Module, a: view Value, nm: view str) -> std.Ordering {
+    match a {
+        Value.Str(t) => {
+            if tok_text_v(m, t) == nm {
+                .Equal
+            } else if t > 0 {
+                .Greater
+            } else {
+                tok_text_v(m, t).cmp(nm.clone())
+            }
+        },
+        Value.DynStr(t, s) => {
+            if s == nm {
+                .Equal
+            } else if t > 0 {
+                .Greater
+            } else {
+                s.cmp(nm.clone())
+            }
+        },
+        _ => .Less,
+    }
+}
+
+priv fn tlc_compare_rec_fields(m: view Module, xs0: Vec<(RecName, Value)>, ys0: Vec<(RecName, Value)>) -> std.Ordering {
+    let na = xs0.len().to_i64()
+    let nb = ys0.len().to_i64()
+    if na != nb {
+        return cmp_i64(na, nb)
+    }
+    let xs: Vec<(RecName, Value)> = xs0.clone()
+    let ys: Vec<(RecName, Value)> = ys0.clone()
+    let i = 1
+    while i < xs.len() {
+        let x = xs[i].clone()
+        let j = i
+        let go = true
+        while j > 0 && go {
+            match cmp_rec_names(m, xs[j - 1].0, x.0) {
+                .Greater => {
+                    xs[j] = xs[j - 1].clone()
+                    j -= 1
+                },
+                _ => go = false,
+            }
+        }
+        xs[j] = x
+        i += 1
+    }
+    let q = 1
+    while q < ys.len() {
+        let x = ys[q].clone()
+        let j = q
+        let go = true
+        while j > 0 && go {
+            match cmp_rec_names(m, ys[j - 1].0, x.0) {
+                .Greater => {
+                    ys[j] = ys[j - 1].clone()
+                    j -= 1
+                },
+                _ => go = false,
+            }
+        }
+        ys[j] = x
+        q += 1
+    }
+    let mi = 0
+    let r: std.Ordering = .Equal
+    while mi < xs.len() && r is .Equal {
+        r = cmp_rec_names(m, xs[mi].0, ys[mi].0)
+        mi += 1
+    }
+    if r is .Equal {
+        let j = 0
+        while j < xs.len() && r is .Equal {
+            r = tlc_compare(m, xs[j].1, ys[j].1)
+            j += 1
+        }
+    }
+    r
+}
+
+priv fn tlc_compare_func_rec(m: view Module, xs0: Vec<(Value, Value)>, ys0: Vec<(RecName, Value)>) -> std.Ordering {
+    let na = xs0.len().to_i64()
+    let nb = ys0.len().to_i64()
+    if na != nb {
+        return cmp_i64(na, nb)
+    }
+    let xs: Vec<(Value, Value)> = xs0.clone()
+    let ys: Vec<(RecName, Value)> = ys0.clone()
+    let i = 1
+    while i < xs.len() {
+        let x = xs[i].clone()
+        let j = i
+        let go = true
+        while j > 0 && go {
+            match tlc_compare(m, xs[j - 1].0, x.0) {
+                .Greater => {
+                    xs[j] = xs[j - 1].clone()
+                    j -= 1
+                },
+                _ => go = false,
+            }
+        }
+        xs[j] = x
+        i += 1
+    }
+    let q = 1
+    while q < ys.len() {
+        let x = ys[q].clone()
+        let j = q
+        let go = true
+        while j > 0 && go {
+            match cmp_rec_names(m, ys[j - 1].0, x.0) {
+                .Greater => {
+                    ys[j] = ys[j - 1].clone()
+                    j -= 1
+                },
+                _ => go = false,
+            }
+        }
+        ys[j] = x
+        q += 1
+    }
+    let mi = 0
+    let r: std.Ordering = .Equal
+    while mi < xs.len() && r is .Equal {
+        r = tlc_cmp_v_name(m, xs[mi].0, rec_name_v(m, ys[mi].0))
+        mi += 1
+    }
+    if r is .Equal {
+        let j = 0
+        while j < xs.len() && r is .Equal {
+            r = tlc_compare(m, xs[j].1, ys[j].1)
+            j += 1
+        }
+    }
+    r
+}
+
+priv fn tlc_compare_rec_func(m: view Module, xs0: Vec<(RecName, Value)>, ys0: Vec<(Value, Value)>) -> std.Ordering {
+    let na = xs0.len().to_i64()
+    let nb = ys0.len().to_i64()
+    if na != nb {
+        return cmp_i64(na, nb)
+    }
+    let xs: Vec<(RecName, Value)> = xs0.clone()
+    let ys: Vec<(Value, Value)> = ys0.clone()
+    let i = 1
+    while i < xs.len() {
+        let x = xs[i].clone()
+        let j = i
+        let go = true
+        while j > 0 && go {
+            match cmp_rec_names(m, xs[j - 1].0, x.0) {
+                .Greater => {
+                    xs[j] = xs[j - 1].clone()
+                    j -= 1
+                },
+                _ => go = false,
+            }
+        }
+        xs[j] = x
+        i += 1
+    }
+    let q = 1
+    while q < ys.len() {
+        let x = ys[q].clone()
+        let j = q
+        let go = true
+        while j > 0 && go {
+            match tlc_compare(m, ys[j - 1].0, x.0) {
+                .Greater => {
+                    ys[j] = ys[j - 1].clone()
+                    j -= 1
+                },
+                _ => go = false,
+            }
+        }
+        ys[j] = x
+        q += 1
+    }
+    let mi = 0
+    let r: std.Ordering = .Equal
+    while mi < xs.len() && r is .Equal {
+        r = tlc_cmp_name_v(m, rec_name_v(m, xs[mi].0), ys[mi].0)
+        mi += 1
+    }
+    if r is .Equal {
+        let j = 0
+        while j < xs.len() && r is .Equal {
+            r = tlc_compare(m, xs[j].1, ys[j].1)
+            j += 1
+        }
+    }
+    r
+}
+
+pub fn tlc_compare_pairs_fn(m: view Module, move pa0: Vec<(Value, Value)>, move pb0: Vec<(Value, Value)>) -> std.Ordering {
     let na = pa0.len().to_i64()
     let nb = pb0.len().to_i64()
     if na != nb {
@@ -1558,7 +1957,7 @@ pub fn tlc_compare_pairs_fn(move pa0: Vec<(Value, Value)>, move pb0: Vec<(Value,
         let j = i
         let go = true
         while j > 0 && go {
-            match tlc_compare(pa[j - 1].0, x.0) {
+            match tlc_compare(m, pa[j - 1].0, x.0) {
                 .Greater => {
                     pa[j] = pa[j - 1].clone()
                     j -= 1
@@ -1575,7 +1974,7 @@ pub fn tlc_compare_pairs_fn(move pa0: Vec<(Value, Value)>, move pb0: Vec<(Value,
         let j = q
         let go = true
         while j > 0 && go {
-            match tlc_compare(pb[j - 1].0, x.0) {
+            match tlc_compare(m, pb[j - 1].0, x.0) {
                 .Greater => {
                     pb[j] = pb[j - 1].clone()
                     j -= 1
@@ -1586,16 +1985,16 @@ pub fn tlc_compare_pairs_fn(move pa0: Vec<(Value, Value)>, move pb0: Vec<(Value,
         pb[j] = x
         q += 1
     }
-    let m = 0
+    let mi = 0
     let r: std.Ordering = .Equal
-    while m < pa.len() && r is .Equal {
-        r = tlc_compare(pa[m].0, pb[m].0)
-        m += 1
+    while mi < pa.len() && r is .Equal {
+        r = tlc_compare(m, pa[mi].0, pb[mi].0)
+        mi += 1
     }
     if r is .Equal {
         let j = 0
         while j < pa.len() && r is .Equal {
-            r = tlc_compare(pa[j].1, pb[j].1)
+            r = tlc_compare(m, pa[j].1, pb[j].1)
             j += 1
         }
     }

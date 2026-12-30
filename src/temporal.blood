@@ -286,12 +286,12 @@ pub fn expr_key(e: Expr) -> str {
     }
 }
 
-fn locals_key(locals: Vec<(str, Value)>) -> str {
+fn locals_key(m: view Module, locals: Vec<(str, Value)>) -> str {
     let out: str = ""
     for l in locals {
         out.push(kstr(l.0.clone()))
         out.push("=")
-        out.push(value_key(l.1.clone()))
+        out.push(value_key(m, l.1.clone()))
         out.push(";")
     }
     out
@@ -313,13 +313,13 @@ fn lets_key(lets: Vec<(str, Vec<str>, Expr)>) -> str {
     out
 }
 
-fn make_atom(e: Expr, neg: bool, action: bool, locals: Vec<(str, Value)>, lets: Vec<(str, Vec<str>, Expr)>) -> Atom {
-    let key = "${action}|${neg}|${levels_key(locals.clone(), lets.clone())}${expr_key(e.clone())}"
+fn make_atom(m: view Module, e: Expr, neg: bool, action: bool, locals: Vec<(str, Value)>, lets: Vec<(str, Vec<str>, Expr)>) -> Atom {
+    let key = "${action}|${neg}|${levels_key(m, locals.clone(), lets.clone())}${expr_key(e.clone())}"
     Atom { expr: e.clone(), neg, action, locals: locals.clone(), lets: lets.clone(), key }
 }
 
-fn levels_key(locals: Vec<(str, Value)>, lets: Vec<(str, Vec<str>, Expr)>) -> str {
-    "[${locals_key(locals)}|${lets_key(lets)}]"
+fn levels_key(m: view Module, locals: Vec<(str, Value)>, lets: Vec<(str, Vec<str>, Expr)>) -> str {
+    "[${locals_key(m, locals)}|${lets_key(lets)}]"
 }
 
 pub fn ltl_key(f: LFormula) -> str {
@@ -1638,7 +1638,7 @@ fn make_ltl_leaf(m: Module, e: Expr, neg: bool, ctx: Ctx) -> LFormula {
     let clean = expand_primed_defs(m, expanded, ctx.lets.clone(), 0)
     let clean = rewrite_unchanged(m, clean, [], 0)
     let action = expr_has_action(clean.clone())
-    LFormula.At(make_atom(clean, neg, action, ctx.locals.clone(), ctx.lets.clone()))
+    LFormula.At(make_atom(m, clean, neg, action, ctx.locals.clone(), ctx.lets.clone()))
 }
 
 fn quant_values(m: Module, dom: Expr, env: Env) -> Vec<Value> fails { EvalError } {
@@ -2278,15 +2278,15 @@ pub fn extract_fairness(m: Module, spec_name: str, graph: view StateGraph) -> Ve
                 let act_changed = Expr.Binary(BinOp.And, act, changed)
                 let enabled = Expr.OpCall("ENABLED", [act_changed.clone()])
                 let strong = name.starts_with("SF_")
-                let action_atom = make_atom(act_changed, false, true, locals.clone(), [])
-                let enabled_atom = make_atom(enabled, false, false, locals.clone(), [])
+                let action_atom = make_atom(m, act_changed, false, true, locals.clone(), [])
+                let enabled_atom = make_atom(m, enabled, false, false, locals.clone(), [])
                 out.push(FairnessObligation { strong, action: action_atom, enabled: enabled_atom, raw: Expr.OpCall(name.clone(), args.clone()), extra: false })
             },
             _ => (),
         }
     }
     for ex in collect_spec_temporal_conjuncts(m, def.body, [], 0) {
-        let dummy = make_atom(Expr.Bool(true), false, false, [], [])
+        let dummy = make_atom(m, Expr.Bool(true), false, false, [], [])
         out.push(FairnessObligation { strong: false, action: dummy.clone(), enabled: dummy.clone(), raw: ex.clone(), extra: true })
     }
     out
@@ -4515,12 +4515,12 @@ priv fn subst_prop_var(e: Expr, name: str, val: Expr) -> Expr {
     }
 }
 
-priv fn value_prop_literal(v: Value) -> Option<Expr> {
-    let vo = v.clone()
-    match vo {
+priv fn value_prop_literal(m: view Module, v: Value) -> Option<Expr> {
+    match v {
         Value.Int(n) => .Some(Expr.Int(n)),
         Value.Bool(b) => .Some(Expr.Bool(b)),
-        Value.Str(s, _) => .Some(Expr.Str(s)),
+        Value.Str(t) => .Some(Expr.Str(tok_text(m, t))),
+        Value.DynStr(_, s) => .Some(Expr.Str(s.clone())),
         _ => .None,
     }
 }
@@ -4555,7 +4555,7 @@ priv fn prop_expand_leaf(m: Module, e: Expr, src: Expr, split: bool, depth: u64,
                             let out: Vec<PropLeaf> = []
                             let ok_all = true
                             for item in items.clone() {
-                                match value_prop_literal(item.clone()) {
+                                match value_prop_literal(m, item.clone()) {
                                     .Some(lit) => {
                                         let inst = subst_prop_var(body.clone(), binders[0].name.clone(), lit)
                                         let sub = prop_expand_leaf(m, inst, body.clone(), true, depth + 1, vis.clone())

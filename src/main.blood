@@ -2122,13 +2122,13 @@ priv fn load_extends(m: Module, dir: str, depth: u64, reg: Vec<Module>, libs: Ve
             assumes_out.push(a.clone())
         }
     }
-    inherit_stack_budget(m.clone(), Module { name: m.name.clone(), vars: vars.clone(), var_index: var_index_of(vars.clone()), var_hash: var_hash_index_of(vars.clone()), defs: defs.clone(), extends: m.extends.clone(), instances: instances.clone(), nested: m.nested.clone(), constants: m.constants.clone(), intern_marks: marks.clone(), index: def_index(defs.clone()), tok_index: m.tok_index.clone(), assumes: assumes_out })
+    inherit_stack_budget(m.clone(), Module { name: m.name.clone(), vars: vars.clone(), var_index: var_index_of(vars.clone()), var_hash: var_hash_index_of(vars.clone()), defs: defs.clone(), extends: m.extends.clone(), instances: instances.clone(), nested: m.nested.clone(), constants: m.constants.clone(), intern_marks: marks.clone(), index: def_index(defs.clone()), tok_index: m.tok_index.clone(), tok_texts: m.tok_texts.clone(), assumes: assumes_out })
 }
 
 priv fn add_spec_action_def(m: Module, name: str, body: Expr) -> Module {
     let defs = m.defs.clone()
     defs.push(Def { name: name.clone(), params: [], body: body.clone() })
-    inherit_stack_budget(m.clone(), Module { name: m.name.clone(), vars: m.vars.clone(), var_index: var_index_of(m.vars.clone()), var_hash: var_hash_index_of(m.vars.clone()), defs: defs.clone(), extends: m.extends.clone(), instances: m.instances.clone(), nested: m.nested.clone(), intern_marks: m.intern_marks.clone(), index: def_index(defs), tok_index: m.tok_index.clone(), assumes: m.assumes.clone() })
+    inherit_stack_budget(m.clone(), Module { name: m.name.clone(), vars: m.vars.clone(), var_index: var_index_of(m.vars.clone()), var_hash: var_hash_index_of(m.vars.clone()), defs: defs.clone(), extends: m.extends.clone(), instances: m.instances.clone(), nested: m.nested.clone(), intern_marks: m.intern_marks.clone(), index: def_index(defs), tok_index: m.tok_index.clone(), tok_texts: m.tok_texts.clone(), assumes: m.assumes.clone() })
 }
 
 priv fn error_result(message: str) -> CheckResult {
@@ -3003,7 +3003,7 @@ priv fn apply_constants(m: Module, constants: Vec<(str, str)>) -> (Module, str) 
                 assumes_new.push(a.clone())
             }
         }
-        (inherit_stack_budget(m.clone(), Module { name: m.name.clone(), vars: m.vars.clone(), var_index: var_index_of(m.vars.clone()), var_hash: var_hash_index_of(m.vars.clone()), defs: all_defs.clone(), extends: m.extends.clone(), instances: m.instances.clone(), constants: m.constants.clone(), intern_marks: m.intern_marks.clone(), index: def_index(all_defs), tok_index: m.tok_index.clone(), assumes: assumes_new }), "")
+        (inherit_stack_budget(m.clone(), Module { name: m.name.clone(), vars: m.vars.clone(), var_index: var_index_of(m.vars.clone()), var_hash: var_hash_index_of(m.vars.clone()), defs: all_defs.clone(), extends: m.extends.clone(), instances: m.instances.clone(), constants: m.constants.clone(), intern_marks: m.intern_marks.clone(), index: def_index(all_defs), tok_index: m.tok_index.clone(), tok_texts: m.tok_texts.clone(), assumes: assumes_new }), "")
     }
 }
 
@@ -3525,7 +3525,7 @@ priv fn state_dot_label(m: Module, st: State) -> str {
         if i > 0 {
             out.push("\\n")
         }
-        out.push("/\\ ${m.vars[i]} = ${value_show(st.values[i].clone())}")
+        out.push("/\\ ${m.vars[i]} = ${value_show(m, st.values[i].clone())}")
     }
     dot_escape(out)
 }
@@ -3671,19 +3671,19 @@ priv fn trace_step_labels_with_index(trace: Vec<State>, amods: Vec<(u64, Module)
     out
 }
 
-priv fn value_slots(v: Value) -> Vec<str> {
+priv fn value_slots(m: view Module, v: Value) -> Vec<str> {
     let out: Vec<str> = []
     match v {
         Value.Tuple(xs) => {
-            for x in xs { out.push(value_show(x.clone())) }
+            for x in xs { out.push(value_show(m, x.clone())) }
         },
         Value.Seq(xs) => {
-            for x in xs { out.push(value_show(x.clone())) }
+            for x in xs { out.push(value_show(m, x.clone())) }
         },
         Value.Func(pairs) => {
-            for p in pairs { out.push(value_show(p.1.clone())) }
+            for p in pairs { out.push(value_show(m, p.1.clone())) }
         },
-        other => out.push(value_show(other.clone())),
+        other => out.push(value_show(m, other.clone())),
     }
     out
 }
@@ -3729,7 +3729,7 @@ pub fn write_dump(m: Module, graph: StateGraph, mode: str, path: str, spec_text:
                 let init_count: u64 = 0
                 for sid in graph.inits.clone() {
                     let st = graph.states[sid].clone()
-                    for vt in value_slots(st.values[idx].clone()) {
+                    for vt in value_slots(m, st.values[idx].clone()) {
                         if !seen_init.contains(vt.clone()) {
                             seen_init.insert(vt.clone(), true)
                             if init_count > 0 {
@@ -3751,8 +3751,8 @@ pub fn write_dump(m: Module, graph: StateGraph, mode: str, path: str, spec_text:
                             // stutter edge
                         } else {
                             let act_name = if ai < names.len() { names[ai].clone() } else { next_name.clone() }
-                            let a_slots = value_slots(graph.states[from_id].values[idx].clone())
-                            let b_slots = value_slots(graph.states[to_id].values[idx].clone())
+                            let a_slots = value_slots(m, graph.states[from_id].values[idx].clone())
+                            let b_slots = value_slots(m, graph.states[to_id].values[idx].clone())
                             if a_slots.len() == b_slots.len() {
                                 for k in 0..a_slots.len() {
                                     let a = a_slots[k].clone()
@@ -4896,7 +4896,7 @@ priv fn write_sim_files(m: Module, traces: Vec<Vec<State>>, prefix: str, aril: u
             out.push("\\* <${if si == 0 { init_name.clone() } else { next_name.clone() }}>\n")
             out.push("STATE_${si + 1} == \n")
             for j in 0..m.vars.len() {
-                out.push("/\\ ${m.vars[j]} = ${value_show(st.values[j].clone())}\n")
+                out.push("/\\ ${m.vars[j]} = ${value_show(m, st.values[j].clone())}\n")
             }
             out.push("\n\n")
         }
