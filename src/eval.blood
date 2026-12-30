@@ -26,9 +26,17 @@ pub struct EvalError {
     pub message: str
 }
 
+/// One variable slot of the dense variable frame. An unbound slot preserves
+/// the Map-era presence/absence semantics (`x` unbound in Init, `x'` unbound
+/// in an action) without allocating a map entry.
+pub struct VarSlot {
+    pub value: Value = Value.Bool(false)
+    pub bound: bool = false
+}
+
 pub struct Env {
-    pub vars: Map<str, Value>
-    pub next: Map<str, Value>
+    pub vars: Vec<VarSlot>
+    pub next: Vec<VarSlot>
     pub locals: Vec<(str, Value)>
     pub aliases: Vec<(str, str)>
     pub oplocals: Vec<(str, Expr)>
@@ -41,7 +49,7 @@ pub struct Env {
     pub model_next: u64 = 1
     pub intern_ready: bool = false
     pub assume_eval: bool = false
-    pub tlc_cache: Map<str, Value>
+    pub tlc_cache: Vec<(str, Value)>
 }
 
 const STACK_BUDGET_KEY: str = "$$stack_depth_limit"
@@ -59,6 +67,152 @@ const DEPTH_LIMIT_DEFAULT: u64 = 1000
 const MAX_ENUM_SET: u64 = 1000000
 const MAX_ENUM_RECORD: u64 = 4096
 const MAX_OUTCOMES: u64 = 500000
+
+@inline(always)
+priv fn env_slot_read(slots: view Vec<VarSlot>, i: u64) -> Option<view Value> {
+    if i < slots.len() && slots[i].bound {
+        .Some(slots[i].value)
+    } else {
+        .None
+    }
+}
+
+@inline(always)
+pub fn env_var_view(m: view Module, env: view Env, name: str) -> Option<view Value> {
+    match var_slot_of(m, name) {
+        .Some(i) => env_slot_read(env.vars, i),
+        .None => .None,
+    }
+}
+
+@inline(always)
+pub fn env_var_get(m: view Module, env: view Env, name: str) -> Option<Value> {
+    match env_var_view(m, env, name) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+}
+
+@inline(always)
+pub fn env_has_var(m: view Module, env: view Env, name: str) -> bool {
+    match env_var_view(m, env, name) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+@inline(always)
+pub fn env_next_view(m: view Module, env: view Env, name: str) -> Option<view Value> {
+    match var_slot_of(m, name) {
+        .Some(i) => env_slot_read(env.next, i),
+        .None => .None,
+    }
+}
+
+@inline(always)
+pub fn env_next_get(m: view Module, env: view Env, name: str) -> Option<Value> {
+    match env_next_view(m, env, name) {
+        .Some(v) => .Some(v.to_owned()),
+        .None => .None,
+    }
+}
+
+@inline(always)
+pub fn env_has_next(m: view Module, env: view Env, name: str) -> bool {
+    match env_next_view(m, env, name) {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+@inline(always)
+pub fn env_vars_count(env: view Env) -> u64 {
+    let n: u64 = 0
+    for i in 0..env.vars.len() {
+        if env.vars[i].bound { n += 1 }
+    }
+    n
+}
+
+@inline(always)
+pub fn env_next_count(env: view Env) -> u64 {
+    let n: u64 = 0
+    for i in 0..env.next.len() {
+        if env.next[i].bound { n += 1 }
+    }
+    n
+}
+
+@inline(always)
+pub fn env_any_next(env: view Env) -> bool {
+    for i in 0..env.next.len() {
+        if env.next[i].bound { return true }
+    }
+    false
+}
+
+@inline(always)
+pub fn env_set_var_idx(move env: Env, idx: u64, move value: Value) -> Env {
+    while env.vars.len() <= idx {
+        env.vars.push(VarSlot {})
+    }
+    env.vars[idx].value = value
+    env.vars[idx].bound = true
+    env
+}
+
+@inline(always)
+pub fn env_set_var(m: view Module, move env: Env, name: str, move value: Value) -> Env {
+    match var_slot_of(m, name) {
+        .Some(i) => env_set_var_idx(move env, i, move value),
+        .None => env,
+    }
+}
+
+@inline(always)
+pub fn env_set_next_idx(move env: Env, idx: u64, move value: Value) -> Env {
+    while env.next.len() <= idx {
+        env.next.push(VarSlot {})
+    }
+    env.next[idx].value = value
+    env.next[idx].bound = true
+    env
+}
+
+@inline(always)
+pub fn env_set_next(m: view Module, move env: Env, name: str, move value: Value) -> Env {
+    match var_slot_of(m, name) {
+        .Some(i) => env_set_next_idx(move env, i, move value),
+        .None => env,
+    }
+}
+
+pub fn env_clear_next(move env: Env) -> Env {
+    env.next = []
+    env
+}
+
+/// Consume an environment's next-state frame as one Option per module variable,
+/// moving each bound value out instead of cloning it.
+pub fn env_next_values(m: view Module, move env: Env) -> Vec<Option<Value>> {
+    let out: Vec<Option<Value>> = Vec.with_capacity(m.vars.len())
+    let n = m.vars.len()
+    let i = 0
+    for slot in move env.next {
+        if i < n {
+            if slot.bound {
+                out.push(.Some(slot.value))
+            } else {
+                out.push(.None)
+            }
+            i += 1
+        }
+    }
+    while out.len() < n {
+        out.push(.None)
+    }
+    out
+}
 
 /// Record the evaluator's recursion budget for the process's effective stack.
 /// The budget lives in `m.index` under a `$`-prefixed key no TLA+ identifier can
@@ -350,15 +504,15 @@ pub fn ensure_intern(m: view Module, move env: Env) -> Env {
 
 priv fn max_env_value_tokens(env: Env) -> u64 {
     let best: u64 = 0
-    for k in env.vars.keys_view() {
-        if env.vars.lookup(k) is .Some(v) {
-            let t = max_value_tokens(v, best)
+    for i in 0..env.vars.len() {
+        if env.vars[i].bound {
+            let t = max_value_tokens(env.vars[i].value, best)
             if t > best { best = t }
         }
     }
-    for k in env.next.keys_view() {
-        if env.next.lookup(k) is .Some(v) {
-            let t = max_value_tokens(v, best)
+    for i in 0..env.next.len() {
+        if env.next[i].bound {
+            let t = max_value_tokens(env.next[i].value, best)
             if t > best { best = t }
         }
     }
@@ -371,15 +525,15 @@ priv fn max_env_value_tokens(env: Env) -> u64 {
 
 priv fn max_env_model_tokens(env: Env) -> u64 {
     let best: u64 = 0
-    for k in env.vars.keys_view() {
-        if env.vars.lookup(k) is .Some(v) {
-            let t = max_model_tokens(v, best)
+    for i in 0..env.vars.len() {
+        if env.vars[i].bound {
+            let t = max_model_tokens(env.vars[i].value, best)
             if t > best { best = t }
         }
     }
-    for k in env.next.keys_view() {
-        if env.next.lookup(k) is .Some(v) {
-            let t = max_model_tokens(v, best)
+    for i in 0..env.next.len() {
+        if env.next[i].bound {
+            let t = max_model_tokens(env.next[i].value, best)
             if t > best { best = t }
         }
     }
@@ -569,27 +723,15 @@ priv fn find_state_model_token(v: view Value, s: str) -> Option<u64> {
 
 priv fn env_state_token(env: view Env, s: str, is_model: bool) -> Option<u64> {
     let found: Option<u64> = .None
-    for k in env.vars.keys_view() {
-        let key = k.clone()
-        if found is .None {
-            match env.vars.lookup(key) {
-                .Some(v) => {
-                    found = if is_model { find_state_model_token(v, s) } else { find_state_str_token(v, s) }
-                },
-                .None => (),
-            }
+    for i in 0..env.vars.len() {
+        if found is .None && env.vars[i].bound {
+            found = if is_model { find_state_model_token(env.vars[i].value, s) } else { find_state_str_token(env.vars[i].value, s) }
         }
     }
     if found is .None {
-        for k in env.next.keys_view() {
-            let key = k.clone()
-            if found is .None {
-                match env.next.lookup(key) {
-                    .Some(v) => {
-                        found = if is_model { find_state_model_token(v, s) } else { find_state_str_token(v, s) }
-                    },
-                    .None => (),
-                }
+        for i in 0..env.next.len() {
+            if found is .None && env.next[i].bound {
+                found = if is_model { find_state_model_token(env.next[i].value, s) } else { find_state_str_token(env.next[i].value, s) }
             }
         }
     }
@@ -676,11 +818,48 @@ pub fn make_model(m: view Module, move env: Env, s: str) -> (Value, Env) {
 }
 
 pub fn Env.new() -> Env {
-    Env { vars: Map.new(), next: Map.new(), locals: [], aliases: [], oplocals: [], tlc_cache: Map.new() }
+    Env { vars: [], next: [], locals: [], aliases: [], oplocals: [], tlc_cache: [] }
 }
 
-pub fn Env.with_vars(move vars: Map<str, Value>) -> Env {
-    Env { vars, next: Map.new(), locals: [], aliases: [], oplocals: [], tlc_cache: Map.new() }
+pub fn tlc_cache_get(env: view Env, key: str) -> Option<Value> {
+    for i in 0..env.tlc_cache.len() {
+        if env.tlc_cache[i].0 == key {
+            return .Some(env.tlc_cache[i].1.clone())
+        }
+    }
+    .None
+}
+
+pub fn tlc_cache_set(move env: Env, key: str, move value: Value) -> Env {
+    for i in 0..env.tlc_cache.len() {
+        if env.tlc_cache[i].0 == key {
+            env.tlc_cache[i].1 = value
+            return env
+        }
+    }
+    env.tlc_cache.push((key.clone(), value))
+    env
+}
+
+pub fn Env.with_vars(m: view Module, move vars: Map<str, Value>) -> Env {
+    let out = Env.new()
+    for i in 0..m.vars.len() {
+        match vars.get_view_str(m.vars[i].clone()) {
+            .Some(v) => { out = env_set_var_idx(out, i, v.to_owned()) },
+            .None => (),
+        }
+    }
+    out
+}
+
+/// Build a dense variable frame from a state's ordered values.
+pub fn Env.with_values(m: view Module, values: view Vec<Value>) -> Env {
+    let out = Env.new()
+    let n = if values.len() < m.vars.len() { values.len() } else { m.vars.len() }
+    for i in 0..n {
+        out = env_set_var_idx(out, i, values[i].clone())
+    }
+    out
 }
 
 priv fn has_local(env: view Env, name: str) -> bool {
@@ -915,7 +1094,7 @@ priv fn fast_lookup_var(m: view Module, env: view Env, name: str) -> Option<Valu
     if op_local_has(env, name) {
         .None
     } else {
-        match env.vars.lookup(name) {
+        match env_var_get(m, env, name) {
             .Some(v) => .Some(v),
             .None => match m.cached.lookup(name) {
                 .Some(v) => .Some(v),
@@ -992,7 +1171,7 @@ priv fn fast_lookup_var_view(m: view Module, env: view Env, name: str) -> Option
     if op_local_has(env, name) {
         .None
     } else {
-        match env.vars.get_view_str(name) {
+        match env_var_view(m, env, name) {
             .Some(v) => .Some(v),
             .None => match m.cached.get_view_str(name) {
                 .Some(v) => .Some(v),
@@ -1099,10 +1278,7 @@ priv fn fast_operand_view(m: view Module, env: view Env, e: view Expr) -> Option
         Expr.Var(name) => fast_lookup_var_view(m, env, name),
         Expr.Prime(name) => {
             let real = canonical_name(env, resolve_prime_env(m, env, name))
-            match env.next.get_view_str(real) {
-                .Some(v) => .Some(v),
-                .None => .None,
-            }
+            env_next_view(m, env, real)
         },
         Expr.Field(base, name) => match fast_operand_view(m, env, base) {
             .Some(bv) => fast_field_view(bv, name),
@@ -1417,7 +1593,7 @@ priv fn resolve_prime_def(m: view Module, name: str) -> str {
 priv fn is_unbound_var(m: view Module, env: view Env, name: str) -> bool {
     if has_local(env, name) {
         false
-    } else if env.vars.contains(name) {
+    } else if env_has_var(m, env, name) {
         false
     } else {
         is_module_var(m, name)
@@ -2108,18 +2284,16 @@ priv fn capture_qual_name(m: view Module, env: view Env, bound: view Vec<str>, q
 /// the bindings, aliases, operator locals and state variables the body can
 /// reach. Retaining the whole state environment inside every lazy value makes
 /// stored states enormous.
-priv fn capture_env_digest(env: view Env) -> str {
+priv fn capture_env_digest(m: view Module, env: view Env) -> str {
     let entries: Vec<(str, str)> = []
-    for k in env.vars.keys_view() {
-        match env.vars.get_view_str(k) {
-            .Some(v) => entries.push((k.clone(), value_digest(v))),
-            .None => (),
+    for i in 0..m.vars.len() {
+        if i < env.vars.len() && env.vars[i].bound {
+            entries.push((m.vars[i].clone(), value_digest(env.vars[i].value)))
         }
     }
-    for k in env.next.keys_view() {
-        match env.next.get_view_str(k) {
-            .Some(v) => entries.push(("next:$k", value_digest(v))),
-            .None => (),
+    for i in 0..m.vars.len() {
+        if i < env.next.len() && env.next[i].bound {
+            entries.push(("next:${m.vars[i]}", value_digest(env.next[i].value)))
         }
     }
     for i in 0..env.locals.len() {
@@ -2172,20 +2346,14 @@ priv fn capture_env(m: view Module, env: view Env, bound: Vec<str>, body: view E
     out.model_next = env.model_next
     out.intern_ready = env.intern_ready
     out.tlc_cache = env.tlc_cache.clone()
-    for k in env.vars.keys_view() {
-        if cap_has(used, k) {
-            match env.vars.lookup(k) {
-                .Some(v) => out.vars.insert(k.clone(), v),
-                .None => (),
-            }
+    for i in 0..m.vars.len() {
+        if i < env.vars.len() && env.vars[i].bound && cap_has(used, m.vars[i]) {
+            out = env_set_var_idx(out, i, env.vars[i].value.clone())
         }
     }
-    for k in env.next.keys_view() {
-        if cap_has(used, k) {
-            match env.next.lookup(k) {
-                .Some(v) => out.next.insert(k.clone(), v),
-                .None => (),
-            }
+    for i in 0..m.vars.len() {
+        if i < env.next.len() && env.next[i].bound && cap_has(used, m.vars[i]) {
+            out = env_set_next_idx(out, i, env.next[i].value.clone())
         }
     }
     for i in 0..env.locals.len() {
@@ -3205,7 +3373,7 @@ priv fn resolve_simple_arg(m: view Module, env: Env, args: view Vec<Expr>) -> Op
                     Value.Thunk(_) => .None,
                     v => .Some(v.clone()),
                 },
-                .None => match env.vars.lookup(an) {
+                .None => match env_var_get(m, env, an) {
                     .Some(v) => .Some(v),
                     .None => match m.cached.lookup(an) {
                         .Some(v) => .Some(v),
@@ -3296,7 +3464,7 @@ priv fn resolve_simple_arg_view(m: view Module, env: view Env, args: view Vec<Ex
                     Value.Thunk(_) => .None,
                     _ => .Some(env.locals[li].1),
                 },
-                .None => match env.vars.get_view_str(an) {
+                .None => match env_var_view(m, env, an) {
                     .Some(v) => .Some(v),
                     .None => match m.cached.get_view_str(an) {
                         .Some(v) => .Some(v),
@@ -3400,7 +3568,7 @@ priv fn disjunction_plan_slots(m: view Module, plan: view Value, args: view Vec<
         .None => return .None,
     }
     if local_index(env, gvar) is .Some(_) || op_local_has(env, gvar) { return .None }
-    let entry: view Value = match env.vars.get_view_str(gvar) {
+    let entry: view Value = match env_var_view(m, env, gvar) {
         .Some(gv) => match gv {
             Value.Func(pairs) => match func_lookup_view(pairs, av) {
                 .Some(v) => v,
@@ -3487,7 +3655,7 @@ priv fn fast_guard_status(m: view Module, env: view Env, args: view Vec<Expr>, p
     if local_index(env, vname) is .Some(_) || op_local_has(env, vname) {
         return 0
     }
-    let fv: view Value = match env.vars.get_view_str(vname) {
+    let fv: view Value = match env_var_view(m, env, vname) {
         .Some(v) => v,
         .None => return 0,
     }
@@ -3678,8 +3846,8 @@ priv fn eval_expr_slow(m: view Module, e: view Expr, move env: Env) -> Vec<Outco
         Expr.Var(name) => eval_var(m, name, move env)?,
         Expr.Prime(name) => {
             let real = canonical_name(env, resolve_prime_env(m, env, name.clone()))
-            if is_module_var(m, real.clone()) || env.next.contains(real) {
-                match env.next.lookup(real) {
+            if is_module_var(m, real.clone()) || env_has_next(m, env, real) {
+                match env_next_get(m, env, real) {
                     .Some(v) => outcome(v, env),
                     .None => fail EvalError { message: "primed variable '$name' is not bound" },
                 }
@@ -5112,7 +5280,7 @@ priv fn member_in_expr_depth(m: view Module, needle: view Value, right: view Exp
                     if op_local_has(env, name) {
                         .None
                     } else {
-                        match env.vars.get_view_str(name) {
+                        match env_var_view(m, env, name) {
                             .Some(v) => .Some(Value.Bool(set_member(m, needle, v)?)),
                             .None => match m.cached.get_view_str(name) {
                                 .Some(cv) => .Some(Value.Bool(set_member(m, needle, cv)?)),
@@ -5399,7 +5567,9 @@ priv fn local_value(m: view Module, li: u64, move env: Env) -> Outcome fails { E
             let o = eval_single(m, te, ev)?
             env.locals[li].1 = o.value.clone()
             for v in m.vars.clone() {
-                if o.env.next.lookup(v) is .Some(nv) { env.next.insert(v.clone(), nv.clone()) }
+                if env_next_view(m, o.env, v) is .Some(nv) {
+                    env = env_set_next(m, env, v, nv.to_owned())
+                }
             }
             Outcome { value: o.value, env }
         },
@@ -5419,7 +5589,9 @@ priv fn eval_var(m: view Module, name: str, move env: Env) -> Vec<Outcome> fails
                 for o in move outs {
                     env.locals[li].1 = o.value.clone()
                     for v in m.vars.clone() {
-                        if o.env.next.lookup(v) is .Some(nv) { env.next.insert(v.clone(), nv.clone()) }
+                        if env_next_view(m, o.env, v) is .Some(nv) {
+                            env = env_set_next(m, env, v, nv.to_owned())
+                        }
                     }
                     return outcome(o.value.clone(), env)
                 }
@@ -5453,8 +5625,9 @@ priv fn eval_var(m: view Module, name: str, move env: Env) -> Vec<Outcome> fails
             },
         }
     }
-    if env.vars.lookup(name) is .Some(v) {
-        return outcome(v, env)
+    match env_var_get(m, env, name) {
+        .Some(v) => return outcome(v, env),
+        .None => (),
     }
     if m.cached.lookup(name) is .Some(v) {
         return outcome(v, env)
@@ -5464,8 +5637,8 @@ priv fn eval_var(m: view Module, name: str, move env: Env) -> Vec<Outcome> fails
             if m.defs[idx].params.len() == 0 {
                 let ck = if m.vars.len() == 0 { "pureconst:${idx}" } else { "" }
                 if ck != "" {
-                    match env.tlc_cache.lookup(ck.clone()) {
-                        .Some(v) => return outcome(v.clone(), env),
+                    match tlc_cache_get(env, ck.clone()) {
+                        .Some(v) => return outcome(v, env),
                         .None => (),
                     }
                 }
@@ -5482,7 +5655,8 @@ priv fn eval_var(m: view Module, name: str, move env: Env) -> Vec<Outcome> fails
                     outs[i].env.depth = saved_depth
                 }
                 if ck != "" && outs.len() == 1 && value_compact(outs[0].value.clone(), 0) {
-                    outs[0].env.tlc_cache.insert(ck, outs[0].value.clone())
+                    let oenv = outs[0].env.clone()
+                    outs[0].env = tlc_cache_set(move oenv, ck.clone(), outs[0].value.clone())
                 }
                 outs
             } else {
@@ -6635,7 +6809,7 @@ priv fn eval_let_module(m: view Module, defs: Vec<(str, Vec<str>, Expr)>, body: 
             }
         }
     }
-    let extended = Module { name: m.name.clone(), vars: m.vars.clone(), var_index: m.var_index.clone(), defs: local_defs, extends: [], instances: [], constants: m.constants.clone(), intern_marks: m.intern_marks.clone(), index: idx, tok_index: m.tok_index.clone(), assumes: m.assumes.clone(), binop_aliases: m.binop_aliases.clone(), plan_fg: m.plan_fg.clone(), plan_gd: m.plan_gd.clone(), plan_fg_v: m.plan_fg_v.clone(), plan_gd_v: m.plan_gd_v.clone(), plan_body: [], def_binds_next: m.def_binds_next.clone(), def_has_prime: m.def_has_prime.clone(), def_single: m.def_single.clone() }
+    let extended = Module { name: m.name.clone(), vars: m.vars.clone(), var_index: m.var_index.clone(), var_hash: m.var_hash.clone(), defs: local_defs, extends: [], instances: [], constants: m.constants.clone(), intern_marks: m.intern_marks.clone(), index: idx, tok_index: m.tok_index.clone(), assumes: m.assumes.clone(), binop_aliases: m.binop_aliases.clone(), plan_fg: m.plan_fg.clone(), plan_gd: m.plan_gd.clone(), plan_fg_v: m.plan_fg_v.clone(), plan_gd_v: m.plan_gd_v.clone(), plan_body: [], def_binds_next: m.def_binds_next.clone(), def_has_prime: m.def_has_prime.clone(), def_single: m.def_single.clone() }
     let extended = with_arity_indexes(extended)
     extended.def_writes_next = compute_writes_next_flags(extended)
     match m.index.lookup(STACK_BUDGET_KEY) {
@@ -7355,7 +7529,7 @@ priv fn op_arg_expr(m: view Module, env: view Env, a: view Expr) -> Option<Expr>
                 if is_operator_expr(op.clone()) { .Some(op) } else { .None }
             } else if is_builtin_op_arg(v.clone()) || v == "--" || v == "++" || v == "**" || v == "//" || v == "%%" || v == "&&" || v == "||" || v == "^" || v == "^^" {
                 .Some(a.to_owned())
-            } else if local_lookup(env, v.clone()) is .None && env.vars.lookup(v) is .None {
+            } else if local_lookup(env, v.clone()) is .None && !env_has_var(m, env, v) {
                 let found: Option<Def> = match m.find(v.clone()) {
                     .Some(d) => .Some(d),
                     .None => find_infix_alias_def(m, v.clone()),
@@ -7377,7 +7551,7 @@ priv fn expr_arg_is_unbound(m: view Module, env: view Env, e: view Expr) -> bool
         Expr.Var(n) => is_unbound_var(m, env, n) && find_with_arity_idx(m, n, 0) is .None,
         Expr.Prime(n) => {
             let real = canonical_name(env, resolve_prime_env(m, env, n.clone()));
-            !env.next.contains(real)
+            !env_has_next(m, env, real)
         },
         Expr.Field(b, _) => expr_arg_is_unbound(m, env, b),
         Expr.Binary(_, l, r) => expr_arg_is_unbound(m, env, l) || expr_arg_is_unbound(m, env, r),
@@ -7676,10 +7850,7 @@ priv fn simple_arg_value(m: view Module, env: view Env, a: view Expr) -> Option<
         Expr.Var(n) => fast_lookup_var(m, env, n),
         Expr.Prime(n) => {
             let real = canonical_name(env, resolve_prime_env(m, env, n))
-            match env.next.lookup(real) {
-                .Some(v) => .Some(v),
-                .None => .None,
-            }
+            env_next_get(m, env, real)
         },
         Expr.Tuple(items) => {
             let vals: Vec<Value> = []
@@ -9084,8 +9255,8 @@ priv fn eval_op_call(m: view Module, name: str, args: view Vec<Expr>, move env: 
     if name == "TLCCache" && args.len() == 2 {
         let co = eval_single(m, args[1], env.clone())?
         let key = "__tlc_cache:${expr_fingerprint(args[0])}:${value_digest(co.value)}"
-        match co.env.tlc_cache.lookup(key) {
-            .Some(v) => return outcome(v.clone(), co.env),
+        match tlc_cache_get(co.env, key.clone()) {
+            .Some(v) => return outcome(v, co.env),
             .None => match local_lookup(co.env, key.clone()) {
                 .Some(v) => return outcome(v.clone(), co.env),
                 .None => (),
@@ -9093,8 +9264,7 @@ priv fn eval_op_call(m: view Module, name: str, args: view Vec<Expr>, move env: 
         }
         let ro = eval_single(m, args[0], co.env.clone())?
         if tlc_cache_const(m, args[0], env, 0) {
-            let e2 = ro.env
-            e2.tlc_cache.insert(key, ro.value.clone())
+            let e2 = tlc_cache_set(ro.env, key, ro.value.clone())
             return outcome(ro.value, e2)
         }
         return outcome(ro.value, ro.env)
@@ -10573,7 +10743,7 @@ priv fn eval_builtin_op_call(m: view Module, name: str, args: view Vec<Expr>, mo
         return outcome(Value.Bool(true), env)
     }
     if name == "ENABLED" && args.len() == 1 {
-        let env2 = Env { vars: env.vars.clone(), next: Map.new(), locals: env.locals.clone(), aliases: env.aliases.clone(), oplocals: env.oplocals.clone(), intern_dyn: env.intern_dyn.clone(), intern_next: env.intern_next, model_dyn: env.model_dyn.clone(), model_next: env.model_next, intern_ready: env.intern_ready, assume_eval: env.assume_eval, tlc_cache: env.tlc_cache.clone() }
+        let env2 = Env { vars: env.vars.clone(), next: [], locals: env.locals.clone(), aliases: env.aliases.clone(), oplocals: env.oplocals.clone(), intern_dyn: env.intern_dyn.clone(), intern_next: env.intern_next, model_dyn: env.model_dyn.clone(), model_next: env.model_next, intern_ready: env.intern_ready, assume_eval: env.assume_eval, tlc_cache: env.tlc_cache.clone() }
         let outs = eval_expr(m, args[0], env2)?
         let any = false
         for o in outs {
@@ -12322,7 +12492,7 @@ priv fn arg_is_bound_value(m: view Module, env: view Env, a: view Expr) -> bool 
         Expr.Int(_) => true,
         Expr.Bool(_) => true,
         Expr.Str(_) => true,
-        Expr.Var(n) => has_local(env, n) || env.vars.contains(n),
+        Expr.Var(n) => has_local(env, n) || env_has_var(m, env, n),
         Expr.Unary(UnOp.Neg, inner) => arg_is_bound_value(m, env, inner),
         Expr.Binary(op, l, r) => {
             let ok_op = op is .Add || op is .Sub || op is .Mul || op is .Lt || op is .Le || op is .Gt || op is .Ge || op is .Eq || op is .Neq
@@ -12758,8 +12928,9 @@ priv fn eval_single_var(m: view Module, name: str, move env: Env) -> Outcome fai
         }
         return Outcome { value: o.value, env: o.env }
     }
-    if env.vars.lookup(nm) is .Some(v) {
-        return Outcome { value: v, env }
+    match env_var_get(m, env, nm) {
+        .Some(v) => return Outcome { value: v, env },
+        .None => (),
     }
     if m.cached.lookup(nm) is .Some(v) {
         return Outcome { value: v, env }
@@ -12769,8 +12940,8 @@ priv fn eval_single_var(m: view Module, name: str, move env: Env) -> Outcome fai
 
 priv fn eval_single_prime(m: view Module, name: str, move env: Env) -> Outcome fails { EvalError } {
     let nm = canonical_name(env, resolve_prime_env(m, env, name))
-    if is_module_var(m, nm) || env.next.contains(nm) {
-        match env.next.lookup(nm) {
+    if is_module_var(m, nm) || env_has_next(m, env, nm) {
+        match env_next_get(m, env, nm) {
             .Some(v) => Outcome { value: v, env },
             .None => fail EvalError { message: "primed variable '$nm' is not bound" },
         }
@@ -12936,7 +13107,7 @@ priv fn eval_single_field(m: view Module, base: view Expr, name: str, e: view Ex
     match base {
         Expr.Var(vn) => {
             if !has_local(env, vn) && !op_local_has(env, vn) {
-                match env.vars.get_view_str(vn) {
+                match env_var_view(m, env, vn) {
                     .Some(vv) => match view_field(vv, name)? {
                         .Some(fv) => return Outcome { value: fv, env },
                         .None => (),
@@ -12969,10 +13140,10 @@ priv fn eval_single_apply(m: view Module, f: view Expr, args: view Vec<Expr>, e:
     }
     match f {
         Expr.Var(name) => {
-            if !has_local(env, name.clone()) && !op_local_has(env, name) && env.vars.contains(name) {
+            if !has_local(env, name.clone()) && !op_local_has(env, name) && env_has_var(m, env, name) {
                 let (keys, cur) = eval_arg_keys(m, args, env)?
                 let key = keys_value(keys)
-                match cur.vars.get_view_str(name) {
+                match env_var_view(m, cur, name) {
                     .Some(vv) => {
                         if vv is Value.LazyFunc(_, _, _, _, _, _) || vv is Value.ConstFunc(_, _) {
                             let v = apply_func_value(m, vv.to_owned(), key.clone(), cur)?
@@ -13966,7 +14137,7 @@ priv fn eval_apply(m: view Module, f: view Expr, args: view Vec<Expr>, move env:
                 }
                 return outcome(outv, cur)
             }
-            let bound = has_local(env, name.clone()) || env.vars.contains(name);
+            let bound = has_local(env, name.clone()) || env_has_var(m, env, name);
             if !bound {
                 match find_with_arity_idx(m, name, args.len()) {
                     .Some(di) => if m.defs[di].params.len() == args.len() && m.defs[di].params.len() > 0 {
@@ -13985,10 +14156,10 @@ priv fn eval_apply(m: view Module, f: view Expr, args: view Vec<Expr>, move env:
     }
     match f {
         Expr.Var(name) => {
-            if !has_local(env, name.clone()) && !op_local_has(env, name) && env.vars.contains(name) {
+            if !has_local(env, name.clone()) && !op_local_has(env, name) && env_has_var(m, env, name) {
                 let (keys, cur) = eval_arg_keys(m, args, env)?
                 let key = keys_value(keys)
-                match cur.vars.get_view_str(name) {
+                match env_var_view(m, cur, name) {
                     .Some(vv) => {
                         if vv is Value.LazyFunc(_, _, _, _, _, _) || vv is Value.ConstFunc(_, _) {
                             let v = apply_func_value(m, vv.to_owned(), key.clone(), cur)?
@@ -14049,8 +14220,8 @@ priv fn apply_func_action(m: view Module, fval: Value, key: Value, move env: Env
             for o in move outs {
                 let e3 = env.clone()
                 for v in m.vars.clone() {
-                    if o.env.next.lookup(v) is .Some(nv) {
-                        e3.next.insert(v.clone(), nv.clone())
+                    if env_next_view(m, o.env, v) is .Some(nv) {
+                        e3 = env_set_next(m, e3, v, nv.to_owned())
                     }
                 }
                 out.push(Outcome { value: o.value, env: e3 })
@@ -14065,7 +14236,7 @@ priv fn eval_field(m: view Module, base: view Expr, name: str, move env: Env) ->
     match base {
         Expr.Var(vn) => {
             if !has_local(env, vn) && !op_local_has(env, vn) {
-                match env.vars.get_view_str(vn) {
+                match env_var_view(m, env, vn) {
                     .Some(vv) => {
                         if vv is Value.LazyFunc(_, _, _, _, _, _) || vv is Value.ConstFunc(_, _) {
                             let v = apply_func_value(m, vv.to_owned(), Value.Str(name.clone(), 0), env)?
@@ -14378,7 +14549,7 @@ priv fn eval_value_ro(m: view Module, e: view Expr, env: view Env, depth: u64) -
                 },
                 .None => {
                     if op_local_has(env, name) { return .None }
-                    match env.vars.get_view_str(name) {
+                    match env_var_view(m, env, name) {
                         .Some(v) => .Some(VRef.Ref(v)),
                         .None => match m.cached.get_view_str(name) {
                             .Some(v) => .Some(VRef.Ref(v)),
@@ -14418,8 +14589,8 @@ priv fn eval_value_ro(m: view Module, e: view Expr, env: view Env, depth: u64) -
         },
         Expr.Prime(name) => {
             let nm = canonical_name(env, name)
-            if is_module_var(m, nm) || env.next.contains(nm) {
-                match env.next.get_view_str(nm) {
+            if is_module_var(m, nm) || env_has_next(m, env, nm) {
+                match env_next_view(m, env, nm) {
                     .Some(v) => .Some(VRef.Ref(v)),
                     .None => .None,
                 }
@@ -14445,7 +14616,7 @@ priv fn eval_value_ro(m: view Module, e: view Expr, env: view Env, depth: u64) -
             match base {
                 Expr.Var(vn) => {
                     if !has_local(env, vn) && !op_local_has(env, vn) {
-                        match env.vars.get_view_str(vn) {
+                        match env_var_view(m, env, vn) {
                             .Some(vv) => {
                                 if !value_has_lazy(vv) {
                                     match vv {
@@ -14847,8 +15018,9 @@ priv fn eval_value_walk(m: view Module, e: view Expr, mut env: Env) -> Value fai
                 },
                 .None => (),
             }
-            if env.vars.lookup(name) is .Some(v) {
-                return v
+            match env_var_get(m, env, name) {
+                .Some(v) => return v,
+                .None => (),
             }
             if m.cached.lookup(name) is .Some(v) {
                 return v
@@ -14889,8 +15061,8 @@ priv fn eval_value_walk(m: view Module, e: view Expr, mut env: Env) -> Value fai
         },
         Expr.Prime(name) => {
             let nm = canonical_name(env, name)
-            if is_module_var(m, nm.clone()) || env.next.contains(nm) {
-                match env.next.lookup(nm) {
+            if is_module_var(m, nm.clone()) || env_has_next(m, env, nm) {
+                match env_next_get(m, env, nm) {
                     .Some(v) => v,
                     .None => fail EvalError { message: "primed variable '$nm' is not bound" },
                 }
@@ -14927,7 +15099,7 @@ priv fn eval_value_walk(m: view Module, e: view Expr, mut env: Env) -> Value fai
             match base {
                 Expr.Var(vn) => {
                     if !has_local(env, vn) && !op_local_has(env, vn) {
-                        match env.vars.get_view_str(vn) {
+                        match env_var_view(m, env, vn) {
                             .Some(vv) => {
                                 match view_field(vv, name)? {
                                     .Some(fv) => return fv,
@@ -14963,13 +15135,13 @@ priv fn eval_value_walk(m: view Module, e: view Expr, mut env: Env) -> Value fai
             }
             match f {
                 Expr.Var(fn_) => {
-                    if !has_local(env, fn_) && !op_local_has(env, fn_) && env.vars.contains(fn_) {
+                    if !has_local(env, fn_) && !op_local_has(env, fn_) && env_has_var(m, env, fn_) {
                         let keys: Vec<Value> = []
                         for a in args {
                             keys.push(eval_value_walk(m, a, mut env)?)
                         }
                         let key = keys_value(keys)
-                        match env.vars.get_view_str(fn_) {
+                        match env_var_view(m, env, fn_) {
                             .Some(vv) => {
                                 if vv is Value.LazyFunc(_, _, _, _, _, _) || vv is Value.ConstFunc(_, _) {
                                     return apply_func_value(m, vv.to_owned(), key, env)?
@@ -15058,7 +15230,7 @@ priv fn eval_value_walk(m: view Module, e: view Expr, mut env: Env) -> Value fai
             if name == "TLCCache" && args.len() == 2 {
                 let cv = eval_value_walk(m, args[1], mut env)?
                 let key = "__tlc_cache:${expr_fingerprint(args[0])}:${value_digest(cv)}"
-                match env.tlc_cache.lookup(key) {
+                match tlc_cache_get(env, key.clone()) {
                     .Some(v) => return v,
                     .None => match local_lookup(env, key.clone()) {
                         .Some(v) => return v,
@@ -15727,7 +15899,7 @@ priv fn eval_value_walk(m: view Module, e: view Expr, mut env: Env) -> Value fai
                     },
                     .None => {
                         let cap = capture_env(m, env, split_names(b.name.clone()), body)
-                        let key = "filt:${b.name}:${value_digest(domv)}:${expr_fingerprint(body)}:${capture_env_digest(cap)}"
+                        let key = "filt:${b.name}:${value_digest(domv)}:${expr_fingerprint(body)}:${capture_env_digest(m, cap)}"
                         Value.LazySet(domv, b.name.clone(), body.clone(), cap, key)
                     },
                 }
@@ -15941,10 +16113,7 @@ priv fn fast_operand_value(m: view Module, env: view Env, e: view Expr) -> Optio
         Expr.Var(name) => fast_lookup_var(m, env, name),
         Expr.Prime(name) => {
             let real = canonical_name(env, resolve_prime_env(m, env, name))
-            match env.next.get_view_str(real) {
-                .Some(v) => .Some(v.to_owned()),
-                .None => .None,
-            }
+            env_next_get(m, env, real)
         },
         Expr.Field(base, name) => {
             match fast_operand_view(m, env, e) {
@@ -15962,7 +16131,7 @@ priv fn fast_operand_value(m: view Module, env: view Env, e: view Expr) -> Optio
                             if op_local_has(env, vn) {
                                 .None
                             } else {
-                                match env.vars.get_view_str(vn) {
+                                match env_var_view(m, env, vn) {
                                     .Some(vv) => fast_field_of(vv, name),
                                     .None => .None,
                                 }
@@ -16000,7 +16169,7 @@ priv fn fast_operand_value(m: view Module, env: view Env, e: view Expr) -> Optio
                             if op_local_has(env, vn) {
                                 .None
                             } else {
-                                match env.vars.get_view_str(vn) {
+                                match env_var_view(m, env, vn) {
                                     .Some(vv) => fast_view_of(vv, key),
                                     .None => .None,
                                 }
@@ -16516,7 +16685,7 @@ priv fn eval_binary(m: view Module, op: BinOp, left: view Expr, right: view Expr
         }
     }
     let multi_left = and_like && !left_single && expr_may_multi_outcome(left, 0)
-    let all_assigned = m.vars.len() > 0 && env.next.len() >= m.vars.len()
+    let all_assigned = m.vars.len() > 0 && env_next_count(env) >= m.vars.len()
     let skip_bool_fast = multi_left || ((op is .Or) && !all_assigned)
     if op is .And || op is .Or || op is .Implies || op is .Iff {
         if !skip_bool_fast {
@@ -16634,7 +16803,7 @@ priv fn eval_binary_subseteq(m: view Module, left: view Expr, right: view Expr, 
         Expr.Var(name) => if is_unbound_var(m, env, name.clone()) { 1u64 } else { 0u64 },
         Expr.Prime(name) => {
             let real = canonical_name(env, resolve_prime_env(m, env, name.clone()))
-            if !env.next.contains(real) { 2u64 } else { 0u64 }
+            if !env_has_next(m, env, real) { 2u64 } else { 0u64 }
         },
         _ => 0u64,
     }
@@ -16665,15 +16834,13 @@ priv fn eval_binary_subseteq(m: view Module, left: view Expr, right: view Expr, 
             match bind_kind {
                 1u64 => {
                     let name = match left_dl.clone() { Expr.Var(n) => n, _ => "" }
-                    let e2 = ro.env.clone()
-                    e2.vars.insert(name.clone(), sv)
+                    let e2 = env_set_var(m, ro.env.clone(), name.clone(), sv)
                     outs.push(Outcome { value: Value.Bool(true), env: e2 })
                 },
                 _ => {
                     let name = match left_dl.clone() { Expr.Prime(n) => n, _ => "" }
                     let real = canonical_name(ro.env, resolve_prime_env(m, ro.env, name))
-                    let e2 = ro.env.clone()
-                    e2.next.insert(real.clone(), sv)
+                    let e2 = env_set_next(m, ro.env.clone(), real.clone(), sv)
                     outs.push(Outcome { value: Value.Bool(true), env: e2 })
                 },
             }
@@ -16878,7 +17045,7 @@ priv fn eval_and_multi(m: view Module, right: view Expr, move lefts: Vec<Outcome
 }
 
 priv fn eval_or_slow(m: view Module, left: view Expr, right: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
-    let fast = m.vars.len() > 0 && env.vars.len() >= m.vars.len()
+    let fast = m.vars.len() > 0 && env_vars_count(env) >= m.vars.len()
     if fast {
         return eval_or_fast(m, left, right, move env)?
     }
@@ -16929,8 +17096,8 @@ priv fn eval_or_general(m: view Module, left: view Expr, right: view Expr, move 
 }
 
 priv fn eval_or_fast(m: view Module, left: view Expr, right: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
-    let has_next = env.next.len() > 0
-    let saved_next: Map<str, Value> = if has_next { env.next.clone() } else { Map.new() }
+    let has_next = env_any_next(env)
+    let saved_next: Vec<VarSlot> = if has_next { env.next.clone() } else { [] }
     let sl = env.locals.len()
     let so = env.oplocals.len()
     let sa = env.aliases.len()
@@ -16942,8 +17109,8 @@ priv fn eval_or_fast(m: view Module, left: view Expr, right: view Expr, move env
             let base = lo.env
             if has_next {
                 base.next = saved_next
-            } else if base.next.len() > 0 {
-                base.next = Map.new()
+            } else if env_any_next(base) {
+                base.next = []
             }
             base.locals.truncate(sl)
             base.oplocals.truncate(so)
@@ -16956,8 +17123,8 @@ priv fn eval_or_fast(m: view Module, left: view Expr, right: view Expr, move env
         let base = lo.env.clone()
         if has_next {
             base.next = saved_next
-        } else if base.next.len() > 0 {
-            base.next = Map.new()
+        } else if env_any_next(base) {
+            base.next = []
         }
         base.locals.truncate(sl)
         base.oplocals.truncate(so)
@@ -16988,7 +17155,7 @@ priv fn eval_or_fast(m: view Module, left: view Expr, right: view Expr, move env
     eval_or_fast_multi(m, right, move lefts, move saved_next, has_next, sl, so, sa)?
 }
 
-priv fn eval_or_fast_multi(m: view Module, right: view Expr, move lefts: Vec<Outcome>, move saved_next: Map<str, Value>, has_next: bool, sl: u64, so: u64, sa: u64) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_or_fast_multi(m: view Module, right: view Expr, move lefts: Vec<Outcome>, move saved_next: Vec<VarSlot>, has_next: bool, sl: u64, so: u64, sa: u64) -> Vec<Outcome> fails { EvalError } {
     let outs: Vec<Outcome> = []
     let fallback: Option<Env> = .None
     for lo in move lefts {
@@ -17010,8 +17177,8 @@ priv fn eval_or_fast_multi(m: view Module, right: view Expr, move lefts: Vec<Out
     }
     if has_next {
         base.next = saved_next
-    } else if base.next.len() > 0 {
-        base.next = Map.new()
+    } else if env_any_next(base) {
+        base.next = []
     }
     base.locals.truncate(sl)
     base.oplocals.truncate(so)
@@ -17258,9 +17425,9 @@ priv fn eval_arith_cmp(m: view Module, op: BinOp, left: view Expr, right: view E
     }
 }
 
-priv fn bind_name(move env: Env, name: str, value: Value, move result: Value) -> Vec<Outcome> {
-    env.vars.insert(name.clone(), value.clone())
-    outcome(result, env)
+priv fn bind_name(m: view Module, move env: Env, name: str, value: Value, move result: Value) -> Vec<Outcome> {
+    let e2 = env_set_var(m, env, name.clone(), value.clone())
+    outcome(result, e2)
 }
 
 priv fn prime_of(e: view Expr) -> Option<str> {
@@ -17353,7 +17520,7 @@ priv fn eq_side_special(m: view Module, env: view Env, e: view Expr, depth: u64)
                     let d = m.defs[i]
                     if d.params.len() == 0 { eq_side_special(m, env, d.body, depth + 1) } else { false }
                 },
-                .None => is_module_var(m, n.clone()) && !env.vars.contains(n),
+                .None => is_module_var(m, n.clone()) && !env_has_var(m, env, n),
             }
         },
         Expr.OpCall(n, args) => {
@@ -17416,7 +17583,7 @@ priv fn eval_eq(m: view Module, left0: view Expr, right0: view Expr, move env: E
         Expr.Var(vname) => {
             if m.index.lookup(vname) is .None && is_unbound_var(m, env, vname.clone()) {
                 let ro = eval_single(m, right, env.clone())?
-                return bind_name(move env, vname.clone(), ro.value, Value.Bool(true))
+                return bind_name(m, move env, vname.clone(), ro.value, Value.Bool(true))
             }
         },
         _ => (),
@@ -17430,7 +17597,7 @@ priv fn eval_eq(m: view Module, left0: view Expr, right0: view Expr, move env: E
         Expr.Var(vname) => {
             if m.index.lookup(vname) is .None && is_unbound_var(m, env, vname.clone()) {
                 let lo = eval_single(m, left, env.clone())?
-                return bind_name(move env, vname.clone(), lo.value, Value.Bool(true))
+                return bind_name(m, move env, vname.clone(), lo.value, Value.Bool(true))
             }
         },
         _ => (),
@@ -17449,7 +17616,7 @@ priv fn eval_eq(m: view Module, left0: view Expr, right0: view Expr, move env: E
         .Some(vn) => {
             if is_unbound_var(m, env, vn.clone()) {
                 let ro = eval_single(m, right, env.clone())?
-                return bind_name(move env, vn.clone(), ro.value, Value.Bool(true))
+                return bind_name(m, move env, vn.clone(), ro.value, Value.Bool(true))
             }
         },
         .None => (),
@@ -17466,7 +17633,7 @@ priv fn eval_eq(m: view Module, left0: view Expr, right0: view Expr, move env: E
         .Some(vn2) => {
             if is_unbound_var(m, env, vn2.clone()) {
                 let lo = eval_single(m, left, env.clone())?
-                return bind_name(move env, vn2.clone(), lo.value, Value.Bool(true))
+                return bind_name(m, move env, vn2.clone(), lo.value, Value.Bool(true))
             }
         },
         .None => (),
@@ -17476,20 +17643,20 @@ priv fn eval_eq(m: view Module, left0: view Expr, right0: view Expr, move env: E
 
 fn bind_next(m: view Module, move env: Env, name: str, move value: Value) -> Vec<Outcome> fails { EvalError } {
     let fast: Option<bool> = .None
-    match env.next.get_view_str(name) {
+    match env_next_view(m, env, name) {
         .Some(ovv) => {
             if !value_has_lazy(ovv) && !value_has_lazy(value) {
                 fast = .Some(value_eq(ovv, value))
             }
         },
         .None => {
-            env.next.insert(name.clone(), value)
-            return outcome(Value.Bool(true), env)
+            let e2 = env_set_next(m, env, name.clone(), value)
+            return outcome(Value.Bool(true), e2)
         },
     }
     match fast {
         .Some(eq) => outcome(Value.Bool(eq), env),
-        .None => match env.next.lookup(name) {
+        .None => match env_next_get(m, env, name) {
             .Some(old) => {
                 let ov = if value_has_lazy(old) { force_value(m, move old)? } else { old }
                 let nv = if value_has_lazy(value) { force_value(m, move value)? } else { value }
@@ -17618,7 +17785,7 @@ priv fn eval_in(m: view Module, left: view Expr, right: view Expr, move env: Env
                 if static_sym {
                     let none_local = local_index(env, sym_name) is .None
                     let none_op = !op_local_has(env, sym_name)
-                    let none_var = !env.vars.contains(sym_name)
+                    let none_var = !env_has_var(m, env, sym_name)
                     let none_cached = m.cached.get_view_str(sym_name) is .None
                     let none_def = m.find(sym_name.clone()) is .None
                     if none_local && none_op && none_var && none_cached && none_def {
@@ -17734,7 +17901,7 @@ priv fn eval_in(m: view Module, left: view Expr, right: view Expr, move env: Env
             let bind_left = match left {
                 Expr.Prime(pn) => {
                     let real = canonical_name(env, resolve_prime_env(m, env, pn))
-                    !env.next.contains(real)
+                    !env_has_next(m, env, real)
                 },
                 Expr.Var(vn) => is_unbound_var(m, env, vn),
                 _ => false,
@@ -17770,7 +17937,7 @@ priv fn eval_in(m: view Module, left: view Expr, right: view Expr, move env: Env
             let bind_left = match left {
                 Expr.Prime(pn) => {
                     let real = canonical_name(env, pn)
-                    !env.next.contains(real)
+                    !env_has_next(m, env, real)
                 },
                 Expr.Var(vn) => is_unbound_var(m, env, vn),
                 _ => false,
@@ -17791,7 +17958,7 @@ priv fn eval_in(m: view Module, left: view Expr, right: view Expr, move env: Env
             let binds = match left {
                 Expr.Prime(pn) => {
                     let real = canonical_name(env, resolve_prime_env(m, env, pn))
-                    !env.next.contains(real)
+                    !env_has_next(m, env, real)
                 },
                 Expr.Var(vn) => if m.index.lookup(vn) is .Some(_) { true } else { is_unbound_var(m, env, vn) },
                 _ => true,
@@ -17822,7 +17989,7 @@ priv fn eval_in(m: view Module, left: view Expr, right: view Expr, move env: Env
     let must_bind = match left_dl {
         Expr.Prime(name) => {
             let real = canonical_name(ro.env, resolve_prime_env(m, ro.env, name.clone()))
-            ro.env.next.lookup(real) is .None
+            !env_has_next(m, ro.env, real)
         },
         Expr.Var(name) => is_unbound_var(m, ro.env, name.clone()),
         _ => false,
@@ -17865,15 +18032,14 @@ priv fn eval_in(m: view Module, left: view Expr, right: view Expr, move env: Env
         match dl {
             Expr.Prime(name) => {
                 let real = canonical_name(ro.env, resolve_prime_env(m, ro.env, name))
-                if ro.env.next.lookup(real) is .Some(_) {
+                if env_has_next(m, ro.env, real) {
                     let lo = eval_single(m, left, ro.env)?
                     let inside = contains_value(m, items, lo.value)?
                     return outcome(Value.Bool(inside), lo.env)
                 }
                 let outs: Vec<Outcome> = []
                 for item in items {
-                    let e2 = ro.env.clone()
-                    e2.next.insert(real.clone(), item.clone())
+                    let e2 = env_set_next(m, ro.env.clone(), real.clone(), item.clone())
                     outs.push(Outcome { value: Value.Bool(true), env: e2 })
                     outcome_limit(outs.len())?
                 }
@@ -17887,8 +18053,7 @@ priv fn eval_in(m: view Module, left: view Expr, right: view Expr, move env: Env
                 if is_unbound_var(m, ro.env, name) {
                     let outs: Vec<Outcome> = []
                     for item in items {
-                        let e2 = ro.env.clone()
-                        e2.vars.insert(name.clone(), item.clone())
+                        let e2 = env_set_var(m, ro.env.clone(), name.clone(), item.clone())
                         outs.push(Outcome { value: Value.Bool(true), env: e2 })
                         if !unbounded { outcome_limit(outs.len())? }
                     }
@@ -18862,7 +19027,7 @@ priv fn func_ctor_multi_rec(m: view Module, body: view Expr, binders: view Vec<B
             fail EvalError { message: "quantifier bindings have too many combinations to enumerate" }
         }
         let o = eval_single(m, body, env.clone())?
-        if o.env.next.len() > 0 {
+        if env_any_next(o.env) {
             updated.next = o.env.next.clone()
         }
         if names.len() == 1 {
@@ -19231,7 +19396,7 @@ priv fn expr_uses_apply_def(m: view Module, e: view Expr, depth: u64) -> bool {
     }
 }
 
-priv fn quant_exists_indep(m: view Module, binders: view Vec<Binder>, rev: bool, all_items: view Vec<Vec<Value>>, idx: u64, body: view Expr, move cur: Env, need_vars_save: bool, bind_next: bool, saved_next: view Map<str, Value>, saved_vars: view Map<str, Value>, mut outs: Vec<Outcome>, mut count: u64) -> Env fails { EvalError } {
+priv fn quant_exists_indep(m: view Module, binders: view Vec<Binder>, rev: bool, all_items: view Vec<Vec<Value>>, idx: u64, body: view Expr, move cur: Env, need_vars_save: bool, bind_next: bool, saved_next: view Vec<VarSlot>, saved_vars: view Vec<VarSlot>, mut outs: Vec<Outcome>, mut count: u64) -> Env fails { EvalError } {
     let n = binders.len()
     let bi = if rev { n - 1 - idx } else { idx }
     let bname = binders[bi].name.clone()
@@ -19241,7 +19406,7 @@ priv fn quant_exists_indep(m: view Module, binders: view Vec<Binder>, rev: bool,
     let base_depth = cur.depth
     let c = move cur
     if idx + 1 == n {
-        let saved_var_len = c.vars.len()
+        let saved_var_len = env_vars_count(c)
         let saved_prints_len = c.prints.len()
         let pure_body = !need_vars_save && !bind_next
         let fallback = c.clone()
@@ -19252,7 +19417,7 @@ priv fn quant_exists_indep(m: view Module, binders: view Vec<Binder>, rev: bool,
             c.aliases.truncate(base_aliases)
             c.depth = base_depth
             if c.prints.len() != saved_prints_len { c.prints.truncate(saved_prints_len) }
-            if need_vars_save && c.vars.len() != saved_var_len { c.vars = saved_vars.to_owned() }
+            if need_vars_save && env_vars_count(c) != saved_var_len { c.vars = saved_vars.to_owned() }
             if bind_next { c.next = saved_next.to_owned() }
             push_bound_item(mut c, bname.clone(), all_items[idx][k].clone())
             count += 1
@@ -19322,7 +19487,7 @@ priv fn quant_exists_indep(m: view Module, binders: view Vec<Binder>, rev: bool,
     c
 }
 
-priv fn quant_forall_indep(m: view Module, binders: view Vec<Binder>, rev: bool, all_items: view Vec<Vec<Value>>, idx: u64, body: view Expr, move cur: Env, need_vars_save: bool, bind_next: bool, saved_next: view Map<str, Value>, saved_vars: view Map<str, Value>, mut all: bool, mut count: u64) -> Env fails { EvalError } {
+priv fn quant_forall_indep(m: view Module, binders: view Vec<Binder>, rev: bool, all_items: view Vec<Vec<Value>>, idx: u64, body: view Expr, move cur: Env, need_vars_save: bool, bind_next: bool, saved_next: view Vec<VarSlot>, saved_vars: view Vec<VarSlot>, mut all: bool, mut count: u64) -> Env fails { EvalError } {
     if !all { return cur }
     let n = binders.len()
     let bi = if rev { n - 1 - idx } else { idx }
@@ -19333,7 +19498,7 @@ priv fn quant_forall_indep(m: view Module, binders: view Vec<Binder>, rev: bool,
     let base_depth = cur.depth
     let c = move cur
     if idx + 1 == n {
-        let saved_var_len = c.vars.len()
+        let saved_var_len = env_vars_count(c)
         let saved_prints_len = c.prints.len()
         let pure_body = !need_vars_save && !bind_next
         let fallback = c.clone()
@@ -19345,7 +19510,7 @@ priv fn quant_forall_indep(m: view Module, binders: view Vec<Binder>, rev: bool,
                 c.aliases.truncate(base_aliases)
                 c.depth = base_depth
                 if c.prints.len() != saved_prints_len { c.prints.truncate(saved_prints_len) }
-                if need_vars_save && c.vars.len() != saved_var_len { c.vars = saved_vars.to_owned() }
+                if need_vars_save && env_vars_count(c) != saved_var_len { c.vars = saved_vars.to_owned() }
                 if bind_next { c.next = saved_next.to_owned() }
                 push_bound_item(mut c, bname.clone(), all_items[idx][k].clone())
                 count += 1
@@ -19688,16 +19853,16 @@ priv fn eval_quant_raw_general(m: view Module, kind: QuantKind, binders: view Ve
                     let cur = dom_env
                     let need_vars_save = expr_may_assign_unbound(m, env, body, 0)
                     let bind_next = expr_binds_next(m, body, 0)
-                    let saved_next = if bind_next { cur.next.clone() } else { Map.new() }
-                    let saved_vars = if need_vars_save { cur.vars.clone() } else { Map.new() }
+                    let saved_next: Vec<VarSlot> = if bind_next { cur.next.clone() } else { [] }
+                    let saved_vars: Vec<VarSlot> = if need_vars_save { cur.vars.clone() } else { [] }
                     let assume_eval = cur.assume_eval
-                    let saved_var_len = cur.vars.len()
+                    let saved_var_len = env_vars_count(cur)
                     let saved_oplocals = cur.oplocals.len()
                     let saved_aliases = cur.aliases.len()
                     let base_locals = cur.locals.len()
                     let pure_body = !need_vars_save && !bind_next
                     for item in move items {
-                        if need_vars_save && cur.vars.len() != saved_var_len { cur.vars = saved_vars.clone() }
+                        if need_vars_save && env_vars_count(cur) != saved_var_len { cur.vars = saved_vars.clone() }
                         cur.locals.truncate(base_locals)
                         cur.oplocals.truncate(saved_oplocals)
                         cur.aliases.truncate(saved_aliases)
@@ -19757,9 +19922,9 @@ priv fn eval_quant_raw_general(m: view Module, kind: QuantKind, binders: view Ve
                 let cur = dom_env
                 let need_vars_save = expr_may_assign_unbound(m, env, body, 0)
                 let bind_next = expr_binds_next(m, body, 0)
-                let saved_next = if bind_next { cur.next.clone() } else { Map.new() }
-                let saved_vars = if need_vars_save { cur.vars.clone() } else { Map.new() }
-                let saved_var_len = cur.vars.len()
+                let saved_next: Vec<VarSlot> = if bind_next { cur.next.clone() } else { [] }
+                let saved_vars: Vec<VarSlot> = if need_vars_save { cur.vars.clone() } else { [] }
+                let saved_var_len = env_vars_count(cur)
                 let saved_oplocals = cur.oplocals.len()
                 let saved_aliases = cur.aliases.len()
                 let base_locals = cur.locals.len()
@@ -19801,7 +19966,7 @@ priv fn eval_quant_raw_general(m: view Module, kind: QuantKind, binders: view Ve
                 }
                 for item in move items {
                     if all {
-                        if need_vars_save && cur.vars.len() != saved_var_len { cur.vars = saved_vars.clone() }
+                        if need_vars_save && env_vars_count(cur) != saved_var_len { cur.vars = saved_vars.clone() }
                         cur.oplocals.truncate(saved_oplocals)
                         cur.aliases.truncate(saved_aliases)
                         if bind_next { cur.next = saved_next.clone() }
@@ -19858,8 +20023,8 @@ priv fn eval_quant_raw_general(m: view Module, kind: QuantKind, binders: view Ve
         }
         let need_vars_save = expr_may_assign_unbound(m, cur2, body, 0)
         let bind_next = expr_binds_next(m, body, 0)
-        let saved_next = if bind_next { cur2.next.clone() } else { Map.new() }
-        let saved_vars = if need_vars_save { cur2.vars.clone() } else { Map.new() }
+        let saved_next: Vec<VarSlot> = if bind_next { cur2.next.clone() } else { [] }
+        let saved_vars: Vec<VarSlot> = if need_vars_save { cur2.vars.clone() } else { [] }
         match kind {
             QuantKind.Exists => {
                 let outs: Vec<Outcome> = []
@@ -19905,7 +20070,7 @@ priv fn target_binds_unbound(m: view Module, env: Env, e: view Expr) -> bool {
         Expr.Var(n) => is_unbound_var(m, env, n.clone()),
         Expr.Prime(n) => {
             let real = canonical_name(env, resolve_prime_env(m, env, n))
-            !env.next.contains(real) && !is_module_var(m, n.clone())
+            !env_has_next(m, env, real) && !is_module_var(m, n.clone())
         },
         _ => false,
     }
@@ -19918,7 +20083,7 @@ priv fn expr_may_assign_unbound(m: view Module, env: Env, e: view Expr, depth: u
         Expr.Var(n) => is_unbound_var(m, env, n.clone()),
         Expr.Prime(n) => {
             let real = canonical_name(env, resolve_prime_env(m, env, n))
-            !env.next.contains(real) && !is_module_var(m, n.clone())
+            !env_has_next(m, env, real) && !is_module_var(m, n.clone())
         },
         Expr.Unary(_, x) => expr_may_assign_unbound(m, env, x, depth + 1),
         Expr.Binary(op, l, r) => {
@@ -19973,16 +20138,16 @@ priv fn eval_set_filter(m: view Module, binders: view Vec<Binder>, body: view Ex
                 let pure = expr_pure_local(body, lnames, 0)
                 let cur = dom.env
                 let need_next_save = if pure { false } else { expr_binds_next(m, body, 0) }
-                let saved_next = if need_next_save { cur.next.clone() } else { Map.new() }
+                let saved_next: Vec<VarSlot> = if need_next_save { cur.next.clone() } else { [] }
                 let need_vars_save = if pure { false } else { expr_may_assign_unbound(m, env, body, 0) }
-                let saved_vars = if need_vars_save { cur.vars.clone() } else { Map.new() }
-                let saved_var_len = cur.vars.len()
+                let saved_vars: Vec<VarSlot> = if need_vars_save { cur.vars.clone() } else { [] }
+                let saved_var_len = env_vars_count(cur)
                 let saved_oplocals = cur.oplocals.len()
                 let saved_aliases = cur.aliases.len()
                 let base_locals = cur.locals.len()
                 for item in move items {
                     if !pure {
-                        if need_vars_save && cur.vars.len() != saved_var_len { cur.vars = saved_vars.clone() }
+                        if need_vars_save && env_vars_count(cur) != saved_var_len { cur.vars = saved_vars.clone() }
                         cur.oplocals.truncate(saved_oplocals)
                         cur.aliases.truncate(saved_aliases)
                         if need_next_save { cur.next = saved_next.clone() }
@@ -20058,7 +20223,7 @@ priv fn eval_set_filter(m: view Module, binders: view Vec<Binder>, body: view Ex
             },
             .None => {
                 let cap = capture_env(m, env, split_names(bname.clone()), body)
-                let key = "filt:${bname}:${value_digest(dom.value)}:${expr_fingerprint(body)}:${capture_env_digest(cap)}"
+                let key = "filt:${bname}:${value_digest(dom.value)}:${expr_fingerprint(body)}:${capture_env_digest(m, cap)}"
                 return outcome(Value.LazySet(dom.value.clone(), bname.clone(), body.to_owned(), cap, key), dom.env)
             },
         }
@@ -20132,7 +20297,7 @@ priv fn eval_func_ctor(m: view Module, binders: view Vec<Binder>, body: view Exp
                                 EvalError { .. } => { failed = true; Outcome { value: Value.Int(0), env: cur.clone() } },
                             }
                             if failed { break }
-                            if bo.env.next.len() > 0 { failed = true; break }
+                            if env_any_next(bo.env) { failed = true; break }
                             out.push(bo.value)
                             cur = bo.env
                         }
@@ -20165,7 +20330,7 @@ priv fn eval_func_ctor(m: view Module, binders: view Vec<Binder>, body: view Exp
             _ => (),
         }
         let cap = capture_env(m, dom.env, split_names(b.name.clone()), body)
-        let key = "fn:${b.name}:${value_digest(dom.value)}:${expr_fingerprint(body)}:${capture_env_digest(cap)}"
+        let key = "fn:${b.name}:${value_digest(dom.value)}:${expr_fingerprint(body)}:${capture_env_digest(m, cap)}"
         return outcome(Value.LazyFunc(dom.value, b.name.clone(), body.to_owned(), cap, [], key), dom.env)
     }
     let rev = binders_reverse_order(binders)
@@ -20201,7 +20366,7 @@ priv fn eval_func_ctor(m: view Module, binders: view Vec<Binder>, body: view Exp
         let syn = fresh_synthetic_name(binders, body);
         let sbody = multi_binder_body(syn.clone(), binders, body);
         let cap = capture_env(m, cur_env, vec_of_str(syn.clone()), sbody.clone())
-        let key = "fnm:${syn}:${value_digest(dom_val.clone())}:${expr_fingerprint(sbody.clone())}:${capture_env_digest(cap.clone())}"
+        let key = "fnm:${syn}:${value_digest(dom_val.clone())}:${expr_fingerprint(sbody.clone())}:${capture_env_digest(m, cap.clone())}"
         return outcome(Value.LazyFunc(dom_val, syn, sbody, cap, [], key), cur_env)
     }
     let names: Vec<str> = []
@@ -20528,7 +20693,7 @@ priv fn unchanged_var(m: view Module, move env: Env, name: str) -> Vec<Outcome> 
     if !is_module_var(m, real.clone()) {
         fail EvalError { message: "UNCHANGED applies to a state variable" }
     }
-    let current = match env.vars.lookup(real) {
+    let current = match env_var_get(m, env, real) {
         .Some(v) => v,
         .None => fail EvalError { message: "UNCHANGED '$name' is not bound in the current state" },
     }
@@ -20684,9 +20849,9 @@ priv fn subscript_explicitly_unchanged(m: view Module, env: Env, subscript: Vec<
     if subscript.len() == 0 { return false }
     for n in subscript {
         let real = canonical_name(env, n.clone())
-        match env.next.lookup(real) {
+        match env_next_get(m, env, real) {
             .Some(nv) => {
-                match env.vars.lookup(real) {
+                match env_var_get(m, env, real) {
                     .Some(cv) => if !value_eq(nv, cv) { return false },
                     .None => return false,
                 }
@@ -20700,9 +20865,9 @@ priv fn subscript_explicitly_unchanged(m: view Module, env: Env, subscript: Vec<
 priv fn subscript_changed(m: view Module, env: Env, subscript: Vec<str>, out_env: Env) -> bool {
     for n in subscript {
         let real = canonical_name(env, n.clone())
-        match out_env.next.lookup(real) {
+        match env_next_get(m, out_env, real) {
             .Some(nv) => {
-                match env.vars.lookup(real) {
+                match env_var_get(m, env, real) {
                     .Some(cv) => if !value_eq(nv, cv) { return true },
                     .None => (),
                 }
@@ -20753,15 +20918,15 @@ priv fn eval_unchanged(m: view Module, inner: view Expr, move env: Env) -> Vec<O
         let conflict = false
         for n in vars {
             let real = canonical_name(e2, n.clone())
-            if e2.next.get_view_str(real) is .Some(_) {
-                let has_cur = e2.vars.get_view_str(real) is .Some(_)
+            if env_has_next(m, e2, real) {
+                let has_cur = env_has_var(m, e2, real)
                 if !has_cur {
                     if !is_module_var(m, real.clone()) {
                         fail EvalError { message: "UNCHANGED applies to a state variable" }
                     }
                     fail EvalError { message: "UNCHANGED '${real}' is not bound in the current state" }
                 }
-                let conflict_here = match (e2.next.get_view_str(real), e2.vars.get_view_str(real)) {
+                let conflict_here = match (env_next_view(m, e2, real), env_var_view(m, e2, real)) {
                     (.Some(old), .Some(cur)) => {
                         if value_has_lazy(old) || value_has_lazy(cur) {
                             let ov = force_value(m, old.to_owned())?
@@ -20775,8 +20940,8 @@ priv fn eval_unchanged(m: view Module, inner: view Expr, move env: Env) -> Vec<O
                 }
                 if conflict_here { conflict = true }
             } else {
-                match e2.vars.lookup(real) {
-                    .Some(cur) => { e2.next.insert(real.clone(), cur) },
+                match env_var_get(m, e2, real) {
+                    .Some(cur) => { e2 = env_set_next(m, e2, real.clone(), cur) },
                     .None => {
                         if !is_module_var(m, real.clone()) {
                             fail EvalError { message: "UNCHANGED applies to a state variable" }
@@ -20800,9 +20965,9 @@ priv fn eval_unchanged(m: view Module, inner: view Expr, move env: Env) -> Vec<O
         if !is_module_var(m, real.clone()) {
             fail EvalError { message: "UNCHANGED applies to a state variable" }
         }
-        if !e2.next.contains(real.clone()) {
-            match e2.vars.lookup(real) {
-                .Some(cur) => { e2.next.insert(real, cur) },
+        if !env_has_next(m, e2, real) {
+            match env_var_get(m, e2, real) {
+                .Some(cur) => { e2 = env_set_next(m, e2, real, cur) },
                 .None => (),
             }
         }
@@ -20810,8 +20975,8 @@ priv fn eval_unchanged(m: view Module, inner: view Expr, move env: Env) -> Vec<O
     let v1 = eval_single(m, inner, env.clone())?
     let e_next = e2.clone()
     for v in m.vars {
-        match e2.next.lookup(v.clone()) {
-            .Some(nv) => { e_next.vars.insert(v.clone(), nv) },
+        match env_next_get(m, e2, v) {
+            .Some(nv) => { e_next = env_set_var(m, e_next, v, nv) },
             .None => (),
         }
     }
@@ -21459,6 +21624,7 @@ pub fn with_const_cache_roots(move m: Module, roots: Vec<str>) -> Module {
         name: m.name.clone(),
         vars: m.vars.clone(),
         var_index: m.var_index.clone(),
+        var_hash: m.var_hash.clone(),
         defs: m.defs.clone(),
         extends: m.extends.clone(),
         instances: m.instances.clone(),
@@ -21490,7 +21656,7 @@ pub fn with_const_cache_roots(move m: Module, roots: Vec<str>) -> Module {
         } else if expr_is_const_def(m, name.clone(), 0, empty_vis) {
             let val: Option<Value> = try {
                 let outs = eval_expr(work, m.defs[idx].body.clone(), Env.new())?
-                if outs.len() == 1 && outs[0].env.next.len() == 0 {
+                if outs.len() == 1 && !env_any_next(outs[0].env) {
                     Option.Some(outs[0].value.clone())
                 } else {
                     Option.None

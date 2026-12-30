@@ -3464,6 +3464,15 @@ def wave40_invariant_plan_and_state_property():
     assert r.returncode == 0, (r.returncode, d)
 
 
+@case
+def wave43_dense_env_frame():
+    r, d = check_counts(SPEC_DIR / 'Wave43DenseEnv.tla',
+                        {'status': 'ok', 'generated': 8, 'distinct': 6},
+                        ['--cfg', str(SPEC_DIR / 'Wave43DenseEnv.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
+
 if __name__ == '__main__':
     sys.exit(main())
 
