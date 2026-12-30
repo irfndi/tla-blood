@@ -3401,6 +3401,20 @@ def wave34_symmetry_orbit_and_action_constraint():
 
 
 @case
+def tlab207_regressions():
+    r, d = check_counts(SPEC_DIR / 'Tlab207CfgOpConst.tla',
+                        {'status': 'ok', 'generated': 3, 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'Tlab207CfgOpConst.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    for name in ('Tlab207FunctionSetEq', 'Tlab207InstanceSelector',
+                 'Tlab207OpArgSelector', 'Tlab207QuantifyRange'):
+        r, d = check_counts(SPEC_DIR / f'{name}.tla',
+                            {'status': 'ok', 'distinct': 1},
+                            ['--cfg', str(SPEC_DIR / f'{name}.cfg')])
+        assert r.returncode == 0, (name, r.returncode, d)
+
+
+@case
 def wave36_instance_overrides_and_op_arg_formals():
     r, d = check_counts(SPEC_DIR / 'Wave36InstanceOverrides.tla',
                         {'status': 'ok', 'generated': 10, 'distinct': 6},
