@@ -3474,6 +3474,33 @@ def wave43_dense_env_frame():
 
 
 @case
+def wave40_trace_view_invariant():
+    r, d = check_counts(SPEC_DIR / 'Wave40TraceViewInvariant.tla',
+                        {'status': 'invariant', 'name': 'Inv', 'generated': 3,
+                         'distinct': 3, 'depth': 3},
+                        ['--cfg', str(SPEC_DIR / 'Wave40TraceViewInvariant.cfg')])
+    assert r.returncode == 12, (r.returncode, d)
+
+
+@case
+def wave40_trace_short_invariant():
+    r, d = check_counts(SPEC_DIR / 'Wave40TraceShort.tla',
+                        {'status': 'invariant', 'name': 'Short', 'generated': 3,
+                         'distinct': 3, 'depth': 3},
+                        ['--cfg', str(SPEC_DIR / 'Wave40TraceShort.cfg')])
+    assert r.returncode == 12, (r.returncode, d)
+
+
+@case
+def wave43_enabled_instance_substitution():
+    r, d = check_counts(SPEC_DIR / 'Wave43EnabledInstance.tla',
+                        {'status': 'deadlock', 'generated': 18, 'distinct': 12,
+                         'depth': 6},
+                        ['--cfg', str(SPEC_DIR / 'Wave43EnabledInstance.cfg')])
+    assert r.returncode == 11, (r.returncode, d)
+
+
+@case
 def wave44_interned_strings():
     r, d = check_counts(SPEC_DIR / 'Wave44InternedStrings.tla',
                         {'status': 'ok', 'generated': 5, 'distinct': 4},
