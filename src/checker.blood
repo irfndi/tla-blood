@@ -372,9 +372,11 @@ priv fn make_state_cached(m: Module, move values: Vec<Value>, prev: view Vec<u64
             idx += 1
             continue
         }
-        let sc = StateScan {}
-        let h0 = scan_state_value(v, true, mut sc)
-        if sc.has_lazy {
+        let top_lazy = match v {
+            Value.LazyFunc(_, _, _, _, _, _) | Value.Thunk(_) => true,
+            _ => false,
+        }
+        if top_lazy {
             let fvv = force_value(m, move v)?
             let sc2 = StateScan {}
             let h2 = scan_state_value(fvv, true, mut sc2)
@@ -384,11 +386,24 @@ priv fn make_state_cached(m: Module, move values: Vec<Value>, prev: view Vec<u64
             vh.push(h2)
             vt.push(sc2.has_tok)
         } else {
-            if sc.err.len() > 0 { fail EvalError { message: sc.err } }
-            acc = hmix(acc, h0)
-            forced.push(v)
-            vh.push(h0)
-            vt.push(sc.has_tok)
+            let sc = StateScan {}
+            let h0 = scan_state_value(v, true, mut sc)
+            if sc.has_lazy {
+                let fvv = force_value(m, move v)?
+                let sc2 = StateScan {}
+                let h2 = scan_state_value(fvv, true, mut sc2)
+                if sc2.err.len() > 0 { fail EvalError { message: sc2.err } }
+                acc = hmix(acc, h2)
+                forced.push(fvv)
+                vh.push(h2)
+                vt.push(sc2.has_tok)
+            } else {
+                if sc.err.len() > 0 { fail EvalError { message: sc.err } }
+                acc = hmix(acc, h0)
+                forced.push(v)
+                vh.push(h0)
+                vt.push(sc.has_tok)
+            }
         }
         idx += 1
     }
@@ -527,11 +542,21 @@ priv fn named_predicate(m: Module, name: str, move env: Env) -> bool fails { Eva
     }
 }
 
-priv fn prop_state_violation(m: Module, props: view Vec<(str, Expr)>, env: Env) -> str fails { EvalError } {
+priv fn prop_state_violation(m: Module, props: view Vec<(str, Expr)>, mut env: Env) -> str fails { EvalError } {
     for i in 0..props.len() {
         let p = props[i]
-        let e = env.clone()
-        let ok = try { named_predicate_body(m, p.0.clone(), p.1, e)? } catch { EvalError { .. } => false }
+        let ok = try {
+            match eval_value_scoped(m, p.1, mut env)? {
+                Value.Bool(b) => b,
+                _ => fail EvalError { message: "property '${p.0}' must be a boolean" },
+            }
+        } catch {
+            NotPure { .. } => {
+                let e = env.clone()
+                try { named_predicate_body(m, p.0.clone(), p.1, e)? } catch { EvalError { .. } => false }
+            },
+            EvalError { .. } => false,
+        }
         if !ok {
             return p.0.clone()
         }
@@ -2324,7 +2349,95 @@ priv fn inv_body_uses_regs(m: view Module, body: view Expr) -> bool {
 }
 
 priv fn invariant_eval_body_regs(m: view Module, body: view Expr, env: view Env, regs: Vec<(str, Value)>) -> (bool, Vec<(str, Value)>) fails { EvalError } {
-    invariant_eval_body_known(m, body, inv_body_uses_regs(m, body), env, regs)?
+    let cur = env.to_owned()
+    invariant_eval_body_known(m, body, inv_body_uses_regs(m, body), mut cur, regs)?
+}
+
+priv struct InvPlan {
+    body: Expr
+    conjuncts: Vec<Expr>
+    uses_regs: bool
+}
+
+priv fn flatten_inv_conjuncts(e: view Expr, mut out: Vec<Expr>) {
+    match e {
+        Expr.OpCall(n, args) => {
+            if n == "__JUNC_AND__" && args.len() >= 1 {
+                for a in args { flatten_inv_conjuncts(a, mut out) }
+            } else {
+                out.push(e.to_owned())
+            }
+        },
+        Expr.Binary(BinOp.And, l, r) => {
+            flatten_inv_conjuncts(l, mut out)
+            flatten_inv_conjuncts(r, mut out)
+        },
+        _ => out.push(e.to_owned()),
+    }
+}
+
+priv fn build_inv_plan(m: view Module, move body: Expr, uses_regs: bool) -> InvPlan {
+    let flat: Vec<Expr> = []
+    flatten_inv_conjuncts(body, mut flat)
+    if uses_regs {
+        return InvPlan { body, conjuncts: flat, uses_regs: true }
+    }
+    let kept: Vec<Expr> = []
+    for c in move flat {
+        if !expr_mentions_state(m, c.clone(), 0) {
+            let r: Option<Value> = try {
+                let e0 = Env.new()
+                .Some(eval_value_scoped(m, c, mut e0)?)
+            } catch {
+                NotPure { .. } => .None,
+                EvalError { .. } => .None,
+            }
+            match r {
+                .Some(Value.Bool(true)) => (),
+                .Some(Value.Bool(false)) => kept.push(Expr.Bool(false)),
+                _ => kept.push(c),
+            }
+        } else {
+            kept.push(c)
+        }
+    }
+    InvPlan { body, conjuncts: kept, uses_regs: false }
+}
+
+priv fn invariant_eval_plan(m: view Module, plan: view InvPlan, mut env: Env, regs: Vec<(str, Value)>) -> (bool, Vec<(str, Value)>) fails { EvalError } {
+    if plan.uses_regs {
+        return invariant_eval_body_known(m, plan.body, true, mut env, regs)?
+    }
+    let has_regs = regs.len() > 0
+    let base_len = env.locals.len()
+    if has_regs {
+        for r in regs.clone() {
+            env.locals.push((r.0.clone(), r.1.clone()))
+        }
+    }
+    let ok = true
+    let pure = true
+    for c in plan.conjuncts {
+        let b: Option<bool> = try {
+            match eval_value_scoped(m, c, mut env)? {
+                Value.Bool(x) => .Some(x),
+                _ => fail EvalError { message: "invariant must be a boolean" },
+            }
+        } catch {
+            NotPure { .. } => .None,
+            EvalError { message } => fail EvalError { message },
+        }
+        match b {
+            .Some(true) => (),
+            .Some(false) => { ok = false; break },
+            .None => { pure = false; break },
+        }
+    }
+    if env.locals.len() > base_len { env.locals.truncate(base_len) }
+    if pure {
+        return (ok, if has_regs { regs } else { [] })
+    }
+    invariant_eval_body_known(m, plan.body, false, mut env, regs)?
 }
 
 priv fn invariant_uses_regs_list(m: view Module, bodies: view Vec<Expr>) -> Vec<bool> {
@@ -2335,27 +2448,32 @@ priv fn invariant_uses_regs_list(m: view Module, bodies: view Vec<Expr>) -> Vec<
     out
 }
 
-priv fn invariant_eval_body_known(m: view Module, body: view Expr, body_uses_regs: bool, env: view Env, regs: Vec<(str, Value)>) -> (bool, Vec<(str, Value)>) fails { EvalError } {
-    let injected: Option<Env> = if regs.len() > 0 { .Some(inject_regs(env.to_owned(), regs.clone())) } else { .None }
+priv fn invariant_eval_body_known(m: view Module, body: view Expr, body_uses_regs: bool, mut env: Env, regs: Vec<(str, Value)>) -> (bool, Vec<(str, Value)>) fails { EvalError } {
+    let has_regs = regs.len() > 0
     if !body_uses_regs {
-        let pure: Option<Value> = try {
-            match injected {
-                .Some(e2) => .Some(eval_value(m, body, e2)?),
-                .None => .Some(eval_value(m, body, env)?),
+        let base_len = env.locals.len()
+        if has_regs {
+            for r in regs.clone() {
+                env.locals.push((r.0.clone(), r.1.clone()))
             }
+        }
+        let pure: Option<Value> = try {
+            .Some(eval_value_scoped(m, body, mut env)?)
         } catch {
             NotPure { .. } => .None,
             EvalError { message } => fail EvalError { message },
         }
+        if env.locals.len() > base_len { env.locals.truncate(base_len) }
         match pure {
-            .Some(Value.Bool(b)) => return (b, if regs.len() > 0 { regs.clone() } else { [] }),
+            .Some(Value.Bool(b)) => return (b, if has_regs { regs.clone() } else { [] }),
             .Some(_) => fail EvalError { message: "invariant must be a boolean" },
             .None => (),
         }
     }
-    let outcomes = match injected {
-        .Some(e2) => eval_expr(m, body, e2)?,
-        .None => eval_expr(m, body, env.to_owned())?,
+    let outcomes = if has_regs {
+        eval_expr(m, body, inject_regs(env.clone(), regs.clone()))?
+    } else {
+        eval_expr(m, body, env.clone())?
     }
     let holds = false
     let out_regs = regs.clone()
@@ -2752,15 +2870,18 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
         }
     }
     let uses_regs = module_uses_registers(m)
-    let inv_bodies: Vec<Expr> = []
+    let inv_plans: Vec<InvPlan> = []
     for inv_i in 0..invariants.len() {
                     let inv = invariants[inv_i].clone()
         match find_with_arity_idx(m, inv.clone(), 0) {
-            .Some(i) => inv_bodies.push(m.defs[i].body.clone()),
+            .Some(i) => {
+                let body = m.defs[i].body.clone()
+                let uses_regs = inv_body_uses_regs(m, body)
+                inv_plans.push(build_inv_plan(m, body, uses_regs))
+            },
             .None => fail EvalError { message: "unknown invariant '$inv'" },
         }
     }
-    let inv_uses_regs = invariant_uses_regs_list(m, inv_bodies)
     let state_props = cfg.prop_state.clone()
     let action_props = cfg.prop_action.clone()
     if view.len() > 0 && m.find(view.clone()) is .None {
@@ -2903,7 +3024,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                 }
                 for inv_i in 0..invariants.len() {
                     let inv = invariants[inv_i].clone()
-                    let (inv_ok, regs2) = try { invariant_eval_body_known(m, inv_bodies[inv_i], inv_uses_regs[inv_i], inv_env, regs)? } catch {
+                    let (inv_ok, regs2) = try { invariant_eval_plan(m, inv_plans[inv_i], mut inv_env, regs)? } catch {
                         EvalError { message } => {
                             if is_assert_failure(message.clone()) {
                                 let trace: Vec<State> = if nodes.len() > id { build_trace(nodes, id) } else { let one: Vec<State> = []; one.push(st.clone()); one }
@@ -2933,7 +3054,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                     }
                 }
                 if state_props.len() > 0 {
-                    let pv = prop_state_violation(m, state_props, inv_env)?
+                    let pv = prop_state_violation(m, state_props, mut inv_env)?
                     if pv.len() > 0 {
                         let trace: Vec<State> = [st.clone()]
                         if cont {
@@ -2954,10 +3075,11 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                 }
             }
             if added && state_props.len() > 0 {
-                let pv = prop_state_violation(m, state_props, match init_base_env {
+                let pe: Env = match init_base_env {
                     .Some(e) => e.clone(),
                     .None => env0.clone(),
-                })?
+                }
+                let pv = prop_state_violation(m, state_props, mut pe)?
                 if pv.len() > 0 {
                     let trace: Vec<State> = if nodes.len() > id { build_trace(nodes, id) } else { let one: Vec<State> = []; one.push(st.clone()); one }
                     if cont {
@@ -2983,7 +3105,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
             }
             for inv_i in 0..invariants.len() {
                     let inv = invariants[inv_i].clone()
-                let (inv_ok, regs2) = try { invariant_eval_body_known(m, inv_bodies[inv_i], inv_uses_regs[inv_i], inv_env, regs)? } catch {
+                let (inv_ok, regs2) = try { invariant_eval_plan(m, inv_plans[inv_i], mut inv_env, regs)? } catch {
                     EvalError { message } => {
                         if is_assert_failure(message.clone()) { return eval_error_at(message, generated, nodes.len(), queue.len() - head, 1, [st.clone()]) }
                         fail EvalError { message: message }
@@ -3010,7 +3132,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                 }
             }
             if state_props.len() > 0 {
-                let pv = prop_state_violation(m, state_props, inv_env)?
+                let pv = prop_state_violation(m, state_props, mut inv_env)?
                 if pv.len() > 0 {
                     let trace: Vec<State> = [st.clone()]
                     if cont {
@@ -3157,7 +3279,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                 }
                 for inv_i in 0..invariants.len() {
                     let inv = invariants[inv_i].clone()
-                    let (inv_ok, regs2) = try { invariant_eval_body_known(m, inv_bodies[inv_i], inv_uses_regs[inv_i], env0, regs)? } catch {
+                    let (inv_ok, regs2) = try { invariant_eval_plan(m, inv_plans[inv_i], mut env0, regs)? } catch {
                         EvalError { message } => {
                             if is_assert_failure(message.clone()) {
                                 let base: Vec<State> = build_trace(nodes, id)
@@ -3191,7 +3313,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                     }
                 }
                 if state_props.len() > 0 {
-                    let pv = prop_state_violation(m, state_props, env0.clone())?
+                    let pv = prop_state_violation(m, state_props, mut env0)?
                     if pv.len() > 0 {
                         let base: Vec<State> = build_trace(nodes, id)
                         let trace: Vec<State> = base.clone()
@@ -3254,14 +3376,15 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                     }
                 }
                 if added { absorb_state_tokens(mut m, s.values, s.vtok) }
-                if added && invariants.len() > 0 {
+                if added && (invariants.len() > 0 || state_props.len() > 0) {
                     let env0 = inv_state_env(m, uses_regs, s, nd + 1, generated, nodes.len(), queue.len() - head)
-                    if need_trace && added && nodes.len() > new_id {
+                    let env_base_locals = env0.locals.len()
+                    if invariants.len() > 0 && need_trace && nodes.len() > new_id {
                         env0.locals.push(("Trace", trace_value(m, nodes, new_id)))
                     }
                     for inv_i in 0..invariants.len() {
                     let inv = invariants[inv_i].clone()
-                        let (inv_ok, regs2) = try { invariant_eval_body_known(m, inv_bodies[inv_i], inv_uses_regs[inv_i], env0, regs)? } catch {
+                        let (inv_ok, regs2) = try { invariant_eval_plan(m, inv_plans[inv_i], mut env0, regs)? } catch {
                             EvalError { message } => {
                                 if is_assert_failure(message.clone()) {
                                     let trace = if nodes.len() > new_id { build_trace(nodes, new_id) } else { build_trace(nodes, id) }
@@ -3290,10 +3413,9 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                             }
                         }
                     }
-                }
-                if added && state_props.len() > 0 {
-                    let penv = inv_state_env(m, uses_regs, s, nd + 1, generated, nodes.len(), queue.len() - head)
-                    let pv = prop_state_violation(m, state_props, penv)?
+                    if env0.locals.len() > env_base_locals { env0.locals.truncate(env_base_locals) }
+                    if state_props.len() > 0 {
+                        let pv = prop_state_violation(m, state_props, mut env0)?
                     if pv.len() > 0 {
                         let trace = if nodes.len() > new_id { build_trace(nodes, new_id) } else { build_trace(nodes, id) }
                         if cont {
@@ -3311,6 +3433,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                             }
                         }
                     }
+                    }
                 }
             } else if cok {
                 let env0 = inv_state_env(m, uses_regs, s0, nd + 1, generated, nodes.len(), queue.len() - head)
@@ -3321,7 +3444,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                 }
                 for inv_i in 0..invariants.len() {
                     let inv = invariants[inv_i].clone()
-                    let (inv_ok, regs2) = try { invariant_eval_body_known(m, inv_bodies[inv_i], inv_uses_regs[inv_i], env0, regs)? } catch {
+                    let (inv_ok, regs2) = try { invariant_eval_plan(m, inv_plans[inv_i], mut env0, regs)? } catch {
                         EvalError { message } => {
                             if is_assert_failure(message.clone()) {
                                 let base: Vec<State> = build_trace(nodes, id)
@@ -3355,7 +3478,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                     }
                 }
                 if state_props.len() > 0 {
-                    let pv = prop_state_violation(m, state_props, env0.clone())?
+                    let pv = prop_state_violation(m, state_props, mut env0)?
                     if pv.len() > 0 {
                         let base: Vec<State> = build_trace(nodes, id)
                         let trace: Vec<State> = base.clone()
@@ -3522,14 +3645,17 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
     if cfg.view.len() > 0 { gr.push(cfg.view.clone()) }
     let m = with_fast_guards(with_const_cache_roots(with_intern_tokens(m.clone()), gr))
     let uses_regs = module_uses_registers(m)
-    let inv_bodies: Vec<Expr> = []
+    let inv_plans: Vec<InvPlan> = []
     for inv in cfg.invariants.clone() {
         match find_with_arity_idx(m, inv.clone(), 0) {
-            .Some(i) => inv_bodies.push(m.defs[i].body.clone()),
+            .Some(i) => {
+                let body = m.defs[i].body.clone()
+                let uses_regs = inv_body_uses_regs(m, body)
+                inv_plans.push(build_inv_plan(m, body, uses_regs))
+            },
             .None => fail EvalError { message: "unknown invariant '$inv'" },
         }
     }
-    let inv_uses_regs = invariant_uses_regs_list(m, inv_bodies)
     let states: Vec<State> = []
     let edges: Vec<Vec<u64>> = []
     let edge_states: Vec<Vec<State>> = []
@@ -3570,7 +3696,7 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
                 let ienv = inv_state_env(m, uses_regs, st0, 1u64, generated, states.len(), queue.len())
                 for inv_i in 0..invs.len() {
                     let inv = invs[inv_i].clone()
-                    let (inv_ok, regs2) = invariant_eval_body_known(m, inv_bodies[inv_i], inv_uses_regs[inv_i], ienv, regs)?
+                    let (inv_ok, regs2) = invariant_eval_plan(m, inv_plans[inv_i], mut ienv, regs)?
                     if !inv_ok && violation.len() == 0 {
                         violation = inv.clone()
                         violation_trace = [st0.clone()]
@@ -3578,7 +3704,7 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
                     regs = regs2
                 }
                 if state_props.len() > 0 && violation.len() == 0 {
-                    let pv = prop_state_violation(m, state_props, ienv.clone())?
+                    let pv = prop_state_violation(m, state_props, mut ienv)?
                     if pv.len() > 0 {
                         violation = pv.clone()
                         violation_trace = [st0.clone()]
@@ -3624,7 +3750,7 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
                         let ienv = inv_state_env(m, uses_regs, st, 1u64, generated, states.len(), queue.len())
                         for inv_i in 0..invs.len() {
                                 let inv = invs[inv_i].clone()
-                            let (inv_ok, regs2) = invariant_eval_body_known(m, inv_bodies[inv_i], inv_uses_regs[inv_i], ienv, regs)?
+                            let (inv_ok, regs2) = invariant_eval_plan(m, inv_plans[inv_i], mut ienv, regs)?
                             if !inv_ok && violation.len() == 0 {
                                 violation = inv.clone()
                                 violation_trace = [st.clone()]
@@ -3635,7 +3761,7 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
                                 }
                         }
                         if state_props.len() > 0 && violation.len() == 0 {
-                            let pv = prop_state_violation(m, state_props, ienv.clone())?
+                            let pv = prop_state_violation(m, state_props, mut ienv)?
                             if pv.len() > 0 {
                                 violation = pv.clone()
                                 violation_trace = [st.clone()]
@@ -3698,7 +3824,7 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
                     let ienv = inv_state_env(m, uses_regs, s0, depths[id] + 1, generated, states.len(), queue.len() - head)
                     for inv_i in 0..invs.len() {
                         let inv = invs[inv_i].clone()
-                        let (inv_ok, regs2) = invariant_eval_body_known(m, inv_bodies[inv_i], inv_uses_regs[inv_i], ienv, regs)?
+                        let (inv_ok, regs2) = invariant_eval_plan(m, inv_plans[inv_i], mut ienv, regs)?
                         if !inv_ok && violation.len() == 0 {
                             violation = inv.clone()
                             violation_trace = graph_path(states, parents, id)
@@ -3707,7 +3833,7 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
                         regs = regs2
                     }
                     if state_props.len() > 0 && violation.len() == 0 {
-                        let pv = prop_state_violation(m, state_props, ienv.clone())?
+                        let pv = prop_state_violation(m, state_props, mut ienv)?
                         if pv.len() > 0 {
                             violation = pv.clone()
                             violation_trace = graph_path(states, parents, id)
@@ -3776,7 +3902,7 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
                                 let ienv = inv_state_env(m, uses_regs, states[sid], depths[id] + 1, generated, states.len(), queue.len() - head)
                                 for inv_i in 0..invs.len() {
                                     let inv = invs[inv_i].clone()
-                                    let (inv_ok, regs2) = invariant_eval_body_known(m, inv_bodies[inv_i], inv_uses_regs[inv_i], ienv, regs)?
+                                    let (inv_ok, regs2) = invariant_eval_plan(m, inv_plans[inv_i], mut ienv, regs)?
                                     if !inv_ok && violation.len() == 0 {
                                         violation = inv.clone()
                                         violation_trace = graph_path(states, parents, sid)
@@ -3787,7 +3913,7 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
                                         }
                                 }
                                 if state_props.len() > 0 && violation.len() == 0 {
-                                    let pv = prop_state_violation(m, state_props, ienv.clone())?
+                                    let pv = prop_state_violation(m, state_props, mut ienv)?
                                     if pv.len() > 0 {
                                         violation = pv.clone()
                                         violation_trace = graph_path(states, parents, sid)

@@ -3456,6 +3456,14 @@ def wave38_action_property_and_checker_state():
                         ['--cfg', str(SPEC_DIR / 'Wave38ActionProp.cfg')])
     assert r.returncode == 0, (r.returncode, d)
 
+@case
+def wave40_invariant_plan_and_state_property():
+    r, d = check_counts(SPEC_DIR / 'Wave40InvariantPlan.tla',
+                        {'status': 'ok', 'generated': 4, 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'Wave40InvariantPlan.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
 if __name__ == '__main__':
     sys.exit(main())
 
