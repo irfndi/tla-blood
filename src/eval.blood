@@ -5743,9 +5743,22 @@ priv fn value_has_token(v: view Value) -> bool {
 priv fn set_member(m: view Module, elem: view Value, setv: view Value) -> bool fails { EvalError } {
     match setv {
         Value.Set(items) => {
-            if is_set_like_v(elem) {
+            if is_overridden_set(elem) {
                 for it0 in items.clone() {
-                    let _ = override_cmp_guard(elem.to_owned(), it0.clone())?
+                    if is_overridden_set(it0) && override_cmp_compatible(elem, it0) && value_eq(elem, it0) {
+                        return true
+                    }
+                }
+                for it0 in items.clone() {
+                    if override_cmp_mismatch(elem, it0) {
+                        let _ = override_cmp_guard(elem.to_owned(), it0.clone())?
+                    }
+                }
+            } else {
+                for it0 in items.clone() {
+                    if override_cmp_mismatch(elem, it0) {
+                        let _ = override_cmp_guard(elem.to_owned(), it0.clone())?
+                    }
                 }
             }
             let lazy_elem = elem is Value.LazyFunc(_, _, _, _, _, _) || elem is Value.Thunk(_)
@@ -17217,19 +17230,34 @@ priv fn is_set_like_v(v: view Value) -> bool {
     }
 }
 
+priv fn is_overridden_set(v: view Value) -> bool {
+    match v {
+        Value.NatSet | Value.IntSet | Value.StrSet | Value.SeqSet(_) => true,
+        _ => false,
+    }
+}
+
+priv fn override_cmp_compatible(a: view Value, b: view Value) -> bool {
+    match (a, b) {
+        (Value.NatSet, Value.NatSet) | (Value.IntSet, Value.IntSet) | (Value.NatSet, Value.IntSet) | (Value.IntSet, Value.NatSet) => true,
+        (Value.StrSet, Value.StrSet) => true,
+        (Value.SeqSet(_), Value.SeqSet(_)) => true,
+        _ => false,
+    }
+}
+
 priv fn override_cmp_mismatch(a: view Value, b: view Value) -> bool {
-    let a_sym = a is Value.NatSet || a is Value.IntSet || a is Value.StrSet
-    let b_sym = b is Value.NatSet || b is Value.IntSet || b is Value.StrSet
-    let a_sq = match a { Value.SeqSet(_) => true, _ => false }
-    let b_sq = match b { Value.SeqSet(_) => true, _ => false }
-    let a_model = match a { Value.Model(_, _) => true, _ => false }
-    let b_model = match b { Value.Model(_, _) => true, _ => false }
-    if a_sq && b_sq { return false }
-    if a_sq { if b_sym || !b_model { return true } }
-    if b_sq { if a_sym || !a_model { return true } }
-    if a_sym && b_sym { return (a is Value.StrSet) != (b is Value.StrSet) }
-    if (a_sym || a_sq) && !(b_sym || b_sq) { return !b_model }
-    if (b_sym || b_sq) && !(a_sym || a_sq) { return !a_model }
+    let ao = is_overridden_set(a)
+    let bo = is_overridden_set(b)
+    if ao && bo {
+        return !override_cmp_compatible(a, b)
+    }
+    if ao {
+        return !(b is Value.Model(_, _))
+    }
+    if bo {
+        return !(a is Value.Model(_, _))
+    }
     false
 }
 
