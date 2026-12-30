@@ -594,50 +594,38 @@ struct SymmetryCfg {
     perms: Vec<Vec<(Value, Value)>>
 }
 
-priv fn permute_value(v: Value, p: Vec<(Value, Value)>) -> Value {
-    match v.clone() {
-        Value.Str(_, _) | Value.Model(_, _) => {
-            let mapped = v.clone()
-            let done = false
-            for pair in p {
-                if !done && value_eq(pair.0.clone(), v.clone()) {
-                    mapped = pair.1.clone()
-                    done = true
-                }
-            }
-            mapped
-        },
-        Value.Int(_) => {
-            let mapped = v.clone()
-            let done = false
-            for pair in p {
-                if !done && value_eq(pair.0.clone(), v.clone()) {
-                    mapped = pair.1.clone()
-                    done = true
-                }
-            }
-            mapped
-        },
+priv fn perm_leaf(v: view Value, p: view Vec<(Value, Value)>) -> Value {
+    for kv in p {
+        if value_eq(kv.0, v) {
+            return kv.1.clone()
+        }
+    }
+    v.to_owned()
+}
+
+priv fn permute_value(v: view Value, p: view Vec<(Value, Value)>) -> Value {
+    if p.len() == 0 { return v.to_owned() }
+    match v {
         Value.Set(items) => {
             let out: Vec<Value> = []
-            for x in items { out.push(permute_value(x, p.clone())) }
+            for x in items { out.push(permute_value(x, p)) }
             make_set(out)
         },
         Value.Seq(items) => {
             let out: Vec<Value> = []
-            for x in items { out.push(permute_value(x, p.clone())) }
+            for x in items { out.push(permute_value(x, p)) }
             Value.Seq(out)
         },
         Value.Tuple(items) => {
             let out: Vec<Value> = []
-            for x in items { out.push(permute_value(x, p.clone())) }
+            for x in items { out.push(permute_value(x, p)) }
             Value.Tuple(out)
         },
         Value.Func(pairs) => {
             let out: Vec<(Value, Value)> = []
             for pair in pairs {
-                let k = permute_value(pair.0.clone(), p.clone())
-                let val = permute_value(pair.1.clone(), p.clone())
+                let k = permute_value(pair.0, p)
+                let val = permute_value(pair.1, p)
                 out.push((k, val))
             }
             make_func(out)
@@ -645,11 +633,12 @@ priv fn permute_value(v: Value, p: Vec<(Value, Value)>) -> Value {
         Value.Rec(fields) => {
             let out: Vec<(str, Value)> = []
             for f in fields {
-                out.push((f.0.clone(), permute_value(f.1.clone(), p.clone())))
+                out.push((f.0.clone(), permute_value(f.1, p)))
             }
             make_rec(out)
         },
-        other => other,
+        Value.Str(_, _) | Value.Model(_, _) | Value.Int(_) => perm_leaf(v, p),
+        other => other.to_owned(),
     }
 }
 
@@ -894,21 +883,121 @@ priv fn tlc_var_order(m: view Module) -> Vec<u64> {
     out
 }
 
-priv fn identity_key(m: Module, st: view State, view: str, sym: SymmetryCfg, level: u64, order: view Vec<u64>) -> str fails { EvalError } {
-    if view.len() > 0 {
-        if sym.perms.len() == 0 {
+priv fn value_leaf_key_index(v: view Value, keys: view Vec<Value>) -> i64 {
+    for i in 0..keys.len() {
+        if value_eq(keys[i], v) { return i.to_i64() }
+    }
+    -1i64
+}
+
+priv fn collect_leaf_keys(v: view Value, keys: view Vec<Value>, mut seen: Vec<bool>) {
+    match v {
+        Value.Str(_, _) | Value.Model(_, _) | Value.Int(_) => {
+            let idx = value_leaf_key_index(v, keys)
+            if idx >= 0 { seen[idx.to_u64()] = true }
+        },
+        Value.Set(items) => {
+            for x in items { collect_leaf_keys(x, keys, mut seen) }
+        },
+        Value.Seq(items) => {
+            for x in items { collect_leaf_keys(x, keys, mut seen) }
+        },
+        Value.Tuple(items) => {
+            for x in items { collect_leaf_keys(x, keys, mut seen) }
+        },
+        Value.Func(pairs) => {
+            for pair in pairs {
+                collect_leaf_keys(pair.0, keys, mut seen)
+                collect_leaf_keys(pair.1, keys, mut seen)
+            }
+        },
+        Value.Rec(fields) => {
+            for f in fields { collect_leaf_keys(f.1, keys, mut seen) }
+        },
+        _ => (),
+    }
+}
+
+priv fn identity_key(m: Module, st: view State, view: str, sym: view SymmetryCfg, level: u64, order: view Vec<u64>) -> str fails { EvalError } {
+    if sym.perms.len() == 0 {
+        if view.len() > 0 {
             let base = eval_cfg_operator(m, view.clone(), state_env_at(m, st, level))?
             return value_key(base)
         }
-        let least: Vec<Value> = st.values.clone()
-        let trial: Vec<Value> = st.values.clone()
+        return value_key(Value.Tuple(st.values.clone()))
+    }
+    let keys: Vec<Value> = []
+    for p in sym.perms {
+        for kv in p {
+            let seen = false
+            for k in keys.clone() { if !seen && value_eq(k, kv.0) { seen = true } }
+            if !seen { keys.push(kv.0.clone()) }
+        }
+    }
+    let present: Vec<bool> = []
+    for i in 0..keys.len() { present.push(false) }
+    let active: Vec<u64> = []
+    for oi in 0..order.len() {
+        let idx = order[oi]
+        if idx < st.values.len() {
+            let seen: Vec<bool> = []
+            for i in 0..keys.len() { seen.push(false) }
+            collect_leaf_keys(st.values[idx], keys, mut seen)
+            let any = false
+            for i in 0..seen.len() {
+                if seen[i] {
+                    any = true
+                    present[i] = true
+                }
+            }
+            if any { active.push(idx) }
+        }
+    }
+    let least: Vec<Value> = st.values.clone()
+    if active.len() > 0 {
+        let rperms: Vec<Vec<(Value, Value)>> = []
+        let sigs: Vec<Vec<i64>> = []
         for p in sym.perms {
+            if p.len() == 0 { continue }
+            let sig: Vec<i64> = []
+            for i in 0..keys.len() { sig.push(-1i64) }
+            let rp: Vec<(Value, Value)> = []
+            let known = true
+            for kv in p {
+                let ki = value_leaf_key_index(kv.0, keys)
+                if ki >= 0 && present[ki.to_u64()] {
+                    rp.push((kv.0.clone(), kv.1.clone()))
+                    let ti = value_leaf_key_index(kv.1, keys)
+                    if ti < 0 { known = false }
+                    sig[ki.to_u64()] = ti
+                }
+            }
+            let dup = false
+            if known {
+                for old in sigs.clone() {
+                    if !dup && old.len() == sig.len() {
+                        let same = true
+                        for i in 0..sig.len() {
+                            if old[i] != sig[i] { same = false }
+                        }
+                        if same { dup = true }
+                    }
+                }
+            }
+            if !dup {
+                sigs.push(sig)
+                rperms.push(rp)
+            }
+        }
+        let trial: Vec<Value> = st.values.clone()
+        for p in rperms {
+            if p.len() == 0 { continue }
             let win = false
             let stop = false
             let oi = 0
-            while oi < order.len() && !stop {
-                let idx = order[oi]
-                trial[idx] = permute_value(st.values[idx].clone(), p.clone())
+            while oi < active.len() && !stop {
+                let idx = active[oi]
+                trial[idx] = permute_value(st.values[idx], p)
                 match tlc_compare(trial[idx], least[idx]) {
                     .Equal => oi += 1,
                     .Less => {
@@ -920,32 +1009,24 @@ priv fn identity_key(m: Module, st: view State, view: str, sym: SymmetryCfg, lev
             }
             if win {
                 let oi2 = oi + 1
-                while oi2 < order.len() {
-                    let idx = order[oi2]
-                    trial[idx] = permute_value(st.values[idx].clone(), p.clone())
+                while oi2 < active.len() {
+                    let idx = active[oi2]
+                    trial[idx] = permute_value(st.values[idx], p)
                     oi2 += 1
                 }
-                for i in 0..st.values.len() {
-                    least[i] = trial[i].clone()
+                for i in 0..active.len() {
+                    let idx = active[i]
+                    least[idx] = trial[idx].clone()
                 }
             }
         }
+    }
+    if view.len() > 0 {
         let ls = State { values: least.clone(), key: st.key.clone() }
         let base = eval_cfg_operator(m, view.clone(), state_env_at(m, ls, level))?
         return value_key(base)
     }
-    let base = Value.Tuple(st.values.clone())
-    if sym.perms.len() == 0 {
-        return value_key(base)
-    }
-    let best = value_key(base.clone())
-    for p in sym.perms {
-        let k = value_key(permute_value(base.clone(), p.clone()))
-        if k < best {
-            best = k
-        }
-    }
-    best
+    value_key(Value.Tuple(least))
 }
 
 priv fn state_values_eq(a: view Vec<Value>, b: view Vec<Value>) -> bool {
@@ -2710,7 +2791,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                 let k = match old_key_cache.lookup(rawk) {
                     .Some(x) => x,
                     .None => {
-                        let x = identity_key(m, stt, view.clone(), sym.clone(), 1u64, var_order.clone())?
+                        let x = identity_key(m, stt, view.clone(), sym, 1u64, var_order)?
                         old_key_cache.insert(rawk, x.clone())
                         x
                     },
@@ -3079,7 +3160,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                     let k = match old_key_cache.lookup(rawk) {
                         .Some(x) => x,
                         .None => {
-                            let x = identity_key(m, s0, view.clone(), sym.clone(), nd + 1, var_order.clone())?
+                            let x = identity_key(m, s0, view.clone(), sym, nd + 1, var_order)?
                             old_key_cache.insert(rawk, x.clone())
                             x
                         },
@@ -3371,6 +3452,7 @@ fn graph_path(states: Vec<State>, parents: Vec<Option<u64>>, id: u64) -> Vec<Sta
 pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name: str, cfg: CheckCfg) -> StateGraph fails { EvalError } {
     let gr: Vec<str> = [init_name.clone(), next_name.clone()]
     for c in cfg.constraints.clone() { gr.push(c.clone()) }
+    for c in cfg.action_constraints.clone() { gr.push(c.clone()) }
     for c in cfg.invariants.clone() { gr.push(c.clone()) }
     if cfg.view.len() > 0 { gr.push(cfg.view.clone()) }
     let m = with_fast_guards(with_const_cache_roots(with_intern_tokens(m.clone()), gr))
@@ -3398,6 +3480,7 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
     let limit_hit = false
     let view = cfg.view.clone()
     let constraints = cfg.constraints.clone()
+    let action_constraints = cfg.action_constraints.clone()
     let invs = cfg.invariants.clone()
     let state_props = cfg.prop_state.clone()
     let action_props = cfg.prop_action.clone()
@@ -3444,7 +3527,7 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
                 match old_key_cache.lookup(rawk) {
                     .Some(x) => x,
                     .None => {
-                        let x = identity_key(m, st0, view.clone(), sym.clone(), 1u64, var_order.clone())?
+                        let x = identity_key(m, st0, view.clone(), sym, 1u64, var_order)?
                         old_key_cache.insert(rawk, x.clone())
                         x
                     },
@@ -3538,6 +3621,8 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
             let act_viol = if action_props.len() == 0 || violation.len() > 0 { "" } else {
                 prop_action_violation(m, action_props, states[id], s0, depths[id])?
             }
+            let aok = if action_constraints.len() == 0 { true } else { action_constraint_holds(m, action_constraints, states[id], s0, depths[id])? }
+            if !aok { continue }
             if !constraint_holds(m, constraints, s0, depths[id] + 1)? {
                 generated += 1
                 if invs.len() > 0 || (state_props.len() > 0 && violation.len() == 0) {
@@ -3573,7 +3658,7 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
                     match old_key_cache.lookup(rawk) {
                         .Some(x) => x,
                         .None => {
-                            let x = identity_key(m, s0, view.clone(), sym.clone(), depths[id] + 1, var_order.clone())?
+                            let x = identity_key(m, s0, view.clone(), sym, depths[id] + 1, var_order)?
                             old_key_cache.insert(rawk, x.clone())
                             x
                         },
