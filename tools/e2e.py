@@ -448,6 +448,20 @@ def init_constant_true_drops_initial_state():
 
 
 @case
+def cfg_ignores_non_constant_assignments():
+    spec = SPEC_DIR / 'CfgVarAssignment.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'generated': 2, 'distinct': 1, 'depth': 1})
+    assert r.returncode == 0
+
+
+@case
+def quantifier_binder_keeps_misaligned_conjuncts():
+    spec = SPEC_DIR / 'ExistsFieldBinder.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'generated': 58, 'distinct': 10, 'depth': 4})
+    assert r.returncode == 0
+
+
+@case
 def unbounded_choose_selects_a_fresh_value():
     spec = SPEC_DIR / 'ChooseUnbounded.tla'
     r, d = check_counts(spec, {'status': 'ok', 'distinct': 1})

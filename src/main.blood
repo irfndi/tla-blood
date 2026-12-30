@@ -2609,6 +2609,49 @@ priv fn parse_cfg_expr_text(text: str) -> Option<Expr> {
     out
 }
 
+priv fn expr_key_refs_name(e: Expr, name: str) -> bool {
+    let needle_v = "v${name.len()}:$name"
+    let needle_p = "p${name.len()}:$name"
+    let key = expr_key(e)
+    key.contains(needle_v.clone()) || key.contains(needle_p.clone())
+}
+
+priv fn cfg_name_assignable(m: view Module, name: str) -> bool {
+    if m.vars.contains(name.clone()) {
+        return false
+    }
+    for cd in m.constants.clone() {
+        if cd.0 == name || norm_op_const(cd.0.clone()) == name {
+            return true
+        }
+    }
+    let bang: Option<u64> = try { .Some(name.find("!")?) } catch { _ => .None }
+    if bang is .Some(_) {
+        return false
+    }
+    if m.find(name.clone()) is .Some(_) {
+        return true
+    }
+    if infix_info(name.clone()) is .Some(_) {
+        return true
+    }
+    let symbolic = name.len() > 0
+    for c in name.chars() {
+        if (c >= 65u32 && c <= 90u32) || (c >= 97u32 && c <= 122u32) || (c >= 48u32 && c <= 57u32) || c == 95u32 {
+            symbolic = false
+        }
+    }
+    if symbolic {
+        return true
+    }
+    for d in m.defs.clone() {
+        if expr_key_refs_name(d.body.clone(), name.clone()) {
+            return true
+        }
+    }
+    false
+}
+
 priv fn apply_constants(m: Module, constants: Vec<(str, str)>) -> (Module, str) {
     let defs: Vec<Def> = []
     let err = ""
@@ -2619,7 +2662,7 @@ priv fn apply_constants(m: Module, constants: Vec<(str, str)>) -> (Module, str) 
         let cname = c.0.clone()
         let open: Option<u64> = try { .Some(cname.find("(")?) } catch { _ => .None }
         let has_paren = match open.clone() { .Some(_) => cname.ends_with(")"), .None => false }
-        if has_paren {
+        if has_paren && cfg_name_assignable(m.clone(), cname[0..match open.clone() { .Some(i) => i, .None => 0 }].clone()) {
             let oi = match open { .Some(i) => i, .None => 0 }
             let fname = cname[0..oi].clone()
             let argstr = cname[oi + 1..cname.len() - 1].clone()
@@ -2641,7 +2684,7 @@ priv fn apply_constants(m: Module, constants: Vec<(str, str)>) -> (Module, str) 
                 },
                 .None => plain.push(c.clone()),
             }
-        } else {
+        } else if !has_paren && cfg_name_assignable(m.clone(), cname.clone()) {
             plain.push(c.clone())
         }
     }
