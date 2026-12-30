@@ -1956,6 +1956,7 @@ priv fn load_extends(m: Module, dir: str, depth: u64, reg: Vec<Module>, libs: Ve
         }
     }
     let orig_instances = m.instances.clone()
+    let assumes_mut = m.assumes.clone()
     for ii in 0..orig_instances.len() {
         let inst = orig_instances[ii].clone()
         let effective_alias = if inst.local { "__local_${m.name}_${ii}" } else { inst.alias.clone() }
@@ -1995,8 +1996,38 @@ priv fn load_extends(m: Module, dir: str, depth: u64, reg: Vec<Module>, libs: Ve
                 }
                 let loaded_names: Vec<str> = []
                 for ldn in loaded.defs.clone() { loaded_names.push(ldn.name.clone()) }
+                let insulated = effective_alias.len() == 0 && (loaded.vars.len() > 0 || loaded.constants.len() > 0)
+                if insulated {
+                    let pfx = "__inst${ii}_${m.name}_"
+                    let rename: Vec<(str, Expr)> = []
+                    for nm in loaded_names.clone() { rename.push((nm.clone(), Expr.Var("${pfx}${nm}"))) }
+                    for d in loaded.defs.clone() {
+                        let body1 = subst_expr(d.body.clone(), subs.clone(), d.params.clone())
+                        let body2 = subst_expr(body1, rename.clone(), d.params.clone())
+                        let key = "${pfx}${d.name}#${d.params.len()}"
+                        if !seen_defs.contains(key.clone()) {
+                            seen_defs.insert(key, true)
+                            defs.push(Def { name: "${pfx}${d.name}", params: d.params.clone(), body: body2 })
+                        }
+                    }
+                    for d in loaded.defs.clone() {
+                        let key = "${d.name}#${d.params.len()}"
+                        if !seen_defs.contains(key.clone()) {
+                            seen_defs.insert(key, true)
+                            if d.params.len() == 0 {
+                                defs.push(Def { name: d.name.clone(), params: [], body: Expr.Var("${pfx}${d.name}") })
+                            } else {
+                                let pvars: Vec<Expr> = []
+                                for p in d.params.clone() { pvars.push(Expr.Var(p.clone())) }
+                                defs.push(Def { name: d.name.clone(), params: d.params.clone(), body: Expr.OpCall("${pfx}${d.name}", pvars) })
+                            }
+                        }
+                    }
+                }
                 for d in loaded.defs {
-                    if effective_alias.len() == 0 {
+                    if insulated {
+                        // already expanded above
+                    } else if effective_alias.len() == 0 {
                         let body1 = subst_expr(d.body.clone(), subs.clone(), d.params.clone())
                         let key = "${d.name}#${d.params.len()}"
                         if !seen_defs.contains(key.clone()) {
@@ -2032,6 +2063,12 @@ priv fn load_extends(m: Module, dir: str, depth: u64, reg: Vec<Module>, libs: Ve
                             if nm != defs[j].name { names.push(nm.clone()) }
                         }
                         defs[j].body = rewrite_qualified(defs[j].body.clone(), effective_alias.clone(), [], [], names)
+                    }
+                    if inst.alias.len() == 0 {
+                        for k in 0..assumes_mut.len() {
+                            let ak = assumes_mut[k].clone()
+                            assumes_mut[k] = (ak.0, ak.1, ak.2, ak.3, rewrite_qualified(ak.4.clone(), effective_alias.clone(), [], [], loaded_names.clone()))
+                        }
                     }
                 }
                 if inst.alias.len() == 0 {
@@ -2079,7 +2116,17 @@ priv fn load_extends(m: Module, dir: str, depth: u64, reg: Vec<Module>, libs: Ve
         }
         i += 1
     }
-    inherit_stack_budget(m.clone(), Module { name: m.name.clone(), vars: vars.clone(), var_index: var_index_of(vars.clone()), defs: defs.clone(), extends: m.extends.clone(), instances: instances.clone(), nested: m.nested.clone(), constants: m.constants.clone(), intern_marks: marks.clone(), index: def_index(defs.clone()), tok_index: m.tok_index.clone(), assumes: m.assumes.clone() })
+    let assumes_out: Vec<(u64, u64, u64, u64, Expr)> = []
+    for a in assumes_mut.clone() {
+        if expr_has_let_instance(a.4.clone()) {
+            let (nb, ex) = resolve_lets_expr(a.4.clone(), dir.clone(), depth, reg2.clone(), libs.clone(), mut cache)
+            assumes_out.push((a.0, a.1, a.2, a.3, nb))
+            for x in ex { defs.push(x.clone()) }
+        } else {
+            assumes_out.push(a.clone())
+        }
+    }
+    inherit_stack_budget(m.clone(), Module { name: m.name.clone(), vars: vars.clone(), var_index: var_index_of(vars.clone()), defs: defs.clone(), extends: m.extends.clone(), instances: instances.clone(), nested: m.nested.clone(), constants: m.constants.clone(), intern_marks: marks.clone(), index: def_index(defs.clone()), tok_index: m.tok_index.clone(), assumes: assumes_out })
 }
 
 priv fn add_spec_action_def(m: Module, name: str, body: Expr) -> Module {
@@ -2652,8 +2699,55 @@ priv fn cfg_name_assignable(m: view Module, name: str) -> bool {
     false
 }
 
+priv fn mod_direct_expr(e: Expr, mods: Vec<(str, Expr)>) -> Expr {
+    match e.clone() {
+        Expr.Let(ds, b) => {
+            let nd: Vec<(str, Vec<str>, Expr)> = []
+            for d in ds {
+                let picked: Option<Expr> = .None
+                for md in mods.clone() {
+                    if d.0 == md.0 || d.0.ends_with("!${md.0}") { picked = .Some(md.1.clone()) }
+                }
+                let nb = match picked {
+                    .Some(x) => x,
+                    .None => mod_direct_expr(d.2.clone(), mods.clone()),
+                }
+                nd.push((d.0.clone(), d.1.clone(), nb))
+            }
+            Expr.Let(nd, mod_direct_expr(b, mods))
+        },
+        Expr.OpCall(n, a) => {
+            let out: Vec<Expr> = []
+            for x in a { out.push(mod_direct_expr(x, mods.clone())) }
+            Expr.OpCall(n, out)
+        },
+        Expr.Apply(f, a) => {
+            let out: Vec<Expr> = []
+            for x in a { out.push(mod_direct_expr(x, mods.clone())) }
+            Expr.Apply(mod_direct_expr(f, mods.clone()), out)
+        },
+        Expr.Binary(op, l, r) => Expr.Binary(op, mod_direct_expr(l, mods.clone()), mod_direct_expr(r, mods.clone())),
+        Expr.Unary(op, x) => Expr.Unary(op, mod_direct_expr(x, mods.clone())),
+        Expr.If(c, a, b) => Expr.If(mod_direct_expr(c, mods.clone()), mod_direct_expr(a, mods.clone()), mod_direct_expr(b, mods.clone())),
+        Expr.Tuple(xs) => {
+            let out: Vec<Expr> = []
+            for x in xs { out.push(mod_direct_expr(x, mods.clone())) }
+            Expr.Tuple(out)
+        },
+        Expr.Quant(k, bs, b) => Expr.Quant(k, bs, mod_direct_expr(b, mods)),
+        Expr.SetFilter(bs, b) => Expr.SetFilter(bs, mod_direct_expr(b, mods)),
+        Expr.SetMap(b, bs) => Expr.SetMap(mod_direct_expr(b, mods), bs),
+        Expr.FuncCtor(bs, b) => Expr.FuncCtor(bs, mod_direct_expr(b, mods)),
+        Expr.Choose(bs, b) => Expr.Choose(bs, mod_direct_expr(b, mods)),
+        Expr.Lambda(ps, b) => Expr.Lambda(ps, mod_direct_expr(b, mods)),
+        other => other,
+    }
+}
+
 priv fn apply_constants(m: Module, constants: Vec<(str, str)>) -> (Module, str) {
     let defs: Vec<Def> = []
+    let override_refs: Vec<(str, Expr)> = []
+    let mod_direct: Vec<(str, Expr)> = []
     let err = ""
     let plain: Vec<(str, str)> = []
     let table_names: Vec<str> = []
@@ -2692,6 +2786,7 @@ priv fn apply_constants(m: Module, constants: Vec<(str, str)>) -> (Module, str) 
         if err.len() == 0 {
             let cname = c.0.clone()
             let value_text = c.1.clone()
+            let mod_scoped = value_text.trim().starts_with("[")
             let stripped_text = strip_cfg_module_override(value_text.clone())
             let raw_expr: Expr = Expr.Bool(false)
             let mapped: Expr = Expr.Bool(false)
@@ -2763,6 +2858,9 @@ priv fn apply_constants(m: Module, constants: Vec<(str, str)>) -> (Module, str) 
                     let body = Expr.Apply(parsed.clone(), vargs.clone())
                     match raw_ref.clone() {
                         Expr.Var(refname) => {
+                            if m.find(refname.clone()) is .Some(_) {
+                                override_refs.push((def_name.clone(), Expr.Var(refname.clone())))
+                            }
                             let inf = infix_info(refname.clone())
                             match inf {
                                 .Some(info) => if arity == 2 {
@@ -2777,8 +2875,30 @@ priv fn apply_constants(m: Module, constants: Vec<(str, str)>) -> (Module, str) 
                         },
                         _ => (),
                     }
+                    if mod_scoped {
+                        let op_ref = false
+                        match raw_ref.clone() {
+                            Expr.Var(refname) => {
+                                if m.find(refname.clone()) is .Some(_) { op_ref = true }
+                            },
+                            _ => (),
+                        }
+                        if !op_ref { mod_direct.push((def_name.clone(), mapped.clone())) }
+                        override_refs.push((def_name.clone(), mapped.clone()))
+                    }
                     defs.push(Def { name: def_name.clone(), params: pnames, body })
                 } else {
+                    if mod_scoped {
+                        let op_ref = false
+                        match raw_ref.clone() {
+                            Expr.Var(refname) => {
+                                if arity > 0 && m.find(refname.clone()) is .Some(_) { op_ref = true }
+                            },
+                            _ => (),
+                        }
+                        if !op_ref { mod_direct.push((def_name.clone(), mapped.clone())) }
+                        override_refs.push((def_name.clone(), mapped.clone()))
+                    }
                     defs.push(Def { name: def_name.clone(), params: [], body: mapped })
                 }
             }
@@ -2817,11 +2937,22 @@ priv fn apply_constants(m: Module, constants: Vec<(str, str)>) -> (Module, str) 
         (m.clone(), err)
     } else {
         let overrides: Vec<(str, Expr)> = []
+        for ov in override_refs.clone() {
+            let exists = false
+            for cur in overrides.clone() {
+                if cur.0 == ov.0 { exists = true }
+            }
+            if !exists { overrides.push(ov.clone()) }
+        }
         for d in defs.clone() {
             match d.body.clone() {
                 Expr.Var(target) => {
                     if m.find(target.clone()) is .Some(_) {
-                        overrides.push((d.name.clone(), Expr.Var(target.clone())))
+                        let exists = false
+                        for cur in overrides.clone() {
+                            if cur.0 == d.name { exists = true }
+                        }
+                        if !exists { overrides.push((d.name.clone(), Expr.Var(target.clone()))) }
                     }
                 },
                 _ => (),
@@ -2841,24 +2972,41 @@ priv fn apply_constants(m: Module, constants: Vec<(str, str)>) -> (Module, str) 
                     _ => (),
                 }
             }
-            if is_override_source || overrides.len() == 0 {
-                all_defs.push(d.clone())
-            } else {
-                let subs_ov: Vec<(str, Expr)> = overrides.clone()
-                for inst in m.instances.clone() {
-                    if inst.alias.len() > 0 && d.name.starts_with("${inst.alias}!") {
-                        for ov in overrides.clone() {
-                            match ov.1.clone() {
-                                Expr.Var(target) => subs_ov.push(("${inst.alias}!${ov.0}", Expr.Var(target.clone()))),
-                                _ => (),
+            let mut_body: Option<Expr> = .None
+            for md in mod_direct.clone() {
+                if d.name == md.0 || d.name.ends_with("!${md.0}") {
+                    mut_body = .Some(md.1.clone())
+                }
+            }
+            match mut_body {
+                .Some(mb) => all_defs.push(Def { name: d.name.clone(), params: d.params.clone(), body: mb, op_params: d.op_params.clone() }),
+                .None => if is_override_source || overrides.len() == 0 {
+                    all_defs.push(d.clone())
+                } else {
+                    let subs_ov: Vec<(str, Expr)> = overrides.clone()
+                    for inst in m.instances.clone() {
+                        if inst.alias.len() > 0 && d.name.starts_with("${inst.alias}!") {
+                            for ov in overrides.clone() {
+                                match ov.1.clone() {
+                                    Expr.Var(target) => subs_ov.push(("${inst.alias}!${ov.0}", Expr.Var(target.clone()))),
+                                    _ => (),
+                                }
                             }
                         }
                     }
-                }
-                all_defs.push(Def { name: d.name.clone(), params: d.params.clone(), body: subst_expr(d.body.clone(), subs_ov, []), op_params: d.op_params.clone() })
+                    all_defs.push(Def { name: d.name.clone(), params: d.params.clone(), body: subst_expr(d.body.clone(), subs_ov, []), op_params: d.op_params.clone() })
+                },
             }
         }
-        (inherit_stack_budget(m.clone(), Module { name: m.name.clone(), vars: m.vars.clone(), var_index: var_index_of(m.vars.clone()), defs: all_defs.clone(), extends: m.extends.clone(), instances: m.instances.clone(), constants: m.constants.clone(), intern_marks: m.intern_marks.clone(), index: def_index(all_defs), tok_index: m.tok_index.clone(), assumes: m.assumes.clone() }), "")
+        let assumes_new: Vec<(u64, u64, u64, u64, Expr)> = []
+        for a in m.assumes.clone() {
+            if mod_direct.len() > 0 {
+                assumes_new.push((a.0, a.1, a.2, a.3, mod_direct_expr(a.4.clone(), mod_direct.clone())))
+            } else {
+                assumes_new.push(a.clone())
+            }
+        }
+        (inherit_stack_budget(m.clone(), Module { name: m.name.clone(), vars: m.vars.clone(), var_index: var_index_of(m.vars.clone()), defs: all_defs.clone(), extends: m.extends.clone(), instances: m.instances.clone(), constants: m.constants.clone(), intern_marks: m.intern_marks.clone(), index: def_index(all_defs), tok_index: m.tok_index.clone(), assumes: assumes_new }), "")
     }
 }
 

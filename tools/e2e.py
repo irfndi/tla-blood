@@ -3392,6 +3392,22 @@ def wave34_symmetry_orbit_and_action_constraint():
     assert r.returncode == 0, (r.returncode, d)
 
 
+@case
+def wave36_instance_overrides_and_op_arg_formals():
+    r, d = check_counts(SPEC_DIR / 'Wave36InstanceOverrides.tla',
+                        {'status': 'ok', 'generated': 10, 'distinct': 6},
+                        ['--cfg', str(SPEC_DIR / 'Wave36InstanceOverrides.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Wave36ModuleScope.tla',
+                        {'status': 'ok', 'generated': 10, 'distinct': 6},
+                        ['--cfg', str(SPEC_DIR / 'Wave36ModuleScope.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Wave36OpArgFormals.tla',
+                        {'status': 'ok', 'generated': 4, 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'Wave36OpArgFormals.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
 if __name__ == '__main__':
     sys.exit(main())
 
