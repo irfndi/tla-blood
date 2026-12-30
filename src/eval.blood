@@ -14799,6 +14799,10 @@ priv fn bump_depth_mut(m: view Module, mut env: Env) -> u64 fails { EvalError } 
 }
 
 priv fn eval_value_walk(m: view Module, e: view Expr, mut env: Env) -> Value fails { EvalError, NotPure } {
+    match eval_value_ro(m, e, env, 0) {
+        .Some(fast) => return vref_take(fast),
+        .None => (),
+    }
     match e {
         Expr.Int(n) => Value.Int(n),
         Expr.Bool(b) => Value.Bool(b),
@@ -19404,7 +19408,109 @@ priv fn eval_quant(m: view Module, kind: QuantKind, binders: view Vec<Binder>, b
     eval_quant_raw(m, kind, binders, body, env)?
 }
 
+priv enum QuantFast {
+    Done(Vec<Outcome>)
+    Fallback(Env)
+}
+
+/// Pure single-binder quantifier fast path: evaluates a read-only domain and a
+/// side-effect-free body in place, so it never clones the environment up front.
+/// Returns Fallback with the restored environment whenever the general path is
+/// needed (non-fast domain, non-pure body, or a body the value walker cannot
+/// evaluate).
+priv fn eval_quant_single_pure_fast(m: view Module, kind: QuantKind, bname: str, domain: view Expr, body: view Expr, move env: Env) -> QuantFast {
+    if bname.contains(",") { return QuantFast.Fallback(env) }
+    let dom_v: Value = match fast_operand_value(m, env, domain) {
+        .Some(v) => v,
+        .None => return QuantFast.Fallback(env),
+    }
+    let items_opt: Option<Vec<Value>> = try { enumerable_set(m, dom_v)? } catch { EvalError { .. } => .None }
+    let items: Vec<Value> = match items_opt {
+        .Some(xs) => xs,
+        .None => return QuantFast.Fallback(env),
+    }
+    let cur = env
+    let base_locals = cur.locals.len()
+    let base_oplocals = cur.oplocals.len()
+    let base_aliases = cur.aliases.len()
+    let base_depth = cur.depth
+    if items.len() == 0 {
+        let res = if kind is .Forall { true } else { false }
+        return QuantFast.Done(outcome(Value.Bool(res), cur))
+    }
+    if kind is .Exists {
+        let found = false
+        for item in move items {
+            if !found {
+                cur.locals.truncate(base_locals)
+                cur.oplocals.truncate(base_oplocals)
+                cur.aliases.truncate(base_aliases)
+                cur.depth = base_depth
+                push_bound_item(mut cur, bname.clone(), item)
+                let fast: Option<bool> = try { eval_pure_bool_fast(m, body, mut cur)? } catch { EvalError { .. } => .None }
+                match fast {
+                    .Some(true) => { found = true },
+                    .Some(false) => (),
+                    .None => {
+                        cur.locals.truncate(base_locals)
+                        cur.oplocals.truncate(base_oplocals)
+                        cur.aliases.truncate(base_aliases)
+                        cur.depth = base_depth
+                        return QuantFast.Fallback(cur)
+                    },
+                }
+            }
+        }
+        if !found {
+            cur.locals.truncate(base_locals)
+            cur.oplocals.truncate(base_oplocals)
+            cur.aliases.truncate(base_aliases)
+            cur.depth = base_depth
+            return QuantFast.Done(outcome(Value.Bool(false), cur))
+        }
+        return QuantFast.Done(outcome(Value.Bool(true), cur))
+    }
+    let all = true
+    for item in move items {
+        if all {
+            cur.locals.truncate(base_locals)
+            cur.oplocals.truncate(base_oplocals)
+            cur.aliases.truncate(base_aliases)
+            cur.depth = base_depth
+            push_bound_item(mut cur, bname.clone(), item)
+            let fast: Option<bool> = try { eval_pure_bool_fast(m, body, mut cur)? } catch { EvalError { .. } => .None }
+            match fast {
+                .Some(true) => (),
+                .Some(false) => { all = false },
+                .None => {
+                    cur.locals.truncate(base_locals)
+                    cur.oplocals.truncate(base_oplocals)
+                    cur.aliases.truncate(base_aliases)
+                    cur.depth = base_depth
+                    return QuantFast.Fallback(cur)
+                },
+            }
+        }
+    }
+    cur.locals.truncate(base_locals)
+    cur.oplocals.truncate(base_oplocals)
+    cur.aliases.truncate(base_aliases)
+    cur.depth = base_depth
+    QuantFast.Done(outcome(Value.Bool(all), cur))
+}
+
 priv fn eval_quant_raw(m: view Module, kind: QuantKind, binders: view Vec<Binder>, body: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+    if binders.len() == 1 {
+        let e = match eval_quant_single_pure_fast(m, kind, binders[0].name.clone(), binders[0].domain, body, env) {
+            QuantFast.Done(outs) => return outs,
+            QuantFast.Fallback(e) => e,
+        };
+        return eval_quant_raw_general(m, kind, binders, body, move e)?
+    }
+    eval_quant_raw_general(m, kind, binders, body, move env)?
+}
+
+priv fn eval_quant_raw_general(m: view Module, kind: QuantKind, binders: view Vec<Binder>, body: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     if binders.len() > 1 {
         for i in 0..binders.len() {
             let dv: Option<Value> = match fast_operand_value(m, env, binders[i].domain) {
