@@ -5862,20 +5862,23 @@ priv fn set_member(m: view Module, elem: view Value, setv: view Value) -> bool f
     match setv {
         Value.Set(items) => {
             if is_overridden_set(elem) {
-                for it0 in items.clone() {
+                for i in 0..items.len() {
+                    let it0 = items[i]
                     if is_overridden_set(it0) && override_cmp_compatible(elem, it0) && value_eq(elem, it0) {
                         return true
                     }
                 }
-                for it0 in items.clone() {
+                for i in 0..items.len() {
+                    let it0 = items[i]
                     if override_cmp_mismatch(elem, it0) {
-                        let _ = override_cmp_guard(elem.to_owned(), it0.clone())?
+                        let _ = override_cmp_guard(elem.clone(), it0.clone())?
                     }
                 }
             } else {
-                for it0 in items.clone() {
+                for i in 0..items.len() {
+                    let it0 = items[i]
                     if override_cmp_mismatch(elem, it0) {
-                        let _ = override_cmp_guard(elem.to_owned(), it0.clone())?
+                        let _ = override_cmp_guard(elem.clone(), it0.clone())?
                     }
                 }
             }
@@ -5920,11 +5923,13 @@ priv fn set_member(m: view Module, elem: view Value, setv: view Value) -> bool f
             let found = false
             for i in 0..items.len() {
                 if need_force {
-                    let xv = match items[i] {
-                        Value.LazyFunc(_, _, _, _, _, _) | Value.Thunk(_) => force_value(m, items[i].clone())?,
-                        _ => items[i].clone(),
+                    if items[i] is Value.LazyFunc(_, _, _, _, _, _) || items[i] is Value.Thunk(_) {
+                        let xv = force_value(m, items[i].clone())?
+                        if value_eq(xv, ev) { found = true; break }
+                    } else if value_eq(items[i], ev) {
+                        found = true
+                        break
                     }
-                    if value_eq(xv, ev) { found = true; break }
                 } else if value_eq(items[i], elem) {
                     found = true
                     break
@@ -14133,89 +14138,126 @@ priv fn value_compact(v: view Value, depth: u64) -> bool {
     }
 }
 
+priv fn force_lazy_func(m: view Module, items: Vec<Value>, name: str, body: Expr, move cap: Env, ovs: view Vec<(Value, Value)>) -> Value fails { EvalError } {
+    let pairs: Vec<(Value, Value)> = Vec.with_capacity(items.len())
+    let ecur = cap
+    let base_l = ecur.locals.len()
+    let simple_name = !name.contains(",")
+    if simple_name && items.len() > 0 {
+        ecur.locals.push((name.clone(), items[0].clone()))
+    }
+    let ki: u64 = 0
+    for key in items {
+        let found: Option<Value> = .None
+        for i in 0..ovs.len() {
+            if value_eq(ovs[i].0, key) { found = .Some(ovs[i].1.clone()) }
+        }
+        let val = match found {
+            .Some(v) => v,
+            .None => {
+                if simple_name {
+                    if ki == 0 {
+                        ecur.locals[base_l].1 = key.clone()
+                    } else {
+                        ecur.locals.truncate(base_l)
+                        ecur.locals.push((name.clone(), key.clone()))
+                    }
+                } else {
+                    ecur.locals.truncate(base_l)
+                    push_bound_item(mut ecur, name.clone(), key.clone())
+                }
+                let fast_v: Option<Value> = try {
+                    .Some(eval_value_scoped(m, body, mut ecur)?)
+                } catch {
+                    NotPure { .. } => .None,
+                    EvalError { .. } => .None,
+                }
+                match fast_v {
+                    .Some(fv) => fv,
+                    .None => {
+                        ecur.locals.truncate(base_l)
+                        if simple_name {
+                            ecur.locals.push((name.clone(), key.clone()))
+                        } else {
+                            push_bound_item(mut ecur, name.clone(), key.clone())
+                        }
+                        let o = eval_single(m, body.clone(), ecur)?
+                        ecur = o.env
+                        o.value
+                    },
+                }
+            },
+        }
+        pairs.push((key.clone(), force_value(m, move val)?))
+        ki += 1
+    }
+    make_func(pairs)
+}
+
 pub fn force_value(m: view Module, move v: Value) -> Value fails { EvalError } {
     if !value_has_lazy(v) {
         return v
     }
     match v {
         Value.LazyFunc(dom, name, body, cap, ovs, lk) => {
-            match enumerable_set(m, dom.clone())? {
-                .Some(items) => {
-                    let pairs: Vec<(Value, Value)> = []
-                    let ecur = cap
-                    let base_l = ecur.locals.len()
-                    for key in items {
-                        let found: Option<Value> = .None
-                        for i in 0..ovs.len() {
-                            if value_eq(ovs[i].0, key) { found = .Some(ovs[i].1.clone()) }
-                        }
-                        let val = match found {
-                            .Some(v) => v,
-                            .None => {
-                                if !set_member(m, key.clone(), dom.clone())? {
-                                    fail EvalError { message: "function application: key not in domain" }
-                                }
-                                ecur.locals.truncate(base_l)
-                                push_bound_item(mut ecur, name.clone(), key.clone())
-                                let fast_v: Option<Value> = try {
-                                    .Some(eval_value_scoped(m, body.clone(), mut ecur)?)
-                                } catch {
-                                    NotPure { .. } => .None,
-                                    EvalError { .. } => .None,
-                                }
-                                match fast_v {
-                                    .Some(fv) => fv,
-                                    .None => {
-                                        let o = eval_single(m, body.clone(), ecur)?
-                                        ecur = o.env
-                                        o.value
-                                    },
-                                }
-                            },
-                        }
-                        pairs.push((key.clone(), force_value(m, move val)?))
-                    }
-                    make_func(pairs)
-                },
-                .None => Value.LazyFunc(dom, name, body, cap, ovs, lk),
+            let is_set = match dom {
+                Value.Set(_) => true,
+                _ => false,
+            }
+            if is_set {
+                let items = match move dom {
+                    Value.Set(xs) => xs,
+                    _ => [],
+                }
+                force_lazy_func(m, items, name, body, cap, ovs)?
+            } else {
+                match enumerable_set(m, dom.clone())? {
+                    .Some(items) => force_lazy_func(m, items, name, body, cap, ovs)?,
+                    .None => Value.LazyFunc(dom, name, body, cap, ovs, lk),
+                }
             }
         },
         Value.Tuple(items) => {
-            let out: Vec<Value> = []
+            let out: Vec<Value> = Vec.with_capacity(items.len())
             for i in 0..items.len() {
-                let fx = if value_has_lazy(items[i]) { force_value(m, items[i].clone())? } else { items[i].clone() }
+                let cur = std.mem.replace(mut items[i], Value.Int(0))
+                let fx = if value_has_lazy(cur) { force_value(m, cur)? } else { cur }
                 out.push(fx)
             }
             Value.Tuple(out)
         },
         Value.Seq(items) => {
-            let out: Vec<Value> = []
+            let out: Vec<Value> = Vec.with_capacity(items.len())
             for i in 0..items.len() {
-                let fx = if value_has_lazy(items[i]) { force_value(m, items[i].clone())? } else { items[i].clone() }
+                let cur = std.mem.replace(mut items[i], Value.Int(0))
+                let fx = if value_has_lazy(cur) { force_value(m, cur)? } else { cur }
                 out.push(fx)
             }
             Value.Seq(out)
         },
         Value.Set(items) => {
-            let out: Vec<Value> = []
+            let out: Vec<Value> = Vec.with_capacity(items.len())
             for i in 0..items.len() {
-                let fx = if value_has_lazy(items[i]) { force_value(m, items[i].clone())? } else { items[i].clone() }
+                let cur = std.mem.replace(mut items[i], Value.Int(0))
+                let fx = if value_has_lazy(cur) { force_value(m, cur)? } else { cur }
                 out.push(fx)
             }
             make_set(out)
         },
         Value.Rec(fields) => {
-            let out: Vec<(str, Value)> = []
+            let out: Vec<(str, Value)> = Vec.with_capacity(fields.len())
             for i in 0..fields.len() {
-                let fx = if value_has_lazy(fields[i].1) { force_value(m, fields[i].1.clone())? } else { fields[i].1.clone() }
+                let cur = std.mem.replace(mut fields[i].1, Value.Int(0))
+                let fx = if value_has_lazy(cur) { force_value(m, cur)? } else { cur }
                 out.push((fields[i].0.clone(), fx))
             }
             make_rec(out)
         },
         Value.Func(pairs) => {
-            let out: Vec<(Value, Value)> = []
+            let out: Vec<(Value, Value)> = Vec.with_capacity(pairs.len())
             for i in 0..pairs.len() {
-                let fx = if value_has_lazy(pairs[i].1) { force_value(m, pairs[i].1.clone())? } else { pairs[i].1.clone() }
+                let cur = std.mem.replace(mut pairs[i].1, Value.Int(0))
+                let fx = if value_has_lazy(cur) { force_value(m, cur)? } else { cur }
                 out.push((pairs[i].0.clone(), fx))
             }
             make_func(out)
@@ -14455,6 +14497,16 @@ priv fn eval_value_ro(m: view Module, e: view Expr, env: view Env, depth: u64) -
                 }
             }
             .Some(VRef.Own(make_rec(vals)))
+        },
+        Expr.OpCall(name, args) => {
+            if (name == "__JUNC_AND__" || name == "__JUNC_OR__") && args.len() >= 1 {
+                match fast_bool_view(m, env, e) {
+                    .Some(b) => .Some(VRef.Own(Value.Bool(b))),
+                    .None => .None,
+                }
+            } else {
+                .None
+            }
         },
         Expr.Binary(op, left, right) => {
             match binop_alias_def(m, op) {
