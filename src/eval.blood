@@ -1119,6 +1119,24 @@ priv fn fast_operand_view(m: view Module, env: view Env, e: view Expr) -> Option
     }
 }
 
+priv fn fast_chain_view(m: view Module, env: view Env, e: view Expr) -> Option<view Value> {
+    match fast_operand_view(m, env, e) {
+        .Some(v) => return .Some(v),
+        .None => (),
+    }
+    match e {
+        Expr.Field(base, name) => match fast_chain_view(m, env, base) {
+            .Some(bv) => fast_field_view(bv, name),
+            .None => .None,
+        },
+        Expr.Apply(f, args) => match fast_chain_view(m, env, f) {
+            .Some(fv) => fast_index_args_view(fv, m, env, args),
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
 priv fn fast_equal_exprs(m: view Module, env: view Env, l: view Expr, r: view Expr) -> Option<bool> {
     match l {
         Expr.Int(n) => match fast_operand_view(m, env, r) {
@@ -3536,7 +3554,18 @@ priv fn eval_let_eager(m: view Module, defs: view Vec<(str, Vec<str>, Expr)>, bo
             _ => {
                 match eval_value_ro(m, d.2, env, 0) {
                     .Some(v) => env.locals.push((d.0.clone(), vref_take(v))),
-                    .None => { ok = false; break },
+                    .None => {
+                        let fv: Option<Value> = try {
+                            .Some(eval_value_scoped(m, d.2, mut env)?)
+                        } catch {
+                            NotPure { .. } => .None,
+                            EvalError { .. } => .None,
+                        }
+                        match fv {
+                            .Some(v) => env.locals.push((d.0.clone(), v)),
+                            .None => { ok = false; break },
+                        }
+                    },
                 }
             },
         }
@@ -8880,6 +8909,19 @@ priv fn resolve_selector_expr(m: view Module, e: view Expr, depth: u64) -> Optio
     }
 }
 
+priv fn eval_plan_slot_action(m: view Module, idx: u64, args: view Vec<Expr>, move env: Env) -> Vec<Outcome> fails { EvalError } {
+    if idx < m.defs.len() && idx < m.plan_body.len() && idx < m.plan_fg.len() && m.plan_fg[idx] && idx < m.plan_gd.len() && !m.plan_gd[idx] && idx < m.plan_fg_v.len() {
+        let cname = m.defs[idx].name.clone()
+        if op_local_lookup(env, cname) is .None {
+            if fast_guard_status(m, env, args, m.plan_fg_v[idx]) == 1 {
+                return eval_compiled_action(m, idx, args, env)?
+            }
+        }
+    }
+    let cname = m.defs[idx].name.clone()
+    eval_op_call(m, cname, args, move env)?
+}
+
 priv fn eval_compiled_action(m: view Module, idx: u64, args: view Vec<Expr>, move env: Env) -> Vec<Outcome> fails { EvalError } {
     if args.len() != 1 || idx >= m.defs.len() || idx >= m.plan_body.len() {
         return eval_op_call_generic(m, m.defs[idx].name.clone(), args, move env)?
@@ -9112,7 +9154,7 @@ priv fn eval_op_call(m: view Module, name: str, args: view Vec<Expr>, move env: 
                                 if slots.len() == 0 { return outcome(Value.Bool(false), move env) }
                                 if slots.len() == 1 {
                                     let cname = m.defs[slots[0]].name.clone()
-                                    let sub = eval_op_call(m, cname, args, move env)?
+                                    let sub = eval_plan_slot_action(m, slots[0], args, move env)?
                                     let outs: Vec<Outcome> = []
                                     let fenv: Option<Env> = .None
                                     for o in move sub {
@@ -9129,8 +9171,7 @@ priv fn eval_op_call(m: view Module, name: str, args: view Vec<Expr>, move env: 
                                 }
                                 let outs: Vec<Outcome> = []
                                 for si in slots {
-                                    let cname = m.defs[si].name.clone()
-                                    let sub = eval_op_call(m, cname, args, env.clone())?
+                                    let sub = eval_plan_slot_action(m, si, args, env.clone())?
                                     for o in move sub {
                                         match o.value {
                                             Value.Bool(true) => outs.push(o),
@@ -14116,9 +14157,20 @@ pub fn force_value(m: view Module, move v: Value) -> Value fails { EvalError } {
                                 }
                                 ecur.locals.truncate(base_l)
                                 push_bound_item(mut ecur, name.clone(), key.clone())
-                                let o = eval_single(m, body.clone(), ecur)?
-                                ecur = o.env
-                                o.value
+                                let fast_v: Option<Value> = try {
+                                    .Some(eval_value_scoped(m, body.clone(), mut ecur)?)
+                                } catch {
+                                    NotPure { .. } => .None,
+                                    EvalError { .. } => .None,
+                                }
+                                match fast_v {
+                                    .Some(fv) => fv,
+                                    .None => {
+                                        let o = eval_single(m, body.clone(), ecur)?
+                                        ecur = o.env
+                                        o.value
+                                    },
+                                }
                             },
                         }
                         pairs.push((key.clone(), force_value(m, move val)?))
@@ -14207,6 +14259,13 @@ priv fn vref_bool(v: view VRef) -> Option<bool> {
 
 priv fn eval_value_ro(m: view Module, e: view Expr, env: view Env, depth: u64) -> Option<VRef> {
     if depth > 64 { return .None }
+    match e {
+        Expr.Field(_, _) | Expr.Apply(_, _) => match fast_chain_view(m, env, e) {
+            .Some(v) => return .Some(VRef.Ref(v)),
+            .None => (),
+        },
+        _ => (),
+    }
     match e {
         Expr.Int(n) => .Some(VRef.Own(Value.Int(n))),
         Expr.Bool(b) => .Some(VRef.Own(Value.Bool(b))),
@@ -14751,6 +14810,10 @@ priv fn eval_value_walk(m: view Module, e: view Expr, mut env: Env) -> Value fai
             }
         },
         Expr.Field(base, name) => {
+            match fast_chain_view(m, env, e) {
+                .Some(fv) => return fv.to_owned(),
+                .None => (),
+            }
             match base {
                 Expr.Var(vn) => {
                     if !has_local(env, vn) && !op_local_has(env, vn) {
@@ -14784,6 +14847,10 @@ priv fn eval_value_walk(m: view Module, e: view Expr, mut env: Env) -> Value fai
             }
         },
         Expr.Apply(f, args) => {
+            match fast_chain_view(m, env, e) {
+                .Some(fv) => return fv.to_owned(),
+                .None => (),
+            }
             match f {
                 Expr.Var(fn_) => {
                     if !has_local(env, fn_) && !op_local_has(env, fn_) && env.vars.contains(fn_) {
@@ -15266,6 +15333,10 @@ priv fn eval_value_walk(m: view Module, e: view Expr, mut env: Env) -> Value fai
                 },
                 BinOp.Add | BinOp.Sub | BinOp.Mul | BinOp.Div | BinOp.Mod
                 | BinOp.Lt | BinOp.Le | BinOp.Gt | BinOp.Ge => {
+                    match fast_binop_operands(m, env, op, left, right) {
+                        .Some(v) => return v,
+                        .None => (),
+                    }
                     let a = match eval_value_walk(m, left, mut env)? {
                         Value.Int(n) => n,
                         _ => fail EvalError { message: "arithmetic requires integers" },
@@ -19686,7 +19757,8 @@ priv fn eval_set_filter(m: view Module, binders: view Vec<Binder>, body: view Ex
                 for nm in bnames { lnames.push(nm.clone()) }
                 let pure = expr_pure_local(body, lnames, 0)
                 let cur = dom.env
-                let saved_next = if pure { Map.new() } else { cur.next.clone() }
+                let need_next_save = if pure { false } else { expr_binds_next(m, body, 0) }
+                let saved_next = if need_next_save { cur.next.clone() } else { Map.new() }
                 let need_vars_save = if pure { false } else { expr_may_assign_unbound(m, env, body, 0) }
                 let saved_vars = if need_vars_save { cur.vars.clone() } else { Map.new() }
                 let saved_var_len = cur.vars.len()
@@ -19698,7 +19770,7 @@ priv fn eval_set_filter(m: view Module, binders: view Vec<Binder>, body: view Ex
                         if need_vars_save && cur.vars.len() != saved_var_len { cur.vars = saved_vars.clone() }
                         cur.oplocals.truncate(saved_oplocals)
                         cur.aliases.truncate(saved_aliases)
-                        cur.next = saved_next.clone()
+                        if need_next_save { cur.next = saved_next.clone() }
                     }
                     cur.locals.truncate(base_locals)
                     if comma {
@@ -19725,10 +19797,22 @@ priv fn eval_set_filter(m: view Module, binders: view Vec<Binder>, body: view Ex
                             },
                         }
                     } else {
-                        try { eval_single(m, body, move cur)? } catch {
-                            EvalError { .. } => {
-                                cur = env.clone()
-                                Outcome { value: Value.Bool(false), env: cur }
+                        let fast_b: Option<bool> = try {
+                            match eval_value_scoped(m, body, mut cur)? {
+                                Value.Bool(b) => .Some(b),
+                                _ => .None,
+                            }
+                        } catch {
+                            NotPure { .. } => .None,
+                            EvalError { .. } => .None,
+                        }
+                        match fast_b {
+                            .Some(fb) => Outcome { value: Value.Bool(fb), env: cur },
+                            .None => try { eval_single(m, body, move cur)? } catch {
+                                EvalError { .. } => {
+                                    cur = env.clone()
+                                    Outcome { value: Value.Bool(false), env: cur }
+                                },
                             },
                         }
                     }
@@ -19990,9 +20074,23 @@ priv fn multi_binder_body(syn: str, binders: view Vec<Binder>, body: view Expr) 
 priv fn eval_update_value(m: view Module, e: view Expr, move old: Value, move env: Env) -> (Value, Env) fails { EvalError } {
     let base_len = env.locals.len()
     env.locals.push(("@", old))
-    let o = eval_single(m, e, env)?
-    o.env.locals.truncate(base_len)
-    (o.value, o.env)
+    let fast_v: Option<Value> = try {
+        .Some(eval_value_scoped(m, e, mut env)?)
+    } catch {
+        NotPure { .. } => .None,
+        EvalError { .. } => .None,
+    }
+    match fast_v {
+        .Some(v) => {
+            env.locals.truncate(base_len)
+            (v, env)
+        },
+        .None => {
+            let o = eval_single(m, e, env)?
+            o.env.locals.truncate(base_len)
+            (o.value, o.env)
+        },
+    }
 }
 
 priv fn apply_path(move base: Value, path: view Vec<ExceptPath>, pi: u64, value_expr: view Expr, m: view Module, move env: Env) -> (Value, Env) fails { EvalError } {
@@ -20008,17 +20106,28 @@ priv fn apply_path(move base: Value, path: view Vec<ExceptPath>, pi: u64, value_
             let ce = ko.env
             match base {
                 Value.LazyFunc(dom, bname, body, cap, ovs, lk) => {
-                    let updated: Vec<(Value, Value)> = []
-                    for p in ovs.clone() { updated.push(p.clone()) }
-                    let base_f = Value.LazyFunc(dom.clone(), bname.clone(), body.clone(), cap.clone(), ovs.clone(), lk.clone())
                     if !set_member(m, key.clone(), dom.clone())? {
-                        return (base_f, ce)
+                        return (Value.LazyFunc(dom, bname, body, cap, ovs, lk), ce)
                     }
-                    let old_v = apply_func_value(m, base_f, key.clone(), ce)?
+                    let old_idx: i64 = -1
+                    for i in 0..ovs.len() {
+                        if old_idx < 0 && value_eq(ovs[i].0, key) { old_idx = i.to_i64() }
+                    }
+                    let old_v = if old_idx >= 0 {
+                        ovs[old_idx.to_u64()].1.clone()
+                    } else {
+                        let e2 = bind_binder(cap.clone(), bname.clone(), key.clone())
+                        let o = eval_single(m, body.clone(), e2)?
+                        o.value
+                    }
                     let (new_v, ce2) = apply_path(old_v, path, pi + 1, value_expr, m, ce)?
-                    updated.push((key.clone(), new_v))
-                    let lk2 = "fn_ex:${lk}:${ovs_digest(updated)}"
-                    (Value.LazyFunc(dom, bname, body, cap, updated, lk2), ce2)
+                    if old_idx >= 0 {
+                        ovs[old_idx.to_u64()].1 = new_v
+                    } else {
+                        ovs.push((key.clone(), new_v))
+                    }
+                    let lk2 = "fn_ex:${lk}:${ovs_digest(ovs)}"
+                    (Value.LazyFunc(dom, bname, body, cap, ovs, lk2), ce2)
                 },
                 Value.ConstFunc(dom, cv) => {
                     let updated: Vec<(Value, Value)> = []
@@ -20141,17 +20250,28 @@ priv fn apply_path(move base: Value, path: view Vec<ExceptPath>, pi: u64, value_
             },
             Value.LazyFunc(dom, bname, body, cap, ovs, lk) => {
                 let key = Value.Str(name.clone(), 0)
-                let base_f = Value.LazyFunc(dom.clone(), bname.clone(), body.clone(), cap.clone(), ovs.clone(), lk.clone())
                 if !set_member(m, key.clone(), dom.clone())? {
-                    return (base_f, cur_env)
+                    return (Value.LazyFunc(dom, bname, body, cap, ovs, lk), cur_env)
                 }
-                let updated: Vec<(Value, Value)> = []
-                for p in ovs.clone() { updated.push(p.clone()) }
-                let old_v = apply_func_value(m, base_f, key.clone(), cur_env)?
+                let old_idx: i64 = -1
+                for i in 0..ovs.len() {
+                    if old_idx < 0 && value_eq(ovs[i].0, key) { old_idx = i.to_i64() }
+                }
+                let old_v = if old_idx >= 0 {
+                    ovs[old_idx.to_u64()].1.clone()
+                } else {
+                    let e2 = bind_binder(cap.clone(), bname.clone(), key.clone())
+                    let o = eval_single(m, body.clone(), e2)?
+                    o.value
+                }
                 let (new_v, ce2) = apply_path(old_v, path, pi + 1, value_expr, m, cur_env)?
-                updated.push((key.clone(), new_v))
-                let lk2 = "fn_ex:${lk}:${ovs_digest(updated)}"
-                (Value.LazyFunc(dom, bname, body, cap, updated, lk2), ce2)
+                if old_idx >= 0 {
+                    ovs[old_idx.to_u64()].1 = new_v
+                } else {
+                    ovs.push((key.clone(), new_v))
+                }
+                let lk2 = "fn_ex:${lk}:${ovs_digest(ovs)}"
+                (Value.LazyFunc(dom, bname, body, cap, ovs, lk2), ce2)
             },
             Value.ConstFunc(dom, cv) => {
                 let key = Value.Str(name.clone(), 0)
