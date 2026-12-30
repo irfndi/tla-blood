@@ -9,6 +9,68 @@ pub enum RecName {
     Raw(str)
 }
 
+/// Append-only arena of canonical state values. A state holds `u32` indices
+/// into this table instead of owned `Value` trees, so cloning a state copies
+/// two small vectors and building an environment borrows the values in place.
+/// Equal values are interned by their canonical scan hash so shared subtrees
+/// and unchanged state variables stay one node.
+pub struct ValueArena {
+    pub nodes: Vec<Value> = []
+    pub index: Map<u64, Vec<u32>> = Map.new()
+    pub hashes: Vec<u64> = []
+    pub has_toks: Vec<bool> = []
+}
+
+pub const NO_ARENA_REF: u32 = 4294967295u32
+
+pub fn ValueArena.new() -> ValueArena {
+    ValueArena {}
+}
+
+@inline(always)
+pub fn arena_value(m: view Module, id: u32) -> view Value {
+    m.arena.nodes[id.to_u64()]
+}
+
+pub fn arena_intern(mut m: Module, move v: Value, h: u64, has_tok: bool) -> u32 {
+    let found = false
+    let fid: u32 = 0
+    match m.arena.index.lookup(h.clone()) {
+        .Some(bucket) => {
+            let i = 0
+            while i < bucket.len() && !found {
+                let id = bucket[i]
+                if value_eq(m, m.arena.nodes[id.to_u64()], v) {
+                    found = true
+                    fid = id
+                }
+                i += 1
+            }
+        },
+        .None => (),
+    }
+    if found {
+        return fid
+    }
+    let id = m.arena.nodes.len().to_u32()
+    m.arena.nodes.push(v)
+    m.arena.hashes.push(h)
+    m.arena.has_toks.push(has_tok)
+    match m.arena.index.lookup(h.clone()) {
+        .Some(bucket) => {
+            let b2 = bucket.clone()
+            b2.push(id)
+            m.arena.index.insert(h, b2)
+        },
+        .None => {
+            let b: Vec<u32> = []
+            b.push(id)
+            m.arena.index.insert(h, b)
+        },
+    }
+    id
+}
+
 pub enum Value {
     Int(i64)
     Bool(bool)
