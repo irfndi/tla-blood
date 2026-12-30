@@ -3450,3 +3450,11 @@ def wave37_overridden_value_comparison_semantics():
 if __name__ == '__main__':
     sys.exit(main())
 
+
+
+@case
+def wave37_compiled_action_plans():
+    r, d = check_counts(SPEC_DIR / 'Wave37CompiledAction.tla',
+                        {'status': 'ok', 'generated': 11, 'distinct': 6},
+                        ['--cfg', str(SPEC_DIR / 'Wave37CompiledAction.cfg')])
+    assert r.returncode == 0, (r.returncode, d)

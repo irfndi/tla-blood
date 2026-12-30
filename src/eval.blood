@@ -2712,6 +2712,74 @@ priv fn analyze_fast_guard(m: view Module, body: view Expr, param: str) -> Optio
     .Some(atom)
 }
 
+priv fn guard_atom_matches(m: view Module, e: view Expr, param: str, plan: view Value) -> bool {
+    let vn = ""
+    let kind: i64 = 0
+    let lit: Option<view Value> = .None
+    match plan {
+        Value.Tuple(items) => if items.len() == 3 {
+            match items[0] {
+                Value.Str(v0, _) => vn = v0.clone(),
+                _ => return false,
+            }
+            match items[1] {
+                Value.Int(k) => kind = k,
+                _ => return false,
+            }
+            lit = .Some(items[2])
+        } else { return false },
+        _ => return false,
+    }
+    let lv = match lit { .Some(v) => v, .None => return false }
+    match fast_guard_atom(m, e, param) {
+        .Some(atom) => {
+            if atom.0 != vn || atom.1 != kind { return false }
+            value_eq(atom.2, lv)
+        },
+        .None => false,
+    }
+}
+
+/// Replace the compiled leading guard conjunct with `true` in place. Keeping
+/// the conjunction shape matters: the evaluator's single-outcome analysis is
+/// shape sensitive, so dropping the conjunct can duplicate sibling outcomes.
+priv fn strip_leading_guard(m: view Module, e: view Expr, param: str, plan: view Value) -> Option<Expr> {
+    match e {
+        Expr.Let(defs, inner) => match strip_leading_guard(m, inner, param, plan) {
+            .Some(b) => .Some(Expr.Let(defs.clone(), b)),
+            .None => .None,
+        },
+        Expr.Binary(BinOp.And, l, r) => {
+            if guard_atom_matches(m, l, param, plan) {
+                return .Some(Expr.Binary(BinOp.And, Expr.Bool(true), r.clone()))
+            }
+            match strip_leading_guard(m, l, param, plan) {
+                .Some(l2) => .Some(Expr.Binary(BinOp.And, l2, r.clone())),
+                .None => .None,
+            }
+        },
+        Expr.OpCall(nm, args) => {
+            if nm == "__JUNC_AND__" && args.len() >= 1 {
+                let rest: Vec<Expr> = []
+                if guard_atom_matches(m, args[0], param, plan) {
+                    rest.push(Expr.Bool(true))
+                } else {
+                    match strip_leading_guard(m, args[0], param, plan) {
+                        .Some(b0) => rest.push(b0),
+                        .None => return .None,
+                    }
+                }
+                for i in 1..args.len() { rest.push(args[i].clone()) }
+                return .Some(Expr.OpCall(nm.clone(), rest))
+            }
+            if guard_atom_matches(m, e, param, plan) { .Some(Expr.Bool(true)) } else { .None }
+        },
+        _ => {
+            if guard_atom_matches(m, e, param, plan) { .Some(Expr.Bool(true)) } else { .None }
+        },
+    }
+}
+
 /// Build fast-guard tables for one-parameter operators whose leading conjunct
 /// is a pure equality/membership guard over a state function and the parameter.
 pub fn with_fast_guards(move m: Module) -> Module {
@@ -2840,6 +2908,17 @@ pub fn with_fast_guards(move m: Module) -> Module {
             }
         }
     }
+    let pbodies: Vec<Expr> = []
+    for i in 0..m.defs.len() {
+        if fg_flags[i] && i < fg_vals.len() && m.defs[i].params.len() == 1 {
+            match strip_leading_guard(m, m.defs[i].body, m.defs[i].params[0].clone(), fg_vals[i]) {
+                .Some(b) => pbodies.push(b),
+                .None => pbodies.push(m.defs[i].body.clone()),
+            }
+        } else {
+            pbodies.push(m.defs[i].body.clone())
+        }
+    }
     m.plan_fg_v = fg_vals
     m.plan_gd_v = gd_vals
     let bn_flags: Vec<bool> = []
@@ -2864,6 +2943,7 @@ pub fn with_fast_guards(move m: Module) -> Module {
     }
     m.plan_fg = fg_flags
     m.plan_gd = gd_flags
+    m.plan_body = pbodies
     m.def_has_prime = cp_flags
     m.def_writes_next = compute_writes_next_flags(m)
     m.def_single = compute_single_flags(m)
@@ -3189,6 +3269,7 @@ priv fn resolve_simple_arg_view(m: view Module, env: view Env, args: view Vec<Ex
 priv fn bsearch_pairs(pairs: view Vec<(Value, Value)>, key: view Value) -> Option<i64> {
     match key {
         Value.Int(_) | Value.Bool(_) => (),
+        Value.Str(_, tk) => if tk == 0 { return .None },
         _ => return .None,
     }
     let n = pairs.len().to_i64()
@@ -3215,7 +3296,10 @@ priv fn bsearch_pairs(pairs: view Vec<(Value, Value)>, key: view Value) -> Optio
             .Equal => return .Some(mid),
         }
     }
-    .Some(-1)
+    match key {
+        Value.Str(_, _) => .None,
+        _ => .Some(-1),
+    }
 }
 
 priv fn bsearch_pairs_int(pairs: view Vec<(Value, Value)>, k: i64) -> Option<i64> {
@@ -3327,13 +3411,18 @@ priv fn disjunction_plan_slots(m: view Module, plan: view Value, args: view Vec<
     .Some(slots)
 }
 priv fn fast_guard_false_at(m: view Module, env: view Env, args: view Vec<Expr>, plan: view Value) -> bool {
-    if args.len() != 1 { return false }
+    fast_guard_status(m, env, args, plan) == 2
+}
+
+/// Compiled guard evaluation: 0 unknown, 1 provably true, 2 provably false.
+priv fn fast_guard_status(m: view Module, env: view Env, args: view Vec<Expr>, plan: view Value) -> i64 {
+    if args.len() != 1 { return 0 }
     let arg_val: view Value = match args[0] {
         Expr.Var(an) => match fast_lookup_var_view(m, env, an) {
             .Some(v) => v,
-            .None => return false,
+            .None => return 0,
         },
-        _ => return false,
+        _ => return 0,
     }
     let vname = ""
     let kind: i64 = 0
@@ -3342,50 +3431,50 @@ priv fn fast_guard_false_at(m: view Module, env: view Env, args: view Vec<Expr>,
         Value.Tuple(items) => if items.len() == 3 {
             match items[0] {
                 Value.Str(vn, _) => { vname = vn.clone() },
-                _ => return false,
+                _ => return 0,
             }
             match items[1] {
                 Value.Int(k) => { kind = k },
-                _ => return false,
+                _ => return 0,
             }
             lit = .Some(items[2])
-        } else { return false },
-        _ => return false,
+        } else { return 0 },
+        _ => return 0,
     }
     if local_index(env, vname) is .Some(_) || op_local_has(env, vname) {
-        return false
+        return 0
     }
     let fv: view Value = match env.vars.get_view_str(vname) {
         .Some(v) => v,
-        .None => return false,
+        .None => return 0,
     }
     let entry: view Value = match fv {
         Value.Func(pairs) => match func_lookup_view(pairs, arg_val) {
             .Some(v) => v,
-            .None => return false,
+            .None => return 0,
         },
-        _ => return false,
+        _ => return 0,
     }
     let lv = match lit {
         .Some(v) => v,
-        .None => return false,
+        .None => return 0,
     }
     if value_has_lazy(entry) || value_has_lazy(lv) {
-        return false
+        return 0
     }
     if kind == 0 {
-        !value_eq(entry, lv)
+        if value_eq(entry, lv) { 1 } else { 2 }
     } else if kind == 1 {
-        value_eq(entry, lv)
+        if value_eq(entry, lv) { 2 } else { 1 }
     } else {
         match lv {
             Value.Set(xs) => {
                 for x in xs {
-                    if value_eq(entry, x) { return false }
+                    if value_eq(entry, x) { return 1 }
                 }
-                true
+                2
             },
-            _ => false,
+            _ => 0,
         }
     }
 }
@@ -6463,7 +6552,7 @@ priv fn eval_let_module(m: view Module, defs: Vec<(str, Vec<str>, Expr)>, body: 
             }
         }
     }
-    let extended = Module { name: m.name.clone(), vars: m.vars.clone(), var_index: m.var_index.clone(), defs: local_defs, extends: [], instances: [], constants: m.constants.clone(), intern_marks: m.intern_marks.clone(), index: idx, tok_index: m.tok_index.clone(), assumes: m.assumes.clone(), binop_aliases: m.binop_aliases.clone(), plan_fg: m.plan_fg.clone(), plan_gd: m.plan_gd.clone(), plan_fg_v: m.plan_fg_v.clone(), plan_gd_v: m.plan_gd_v.clone(), def_binds_next: m.def_binds_next.clone(), def_has_prime: m.def_has_prime.clone(), def_single: m.def_single.clone() }
+    let extended = Module { name: m.name.clone(), vars: m.vars.clone(), var_index: m.var_index.clone(), defs: local_defs, extends: [], instances: [], constants: m.constants.clone(), intern_marks: m.intern_marks.clone(), index: idx, tok_index: m.tok_index.clone(), assumes: m.assumes.clone(), binop_aliases: m.binop_aliases.clone(), plan_fg: m.plan_fg.clone(), plan_gd: m.plan_gd.clone(), plan_fg_v: m.plan_fg_v.clone(), plan_gd_v: m.plan_gd_v.clone(), plan_body: [], def_binds_next: m.def_binds_next.clone(), def_has_prime: m.def_has_prime.clone(), def_single: m.def_single.clone() }
     let extended = with_arity_indexes(extended)
     extended.def_writes_next = compute_writes_next_flags(extended)
     match m.index.lookup(STACK_BUDGET_KEY) {
@@ -8791,6 +8880,52 @@ priv fn resolve_selector_expr(m: view Module, e: view Expr, depth: u64) -> Optio
     }
 }
 
+priv fn eval_compiled_action(m: view Module, idx: u64, args: view Vec<Expr>, move env: Env) -> Vec<Outcome> fails { EvalError } {
+    if args.len() != 1 || idx >= m.defs.len() || idx >= m.plan_body.len() {
+        return eval_op_call_generic(m, m.defs[idx].name.clone(), args, move env)?
+    }
+    match simple_arg_value(m, env, args[0])? {
+        .None => eval_op_call_generic(m, m.defs[idx].name.clone(), args, move env)?,
+        .Some(v) => {
+            let base_locals = env.locals.len()
+            let base_oplocals = env.oplocals.len()
+            let base_aliases = env.aliases.len()
+            let e2 = env
+            let pname = m.defs[idx].params[0].clone()
+            e2.locals.push((pname.clone(), move v))
+            match args[0] {
+                Expr.Var(av) => {
+                    let target = canonical_name(e2, av)
+                    if is_module_var(m, target) {
+                        e2.aliases.push((pname.clone(), target))
+                    }
+                },
+                _ => (),
+            }
+            let saved = e2.depth
+            let e3 = bump_depth(m, e2)?
+            let outs: Vec<Outcome> = eval_expr(m, m.plan_body[idx], e3)?
+            if outs.len() == 1 {
+                outs[0].env.depth = saved
+                outs[0].env.locals.truncate(base_locals)
+                outs[0].env.oplocals.truncate(base_oplocals)
+                outs[0].env.aliases.truncate(base_aliases)
+                return outs
+            }
+            let restored: Vec<Outcome> = []
+            for o in move outs {
+                let eo = o.env
+                eo.depth = saved
+                eo.locals.truncate(base_locals)
+                eo.oplocals.truncate(base_oplocals)
+                eo.aliases.truncate(base_aliases)
+                restored.push(Outcome { value: o.value, env: eo })
+            }
+            restored
+        }
+    }
+}
+
 priv fn eval_op_call(m: view Module, name: str, args: view Vec<Expr>, move env: Env) -> Vec<Outcome> fails { EvalError } {
     if name == "__ACTION_SUB__" && args.len() == 2 {
         return eval_action_sub(m, args[0], args[1], move env)?
@@ -9012,8 +9147,12 @@ priv fn eval_op_call(m: view Module, name: str, args: view Vec<Expr>, move env: 
                     let has_fg = fi < m.plan_fg.len() && m.plan_fg[fi]
                     if has_fg && fi < m.plan_fg_v.len() {
                         let plan = m.plan_fg_v[fi]
-                        if fast_guard_false_at(m, env, args, plan) {
+                        let gst = fast_guard_status(m, env, args, plan)
+                        if gst == 2 {
                             return outcome(Value.Bool(false), env)
+                        }
+                        if gst == 1 && fi < m.plan_body.len() {
+                            return eval_compiled_action(m, fi, args, env)?
                         }
                     }
                 }
@@ -19974,7 +20113,8 @@ priv fn apply_path(move base: Value, path: view Vec<ExceptPath>, pi: u64, value_
                 (Value.Rec(fields), ce2)
             },
             Value.Func(pairs) => {
-                let key = Value.Str(name.clone(), 0)
+                let tok = match tok_of(m, name.clone()) { .Some(t) => t, .None => 0u64 }
+                let key = Value.Str(name.clone(), tok)
                 let mi: i64 = match bsearch_pairs(pairs, key) {
                     .Some(idx) => idx,
                     .None => {
@@ -21001,6 +21141,7 @@ pub fn with_const_cache_roots(move m: Module, roots: Vec<str>) -> Module {
         plan_gd: m.plan_gd.clone(),
         plan_fg_v: m.plan_fg_v.clone(),
         plan_gd_v: m.plan_gd_v.clone(),
+        plan_body: m.plan_body.clone(),
         def_binds_next: m.def_binds_next.clone(),
         def_has_prime: m.def_has_prime.clone(),
         def_writes_next: m.def_writes_next.clone(),
