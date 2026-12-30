@@ -272,10 +272,14 @@ priv fn parse_branch_expr(mut p: Parser) -> Expr fails { SyntaxError } {
     let prev_col = p.stop_col
     let prev_inc = p.stop_inclusive
     let prev_op = p.stop_op_prec
-    p.stop_bullets = true
-    p.stop_col = p.peek().col
-    p.stop_inclusive = false
-    p.stop_op_prec = 0
+    let first = p.peek()
+    let leading_bullet = first.kind is .Symbol && (first.text == "/\\" || first.text == "\\/")
+    if !leading_bullet {
+        p.stop_bullets = true
+        p.stop_col = first.col
+        p.stop_inclusive = false
+        p.stop_op_prec = 0
+    }
     let e = parse_expr(mut p, 0)?
     p.stop_bullets = prev
     p.stop_col = prev_col
@@ -312,7 +316,8 @@ priv fn parse_unary_inner(mut p: Parser) -> Expr fails { SyntaxError } {
             let result = Expr.OpCall(if is_and { "__JUNC_AND__".clone() } else { "__JUNC_OR__".clone() }, mut_first)
             loop {
                 let nt = p.peek()
-                if nt.kind is .Symbol && is_line_bullet(p, nt.clone()) && nt.col == t.col && (nt.text == "/\\" || nt.text == "\\/") {
+                let same_junc = nt.kind is .Symbol && (nt.text == "/\\" || nt.text == "\\/") && is_line_bullet(p, nt.clone()) && (nt.col == t.col || (nt.col < t.col && !bullet_stops(p, nt.clone())))
+                if same_junc {
                     p.advance()
                     let nand = nt.text == "/\\"
                     let item = parse_bullet_item(mut p, nt.col, if nand { 40 } else { 30 })?
