@@ -3416,6 +3416,23 @@ def wave36_instance_overrides_and_op_arg_formals():
     assert r.returncode == 0, (r.returncode, d)
 
 
+@case
+def wave37_overridden_value_comparison_semantics():
+    for name in ('Wave37UnionOrder', 'Wave37IncomparableEq', 'Wave37IncomparableIn',
+                 'Wave37NatArgumentSet', 'Wave37IntValue', 'Wave37NatMember',
+                 'Wave37NatMemberLookupSet', 'Wave37RealCompare'):
+        r, d = json_case(SPEC_DIR / f'{name}.tla', ['--cfg', str(SPEC_DIR / f'{name}.cfg')])
+        assert d.get('status') == 'error' and 'overridden value' in d.get('message', ''), (name, r.returncode, d)
+    for name in ('Wave37NatArgumentNat', 'Wave37NatMemberLookupNat', 'Wave37CfgSeqOverride', 'Wave37OverrideModel'):
+        r, d = check_counts(SPEC_DIR / f'{name}.tla',
+                            {'status': 'ok', 'generated': 2, 'distinct': 1},
+                            ['--cfg', str(SPEC_DIR / f'{name}.cfg')])
+        assert r.returncode == 0, (name, r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Wave37IncomparableUnneeded.tla',
+                        {'status': 'deadlock', 'generated': 3, 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'Wave37IncomparableUnneeded.cfg')])
+    assert r.returncode == 11, (r.returncode, d)
+
 if __name__ == '__main__':
     sys.exit(main())
 
