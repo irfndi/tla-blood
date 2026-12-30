@@ -7,6 +7,7 @@ pub struct State {
     pub tlc: Vec<(str, Value)> = []
     pub hash: u64 = 0
     pub vhash: Vec<u64> = []
+    pub vtok: Vec<bool> = []
 }
 
 pub fn state_requests_exit(st: view State) -> bool {
@@ -51,6 +52,7 @@ priv fn set_state_stat(move st: State, name: str, v: Value) -> State {
 
 pub fn extract_tlc_locals(env: Env) -> Vec<(str, Value)> {
     let out: Vec<(str, Value)> = []
+    if env.locals.len() == 0 { return out }
     for l in env.locals {
         if l.0.starts_with("__tlc_") && l.0 != "__tlc_level" && l.0 != "__tlc_stats" && l.0 != "__tlc_generated" && l.0 != "__tlc_distinct" && l.0 != "__tlc_queue" && l.0 != "__tlc_diameter" {
             out.push(l.clone())
@@ -144,37 +146,30 @@ priv fn eval_error_at(message: str, generated: u64, distinct: u64, queue: u64, d
     }
 }
 
-priv fn mix32(x: u64) -> u64 {
-    let m = 4294967296u64
-    let h0 = x % m
-    let h1 = h0 ^ (h0 >> 16)
-    let h2 = (h1 * 2246822507u64) % m
-    let h3 = h2 ^ (h2 >> 13)
-    let h4 = (h3 * 3266489909u64) % m
-    h4 ^ (h4 >> 16)
+@overflow(wrap)
+priv fn mix64(x: u64) -> u64 {
+    let a = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9u64
+    let b = (a ^ (a >> 27)) * 0x94d049bb133111ebu64
+    b ^ (b >> 31)
 }
 
+@overflow(wrap)
 priv fn hmix(a: u64, b: u64) -> u64 {
-    let m = 4294967296u64
-    let c1 = mix32((a / m) ^ ((b / m) + 2654435769u64))
-    let c2 = mix32((a % m) ^ ((b % m) + 40503u64))
-    c1 * m + c2
+    mix64((a ^ (b * 0x9e3779b97f4a7c15u64)) + 0x165667b19e3779f9u64)
 }
 
+@overflow(wrap)
 priv fn hash_str64(s: str) -> u64 {
-    let m = 4294967296u64
-    let h1: u64 = 2166136261u64
-    let h2: u64 = 1099511u64
+    let h: u64 = 14695981039346656037u64
     for c in s.chars() {
-        let v = c.to_u64() % m
-        h1 = mix32(h1 ^ v)
-        h2 = (mix32(h2 ^ (v + 1u64)) + h1) % m
+        h = (h ^ c.to_u64()) * 1099511628211u64
     }
-    h1 * m + h2
+    mix64(h)
 }
 
 priv struct StateScan {
     has_lazy: bool = false
+    has_tok: bool = false
     err: str = ""
 }
 
@@ -200,12 +195,18 @@ priv fn hash_unordered(acc1: u64, acc2: u64, h: u64) -> (u64, u64) {
 /// One walk over a state value computing its canonical hash while recording
 /// whether it contains a lazy value or a non-enumerable function set.
 priv fn scan_state_value(v: view Value, check_enum: bool, mut scan: StateScan) -> u64 {
+    if scan.has_lazy { return 0u64 }
     match v {
-        Value.Int(_) | Value.Bool(_) | Value.Model(_, _) | Value.Str(_, _) => scan_atom_hash(v),
+        Value.Int(_) | Value.Bool(_) => scan_atom_hash(v),
+        Value.Model(_, t) | Value.Str(_, t) => {
+            if t > 0 { scan.has_tok = true }
+            scan_atom_hash(v)
+        },
         Value.Set(items) => {
             let a1: u64 = 0
             let a2: u64 = 0
             for x in items {
+                if scan.has_lazy { return 0u64 }
                 let (n1, n2) = hash_unordered(a1, a2, scan_state_value(x, check_enum, mut scan))
                 a1 = n1
                 a2 = n2
@@ -215,6 +216,7 @@ priv fn scan_state_value(v: view Value, check_enum: bool, mut scan: StateScan) -
         Value.Seq(items) => {
             let acc = hmix(22u64, items.len())
             for x in items {
+                if scan.has_lazy { return 0u64 }
                 acc = hmix(acc, scan_state_value(x, check_enum, mut scan))
             }
             acc
@@ -222,6 +224,7 @@ priv fn scan_state_value(v: view Value, check_enum: bool, mut scan: StateScan) -
         Value.Tuple(items) => {
             let acc = hmix(22u64, items.len())
             for x in items {
+                if scan.has_lazy { return 0u64 }
                 acc = hmix(acc, scan_state_value(x, check_enum, mut scan))
             }
             acc
@@ -235,9 +238,11 @@ priv fn scan_state_value(v: view Value, check_enum: bool, mut scan: StateScan) -
                     _ => { seq_ok = false },
                 }
                 if seq_ok {
+                    if scan.has_lazy { return 0u64 }
                     seq_acc = hmix(seq_acc, scan_state_value(pairs[i].1, check_enum, mut scan))
                 }
             }
+            if scan.has_lazy { return 0u64 }
             if seq_ok {
                 seq_acc
             } else {
@@ -252,6 +257,7 @@ priv fn scan_state_value(v: view Value, check_enum: bool, mut scan: StateScan) -
                     let a1: u64 = 0
                     let a2: u64 = 0
                     for pair in pairs {
+                        if scan.has_lazy { return 0u64 }
                         match pair.0 {
                             Value.Str(s, _) => {
                                 let h = hmix(hash_str64(s), scan_state_value(pair.1, check_enum, mut scan))
@@ -267,6 +273,7 @@ priv fn scan_state_value(v: view Value, check_enum: bool, mut scan: StateScan) -
                     let a1: u64 = 0
                     let a2: u64 = 0
                     for pair in pairs {
+                        if scan.has_lazy { return 0u64 }
                         let hk = scan_state_value(pair.0, check_enum, mut scan)
                         let hv = scan_state_value(pair.1, check_enum, mut scan)
                         let h = hmix(hk, hv)
@@ -282,6 +289,7 @@ priv fn scan_state_value(v: view Value, check_enum: bool, mut scan: StateScan) -
             let a1: u64 = 0
             let a2: u64 = 0
             for f in fields {
+                if scan.has_lazy { return 0u64 }
                 let h = hmix(hash_str64(f.0), scan_state_value(f.1, check_enum, mut scan))
                 let (n1, n2) = hash_unordered(a1, a2, h)
                 a1 = n1
@@ -308,6 +316,7 @@ priv fn scan_state_value(v: view Value, check_enum: bool, mut scan: StateScan) -
             let a1: u64 = 0
             let a2: u64 = 0
             for f in fs {
+                if scan.has_lazy { return 0u64 }
                 let h = hmix(hash_str64(f.0), scan_state_value(f.1, check_enum, mut scan))
                 let (n1, n2) = hash_unordered(a1, a2, h)
                 a1 = n1
@@ -320,9 +329,9 @@ priv fn scan_state_value(v: view Value, check_enum: bool, mut scan: StateScan) -
         Value.UnionSet(a, b) => hmix(39u64, hmix(scan_state_value(a, check_enum, mut scan), scan_state_value(b, check_enum, mut scan))),
         Value.DiffSet(a, b) => hmix(40u64, hmix(scan_state_value(a, check_enum, mut scan), scan_state_value(b, check_enum, mut scan))),
         Value.LazySet(_, _, _, _, k) => hmix(41u64, hash_str64(k)),
-        Value.LazyFunc(_, _, _, _, _, k) => {
+        Value.LazyFunc(_, _, _, _, _, _) => {
             scan.has_lazy = true
-            hmix(42u64, hash_str64(k))
+            0u64
         },
         Value.ConstFunc(a, b) => hmix(43u64, hmix(scan_state_value(a, check_enum, mut scan), scan_state_value(b, check_enum, mut scan))),
         Value.Thunk(_) => {
@@ -344,12 +353,13 @@ priv fn raw_state_key(m: Module, values: view Vec<Value>) -> str {
 }
 
 priv fn make_state(m: Module, move values: Vec<Value>) -> State fails { EvalError } {
-    make_state_cached(m, move values, [], [])?
+    make_state_cached(m, move values, [], [], [])?
 }
 
-priv fn make_state_cached(m: Module, move values: Vec<Value>, prev: view Vec<u64>, reuse: view Vec<bool>) -> State fails { EvalError } {
-    let forced: Vec<Value> = []
-    let vh: Vec<u64> = []
+priv fn make_state_cached(m: Module, move values: Vec<Value>, prev: view Vec<u64>, reuse: view Vec<bool>, prev_tok: view Vec<bool>) -> State fails { EvalError } {
+    let forced: Vec<Value> = Vec.with_capacity(values.len())
+    let vh: Vec<u64> = Vec.with_capacity(values.len())
+    let vt: Vec<bool> = Vec.with_capacity(values.len())
     let acc = hmix(7u64, values.len())
     let idx: u64 = 0
     for v in move values {
@@ -358,6 +368,7 @@ priv fn make_state_cached(m: Module, move values: Vec<Value>, prev: view Vec<u64
             acc = hmix(acc, h1)
             forced.push(v)
             vh.push(h1)
+            vt.push(idx < prev_tok.len() && prev_tok[idx])
             idx += 1
             continue
         }
@@ -371,20 +382,22 @@ priv fn make_state_cached(m: Module, move values: Vec<Value>, prev: view Vec<u64
             acc = hmix(acc, h2)
             forced.push(fvv)
             vh.push(h2)
+            vt.push(sc2.has_tok)
         } else {
             if sc.err.len() > 0 { fail EvalError { message: sc.err } }
             acc = hmix(acc, h0)
             forced.push(v)
             vh.push(h0)
+            vt.push(sc.has_tok)
         }
         idx += 1
     }
     let key = "k${acc}"
-    State { values: forced, key, hash: acc, vhash: vh }
+    State { values: forced, key, hash: acc, vhash: vh, vtok: vt }
 }
 
 priv fn env_from_state_tlc(m: view Module, state: view State, tlc: view Vec<(str, Value)>) -> Env {
-    let vars: Map<str, Value> = Map.new()
+    let vars: Map<str, Value> = Map.with_capacity(m.vars.len())
     for i in 0..m.vars.len() {
         vars.insert(m.vars[i].clone(), state.values[i].clone())
     }
@@ -405,56 +418,65 @@ priv fn state_env_at(m: view Module, state: view State, level: u64) -> Env {
     env
 }
 
-priv fn collect_state_tokens(v: view Value, mut strs: Vec<(str, u64)>, mut models: Vec<(str, u64)>) {
+priv fn absorb_tok_value(mut m: Module, v: view Value, mut next_tok: u64, mut next_model: u64, mut saw_s: bool, mut saw_m: bool) {
     match v {
-        Value.Str(s, t) => if t > 0 { strs.push((s.clone(), t)) },
-        Value.Model(s, t) => if t > 0 { models.push((s.clone(), t)) },
+        Value.Str(s, t) => if t > 0 {
+            saw_s = true
+            if t >= next_tok { next_tok = t + 1 }
+            match m.tok_index.get_view_str(s) {
+                .Some(_) => (),
+                .None => {
+                    m.tok_index.insert(s.clone(), t)
+                    let key = "$$tok:${s}"
+                    if m.index.lookup(key.clone()) is .None { m.index.insert(key, t) }
+                },
+            }
+        },
+        Value.Model(s, t) => if t > 0 {
+            saw_m = true
+            if t >= next_model { next_model = t + 1 }
+            let key = "$$mtok:${s}"
+            if m.index.lookup(key) is .None { m.index.insert(key, t) }
+        },
         Value.Set(xs) | Value.Seq(xs) | Value.Tuple(xs) => {
-            for x in xs { collect_state_tokens(x, mut strs, mut models) }
+            for x in xs { absorb_tok_value(mut m, x, mut next_tok, mut next_model, mut saw_s, mut saw_m) }
         },
         Value.Func(ps) => {
             for p in ps {
-                collect_state_tokens(p.0, mut strs, mut models)
-                collect_state_tokens(p.1, mut strs, mut models)
+                absorb_tok_value(mut m, p.0, mut next_tok, mut next_model, mut saw_s, mut saw_m)
+                absorb_tok_value(mut m, p.1, mut next_tok, mut next_model, mut saw_s, mut saw_m)
             }
         },
-        Value.Rec(fs) => { for f in fs { collect_state_tokens(f.1, mut strs, mut models) } },
+        Value.Rec(fs) => { for f in fs { absorb_tok_value(mut m, f.1, mut next_tok, mut next_model, mut saw_s, mut saw_m) } },
         Value.Product(a, b) | Value.UnionSet(a, b) | Value.DiffSet(a, b) | Value.FuncSet(a, b) => {
-            collect_state_tokens(a, mut strs, mut models)
-            collect_state_tokens(b, mut strs, mut models)
+            absorb_tok_value(mut m, a, mut next_tok, mut next_model, mut saw_s, mut saw_m)
+            absorb_tok_value(mut m, b, mut next_tok, mut next_model, mut saw_s, mut saw_m)
         },
-        Value.RecordSet(fs) => { for f in fs { collect_state_tokens(f.1, mut strs, mut models) } },
-        Value.Powerset(a) | Value.SeqSet(a) => collect_state_tokens(a, mut strs, mut models),
+        Value.RecordSet(fs) => { for f in fs { absorb_tok_value(mut m, f.1, mut next_tok, mut next_model, mut saw_s, mut saw_m) } },
+        Value.Powerset(a) | Value.SeqSet(a) => absorb_tok_value(mut m, a, mut next_tok, mut next_model, mut saw_s, mut saw_m),
         _ => (),
     }
 }
 
 /// Keep runtime-interned string/model tokens visible across states so a
 /// value created in an earlier state keeps its creation-order identity.
-priv fn absorb_state_tokens(mut m: Module, values: view Vec<Value>) {
-    let strs: Vec<(str, u64)> = []
-    let models: Vec<(str, u64)> = []
-    let vi = 0
-    while vi < values.len() {
-        collect_state_tokens(values[vi], mut strs, mut models)
-        vi += 1
+priv fn absorb_state_tokens(mut m: Module, values: view Vec<Value>, known_tok: view Vec<bool>) {
+    if known_tok.len() == values.len() {
+        let any = false
+        for f in known_tok { if f { any = true } }
+        if !any { return }
     }
-    if strs.len() == 0 && models.len() == 0 { return }
     let next_tok: u64 = match m.index.lookup("$$tok_next".clone()) { .Some(n) => n, .None => 1000 }
     let next_model: u64 = match m.index.lookup("$$mtok_next".clone()) { .Some(n) => n, .None => 1000 }
-    for p in strs {
-        let key = "$$tok:${p.0}"
-        if m.index.lookup(key) is .None { m.index.insert(key, p.1) }
-        if m.tok_index.lookup(p.0) is .None { m.tok_index.insert(p.0.clone(), p.1) }
-        if p.1 >= next_tok { next_tok = p.1 + 1 }
+    let saw_s = false
+    let saw_m = false
+    let nt = next_tok
+    let nm = next_model
+    for i in 0..values.len() {
+        absorb_tok_value(mut m, values[i], mut nt, mut nm, mut saw_s, mut saw_m)
     }
-    for p in models {
-        let key = "$$mtok:${p.0}"
-        if m.index.lookup(key) is .None { m.index.insert(key, p.1) }
-        if p.1 >= next_model { next_model = p.1 + 1 }
-    }
-    m.index.insert("$$tok_next".clone(), next_tok)
-    m.index.insert("$$mtok_next".clone(), next_model)
+    if saw_s { m.index.insert("$$tok_next".clone(), nt) }
+    if saw_m { m.index.insert("$$mtok_next".clone(), nm) }
 }
 
 pub struct CheckCfg {
@@ -506,8 +528,10 @@ priv fn named_predicate(m: Module, name: str, move env: Env) -> bool fails { Eva
 }
 
 priv fn prop_state_violation(m: Module, props: view Vec<(str, Expr)>, env: Env) -> str fails { EvalError } {
-    for p in props {
-        let ok = try { named_predicate_body(m, p.0.clone(), p.1.clone(), env.clone())? } catch { EvalError { .. } => false }
+    for i in 0..props.len() {
+        let p = props[i]
+        let e = env.clone()
+        let ok = try { named_predicate_body(m, p.0.clone(), p.1, e)? } catch { EvalError { .. } => false }
         if !ok {
             return p.0.clone()
         }
@@ -515,16 +539,25 @@ priv fn prop_state_violation(m: Module, props: view Vec<(str, Expr)>, env: Env) 
     ""
 }
 
-priv fn prop_action_violation(m: Module, props: view Vec<(str, Expr)>, cur: view State, nxt: view State, level: u64) -> str fails { EvalError } {
+priv fn prop_action_violation(m: view Module, props: view Vec<(str, Expr)>, cur: view State, nxt: view State, level: u64) -> str fails { EvalError } {
     if props.len() == 0 { return "" }
-    let env = state_env_at(m, cur, level)
+    let base = state_env_at(m, cur, level)
+    prop_action_violation_base(m, props, base, nxt)?
+}
+
+priv fn prop_action_violation_base(m: view Module, props: view Vec<(str, Expr)>, base: view Env, nxt: view State) -> str fails { EvalError } {
+    if props.len() == 0 { return "" }
+    let env = base.to_owned()
+    env.next = Map.with_capacity(m.vars.len())
     for i in 0..m.vars.len() {
         if i < nxt.values.len() {
             env.next.insert(m.vars[i].clone(), nxt.values[i].clone())
         }
     }
-    for p in props {
-        let ok = try { named_predicate_body(m, p.0.clone(), p.1.clone(), env.clone())? } catch { EvalError { .. } => false }
+    for i in 0..props.len() {
+        let p = props[i]
+        let e = env.clone()
+        let ok = try { named_predicate_body(m, p.0.clone(), p.1, e)? } catch { EvalError { .. } => false }
         if !ok {
             return p.0.clone()
         }
@@ -532,7 +565,7 @@ priv fn prop_action_violation(m: Module, props: view Vec<(str, Expr)>, cur: view
     ""
 }
 
-priv fn named_predicate_body(m: Module, name: str, body: Expr, move env: Env) -> bool fails { EvalError } {
+priv fn named_predicate_body(m: Module, name: str, body: view Expr, move env: Env) -> bool fails { EvalError } {
     let outs = eval_expr(m, body, move env)?
     if outs.len() == 0 {
         fail EvalError { message: "operator '$name' produced no value" }
@@ -562,7 +595,7 @@ priv fn possible_bump(counts: Vec<(str, i64)>, name: str, hit: bool) -> Vec<(str
 priv fn track_state_possibles(m: Module, preds: view Vec<(str, Expr)>, env: view Env, counts: Vec<(str, i64)>) -> Vec<(str, i64)> fails { EvalError } {
     let out = counts.clone()
     for p in preds {
-        let hit = named_predicate_body(m, p.0.clone(), p.1.clone(), env.to_owned())?
+        let hit = named_predicate_body(m, p.0.clone(), p.1, env.to_owned())?
         out = possible_bump(out, p.0.clone(), hit)
     }
     out.clone()
@@ -575,8 +608,10 @@ priv fn track_action_possibles(m: Module, preds: view Vec<(str, Expr)>, cur: vie
     for i in 0..m.vars.len() {
         env.next.insert(m.vars[i].clone(), nxt.values[i].clone())
     }
-    for p in preds {
-        let hit = named_predicate_body(m, p.0.clone(), p.1.clone(), env.clone())?
+    for i in 0..preds.len() {
+        let p = preds[i]
+        let e = env.clone()
+        let hit = named_predicate_body(m, p.0.clone(), p.1, e)?
         out = possible_bump(out, p.0.clone(), hit)
     }
     out.clone()
@@ -927,11 +962,12 @@ priv fn identity_key(m: Module, st: view State, view: str, sym: view SymmetryCfg
         return value_key(Value.Tuple(st.values.clone()))
     }
     let keys: Vec<Value> = []
-    for p in sym.perms {
-        for kv in p {
+    for pi in 0..sym.perms.len() {
+        let p = sym.perms[pi]
+        for ki in 0..p.len() {
             let seen = false
-            for k in keys.clone() { if !seen && value_eq(k, kv.0) { seen = true } }
-            if !seen { keys.push(kv.0.clone()) }
+            for j in 0..keys.len() { if !seen && value_eq(keys[j], p[ki].0) { seen = true } }
+            if !seen { keys.push(p[ki].0.clone()) }
         }
     }
     let present: Vec<bool> = []
@@ -959,7 +995,7 @@ priv fn identity_key(m: Module, st: view State, view: str, sym: view SymmetryCfg
         let sigs: Vec<Vec<i64>> = []
         for p in sym.perms {
             if p.len() == 0 { continue }
-            let sig: Vec<i64> = []
+            let sig: Vec<i64> = Vec.with_capacity(keys.len())
             for i in 0..keys.len() { sig.push(-1i64) }
             let rp: Vec<(Value, Value)> = []
             let known = true
@@ -974,7 +1010,8 @@ priv fn identity_key(m: Module, st: view State, view: str, sym: view SymmetryCfg
             }
             let dup = false
             if known {
-                for old in sigs.clone() {
+                for si in 0..sigs.len() {
+                    let old = sigs[si]
                     if !dup && old.len() == sig.len() {
                         let same = true
                         for i in 0..sig.len() {
@@ -1794,7 +1831,7 @@ pub fn initial_states(m: Module, init_name: str) -> Vec<State> fails { EvalError
             Value.Bool(true) => {
                 let tl = extract_tlc_locals(o.env.clone())
                 let st = state_from_vars(m, o.env)?
-                let st2 = State { values: st.values.clone(), key: st.key.clone(), tlc: tl, hash: st.hash, vhash: st.vhash.clone() }
+                let st2 = State { values: st.values.clone(), key: st.key.clone(), tlc: tl, hash: st.hash, vhash: st.vhash.clone(), vtok: st.vtok.clone() }
                 states.push(st2)
             },
             Value.Bool(false) => (),
@@ -2032,6 +2069,25 @@ priv fn inline_named_body(m: Module, n: str, depth: u64) -> Expr {
     }
 }
 
+priv fn state_value_reuse(old: view Value, nv: view Value) -> bool {
+    match old {
+        Value.Int(x) => match nv { Value.Int(y) => x == y, _ => false },
+        Value.Bool(x) => match nv { Value.Bool(y) => x == y, _ => false },
+        Value.Str(x, _) => match nv { Value.Str(y, _) => x == y, _ => false },
+        Value.Model(x, _) => match nv { Value.Model(y, _) => x == y, _ => false },
+        Value.Interval(a, b) => match nv { Value.Interval(c, d) => a == c && b == d, _ => false },
+        Value.NatSet => match nv { Value.NatSet => true, _ => false },
+        Value.IntSet => match nv { Value.IntSet => true, _ => false },
+        Value.StrSet => match nv { Value.StrSet => true, _ => false },
+        Value.Set(xs) => match nv { Value.Set(ys) => xs.len() <= 8 && value_eq(old, nv), _ => false },
+        Value.Seq(xs) => match nv { Value.Seq(ys) => xs.len() <= 8 && value_eq(old, nv), _ => false },
+        Value.Tuple(xs) => match nv { Value.Tuple(ys) => xs.len() <= 8 && value_eq(old, nv), _ => false },
+        Value.Func(ps) => match nv { Value.Func(qs) => ps.len() <= 8 && value_eq(old, nv), _ => false },
+        Value.Rec(fs) => match nv { Value.Rec(gs) => fs.len() <= 8 && value_eq(old, nv), _ => false },
+        _ => false,
+    }
+}
+
 priv struct SuccRegs {
     states: Vec<State>
     regs: Vec<(str, Value)>
@@ -2075,14 +2131,19 @@ priv fn successors_with_view(m: view Module, next_idx: u64, next_body: view Expr
         }
         match o.value {
             Value.Bool(true) => {
-                let values: Vec<Value> = []
-                let reuse: Vec<bool> = []
+                let values: Vec<Value> = Vec.with_capacity(m.vars.len())
+                let reuse: Vec<bool> = Vec.with_capacity(m.vars.len())
                 for i in 0..m.vars.len() {
                     let var_name = m.vars[i]
                     match o.env.next.remove(var_name) {
                         .Some(v) => {
-                            values.push(v)
-                            reuse.push(false)
+                            if i < cur.vhash.len() && state_value_reuse(cur.values[i], v) {
+                                values.push(v)
+                                reuse.push(true)
+                            } else {
+                                values.push(v)
+                                reuse.push(false)
+                            }
                         },
                         .None => {
                             values.push(cur.values[i].clone())
@@ -2090,7 +2151,7 @@ priv fn successors_with_view(m: view Module, next_idx: u64, next_body: view Expr
                         },
                     }
                 }
-                let st0 = make_state_cached(m, values, cur.vhash, reuse)?
+                let st0 = make_state_cached(m, values, cur.vhash, reuse, cur.vtok)?
                 st0.tlc = tl
                 states.push(st0)
             },
@@ -2741,7 +2802,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
     }
     let poss_counts: Vec<(str, i64)> = []
     let sym = symmetry_cfg(m, cfg.symmetry.clone())?
-    let var_order = tlc_var_order(m)
+    let var_order: Vec<u64> = if sym.perms.len() > 0 { tlc_var_order(m) } else { [] }
     let need_trace = invariants.len() > 0 && any_invariant_uses_trace(m, invariants.clone())
     let next_trace = module_uses_trace(m)
     let max_depth = cfg.max_depth
@@ -2787,7 +2848,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                 sx.key = "k${h0}"
                 sx
             } else {
-                let rawk = "1:${raw_state_key(m, stt.values)}"
+                let rawk = if view.len() > 0 { "1:${raw_state_key(m, stt.values)}" } else { raw_state_key(m, stt.values) }
                 let k = match old_key_cache.lookup(rawk) {
                     .Some(x) => x,
                     .None => {
@@ -2805,7 +2866,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
             sx.key = ""
             sx
         }
-        if cok { absorb_state_tokens(mut m, st.values) }
+        if cok { absorb_state_tokens(mut m, st.values, st.vtok) }
         let env0 = state_env_at(m, st, 1u64)
         if cok {
             generated += 1
@@ -3041,12 +3102,16 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
         }
         let pending_av: str = ""
         let pending_av_trace: Vec<State> = []
+        let act_base_env: Option<Env> = if action_props.len() > 0 { .Some(state_env_at(m, nodes[id].state, nd)) } else { .None }
         for s0 in succs {
             if s0.tlc.len() > 0 && state_requests_exit(s0) {
                 stop_loop = true
             }
             if action_props.len() > 0 {
-                let av = prop_action_violation(m, action_props, nodes[id].state, s0, nd)?
+                let av = match act_base_env {
+                    .Some(be) => prop_action_violation_base(m, action_props, be, s0)?,
+                    .None => "",
+                }
                 if av.len() > 0 {
                     let base: Vec<State> = build_trace(nodes, id)
                     let trace: Vec<State> = base.clone()
@@ -3156,7 +3221,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                 } else if view.len() == 0 && sym.perms.len() == 0 {
                     s0
                 } else {
-                    let rawk = "${nd + 1}:${raw_state_key(m, s0.values)}"
+                    let rawk = if view.len() > 0 { "${nd + 1}:${raw_state_key(m, s0.values)}" } else { raw_state_key(m, s0.values) }
                     let k = match old_key_cache.lookup(rawk) {
                         .Some(x) => x,
                         .None => {
@@ -3188,7 +3253,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                         queue.push(new_id)
                     }
                 }
-                if added { absorb_state_tokens(mut m, s.values) }
+                if added { absorb_state_tokens(mut m, s.values, s.vtok) }
                 if added && invariants.len() > 0 {
                     let env0 = inv_state_env(m, uses_regs, s, nd + 1, generated, nodes.len(), queue.len() - head)
                     if need_trace && added && nodes.len() > new_id {
@@ -3488,7 +3553,7 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
     let stop_exit = false
     let graph_trace = module_uses_trace(m)
     let sym = symmetry_cfg(m, cfg.symmetry.clone())?
-    let var_order = tlc_var_order(m)
+    let var_order: Vec<u64> = if sym.perms.len() > 0 { tlc_var_order(m) } else { [] }
     let fast_id = view.len() == 0 && sym.perms.len() == 0
     let seen_hash: Map<u64, u64> = Map.new()
     let seen_extra: Map<u64, Vec<u64>> = Map.new()
@@ -3523,7 +3588,7 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
         } else {
             let h0: u64 = if fast_id { st0.hash } else { 0u64 }
             let k = if fast_id { "k${h0}".clone() } else {
-                let rawk = "1:${raw_state_key(m, st0.values.clone())}"
+                let rawk = if view.len() > 0 { "1:${raw_state_key(m, st0.values.clone())}" } else { raw_state_key(m, st0.values.clone()) }
                 match old_key_cache.lookup(rawk) {
                     .Some(x) => x,
                     .None => {
@@ -3533,7 +3598,7 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
                     },
                 }
             }
-            let st = State { values: st0.values.clone(), key: k, tlc: st0.tlc.clone(), hash: st0.hash, vhash: st0.vhash.clone() }
+            let st = State { values: st0.values.clone(), key: k, tlc: st0.tlc.clone(), hash: st0.hash, vhash: st0.vhash.clone(), vtok: st0.vtok.clone() }
             generated += 1
             let init_existing: Option<u64> = if fast_id {
                 lookup_fast_state(states, seen_hash, seen_extra, h0, st.values)
@@ -3614,12 +3679,16 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
             regs = merge_tlc_regs(regs, sr.regs.clone())
             sr.states
         }
+        let act_base_env: Option<Env> = if action_props.len() > 0 && violation.len() == 0 { .Some(state_env_at(m, states[id], depths[id])) } else { .None }
         for s0 in succs {
             if state_requests_exit(s0) {
                 stop_exit = true
             }
             let act_viol = if action_props.len() == 0 || violation.len() > 0 { "" } else {
-                prop_action_violation(m, action_props, states[id], s0, depths[id])?
+                match act_base_env {
+                    .Some(be) => prop_action_violation_base(m, action_props, be, s0)?,
+                    .None => "",
+                }
             }
             let aok = if action_constraints.len() == 0 { true } else { action_constraint_holds(m, action_constraints, states[id], s0, depths[id])? }
             if !aok { continue }
@@ -3654,7 +3723,7 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
             } else {
                 let h1: u64 = if fast_id { s0.hash } else { 0u64 }
                 let k = if fast_id { "k${h1}".clone() } else {
-                    let rawk = "${depths[id] + 1}:${raw_state_key(m, s0.values)}"
+                    let rawk = if view.len() > 0 { "${depths[id] + 1}:${raw_state_key(m, s0.values)}" } else { raw_state_key(m, s0.values) }
                     match old_key_cache.lookup(rawk) {
                         .Some(x) => x,
                         .None => {
@@ -3687,7 +3756,7 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
                             limit_hit = true
                         } else {
                             let sid = states.len()
-                            let s = State { values: s0.values.clone(), key: k.clone(), tlc: s0.tlc.clone(), hash: s0.hash, vhash: s0.vhash.clone() }
+                            let s = State { values: s0.values.clone(), key: k.clone(), tlc: s0.tlc.clone(), hash: s0.hash, vhash: s0.vhash.clone(), vtok: s0.vtok.clone() }
                             states.push(s)
                             edges.push([])
                             edge_states.push([])

@@ -3447,6 +3447,15 @@ def wave37_overridden_value_comparison_semantics():
                         ['--cfg', str(SPEC_DIR / 'Wave37IncomparableUnneeded.cfg')])
     assert r.returncode == 11, (r.returncode, d)
 
+
+
+@case
+def wave38_action_property_and_checker_state():
+    r, d = check_counts(SPEC_DIR / 'Wave38ActionProp.tla',
+                        {'status': 'ok', 'generated': 5, 'distinct': 4},
+                        ['--cfg', str(SPEC_DIR / 'Wave38ActionProp.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
 if __name__ == '__main__':
     sys.exit(main())
 
