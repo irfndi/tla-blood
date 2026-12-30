@@ -1328,3 +1328,189 @@ priv fn show_items_angle(items: Vec<Value>) -> str {
     out.push(">>")
     out
 }
+
+/// TLC's value order, used to pick the least image of a SYMMETRY orbit for a VIEW.
+pub fn tlc_compare(a: view Value, b: view Value) -> std.Ordering {
+    match a {
+        Value.Int(x) => match b {
+            Value.Int(y) => cmp_i64(x, y),
+            _ => .Less,
+        },
+        Value.Bool(x) => match b {
+            Value.Bool(y) => {
+                let ix = if x { 1 } else { 0 }
+                let iy = if y { 1 } else { 0 }
+                cmp_i64(ix, iy)
+            },
+            _ => .Less,
+        },
+        Value.Model(x, tx) => match b {
+            Value.Model(y, ty) => cmp_interned(x, tx, y, ty),
+            _ => .Less,
+        },
+        Value.Str(x, tx) => match b {
+            Value.Str(y, ty) => cmp_interned(x, tx, y, ty),
+            Value.Model(_, _) => .Greater,
+            _ => .Less,
+        },
+        Value.Set(xs) => match b {
+            Value.Set(ys) => {
+                let nx = xs.len().to_i64()
+                let ny = ys.len().to_i64()
+                if nx != ny {
+                    cmp_i64(nx, ny)
+                } else {
+                    let sa: Vec<Value> = xs.clone()
+                    let sb: Vec<Value> = ys.clone()
+                    let i = 1
+                    while i < sa.len() {
+                        let x = sa[i].clone()
+                        let j = i
+                        let go = true
+                        while j > 0 && go {
+                            match tlc_compare(sa[j - 1], x) {
+                                .Greater => {
+                                    sa[j] = sa[j - 1].clone()
+                                    j -= 1
+                                },
+                                _ => go = false,
+                            }
+                        }
+                        sa[j] = x
+                        i += 1
+                    }
+                    let k = 1
+                    while k < sb.len() {
+                        let x = sb[k].clone()
+                        let j = k
+                        let go = true
+                        while j > 0 && go {
+                            match tlc_compare(sb[j - 1], x) {
+                                .Greater => {
+                                    sb[j] = sb[j - 1].clone()
+                                    j -= 1
+                                },
+                                _ => go = false,
+                            }
+                        }
+                        sb[j] = x
+                        k += 1
+                    }
+                    let m = 0
+                    let r: std.Ordering = .Equal
+                    while m < sa.len() && r is .Equal {
+                        r = tlc_compare(sa[m], sb[m])
+                        m += 1
+                    }
+                    r
+                }
+            },
+            _ => .Less,
+        },
+        Value.Seq(xs) | Value.Tuple(xs) => {
+            let ys: Vec<Value> = match b {
+                Value.Seq(t) => t.clone(),
+                Value.Tuple(t) => t.clone(),
+                _ => [],
+            }
+            let nx = xs.len().to_i64()
+            let ny = ys.len().to_i64()
+            if nx != ny {
+                cmp_i64(nx, ny)
+            } else {
+                let m = 0
+                let r: std.Ordering = .Equal
+                while m < xs.len() && r is .Equal {
+                    r = tlc_compare(xs[m], ys[m])
+                    m += 1
+                }
+                r
+            }
+        },
+        Value.Func(xs) => {
+            let pb: Vec<(Value, Value)> = match b {
+                Value.Func(t) => t.clone(),
+                Value.Rec(fs) => {
+                    let o: Vec<(Value, Value)> = []
+                    for f in fs { o.push((Value.Str(f.0.clone(), 0), f.1.clone())) }
+                    o
+                },
+                _ => [],
+            }
+            tlc_compare_pairs_fn(xs.clone(), pb)
+        },
+        Value.Rec(fs) => {
+            let pa: Vec<(Value, Value)> = []
+            for f in fs { pa.push((Value.Str(f.0.clone(), 0), f.1.clone())) }
+            let pb: Vec<(Value, Value)> = match b {
+                Value.Rec(gs) => {
+                    let o: Vec<(Value, Value)> = []
+                    for f in gs { o.push((Value.Str(f.0.clone(), 0), f.1.clone())) }
+                    o
+                },
+                Value.Func(t) => t.clone(),
+                _ => [],
+            }
+            tlc_compare_pairs_fn(pa.clone(), pb)
+        },
+        _ => .Equal,
+    }
+}
+
+pub fn tlc_compare_pairs_fn(move pa0: Vec<(Value, Value)>, move pb0: Vec<(Value, Value)>) -> std.Ordering {
+    let na = pa0.len().to_i64()
+    let nb = pb0.len().to_i64()
+    if na != nb {
+        return cmp_i64(na, nb)
+    }
+    let pa: Vec<(Value, Value)> = pa0.clone()
+    let pb: Vec<(Value, Value)> = pb0.clone()
+    let i = 1
+    while i < pa.len() {
+        let x = pa[i].clone()
+        let j = i
+        let go = true
+        while j > 0 && go {
+            match tlc_compare(pa[j - 1].0, x.0) {
+                .Greater => {
+                    pa[j] = pa[j - 1].clone()
+                    j -= 1
+                },
+                _ => go = false,
+            }
+        }
+        pa[j] = x
+        i += 1
+    }
+    let q = 1
+    while q < pb.len() {
+        let x = pb[q].clone()
+        let j = q
+        let go = true
+        while j > 0 && go {
+            match tlc_compare(pb[j - 1].0, x.0) {
+                .Greater => {
+                    pb[j] = pb[j - 1].clone()
+                    j -= 1
+                },
+                _ => go = false,
+            }
+        }
+        pb[j] = x
+        q += 1
+    }
+    let m = 0
+    let r: std.Ordering = .Equal
+    while m < pa.len() && r is .Equal {
+        r = tlc_compare(pa[m].0, pb[m].0)
+        m += 1
+    }
+    if r is .Equal {
+        let j = 0
+        while j < pa.len() && r is .Equal {
+            r = tlc_compare(pa[j].1, pb[j].1)
+            j += 1
+        }
+    }
+    r
+}

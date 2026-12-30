@@ -424,6 +424,30 @@ def differential_match_everystate():
 
 
 @case
+def symmetry_view_least_state_counts():
+    spec = SPEC_DIR / 'SymViewLeastState.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'generated': 26, 'distinct': 7, 'depth': 3})
+    assert r.returncode == 0
+    spec = SPEC_DIR / 'SymViewOneVar.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'generated': 6, 'distinct': 2, 'depth': 1})
+    assert r.returncode == 0
+
+
+@case
+def constraint_sees_trace_path():
+    spec = SPEC_DIR / 'TraceConstraint.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'generated': 31, 'distinct': 22, 'depth': 5})
+    assert r.returncode == 0
+
+
+@case
+def init_constant_true_drops_initial_state():
+    spec = SPEC_DIR / 'InitConstTrue.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'generated': 0, 'distinct': 0, 'depth': 0})
+    assert r.returncode == 0
+
+
+@case
 def unbounded_choose_selects_a_fresh_value():
     spec = SPEC_DIR / 'ChooseUnbounded.tla'
     r, d = check_counts(spec, {'status': 'ok', 'distinct': 1})
