@@ -416,22 +416,24 @@ priv fn raw_state_key(m: Module, values: view Vec<u32>) -> str {
 }
 
 priv fn make_state(mut m: Module, move values: Vec<Value>) -> State fails { EvalError } {
-    make_state_cached(mut m, move values, [], [], [], [])?
+    make_state_cached(mut m, move values, [])?
 }
 
-priv fn make_state_cached(mut m: Module, move values: Vec<Value>, prev: view Vec<u64>, reuse: view Vec<bool>, prev_tok: view Vec<bool>, prev_ids: view Vec<u32>) -> State fails { EvalError } {
+priv fn make_state_cached(mut m: Module, move values: Vec<Value>, given: view Vec<u32>) -> State fails { EvalError } {
     let forced: Vec<u32> = Vec.with_capacity(values.len())
     let vh: Vec<u64> = Vec.with_capacity(values.len())
     let vt: Vec<bool> = Vec.with_capacity(values.len())
     let acc = hmix(7u64, values.len())
     let idx: u64 = 0
     for v in move values {
-        if idx < prev.len() && idx < reuse.len() && reuse[idx] && idx < prev_ids.len() {
-            let h1 = prev[idx]
+        if idx < given.len() && given[idx] != NO_ARENA_REF {
+            let gid = given[idx]
+            let gu = gid.to_u64()
+            let h1 = if gu < m.arena.hashes.len() { m.arena.hashes[gu] } else { 0u64 }
             acc = hmix(acc, h1)
-            forced.push(prev_ids[idx])
+            forced.push(gid)
             vh.push(h1)
-            vt.push(idx < prev_tok.len() && prev_tok[idx])
+            vt.push(gu < m.arena.has_toks.len() && m.arena.has_toks[gu])
             idx += 1
             continue
         }
@@ -445,7 +447,7 @@ priv fn make_state_cached(mut m: Module, move values: Vec<Value>, prev: view Vec
             let h2 = scan_state_value(m, fvv, true, mut sc2)
             if sc2.err.len() > 0 { fail EvalError { message: sc2.err } }
             acc = hmix(acc, h2)
-            forced.push(arena_intern(mut m, fvv, h2))
+            forced.push(arena_intern(mut m, fvv, h2, sc2.has_tok))
             vh.push(h2)
             vt.push(sc2.has_tok)
         } else {
@@ -457,13 +459,13 @@ priv fn make_state_cached(mut m: Module, move values: Vec<Value>, prev: view Vec
                 let h2 = scan_state_value(m, fvv, true, mut sc2)
                 if sc2.err.len() > 0 { fail EvalError { message: sc2.err } }
                 acc = hmix(acc, h2)
-                forced.push(arena_intern(mut m, fvv, h2))
+                forced.push(arena_intern(mut m, fvv, h2, sc2.has_tok))
                 vh.push(h2)
                 vt.push(sc2.has_tok)
             } else {
                 if sc.err.len() > 0 { fail EvalError { message: sc.err } }
                 acc = hmix(acc, h0)
-                forced.push(arena_intern(mut m, move v, h0))
+                forced.push(arena_intern(mut m, move v, h0, sc.has_tok))
                 vh.push(h0)
                 vt.push(sc.has_tok)
             }
@@ -2250,34 +2252,36 @@ priv fn successors_with_view(mut m: Module, next_idx: u64, next_body: view Expr,
         match o.value {
             Value.Bool(true) => {
                 let values: Vec<Value> = Vec.with_capacity(m.vars.len())
-                let reuse: Vec<bool> = Vec.with_capacity(m.vars.len())
                 let next_slots = env_next_values(m, move o.env)
+                let given: Vec<u32> = Vec.with_capacity(m.vars.len())
                 let i = 0
                 for slot in move next_slots {
                     if i < m.vars.len() {
-                        match slot {
-                            .Some(v) => {
-                                if i < cur.vhash.len() && i < state_len(cur) && state_value_reuse(m, state_value(m, cur, i), v) {
-                                    values.push(v)
-                                    reuse.push(true)
-                                } else {
-                                    values.push(v)
-                                    reuse.push(false)
-                                }
-                            },
-                            .None => {
-                                if i < cur.ids.len() {
-                                    values.push(Value.Bool(false))
-                                } else {
-                                    values.push(state_value(m, cur, i).to_owned())
-                                }
-                                reuse.push(true)
-                            },
+                        if !slot.bound {
+                            if i < cur.ids.len() {
+                                values.push(Value.Bool(false))
+                                given.push(cur.ids[i])
+                            } else {
+                                values.push(state_value(m, cur, i).to_owned())
+                                given.push(NO_ARENA_REF)
+                            }
+                        } else if slot.id != NO_ARENA_REF {
+                            values.push(Value.Bool(false))
+                            given.push(slot.id)
+                        } else {
+                            let v = slot.value
+                            if i < cur.vhash.len() && i < cur.ids.len() && state_value_reuse(m, state_value(m, cur, i), v) {
+                                values.push(Value.Bool(false))
+                                given.push(cur.ids[i])
+                            } else {
+                                values.push(v)
+                                given.push(NO_ARENA_REF)
+                            }
                         }
                         i += 1
                     }
                 }
-                let st0 = make_state_cached(mut m, values, cur.vhash, reuse, cur.vtok, cur.ids)?
+                let st0 = make_state_cached(mut m, values, given)?
                 st0.tlc = tl
                 states.push(st0)
             },
@@ -4170,6 +4174,145 @@ pub fn simulate(m: Module, invariants: Vec<str>, init_name: str, next_name: str,
     })
 }
 
+priv struct OwnedState {
+    pub values: Vec<Value>
+    pub key: str
+    pub hash: u64 = 0
+    pub vhash: Vec<u64> = []
+    pub vtok: Vec<bool> = []
+    pub tlc: Vec<(str, Value)> = []
+}
+
+priv struct OwnedParSucc {
+    ok: bool
+    msg: str
+    states: Vec<OwnedState>
+    regs: Vec<(str, Value)> = []
+}
+
+priv fn make_owned_state(m: view Module, move values: Vec<Value>, prev: view Vec<u64>, reuse: view Vec<bool>, prev_tok: view Vec<bool>) -> OwnedState fails { EvalError } {
+    let forced: Vec<Value> = Vec.with_capacity(values.len())
+    let vh: Vec<u64> = Vec.with_capacity(values.len())
+    let vt: Vec<bool> = Vec.with_capacity(values.len())
+    let acc = hmix(7u64, values.len())
+    let idx: u64 = 0
+    for v in move values {
+        if idx < prev.len() && idx < reuse.len() && reuse[idx] {
+            let h1 = prev[idx]
+            acc = hmix(acc, h1)
+            forced.push(v)
+            vh.push(h1)
+            vt.push(idx < prev_tok.len() && prev_tok[idx])
+            idx += 1
+            continue
+        }
+        let top_lazy = match v {
+            Value.LazyFunc(_, _, _, _, _, _) | Value.Thunk(_) => true,
+            _ => false,
+        }
+        if top_lazy {
+            let fvv = force_value(m, move v)?
+            let sc2 = StateScan {}
+            let h2 = scan_state_value(m, fvv, true, mut sc2)
+            if sc2.err.len() > 0 { fail EvalError { message: sc2.err } }
+            acc = hmix(acc, h2)
+            forced.push(fvv)
+            vh.push(h2)
+            vt.push(sc2.has_tok)
+        } else {
+            let sc = StateScan {}
+            let h0 = scan_state_value(m, v, true, mut sc)
+            if sc.has_lazy {
+                let fvv = force_value(m, move v)?
+                let sc2 = StateScan {}
+                let h2 = scan_state_value(m, fvv, true, mut sc2)
+                if sc2.err.len() > 0 { fail EvalError { message: sc2.err } }
+                acc = hmix(acc, h2)
+                forced.push(fvv)
+                vh.push(h2)
+                vt.push(sc2.has_tok)
+            } else {
+                if sc.err.len() > 0 { fail EvalError { message: sc.err } }
+                acc = hmix(acc, h0)
+                forced.push(v)
+                vh.push(h0)
+                vt.push(sc.has_tok)
+            }
+        }
+        idx += 1
+    }
+    OwnedState { values: forced, key: "k${acc}", hash: acc, vhash: vh, vtok: vt }
+}
+
+/// Read-only successor evaluation for parallel workers: returns owned
+/// values that the main thread interns into the arena after joining.
+priv fn successors_owned_par(m: view Module, next_idx: u64, next_body: view Expr, cur: view State, cur_tlc: view Vec<(str, Value)>, level: u64, trace: Vec<State>, stats: Vec<(str, Value)>) -> OwnedParSucc fails { EvalError } {
+    let env = apply_stats(env_from_state_tlc(m, cur, cur_tlc), stats)
+    if level > 0 {
+        env.locals.push(("__tlc_level", Value.Int(level.to_i64())))
+    }
+    if trace.len() > 0 {
+        env.locals.push(("Trace", states_trace_value(m, trace)))
+    }
+    let outcomes = match eval_expr_try(m, next_body, env)? {
+        .Some(o) => o,
+        .None => {
+            let env2 = apply_stats(env_from_state(m, cur), stats)
+            if level > 0 {
+                env2.locals.push(("__tlc_level", Value.Int(level.to_i64())))
+            }
+            if trace.len() > 0 {
+                env2.locals.push(("Trace", states_trace_value(m, trace)))
+            }
+            lazy_next_outcomes(m, next_body, env2)?
+        },
+    }
+    let states: Vec<OwnedState> = []
+    let regs: Vec<(str, Value)> = []
+    for o in move outcomes {
+        let tl = extract_tlc_locals(o.env)
+        if tl.len() > 0 {
+            regs = merge_tlc_regs(regs, tl.clone())
+        }
+        match o.value {
+            Value.Bool(true) => {
+                let values: Vec<Value> = Vec.with_capacity(m.vars.len())
+                let reuse: Vec<bool> = Vec.with_capacity(m.vars.len())
+                let next_slots = env_next_values(m, move o.env)
+                let i = 0
+                for slot in move next_slots {
+                    if i < m.vars.len() {
+                        if !slot.bound {
+                            values.push(state_value(m, cur, i).to_owned())
+                            reuse.push(true)
+                        } else if slot.id != NO_ARENA_REF {
+                            values.push(arena_value(m, slot.id).to_owned())
+                            reuse.push(false)
+                        } else {
+                            let v = slot.value
+                            if i < cur.vhash.len() && i < state_len(cur) && state_value_reuse(m, state_value(m, cur, i), v) {
+                                values.push(v)
+                                reuse.push(true)
+                            } else {
+                                values.push(v)
+                                reuse.push(false)
+                            }
+                        }
+                        i += 1
+                    }
+                }
+                let st0 = make_owned_state(m, values, cur.vhash, reuse, cur.vtok)?
+                let st1 = st0
+                st1.tlc = tl
+                states.push(st1)
+            },
+            Value.Bool(false) => (),
+            _ => fail EvalError { message: "Next must be a boolean action" },
+        }
+    }
+    OwnedParSucc { ok: true, msg: "", states, regs }
+}
+
 priv struct ParSucc {
     ok: bool
     msg: str
@@ -4205,14 +4348,55 @@ priv fn eval_jobs_seq(mut m: Module, next_idx: u64, jobs: Vec<ParJob>) -> Vec<Pa
     out
 }
 
+priv fn par_succ_one_owned(m: view Module, next_idx: u64, next_body: view Expr, st: view State, depth: u64, tr: Vec<State>, stats: Vec<(str, Value)>) -> OwnedParSucc {
+    try {
+        successors_owned_par(m, next_idx, next_body, st, st.tlc, depth, tr, stats)?
+    } catch {
+        EvalError { message } => OwnedParSucc { ok: false, msg: message, states: [] },
+    }
+}
+
 priv fn eval_jobs_par(mut m: Module, next_idx: u64, jobs: Vec<ParJob>, workers: u64) -> Vec<ParSucc> needs { std.tasks.Tasks } {
     let n = jobs.len()
     if n == 0 { return [] }
     let w = if workers < n { workers } else { n }
     let chunk = (n + w - 1) / w
     let nb = inline_zero_arg_op(m, m.defs[next_idx].body, 0)
-    let _ = w
-    let _ = chunk
-    let _ = nb
-    eval_jobs_seq(mut m, next_idx, jobs)
+    let parts = std.tasks.for_n_bounded(w, w, { k =>
+        let out: Vec<OwnedParSucc> = []
+        let start = k * chunk
+        let end = if start + chunk < n { start + chunk } else { n }
+        for j in start..end {
+            if jobs[j].skip { out.push(OwnedParSucc { ok: true, msg: "", states: [] }) }
+            else {
+                out.push(par_succ_one_owned(m, next_idx, nb, jobs[j].st.clone(), jobs[j].depth, jobs[j].trace.clone(), jobs[j].stats.clone()))
+            }
+        }
+        out
+    })
+    let out: Vec<ParSucc> = []
+    for p in move parts {
+        for r in move p {
+            if !r.ok {
+                out.push(ParSucc { ok: false, msg: r.msg.clone(), states: [] })
+            } else {
+                let sts: Vec<State> = []
+                for o in move r.states {
+                    let ids: Vec<u32> = Vec.with_capacity(o.values.len())
+                    let vh = o.vhash.clone()
+                    let vtok = o.vtok.clone()
+                    let i = 0
+                    for v in move o.values {
+                        let h = if i < vh.len() { vh[i] } else { 0u64 }
+                        let tok = i < vtok.len() && vtok[i]
+                        ids.push(arena_intern(mut m, v, h, tok))
+                        i += 1
+                    }
+                    sts.push(State { ids, key: o.key.clone(), tlc: o.tlc.clone(), hash: o.hash, vhash: o.vhash.clone(), vtok: o.vtok.clone() })
+                }
+                out.push(ParSucc { ok: true, msg: "", states: sts, regs: r.regs.clone() })
+            }
+        }
+    }
+    out
 }

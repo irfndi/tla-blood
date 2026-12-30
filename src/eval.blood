@@ -252,26 +252,62 @@ pub fn env_clear_next(move env: Env) -> Env {
     env
 }
 
-/// Consume an environment's next-state frame as one Option per module variable,
-/// moving each bound value out instead of cloning it.
-pub fn env_next_values(m: view Module, move env: Env) -> Vec<Option<Value>> {
-    let out: Vec<Option<Value>> = Vec.with_capacity(m.vars.len())
+pub struct NextVal {
+    pub bound: bool = false
+    pub id: u32 = NO_ARENA_REF
+    pub value: Value = Value.Bool(false)
+}
+
+/// Consume an environment's next-state frame as one entry per module variable,
+/// moving each bound value out instead of cloning it. Arena-backed bindings
+/// carry their index so the caller can reuse the arena entry directly.
+pub fn env_next_values(m: view Module, move env: Env) -> Vec<NextVal> {
+    let out: Vec<NextVal> = Vec.with_capacity(m.vars.len())
     let n = m.vars.len()
     let i = 0
     for slot in move env.next {
         if i < n {
             if slot.bound {
-                out.push(.Some(slot.value))
+                out.push(NextVal { bound: true, id: slot.aref, value: slot.value })
             } else {
-                out.push(.None)
+                out.push(NextVal {})
             }
             i += 1
         }
     }
     while out.len() < n {
-        out.push(.None)
+        out.push(NextVal {})
     }
     out
+}
+
+/// Arena index of a bound module variable when no local or operator-local
+/// shadows it.
+pub fn env_var_ref(m: view Module, env: view Env, name: str) -> Option<u32> {
+    for i in 0..env.locals.len() {
+        if env.locals[i].0 == name { return .None }
+    }
+    match op_local_lookup(env, name.clone()) {
+        .Some(_) => return .None,
+        .None => (),
+    }
+    match var_slot_of(m, name) {
+        .Some(i) => {
+            if i < env.vars.len() && env.vars[i].bound && env.vars[i].aref != NO_ARENA_REF {
+                .Some(env.vars[i].aref)
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+pub fn env_set_next_ref(m: view Module, move env: Env, name: str, id: u32) -> Env {
+    match var_slot_of(m, name) {
+        .Some(i) => env_set_next_ref_idx(env, i, id),
+        .None => env,
+    }
 }
 
 /// Record the evaluator's recursion budget for the process's effective stack.
@@ -16696,6 +16732,17 @@ priv fn eval_binary(m: view Module, op: BinOp, left: view Expr, right: view Expr
         match left {
             Expr.Prime(pname) => {
                 let target = canonical_name(env, resolve_prime_env(m, env, pname.clone()))
+                match right {
+                    Expr.Var(rn) => {
+                        if env_next_view(m, env, target.clone()) is .None {
+                            match env_var_ref(m, env, rn.clone()) {
+                                .Some(id) => return outcome(Value.Bool(true), env_set_next_ref(m, move env, target, id)),
+                                .None => (),
+                            }
+                        }
+                    },
+                    _ => (),
+                }
                 let ro = eval_single(m, right, move env)?
                 return bind_next(m, ro.env, target, ro.value)?
             },
@@ -17659,6 +17706,17 @@ priv fn eval_eq(m: view Module, left0: view Expr, right0: view Expr, move env: E
     match prime_of(left) {
         .Some(pn) => {
             let target = canonical_name(env, resolve_prime_env(m, env, pn.clone()))
+            match right {
+                Expr.Var(rn) => {
+                    if env_next_view(m, env, target.clone()) is .None {
+                        match env_var_ref(m, env, rn.clone()) {
+                            .Some(id) => return outcome(Value.Bool(true), env_set_next_ref(m, move env, target, id)),
+                            .None => (),
+                        }
+                    }
+                },
+                _ => (),
+            }
             let ro = eval_single(m, right, move env)?
             return bind_next(m, ro.env, target, ro.value)?
         },
