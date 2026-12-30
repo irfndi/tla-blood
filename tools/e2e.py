@@ -3342,6 +3342,14 @@ def wave31_instance_const_cache():
     assert r.returncode == 0, (r.returncode, d)
 
 
+@case
+def wave33_borrowed_reads():
+    r, d = check_counts(SPEC_DIR / 'Wave33BorrowedReads.tla',
+                        {'status': 'ok', 'generated': 6, 'distinct': 5},
+                        ['--cfg', str(SPEC_DIR / 'Wave33BorrowedReads.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
 if __name__ == '__main__':
     sys.exit(main())
 
