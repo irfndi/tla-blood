@@ -3508,6 +3508,31 @@ def wave44_interned_strings():
     assert r.returncode == 0, (r.returncode, d)
 
 
+@case
+def wave44_string_token_regressions():
+    r, d = check_counts(SPEC_DIR / 'Wave44Sw2.tla',
+                        {'status': 'ok', 'generated': 3361, 'distinct': 1753},
+                        ['--cfg', str(SPEC_DIR / 'Wave44Sw2.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Wave44Sw3.tla',
+                        {'status': 'ok', 'generated': 3361, 'distinct': 1753},
+                        ['--cfg', str(SPEC_DIR / 'Wave44Sw3.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Wave44RuntimeStrings.tla',
+                        {'status': 'ok', 'generated': 115, 'distinct': 97},
+                        ['--cfg', str(SPEC_DIR / 'Wave44RuntimeStrings.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Wave44RuntimeTags.tla',
+                        {'status': 'ok', 'generated': 841, 'distinct': 441},
+                        ['--cfg', str(SPEC_DIR / 'Wave44RuntimeTags.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'MCDiskStateQueueWorkload.tla',
+                        {'status': 'incomplete', 'distinct': 150},
+                        ['--cfg', str(SPEC_DIR / 'MCDiskStateQueueWorkload.cfg'),
+                         '--max-states', '150'])
+    assert r.returncode == 124, (r.returncode, d)
+
+
 if __name__ == '__main__':
     sys.exit(main())
 

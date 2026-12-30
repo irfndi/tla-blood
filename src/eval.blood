@@ -849,7 +849,11 @@ pub fn model_tok(m: view Module, move env: Env, s: str) -> (u64, Env) {
 
 pub fn make_str(m: view Module, move env: Env, move s: str) -> (Value, Env) {
     match tok_of(m, s.clone()) {
-        .Some(t) => (Value.Str(t), env),
+        .Some(t) => if is_lit_tok(m, t) {
+            (Value.Str(t), env)
+        } else {
+            (Value.DynStr(t, s), env)
+        },
         .None => {
             let (t, e2) = intern_tok(m, move env, s.clone())
             (Value.DynStr(t, s), e2)
@@ -12917,7 +12921,7 @@ fn eval_single(m: view Module, e: view Expr, move env: Env) -> Outcome fails { E
 
 priv fn eval_single_str(m: view Module, s: str, move env: Env) -> Outcome fails { EvalError } {
     match tok_of(m, s) {
-        .Some(t) => Outcome { value: Value.Str(t), env },
+        .Some(t) => Outcome { value: tok_str_val(m, t, s.clone()), env },
         .None => {
             let (v, e2) = make_str(m, env, s.clone())
             Outcome { value: v, env: e2 }
@@ -14546,7 +14550,7 @@ priv fn eval_value_ro(m: view Module, e: view Expr, env: view Env, depth: u64) -
         Expr.Int(n) => .Some(VRef.Own(Value.Int(n))),
         Expr.Bool(b) => .Some(VRef.Own(Value.Bool(b))),
         Expr.Str(s) => match tok_of(m, s) {
-            .Some(t) => .Some(VRef.Own(Value.Str(t))),
+            .Some(t) => .Some(VRef.Own(tok_str_val(m, t, s.clone()))),
             .None => .None,
         },
         Expr.Var(name) => {
@@ -14979,7 +14983,7 @@ priv fn eval_value_walk(m: view Module, e: view Expr, mut env: Env) -> Value fai
         Expr.Bool(b) => Value.Bool(b),
         Expr.Str(s) => {
             match tok_of(m, s) {
-                .Some(t) => Value.Str(t),
+                .Some(t) => tok_str_val(m, t, s.clone()),
                 .None => {
                     let (v, _) = make_str(m, env.clone(), s.clone())
                     v
@@ -16100,7 +16104,7 @@ priv fn fast_operand_value(m: view Module, env: view Env, e: view Expr) -> Optio
         Expr.Int(n) => .Some(Value.Int(n)),
         Expr.Bool(b) => .Some(Value.Bool(b)),
         Expr.Str(st) => match tok_of(m, st) {
-            .Some(t) => .Some(Value.Str(t)),
+            .Some(t) => .Some(tok_str_val(m, t, st.clone())),
             .None => .None,
         },
         Expr.Var(name) => fast_lookup_var(m, env, name),
@@ -16321,13 +16325,14 @@ priv fn fast_binop_operands(m: view Module, env: view Env, op: BinOp, l: view Ex
         },
         Expr.Str(st) => match tok_of(m, st) {
             .Some(t) => {
+                let lv = tok_str_val(m, t, st.clone())
                 match r {
                     Expr.Str(st2) => match tok_of(m, st2) {
-                        .Some(t2) => return fast_binop_view(m, op, Value.Str(t), Value.Str(t2)),
+                        .Some(t2) => return fast_binop_view(m, op, lv, tok_str_val(m, t2, st2.clone())),
                         .None => return .None,
                     },
                     _ => match fast_operand_view(m, env, r) {
-                        .Some(rv) => return fast_binop_view(m, op, Value.Str(t), rv),
+                        .Some(rv) => return fast_binop_view(m, op, lv, rv),
                         .None => return .None,
                     },
                 }
@@ -16341,7 +16346,7 @@ priv fn fast_binop_operands(m: view Module, env: view Env, op: BinOp, l: view Ex
             Expr.Int(y) => fast_binop_view(m, op, lv, Value.Int(y)),
             Expr.Bool(y) => fast_binop_view(m, op, lv, Value.Bool(y)),
             Expr.Str(st2) => match tok_of(m, st2) {
-                .Some(t2) => fast_binop_view(m, op, lv, Value.Str(t2)),
+                .Some(t2) => fast_binop_view(m, op, lv, tok_str_val(m, t2, st2.clone())),
                 .None => .None,
             },
             _ => match fast_operand_view(m, env, r) {
