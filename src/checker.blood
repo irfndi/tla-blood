@@ -173,7 +173,7 @@ priv struct StateScan {
     err: str = ""
 }
 
-priv fn scan_atom_hash(v: view Value) -> u64 {
+priv fn scan_atom_hash(m: view Module, v: view Value) -> u64 {
     match v {
         Value.Int(x) => {
             let q = x % 4294967296
@@ -182,8 +182,9 @@ priv fn scan_atom_hash(v: view Value) -> u64 {
         },
         Value.Bool(b) => hmix(12u64, if b { 1u64 } else { 0u64 }),
         Value.Model(s, _) => hmix(13u64, hash_str64(s)),
-        Value.Str(s, _) => hmix(14u64, hash_str64(s)),
-        other => hmix(15u64, hash_str64(value_key(other))),
+        Value.Str(t) => hmix(14u64, hash_str64(tok_text(m, t))),
+        Value.DynStr(_, s) => hmix(14u64, hash_str64(s)),
+        other => hmix(15u64, hash_str64(value_key(m, other))),
     }
 }
 
@@ -194,20 +195,20 @@ priv fn hash_unordered(acc1: u64, acc2: u64, h: u64) -> (u64, u64) {
 
 /// One walk over a state value computing its canonical hash while recording
 /// whether it contains a lazy value or a non-enumerable function set.
-priv fn scan_state_value(v: view Value, check_enum: bool, mut scan: StateScan) -> u64 {
+priv fn scan_state_value(m: view Module, v: view Value, check_enum: bool, mut scan: StateScan) -> u64 {
     if scan.has_lazy { return 0u64 }
     match v {
-        Value.Int(_) | Value.Bool(_) => scan_atom_hash(v),
-        Value.Model(_, t) | Value.Str(_, t) => {
+        Value.Int(_) | Value.Bool(_) => scan_atom_hash(m, v),
+        Value.Model(_, t) | Value.Str(t) | Value.DynStr(t, _) => {
             if t > 0 { scan.has_tok = true }
-            scan_atom_hash(v)
+            scan_atom_hash(m, v)
         },
         Value.Set(items) => {
             let a1: u64 = 0
             let a2: u64 = 0
             for x in items {
                 if scan.has_lazy { return 0u64 }
-                let (n1, n2) = hash_unordered(a1, a2, scan_state_value(x, check_enum, mut scan))
+                let (n1, n2) = hash_unordered(a1, a2, scan_state_value(m, x, check_enum, mut scan))
                 a1 = n1
                 a2 = n2
             }
@@ -217,7 +218,7 @@ priv fn scan_state_value(v: view Value, check_enum: bool, mut scan: StateScan) -
             let acc = hmix(22u64, items.len())
             for x in items {
                 if scan.has_lazy { return 0u64 }
-                acc = hmix(acc, scan_state_value(x, check_enum, mut scan))
+                acc = hmix(acc, scan_state_value(m, x, check_enum, mut scan))
             }
             acc
         },
@@ -225,7 +226,7 @@ priv fn scan_state_value(v: view Value, check_enum: bool, mut scan: StateScan) -
             let acc = hmix(22u64, items.len())
             for x in items {
                 if scan.has_lazy { return 0u64 }
-                acc = hmix(acc, scan_state_value(x, check_enum, mut scan))
+                acc = hmix(acc, scan_state_value(m, x, check_enum, mut scan))
             }
             acc
         },
@@ -239,7 +240,7 @@ priv fn scan_state_value(v: view Value, check_enum: bool, mut scan: StateScan) -
                 }
                 if seq_ok {
                     if scan.has_lazy { return 0u64 }
-                    seq_acc = hmix(seq_acc, scan_state_value(pairs[i].1, check_enum, mut scan))
+                    seq_acc = hmix(seq_acc, scan_state_value(m, pairs[i].1, check_enum, mut scan))
                 }
             }
             if scan.has_lazy { return 0u64 }
@@ -249,7 +250,7 @@ priv fn scan_state_value(v: view Value, check_enum: bool, mut scan: StateScan) -
                 let rec_ok = true
                 for i in 0..pairs.len() {
                     match pairs[i].0 {
-                        Value.Str(_, _) => (),
+                        Value.Str(_) | Value.DynStr(_, _) => (),
                         _ => { rec_ok = false },
                     }
                 }
@@ -259,8 +260,8 @@ priv fn scan_state_value(v: view Value, check_enum: bool, mut scan: StateScan) -
                     for pair in pairs {
                         if scan.has_lazy { return 0u64 }
                         match pair.0 {
-                            Value.Str(s, _) => {
-                                let h = hmix(hash_str64(s), scan_state_value(pair.1, check_enum, mut scan))
+                            Value.Str(_) | Value.DynStr(_, _) => {
+                                let h = hmix(hash_str64(str_val_text(m, pair.0)), scan_state_value(m, pair.1, check_enum, mut scan))
                                 let (n1, n2) = hash_unordered(a1, a2, h)
                                 a1 = n1
                                 a2 = n2
@@ -274,8 +275,8 @@ priv fn scan_state_value(v: view Value, check_enum: bool, mut scan: StateScan) -
                     let a2: u64 = 0
                     for pair in pairs {
                         if scan.has_lazy { return 0u64 }
-                        let hk = scan_state_value(pair.0, check_enum, mut scan)
-                        let hv = scan_state_value(pair.1, check_enum, mut scan)
+                        let hk = scan_state_value(m, pair.0, check_enum, mut scan)
+                        let hv = scan_state_value(m, pair.1, check_enum, mut scan)
                         let h = hmix(hk, hv)
                         let (n1, n2) = hash_unordered(a1, a2, h)
                         a1 = n1
@@ -290,7 +291,7 @@ priv fn scan_state_value(v: view Value, check_enum: bool, mut scan: StateScan) -
             let a2: u64 = 0
             for f in fields {
                 if scan.has_lazy { return 0u64 }
-                let h = hmix(hash_str64(f.0), scan_state_value(f.1, check_enum, mut scan))
+                let h = hmix(hash_str64(rec_name_text(m, f.0)), scan_state_value(m, f.1, check_enum, mut scan))
                 let (n1, n2) = hash_unordered(a1, a2, h)
                 a1 = n1
                 a2 = n2
@@ -301,39 +302,39 @@ priv fn scan_state_value(v: view Value, check_enum: bool, mut scan: StateScan) -
         Value.IntSet => 32u64,
         Value.StrSet => 33u64,
         Value.Interval(lo, hi) => hmix(45u64, hmix(lo.to_u64(), hi.to_u64())),
-        Value.Product(a, b) => hmix(34u64, hmix(scan_state_value(a, check_enum, mut scan), scan_state_value(b, check_enum, mut scan))),
+        Value.Product(a, b) => hmix(34u64, hmix(scan_state_value(m, a, check_enum, mut scan), scan_state_value(m, b, check_enum, mut scan))),
         Value.FuncSet(a, b) => {
             if check_enum && scan.err.len() == 0 {
                 if value_has_infinite_set(a) {
-                    scan.err = "Attempted to enumerate a set of the form [D -> R], but the domain D: ${value_show(a.clone())} cannot be enumerated."
+                    scan.err = "Attempted to enumerate a set of the form [D -> R], but the domain D: ${value_show(m, a.clone())} cannot be enumerated."
                 } else if value_has_infinite_set(b) {
-                    scan.err = "Attempted to enumerate a set of the form [D -> R], but the range R: ${value_show(b.clone())} cannot be enumerated."
+                    scan.err = "Attempted to enumerate a set of the form [D -> R], but the range R: ${value_show(m, b.clone())} cannot be enumerated."
                 }
             }
-            hmix(35u64, hmix(scan_state_value(a, false, mut scan), scan_state_value(b, false, mut scan)))
+            hmix(35u64, hmix(scan_state_value(m, a, false, mut scan), scan_state_value(m, b, false, mut scan)))
         },
         Value.RecordSet(fs) => {
             let a1: u64 = 0
             let a2: u64 = 0
             for f in fs {
                 if scan.has_lazy { return 0u64 }
-                let h = hmix(hash_str64(f.0), scan_state_value(f.1, check_enum, mut scan))
+                let h = hmix(hash_str64(f.0), scan_state_value(m, f.1, check_enum, mut scan))
                 let (n1, n2) = hash_unordered(a1, a2, h)
                 a1 = n1
                 a2 = n2
             }
             hmix(36u64, hmix(a1 * 4294967296u64 + a2, fs.len()))
         },
-        Value.Powerset(a) => hmix(37u64, scan_state_value(a, check_enum, mut scan)),
-        Value.SeqSet(a) => hmix(38u64, scan_state_value(a, check_enum, mut scan)),
-        Value.UnionSet(a, b) => hmix(39u64, hmix(scan_state_value(a, check_enum, mut scan), scan_state_value(b, check_enum, mut scan))),
-        Value.DiffSet(a, b) => hmix(40u64, hmix(scan_state_value(a, check_enum, mut scan), scan_state_value(b, check_enum, mut scan))),
+        Value.Powerset(a) => hmix(37u64, scan_state_value(m, a, check_enum, mut scan)),
+        Value.SeqSet(a) => hmix(38u64, scan_state_value(m, a, check_enum, mut scan)),
+        Value.UnionSet(a, b) => hmix(39u64, hmix(scan_state_value(m, a, check_enum, mut scan), scan_state_value(m, b, check_enum, mut scan))),
+        Value.DiffSet(a, b) => hmix(40u64, hmix(scan_state_value(m, a, check_enum, mut scan), scan_state_value(m, b, check_enum, mut scan))),
         Value.LazySet(_, _, _, _, k) => hmix(41u64, hash_str64(k)),
         Value.LazyFunc(_, _, _, _, _, _) => {
             scan.has_lazy = true
             0u64
         },
-        Value.ConstFunc(a, b) => hmix(43u64, hmix(scan_state_value(a, check_enum, mut scan), scan_state_value(b, check_enum, mut scan))),
+        Value.ConstFunc(a, b) => hmix(43u64, hmix(scan_state_value(m, a, check_enum, mut scan), scan_state_value(m, b, check_enum, mut scan))),
         Value.Thunk(_) => {
             scan.has_lazy = true
             44u64
@@ -346,7 +347,7 @@ priv fn raw_state_key(m: Module, values: view Vec<Value>) -> str {
     for i in 0..m.vars.len() {
         out.push(m.vars[i])
         out.push("=")
-        out.push(value_key(values[i]))
+        out.push(value_key(m, values[i]))
         out.push(";")
     }
     out
@@ -379,7 +380,7 @@ priv fn make_state_cached(m: Module, move values: Vec<Value>, prev: view Vec<u64
         if top_lazy {
             let fvv = force_value(m, move v)?
             let sc2 = StateScan {}
-            let h2 = scan_state_value(fvv, true, mut sc2)
+            let h2 = scan_state_value(m, fvv, true, mut sc2)
             if sc2.err.len() > 0 { fail EvalError { message: sc2.err } }
             acc = hmix(acc, h2)
             forced.push(fvv)
@@ -387,11 +388,11 @@ priv fn make_state_cached(m: Module, move values: Vec<Value>, prev: view Vec<u64
             vt.push(sc2.has_tok)
         } else {
             let sc = StateScan {}
-            let h0 = scan_state_value(v, true, mut sc)
+            let h0 = scan_state_value(m, v, true, mut sc)
             if sc.has_lazy {
                 let fvv = force_value(m, move v)?
                 let sc2 = StateScan {}
-                let h2 = scan_state_value(fvv, true, mut sc2)
+                let h2 = scan_state_value(m, fvv, true, mut sc2)
                 if sc2.err.len() > 0 { fail EvalError { message: sc2.err } }
                 acc = hmix(acc, h2)
                 forced.push(fvv)
@@ -431,16 +432,24 @@ priv fn state_env_at(m: view Module, state: view State, level: u64) -> Env {
 
 priv fn absorb_tok_value(mut m: Module, v: view Value, mut next_tok: u64, mut next_model: u64, mut saw_s: bool, mut saw_m: bool) {
     match v {
-        Value.Str(s, t) => if t > 0 {
-            saw_s = true
-            if t >= next_tok { next_tok = t + 1 }
-            match m.tok_index.get_view_str(s) {
-                .Some(_) => (),
-                .None => {
-                    m.tok_index.insert(s.clone(), t)
-                    let key = "$$tok:${s}"
-                    if m.index.lookup(key.clone()) is .None { m.index.insert(key, t) }
-                },
+        Value.Str(t) => {
+            if t > 0 {
+                saw_s = true
+                if t >= next_tok { next_tok = t + 1 }
+            }
+        },
+        Value.DynStr(t, s) => {
+            if t > 0 {
+                saw_s = true
+                if t >= next_tok { next_tok = t + 1 }
+                match m.tok_index.get_view_str(s) {
+                    .Some(_) => (),
+                    .None => {
+                        m.tok_index.insert(s.clone(), t)
+                        let key = "$$tok:${s}"
+                        if m.index.lookup(key.clone()) is .None { m.index.insert(key, t) }
+                    },
+                }
             }
         },
         Value.Model(s, t) => if t > 0 {
@@ -638,70 +647,70 @@ priv fn track_action_possibles(m: Module, preds: view Vec<(str, Expr)>, cur: vie
     out.clone()
 }
 
-priv fn possible_record(counts: view Vec<(str, i64)>) -> Value {
+priv fn possible_record(m: view Module, counts: view Vec<(str, i64)>) -> Value {
     let fields: Vec<(str, Value)> = []
     for c in counts {
         fields.push((c.0.clone(), Value.Int(c.1)))
     }
-    make_rec(fields)
+    make_rec(m, fields)
 }
 
 struct SymmetryCfg {
     perms: Vec<Vec<(Value, Value)>>
 }
 
-priv fn perm_leaf(v: view Value, p: view Vec<(Value, Value)>) -> Value {
+priv fn perm_leaf(m: view Module, v: view Value, p: view Vec<(Value, Value)>) -> Value {
     for kv in p {
-        if value_eq(kv.0, v) {
+        if value_eq(m, kv.0, v) {
             return kv.1.clone()
         }
     }
     v.to_owned()
 }
 
-priv fn permute_value(v: view Value, p: view Vec<(Value, Value)>) -> Value {
+priv fn permute_value(m: view Module, v: view Value, p: view Vec<(Value, Value)>) -> Value {
     if p.len() == 0 { return v.to_owned() }
     match v {
         Value.Set(items) => {
             let out: Vec<Value> = []
-            for x in items { out.push(permute_value(x, p)) }
-            make_set(out)
+            for x in items { out.push(permute_value(m, x, p)) }
+            make_set(m, out)
         },
         Value.Seq(items) => {
             let out: Vec<Value> = []
-            for x in items { out.push(permute_value(x, p)) }
+            for x in items { out.push(permute_value(m, x, p)) }
             Value.Seq(out)
         },
         Value.Tuple(items) => {
             let out: Vec<Value> = []
-            for x in items { out.push(permute_value(x, p)) }
+            for x in items { out.push(permute_value(m, x, p)) }
             Value.Tuple(out)
         },
         Value.Func(pairs) => {
             let out: Vec<(Value, Value)> = []
             for pair in pairs {
-                let k = permute_value(pair.0, p)
-                let val = permute_value(pair.1, p)
+                let k = permute_value(m, pair.0, p)
+                let val = permute_value(m, pair.1, p)
                 out.push((k, val))
             }
-            make_func(out)
+            make_func(m, out)
         },
         Value.Rec(fields) => {
-            let out: Vec<(str, Value)> = []
+            let out: Vec<(RecName, Value)> = []
             for f in fields {
-                out.push((f.0.clone(), permute_value(f.1, p)))
+                out.push((f.0.clone(), permute_value(m, f.1, p)))
             }
-            make_rec(out)
+            Value.Rec(out)
         },
-        Value.Str(_, _) | Value.Model(_, _) | Value.Int(_) => perm_leaf(v, p),
+        Value.Str(_) | Value.DynStr(_, _) | Value.Model(_, _) | Value.Int(_) => perm_leaf(m, v, p),
         other => other.to_owned(),
     }
 }
 
-priv fn perm_key(p: view Vec<(Value, Value)>) -> str {
+priv fn perm_key(m: view Module, p: view Vec<(Value, Value)>) -> str {
     let parts: Vec<str> = []
     for kv in p {
-        parts.push("${value_key(kv.0.clone())}=>${value_key(kv.1.clone())}")
+        parts.push("${value_key(m, kv.0.clone())}=>${value_key(m, kv.1.clone())}")
     }
     parts.sort_by { a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
     let s = ""
@@ -712,40 +721,40 @@ priv fn perm_key(p: view Vec<(Value, Value)>) -> str {
     s.clone()
 }
 
-priv fn perm_apply(p: view Vec<(Value, Value)>, x: view Value) -> Value {
+priv fn perm_apply(m: view Module, p: view Vec<(Value, Value)>, x: view Value) -> Value {
     let out = x.to_owned()
     for kv in p {
-        if value_eq(kv.0.clone(), x.to_owned()) {
+        if value_eq(m, kv.0.clone(), x.to_owned()) {
             return kv.1.clone()
         }
     }
     out
 }
 
-priv fn perm_compose(p: view Vec<(Value, Value)>, q: view Vec<(Value, Value)>) -> Vec<(Value, Value)> {
+priv fn perm_compose(m: view Module, p: view Vec<(Value, Value)>, q: view Vec<(Value, Value)>) -> Vec<(Value, Value)> {
     let keys: Vec<Value> = []
     for kv in p {
         let found = false
-        for k in keys.clone() { if value_eq(k.clone(), kv.0.clone()) { found = true } }
+        for k in keys.clone() { if value_eq(m, k.clone(), kv.0.clone()) { found = true } }
         if !found { keys.push(kv.0.clone()) }
     }
     for kv in q {
         let found = false
-        for k in keys.clone() { if value_eq(k.clone(), kv.0.clone()) { found = true } }
+        for k in keys.clone() { if value_eq(m, k.clone(), kv.0.clone()) { found = true } }
         if !found { keys.push(kv.0.clone()) }
     }
     let out: Vec<(Value, Value)> = []
     for x in keys {
-        let y = perm_apply(q.clone(), x.clone())
-        let z = perm_apply(p.clone(), y.clone())
-        if !value_eq(x.clone(), z.clone()) {
+        let y = perm_apply(m, q.clone(), x.clone())
+        let z = perm_apply(m, p.clone(), y.clone())
+        if !value_eq(m, x.clone(), z.clone()) {
             out.push((x.clone(), z))
         }
     }
     out
 }
 
-priv fn close_perm_group(perms0: Vec<Vec<(Value, Value)>>) -> Vec<Vec<(Value, Value)>> {
+priv fn close_perm_group(m: view Module, perms0: Vec<Vec<(Value, Value)>>) -> Vec<Vec<(Value, Value)>> {
     let limit: u64 = 1000
     if perms0.len() == 0 || perms0.len() > 256 {
         return perms0.clone()
@@ -754,7 +763,7 @@ priv fn close_perm_group(perms0: Vec<Vec<(Value, Value)>>) -> Vec<Vec<(Value, Va
     for g in perms0.clone() {
         let norm: Vec<(Value, Value)> = []
         for kv in g.clone() {
-            if !value_eq(kv.0.clone(), kv.1.clone()) { norm.push(kv.clone()) }
+            if !value_eq(m, kv.0.clone(), kv.1.clone()) { norm.push(kv.clone()) }
         }
         gens.push(norm)
     }
@@ -762,9 +771,9 @@ priv fn close_perm_group(perms0: Vec<Vec<(Value, Value)>>) -> Vec<Vec<(Value, Va
     let group: Vec<Vec<(Value, Value)>> = []
     let seen: Vec<str> = []
     group.push(identity.clone())
-    seen.push(perm_key(identity.clone()))
+    seen.push(perm_key(m, identity.clone()))
     for g0 in gens.clone() {
-        let k = perm_key(g0.clone())
+        let k = perm_key(m, g0.clone())
         if !seen.contains(k.clone()) {
             seen.push(k)
             group.push(g0.clone())
@@ -774,8 +783,8 @@ priv fn close_perm_group(perms0: Vec<Vec<(Value, Value)>>) -> Vec<Vec<(Value, Va
     while front < group.len() && group.len() <= limit {
         let a = group[front].clone()
         for g0 in gens.clone() {
-            let c = perm_compose(a.clone(), g0.clone())
-            let ck = perm_key(c.clone())
+            let c = perm_compose(m, a.clone(), g0.clone())
+            let ck = perm_key(m, c.clone())
             if !seen.contains(ck.clone()) {
                 if group.len() >= limit {
                     return perms0.clone()
@@ -814,7 +823,7 @@ priv fn symmetry_cfg(m: Module, name: str) -> SymmetryCfg fails { EvalError } {
         let pairs: Vec<(Value, Value)> = []
         match el.clone() {
             Value.Seq(items) => {
-                let base = sort_values(items.clone())
+                let base = sort_values(m, items.clone())
                 if base.len() != items.len() {
                     fail EvalError { message: "SYMMETRY element must be a permutation" }
                 }
@@ -823,7 +832,7 @@ priv fn symmetry_cfg(m: Module, name: str) -> SymmetryCfg fails { EvalError } {
                 }
             },
             Value.Tuple(items) => {
-                let base = sort_values(items.clone())
+                let base = sort_values(m, items.clone())
                 if base.len() != items.len() {
                     fail EvalError { message: "SYMMETRY element must be a permutation" }
                 }
@@ -840,7 +849,7 @@ priv fn symmetry_cfg(m: Module, name: str) -> SymmetryCfg fails { EvalError } {
         }
         perms.push(pairs)
     }
-    SymmetryCfg { perms: close_perm_group(perms) }
+    SymmetryCfg { perms: close_perm_group(m, perms) }
 }
 
 priv fn java_hash(s: str) -> u64 {
@@ -939,36 +948,36 @@ priv fn tlc_var_order(m: view Module) -> Vec<u64> {
     out
 }
 
-priv fn value_leaf_key_index(v: view Value, keys: view Vec<Value>) -> i64 {
+priv fn value_leaf_key_index(m: view Module, v: view Value, keys: view Vec<Value>) -> i64 {
     for i in 0..keys.len() {
-        if value_eq(keys[i], v) { return i.to_i64() }
+        if value_eq(m, keys[i], v) { return i.to_i64() }
     }
     -1i64
 }
 
-priv fn collect_leaf_keys(v: view Value, keys: view Vec<Value>, mut seen: Vec<bool>) {
+priv fn collect_leaf_keys(m: view Module, v: view Value, keys: view Vec<Value>, mut seen: Vec<bool>) {
     match v {
-        Value.Str(_, _) | Value.Model(_, _) | Value.Int(_) => {
-            let idx = value_leaf_key_index(v, keys)
+        Value.Str(_) | Value.DynStr(_, _) | Value.Model(_, _) | Value.Int(_) => {
+            let idx = value_leaf_key_index(m, v, keys)
             if idx >= 0 { seen[idx.to_u64()] = true }
         },
         Value.Set(items) => {
-            for x in items { collect_leaf_keys(x, keys, mut seen) }
+            for x in items { collect_leaf_keys(m, x, keys, mut seen) }
         },
         Value.Seq(items) => {
-            for x in items { collect_leaf_keys(x, keys, mut seen) }
+            for x in items { collect_leaf_keys(m, x, keys, mut seen) }
         },
         Value.Tuple(items) => {
-            for x in items { collect_leaf_keys(x, keys, mut seen) }
+            for x in items { collect_leaf_keys(m, x, keys, mut seen) }
         },
         Value.Func(pairs) => {
             for pair in pairs {
-                collect_leaf_keys(pair.0, keys, mut seen)
-                collect_leaf_keys(pair.1, keys, mut seen)
+                collect_leaf_keys(m, pair.0, keys, mut seen)
+                collect_leaf_keys(m, pair.1, keys, mut seen)
             }
         },
         Value.Rec(fields) => {
-            for f in fields { collect_leaf_keys(f.1, keys, mut seen) }
+            for f in fields { collect_leaf_keys(m, f.1, keys, mut seen) }
         },
         _ => (),
     }
@@ -978,16 +987,16 @@ priv fn identity_key(m: Module, st: view State, view: str, sym: view SymmetryCfg
     if sym.perms.len() == 0 {
         if view.len() > 0 {
             let base = eval_cfg_operator(m, view.clone(), state_env_at(m, st, level))?
-            return value_key(base)
+            return value_key(m, base)
         }
-        return value_key(Value.Tuple(st.values.clone()))
+        return value_key(m, Value.Tuple(st.values.clone()))
     }
     let keys: Vec<Value> = []
     for pi in 0..sym.perms.len() {
         let p = sym.perms[pi]
         for ki in 0..p.len() {
             let seen = false
-            for j in 0..keys.len() { if !seen && value_eq(keys[j], p[ki].0) { seen = true } }
+            for j in 0..keys.len() { if !seen && value_eq(m, keys[j], p[ki].0) { seen = true } }
             if !seen { keys.push(p[ki].0.clone()) }
         }
     }
@@ -999,7 +1008,7 @@ priv fn identity_key(m: Module, st: view State, view: str, sym: view SymmetryCfg
         if idx < st.values.len() {
             let seen: Vec<bool> = []
             for i in 0..keys.len() { seen.push(false) }
-            collect_leaf_keys(st.values[idx], keys, mut seen)
+            collect_leaf_keys(m, st.values[idx], keys, mut seen)
             let any = false
             for i in 0..seen.len() {
                 if seen[i] {
@@ -1021,10 +1030,10 @@ priv fn identity_key(m: Module, st: view State, view: str, sym: view SymmetryCfg
             let rp: Vec<(Value, Value)> = []
             let known = true
             for kv in p {
-                let ki = value_leaf_key_index(kv.0, keys)
+                let ki = value_leaf_key_index(m, kv.0, keys)
                 if ki >= 0 && present[ki.to_u64()] {
                     rp.push((kv.0.clone(), kv.1.clone()))
-                    let ti = value_leaf_key_index(kv.1, keys)
+                    let ti = value_leaf_key_index(m, kv.1, keys)
                     if ti < 0 { known = false }
                     sig[ki.to_u64()] = ti
                 }
@@ -1055,8 +1064,8 @@ priv fn identity_key(m: Module, st: view State, view: str, sym: view SymmetryCfg
             let oi = 0
             while oi < active.len() && !stop {
                 let idx = active[oi]
-                trial[idx] = permute_value(st.values[idx], p)
-                match tlc_compare(trial[idx], least[idx]) {
+                trial[idx] = permute_value(m, st.values[idx], p)
+                match tlc_compare(m, trial[idx], least[idx]) {
                     .Equal => oi += 1,
                     .Less => {
                         win = true
@@ -1069,7 +1078,7 @@ priv fn identity_key(m: Module, st: view State, view: str, sym: view SymmetryCfg
                 let oi2 = oi + 1
                 while oi2 < active.len() {
                     let idx = active[oi2]
-                    trial[idx] = permute_value(st.values[idx], p)
+                    trial[idx] = permute_value(m, st.values[idx], p)
                     oi2 += 1
                 }
                 for i in 0..active.len() {
@@ -1082,16 +1091,16 @@ priv fn identity_key(m: Module, st: view State, view: str, sym: view SymmetryCfg
     if view.len() > 0 {
         let ls = State { values: least.clone(), key: st.key.clone() }
         let base = eval_cfg_operator(m, view.clone(), state_env_at(m, ls, level))?
-        return value_key(base)
+        return value_key(m, base)
     }
-    value_key(Value.Tuple(least))
+    value_key(m, Value.Tuple(least))
 }
 
-priv fn state_values_eq(a: view Vec<Value>, b: view Vec<Value>) -> bool {
+priv fn state_values_eq(m: view Module, a: view Vec<Value>, b: view Vec<Value>) -> bool {
     if a.len() != b.len() { return false }
     let same = true
     for i in 0..a.len() {
-        if !value_eq(a[i], b[i]) { same = false }
+        if !value_eq(m, a[i], b[i]) { same = false }
     }
     same
 }
@@ -1165,7 +1174,7 @@ priv fn check_postconditions(m: Module, posts: Vec<str>, generated: u64, distinc
     stats.push(("generated", Value.Int(generated.to_i64())))
     stats.push(("diameter", Value.Int(depth.to_i64())))
     stats.push(("queue", Value.Int(queue.to_i64())))
-    env.locals.push(("__tlc_stats", make_rec(stats)))
+    env.locals.push(("__tlc_stats", make_rec(m, stats)))
     for p in posts {
         if !named_predicate(m, p.clone(), env.clone())? {
             return p.clone()
@@ -1869,7 +1878,7 @@ fn states_trace_value(m: Module, states: Vec<State>) -> Value {
         for i in 0..m.vars.len() {
             fields.push((m.vars[i].clone(), st.values[i].clone()))
         }
-        recs.push(make_rec(fields))
+        recs.push(make_rec(m, fields))
     }
     Value.Seq(recs)
 }
@@ -2090,21 +2099,21 @@ priv fn inline_named_body(m: Module, n: str, depth: u64) -> Expr {
     }
 }
 
-priv fn state_value_reuse(old: view Value, nv: view Value) -> bool {
+priv fn state_value_reuse(m: view Module, old: view Value, nv: view Value) -> bool {
     match old {
         Value.Int(x) => match nv { Value.Int(y) => x == y, _ => false },
         Value.Bool(x) => match nv { Value.Bool(y) => x == y, _ => false },
-        Value.Str(x, _) => match nv { Value.Str(y, _) => x == y, _ => false },
+        Value.Str(_) | Value.DynStr(_, _) => str_vals_eq(m, old, nv),
         Value.Model(x, _) => match nv { Value.Model(y, _) => x == y, _ => false },
         Value.Interval(a, b) => match nv { Value.Interval(c, d) => a == c && b == d, _ => false },
         Value.NatSet => match nv { Value.NatSet => true, _ => false },
         Value.IntSet => match nv { Value.IntSet => true, _ => false },
         Value.StrSet => match nv { Value.StrSet => true, _ => false },
-        Value.Set(xs) => match nv { Value.Set(ys) => xs.len() <= 8 && value_eq(old, nv), _ => false },
-        Value.Seq(xs) => match nv { Value.Seq(ys) => xs.len() <= 8 && value_eq(old, nv), _ => false },
-        Value.Tuple(xs) => match nv { Value.Tuple(ys) => xs.len() <= 8 && value_eq(old, nv), _ => false },
-        Value.Func(ps) => match nv { Value.Func(qs) => ps.len() <= 8 && value_eq(old, nv), _ => false },
-        Value.Rec(fs) => match nv { Value.Rec(gs) => fs.len() <= 8 && value_eq(old, nv), _ => false },
+        Value.Set(xs) => match nv { Value.Set(ys) => xs.len() <= 8 && value_eq(m, old, nv), _ => false },
+        Value.Seq(xs) => match nv { Value.Seq(ys) => xs.len() <= 8 && value_eq(m, old, nv), _ => false },
+        Value.Tuple(xs) => match nv { Value.Tuple(ys) => xs.len() <= 8 && value_eq(m, old, nv), _ => false },
+        Value.Func(ps) => match nv { Value.Func(qs) => ps.len() <= 8 && value_eq(m, old, nv), _ => false },
+        Value.Rec(fs) => match nv { Value.Rec(gs) => fs.len() <= 8 && value_eq(m, old, nv), _ => false },
         _ => false,
     }
 }
@@ -2160,7 +2169,7 @@ priv fn successors_with_view(m: view Module, next_idx: u64, next_body: view Expr
                     if i < m.vars.len() {
                         match slot {
                             .Some(v) => {
-                                if i < cur.vhash.len() && state_value_reuse(cur.values[i], v) {
+                                if i < cur.vhash.len() && state_value_reuse(m, cur.values[i], v) {
                                     values.push(v)
                                     reuse.push(true)
                                 } else {
@@ -2293,7 +2302,7 @@ priv fn state_with_regs(move st: State, regs: Vec<(str, Value)>) -> State {
     out
 }
 
-priv fn stats_locals(generated: u64, distinct: u64, queue: u64, diameter: u64) -> Vec<(str, Value)> {
+priv fn stats_locals(m: view Module, generated: u64, distinct: u64, queue: u64, diameter: u64) -> Vec<(str, Value)> {
     let stats: Vec<(str, Value)> = []
     stats.push(("distinct", Value.Int(distinct.to_i64())))
     stats.push(("generated", Value.Int(generated.to_i64())))
@@ -2304,7 +2313,7 @@ priv fn stats_locals(generated: u64, distinct: u64, queue: u64, diameter: u64) -
     out.push(("__tlc_distinct", Value.Int(distinct.to_i64())))
     out.push(("__tlc_queue", Value.Int(queue.to_i64())))
     out.push(("__tlc_diameter", Value.Int(diameter.to_i64())))
-    out.push(("__tlc_stats", make_rec(stats)))
+    out.push(("__tlc_stats", make_rec(m, stats)))
     out
 }
 
@@ -2318,7 +2327,7 @@ priv fn apply_stats(move env: Env, stats: Vec<(str, Value)>) -> Env {
 
 priv fn inv_state_env(m: view Module, uses_regs: bool, st: view State, depth: u64, generated: u64, distinct: u64, queue_len: u64) -> Env {
     if uses_regs {
-        apply_stats(state_env_at(m, st, depth), stats_locals(generated, distinct, queue_len, depth))
+        apply_stats(state_env_at(m, st, depth), stats_locals(m, generated, distinct, queue_len, depth))
     } else {
         env_from_state(m, st)
     }
@@ -2490,17 +2499,17 @@ priv struct Node {
     depth: u64
 }
 
-priv fn lookup_fast_node(nodes: view Vec<Node>, ids: view Map<u64, u64>, extra: view Map<u64, Vec<u64>>, h: u64, vals: view Vec<Value>) -> Option<u64> {
+priv fn lookup_fast_node(m: view Module, nodes: view Vec<Node>, ids: view Map<u64, u64>, extra: view Map<u64, Vec<u64>>, h: u64, vals: view Vec<Value>) -> Option<u64> {
     match ids.lookup(h) {
         .Some(id) => {
-            if state_values_eq(nodes[id].state.values, vals) {
+            if state_values_eq(m, nodes[id].state.values, vals) {
                 return .Some(id)
             }
             match extra.lookup(h) {
                 .Some(bucket) => {
                     for i in 0..bucket.len() {
                         let bid = bucket[i]
-                        if state_values_eq(nodes[bid].state.values, vals) {
+                        if state_values_eq(m, nodes[bid].state.values, vals) {
                             return .Some(bid)
                         }
                     }
@@ -2513,17 +2522,17 @@ priv fn lookup_fast_node(nodes: view Vec<Node>, ids: view Map<u64, u64>, extra: 
     .None
 }
 
-priv fn lookup_fast_state(states: view Vec<State>, ids: view Map<u64, u64>, extra: view Map<u64, Vec<u64>>, h: u64, vals: view Vec<Value>) -> Option<u64> {
+priv fn lookup_fast_state(m: view Module, states: view Vec<State>, ids: view Map<u64, u64>, extra: view Map<u64, Vec<u64>>, h: u64, vals: view Vec<Value>) -> Option<u64> {
     match ids.lookup(h) {
         .Some(id) => {
-            if state_values_eq(states[id].values, vals) {
+            if state_values_eq(m, states[id].values, vals) {
                 return .Some(id)
             }
             match extra.lookup(h) {
                 .Some(bucket) => {
                     for i in 0..bucket.len() {
                         let bid = bucket[i]
-                        if state_values_eq(states[bid].values, vals) {
+                        if state_values_eq(m, states[bid].values, vals) {
                             return .Some(bid)
                         }
                     }
@@ -2597,7 +2606,7 @@ priv fn trace_value(m: Module, nodes: Vec<Node>, id: u64) -> Value {
         for i in 0..m.vars.len() {
             fields.push((m.vars[i].clone(), st.values[i].clone()))
         }
-        recs.push(make_rec(fields))
+        recs.push(make_rec(m, fields))
     }
     Value.Seq(recs)
 }
@@ -2988,7 +2997,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
             generated += 1
             let id = nodes.len()
             let added = if fast_id {
-                match lookup_fast_node(nodes, seen_hash, seen_extra, h0, st.values) {
+                match lookup_fast_node(m, nodes, seen_hash, seen_extra, h0, st.values) {
                     .Some(_) => false,
                     .None => !limit_hit,
                 }
@@ -3005,7 +3014,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                 }
             }
             let init_base_env: Option<Env> = if added && (invariants.len() > 0 || state_props.len() > 0) {
-                .Some(if uses_regs { apply_stats(env0.clone(), stats_locals(generated, nodes.len(), queue.len() - head, 1)) } else { env0.clone() })
+                .Some(if uses_regs { apply_stats(env0.clone(), stats_locals(m, generated, nodes.len(), queue.len() - head, 1)) } else { env0.clone() })
             } else {
                 .None
             }
@@ -3094,7 +3103,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                 }
             }
         } else {
-            let inv_env = if uses_regs { apply_stats(env0.clone(), stats_locals(generated, nodes.len(), queue.len() - head, 1)) } else { env0.clone() }
+            let inv_env = if uses_regs { apply_stats(env0.clone(), stats_locals(m, generated, nodes.len(), queue.len() - head, 1)) } else { env0.clone() }
             if need_trace {
                 inv_env.locals.push(("Trace", states_trace_value(m, [st.clone()])))
             }
@@ -3179,7 +3188,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                 } else {
                     let jtr: Vec<State> = if next_trace { build_trace(nodes, nid) } else { [] }
                     let jq = if j < queue.len() { queue.len() - j } else { 0u64 }
-                    jobs.push(ParJob { st: state_with_regs(nodes[nid].state.clone(), regs.clone()), depth: nodes[nid].depth, trace: jtr, skip: false, stats: if uses_regs { stats_locals(generated, nodes.len(), jq, nodes[nid].depth) } else { no_stats.clone() } })
+                    jobs.push(ParJob { st: state_with_regs(nodes[nid].state.clone(), regs.clone()), depth: nodes[nid].depth, trace: jtr, skip: false, stats: if uses_regs { stats_locals(m, generated, nodes.len(), jq, nodes[nid].depth) } else { no_stats.clone() } })
                 }
             }
             batch_results = eval_batch(jobs)
@@ -3187,7 +3196,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
         let succ_res: ParSucc = if workers > 1 {
             batch_results[cur_idx - batch_start].clone()
         } else {
-            par_succ_one_view(m, next_idx, inlined_next, nodes[id].state, regs, nd, tr, if uses_regs { stats_locals(generated, nodes.len(), queue.len() - head, nd) } else { no_stats.clone() })
+            par_succ_one_view(m, next_idx, inlined_next, nodes[id].state, regs, nd, tr, if uses_regs { stats_locals(m, generated, nodes.len(), queue.len() - head, nd) } else { no_stats.clone() })
         }
         let succ_ok = succ_res.ok
         let succ_msg = succ_res.msg
@@ -3354,7 +3363,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                 generated += 1
                 let new_id = nodes.len()
                 let added = if fast_id {
-                    match lookup_fast_node(nodes, seen_hash, seen_extra, h1, s.values) {
+                    match lookup_fast_node(m, nodes, seen_hash, seen_extra, h1, s.values) {
                         .Some(_) => false,
                         .None => !limit_hit,
                     }
@@ -3549,7 +3558,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
         }
     }
     if possible_active.len() > 0 {
-        let rec = possible_record(poss_counts.clone())
+        let rec = possible_record(m, poss_counts.clone())
         let replaced = false
         for i in 0..post_tlc0.len() {
             if post_tlc0[i].0 == "__tlc_s:_possible" {
@@ -3722,7 +3731,7 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
             let st = State { values: st0.values.clone(), key: k, tlc: st0.tlc.clone(), hash: st0.hash, vhash: st0.vhash.clone(), vtok: st0.vtok.clone() }
             generated += 1
             let init_existing: Option<u64> = if fast_id {
-                lookup_fast_state(states, seen_hash, seen_extra, h0, st.values)
+                lookup_fast_state(m, states, seen_hash, seen_extra, h0, st.values)
             } else {
                 seen.lookup(st.key.clone())
             }
@@ -3782,7 +3791,7 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
         let id = queue[head]
         head += 1
         let trace: Vec<State> = if graph_trace { graph_path(states, parents, id) } else { [] }
-        let stats: Vec<(str, Value)> = if uses_regs { stats_locals(generated, states.len(), queue.len() - head, depths[id]) } else { [] }
+        let stats: Vec<(str, Value)> = if uses_regs { stats_locals(m, generated, states.len(), queue.len() - head, depths[id]) } else { [] }
         let succs: Vec<State> = if cfg.swallow_next_errors {
             try {
                 let sr = successors_with_idx_regs_stats(m, next_idx, inlined_next, states[id], depths[id], trace, stats)?
@@ -3856,7 +3865,7 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
                 }
                 generated += 1
                 let existing_id: Option<u64> = if fast_id {
-                    lookup_fast_state(states, seen_hash, seen_extra, h1, s0.values)
+                    lookup_fast_state(m, states, seen_hash, seen_extra, h1, s0.values)
                 } else {
                     seen.lookup(k.clone())
                 }

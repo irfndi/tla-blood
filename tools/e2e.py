@@ -3473,6 +3473,14 @@ def wave43_dense_env_frame():
 
 
 
+@case
+def wave44_interned_strings():
+    r, d = check_counts(SPEC_DIR / 'Wave44InternedStrings.tla',
+                        {'status': 'ok', 'generated': 5, 'distinct': 4},
+                        ['--cfg', str(SPEC_DIR / 'Wave44InternedStrings.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
 if __name__ == '__main__':
     sys.exit(main())
 
