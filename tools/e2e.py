@@ -3388,6 +3388,18 @@ def wave33_borrowed_reads():
     assert r.returncode == 0, (r.returncode, d)
 
 
+@case
+def wave34_symmetry_orbit_and_action_constraint():
+    r, d = check_counts(SPEC_DIR / 'Wave34ActionConstraint.tla',
+                        {'status': 'ok', 'generated': 4, 'distinct': 4},
+                        ['--cfg', str(SPEC_DIR / 'Wave34ActionConstraint.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Wave34SymmetryOrbit.tla',
+                        {'status': 'ok', 'generated': 14, 'distinct': 4},
+                        ['--cfg', str(SPEC_DIR / 'Wave34SymmetryOrbit.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
 if __name__ == '__main__':
     sys.exit(main())
 
