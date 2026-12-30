@@ -75,9 +75,17 @@ pub fn rec_name_eq(m: view Module, n: view RecName, s: str) -> bool {
     rec_name_v(m, n) == s
 }
 
+pub fn is_lit_tok(m: view Module, t: u64) -> bool {
+    t >= 1 && t <= m.tok_texts.len()
+}
+
+pub fn tok_str_val(m: view Module, t: u64, move s: str) -> Value {
+    if is_lit_tok(m, t) { Value.Str(t) } else { Value.DynStr(t, s) }
+}
+
 pub fn mk_rec_name(m: view Module, move s: str) -> RecName {
     match tok_of(m, s.clone()) {
-        .Some(t) => RecName.Tok(t),
+        .Some(t) => if is_lit_tok(m, t) { RecName.Tok(t) } else { RecName.Raw(s) },
         .None => RecName.Raw(s),
     }
 }
@@ -111,7 +119,7 @@ pub fn is_str_value(v: view Value) -> bool {
 /// module table, otherwise an inline dynamic string with token 0.
 pub fn mk_str_val(m: view Module, move s: str) -> Value {
     match tok_of(m, s.clone()) {
-        .Some(t) => Value.Str(t),
+        .Some(t) => if is_lit_tok(m, t) { Value.Str(t) } else { Value.DynStr(t, s) },
         .None => Value.DynStr(0, s),
     }
 }
@@ -123,7 +131,7 @@ pub fn mk_dyn_str_val(m: view Module, t: u64, move s: str) -> Value {
         mk_str_val(m, s)
     } else {
         match tok_of(m, s.clone()) {
-            .Some(tl) => Value.Str(tl),
+            .Some(tl) => if is_lit_tok(m, tl) { Value.Str(tl) } else { Value.DynStr(tl, s) },
             .None => Value.DynStr(t, s),
         }
     }
@@ -288,20 +296,44 @@ priv fn cmp_u64(a: u64, b: u64) -> std.Ordering {
     if a < b { .Less } else if a > b { .Greater } else { .Equal }
 }
 
-pub fn cmp_str_pair(a: view Value, b: view Value) -> std.Ordering {
+pub fn cmp_str_pair(m: view Module, a: view Value, b: view Value) -> std.Ordering {
     match a {
         Value.Str(tx) => match b {
-            Value.Str(ty) => cmp_u64(tx, ty),
-            Value.DynStr(ty, _) => cmp_u64(tx, ty),
+            Value.Str(ty) => if tx == ty { .Equal } else { cmp_u64(tx, ty) },
+            Value.DynStr(ty, sy) => {
+                let sx = tok_text_v(m, tx);
+                if sx == sy {
+                    .Equal
+                } else if tx < ty {
+                    .Less
+                } else if tx > ty {
+                    .Greater
+                } else {
+                    sx.cmp(sy.clone())
+                }
+            },
             _ => .Equal,
         },
         Value.DynStr(tx, sx) => match b {
-            Value.Str(ty) => cmp_u64(tx, ty),
-            Value.DynStr(ty, sy) => {
-                if tx != ty {
-                    cmp_u64(tx, ty)
-                } else if sx == sy {
+            Value.Str(ty) => {
+                let sy = tok_text_v(m, ty);
+                if sx == sy {
                     .Equal
+                } else if tx < ty {
+                    .Less
+                } else if tx > ty {
+                    .Greater
+                } else {
+                    sx.cmp(sy.clone())
+                }
+            },
+            Value.DynStr(ty, sy) => {
+                if sx == sy {
+                    .Equal
+                } else if tx < ty {
+                    .Less
+                } else if tx > ty {
+                    .Greater
                 } else {
                     sx.cmp(sy.clone())
                 }
@@ -432,11 +464,11 @@ pub fn value_cmp(m: view Module, a: view Value, b: view Value) -> std.Ordering {
                 _ => .Equal,
             },
             Value.Str(_) => match b {
-                Value.Str(_) | Value.DynStr(_, _) => cmp_str_pair(a, b),
+                Value.Str(_) | Value.DynStr(_, _) => cmp_str_pair(m, a, b),
                 _ => .Equal,
             },
             Value.DynStr(_, _) => match b {
-                Value.Str(_) | Value.DynStr(_, _) => cmp_str_pair(a, b),
+                Value.Str(_) | Value.DynStr(_, _) => cmp_str_pair(m, a, b),
                 _ => .Equal,
             },
             Value.Set(xs) => match b {
@@ -1614,12 +1646,12 @@ pub fn tlc_compare(m: view Module, a: view Value, b: view Value) -> std.Ordering
             _ => .Less,
         },
         Value.Str(_) => match b {
-            Value.Str(_) | Value.DynStr(_, _) => cmp_str_pair(a, b),
+            Value.Str(_) | Value.DynStr(_, _) => cmp_str_pair(m, a, b),
             Value.Model(_, _) => .Greater,
             _ => .Less,
         },
         Value.DynStr(_, _) => match b {
-            Value.Str(_) | Value.DynStr(_, _) => cmp_str_pair(a, b),
+            Value.Str(_) | Value.DynStr(_, _) => cmp_str_pair(m, a, b),
             Value.Model(_, _) => .Greater,
             _ => .Less,
         },
