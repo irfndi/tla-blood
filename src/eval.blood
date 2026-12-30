@@ -32,6 +32,8 @@ pub struct EvalError {
 pub struct VarSlot {
     pub value: Value = Value.Bool(false)
     pub bound: bool = false
+    /// Arena index when this slot borrows its value from the state arena.
+    pub aref: u32 = NO_ARENA_REF
 }
 
 pub struct Env {
@@ -72,9 +74,22 @@ const MAX_ENUM_RECORD: u64 = 4096
 const MAX_OUTCOMES: u64 = 500000
 
 @inline(always)
-priv fn env_slot_read(slots: view Vec<VarSlot>, i: u64) -> Option<view Value> {
+fn arena_slot(m: view Module, slot: view VarSlot) -> view Value {
+    if slot.aref != NO_ARENA_REF {
+        arena_value(m, slot.aref)
+    } else {
+        slot.value
+    }
+}
+
+@inline(always)
+priv fn env_slot_read(m: view Module, slots: view Vec<VarSlot>, i: u64) -> Option<view Value> {
     if i < slots.len() && slots[i].bound {
-        .Some(slots[i].value)
+        if slots[i].aref != NO_ARENA_REF {
+            .Some(arena_value(m, slots[i].aref))
+        } else {
+            .Some(slots[i].value)
+        }
     } else {
         .None
     }
@@ -83,7 +98,7 @@ priv fn env_slot_read(slots: view Vec<VarSlot>, i: u64) -> Option<view Value> {
 @inline(always)
 pub fn env_var_view(m: view Module, env: view Env, name: str) -> Option<view Value> {
     match var_slot_of(m, name) {
-        .Some(i) => env_slot_read(env.vars, i),
+        .Some(i) => env_slot_read(m, env.vars, i),
         .None => .None,
     }
 }
@@ -117,7 +132,7 @@ priv fn next_extra_index(env: view Env, name: str) -> Option<u64> {
 @inline(always)
 pub fn env_next_view(m: view Module, env: view Env, name: str) -> Option<view Value> {
     match var_slot_of(m, name) {
-        .Some(i) => env_slot_read(env.next, i),
+        .Some(i) => env_slot_read(m, env.next, i),
         .None => match next_extra_index(env, name) {
             .Some(i) => .Some(env.next_extra[i].1),
             .None => .None,
@@ -174,6 +189,27 @@ pub fn env_set_var_idx(move env: Env, idx: u64, move value: Value) -> Env {
     }
     env.vars[idx].value = value
     env.vars[idx].bound = true
+    env.vars[idx].aref = NO_ARENA_REF
+    env
+}
+
+@inline(always)
+pub fn env_set_var_ref_idx(move env: Env, idx: u64, id: u32) -> Env {
+    while env.vars.len() <= idx {
+        env.vars.push(VarSlot {})
+    }
+    env.vars[idx].aref = id
+    env.vars[idx].bound = true
+    env
+}
+
+@inline(always)
+pub fn env_set_next_ref_idx(move env: Env, idx: u64, id: u32) -> Env {
+    while env.next.len() <= idx {
+        env.next.push(VarSlot {})
+    }
+    env.next[idx].aref = id
+    env.next[idx].bound = true
     env
 }
 
@@ -192,6 +228,7 @@ pub fn env_set_next_idx(move env: Env, idx: u64, move value: Value) -> Env {
     }
     env.next[idx].value = value
     env.next[idx].bound = true
+    env.next[idx].aref = NO_ARENA_REF
     env
 }
 
@@ -519,24 +556,24 @@ pub fn ensure_intern(m: view Module, move env: Env) -> Env {
     let sm = m.index.lookup("$$mtok_next".clone())
     e.intern_next = match st { .Some(n) => n, .None => 1000 }
     e.model_next = match sm { .Some(n) => n, .None => 1000 }
-    let raw_max = max_env_value_tokens(e)
+    let raw_max = max_env_value_tokens(m, e)
     if raw_max >= e.intern_next { e.intern_next = raw_max + 1 }
-    let model_max = max_env_model_tokens(e)
+    let model_max = max_env_model_tokens(m, e)
     if model_max >= e.model_next { e.model_next = model_max + 1 }
     e
 }
 
-priv fn max_env_value_tokens(env: Env) -> u64 {
+priv fn max_env_value_tokens(m: view Module, env: Env) -> u64 {
     let best: u64 = 0
     for i in 0..env.vars.len() {
         if env.vars[i].bound {
-            let t = max_value_tokens(env.vars[i].value, best)
+            let t = max_value_tokens(arena_slot(m, env.vars[i]), best)
             if t > best { best = t }
         }
     }
     for i in 0..env.next.len() {
         if env.next[i].bound {
-            let t = max_value_tokens(env.next[i].value, best)
+            let t = max_value_tokens(arena_slot(m, env.next[i]), best)
             if t > best { best = t }
         }
     }
@@ -551,17 +588,17 @@ priv fn max_env_value_tokens(env: Env) -> u64 {
     best
 }
 
-priv fn max_env_model_tokens(env: Env) -> u64 {
+priv fn max_env_model_tokens(m: view Module, env: Env) -> u64 {
     let best: u64 = 0
     for i in 0..env.vars.len() {
         if env.vars[i].bound {
-            let t = max_model_tokens(env.vars[i].value, best)
+            let t = max_model_tokens(arena_slot(m, env.vars[i]), best)
             if t > best { best = t }
         }
     }
     for i in 0..env.next.len() {
         if env.next[i].bound {
-            let t = max_model_tokens(env.next[i].value, best)
+            let t = max_model_tokens(arena_slot(m, env.next[i]), best)
             if t > best { best = t }
         }
     }
@@ -758,13 +795,13 @@ priv fn env_state_token(m: view Module, env: view Env, s: str, is_model: bool) -
     let found: Option<u64> = .None
     for i in 0..env.vars.len() {
         if found is .None && env.vars[i].bound {
-            found = if is_model { find_state_model_token(env.vars[i].value, s) } else { find_state_str_token(m, env.vars[i].value, s) }
+            found = if is_model { find_state_model_token(arena_slot(m, env.vars[i]), s) } else { find_state_str_token(m, arena_slot(m, env.vars[i]), s) }
         }
     }
     if found is .None {
         for i in 0..env.next.len() {
             if found is .None && env.next[i].bound {
-                found = if is_model { find_state_model_token(env.next[i].value, s) } else { find_state_str_token(m, env.next[i].value, s) }
+                found = if is_model { find_state_model_token(arena_slot(m, env.next[i]), s) } else { find_state_str_token(m, arena_slot(m, env.next[i]), s) }
             }
         }
     }
@@ -901,8 +938,19 @@ pub fn Env.with_vars(m: view Module, move vars: Map<str, Value>) -> Env {
     out
 }
 
-/// Build a dense variable frame from a state's ordered values.
-pub fn Env.with_values(m: view Module, values: view Vec<Value>) -> Env {
+/// Build a dense variable frame from a state's arena entries without
+/// copying the value trees.
+pub fn Env.with_values(m: view Module, values: view Vec<u32>) -> Env {
+    let out = Env.new()
+    let n = if values.len() < m.vars.len() { values.len() } else { m.vars.len() }
+    for i in 0..n {
+        out = env_set_var_ref_idx(out, i, values[i])
+    }
+    out
+}
+
+/// Build a dense variable frame from owned state values.
+pub fn Env.with_owned_values(m: view Module, values: view Vec<Value>) -> Env {
     let out = Env.new()
     let n = if values.len() < m.vars.len() { values.len() } else { m.vars.len() }
     for i in 0..n {
@@ -2328,12 +2376,12 @@ priv fn capture_env_digest(m: view Module, env: view Env) -> str {
     let entries: Vec<(str, str)> = []
     for i in 0..m.vars.len() {
         if i < env.vars.len() && env.vars[i].bound {
-            entries.push((m.vars[i].clone(), value_digest(m, env.vars[i].value)))
+            entries.push((m.vars[i].clone(), value_digest(m, arena_slot(m, env.vars[i]))))
         }
     }
     for i in 0..m.vars.len() {
         if i < env.next.len() && env.next[i].bound {
-            entries.push(("next:${m.vars[i]}", value_digest(m, env.next[i].value)))
+            entries.push(("next:${m.vars[i]}", value_digest(m, arena_slot(m, env.next[i]))))
         }
     }
     for i in 0..env.locals.len() {
@@ -2388,12 +2436,20 @@ priv fn capture_env(m: view Module, env: view Env, bound: Vec<str>, body: view E
     out.tlc_cache = env.tlc_cache.clone()
     for i in 0..m.vars.len() {
         if i < env.vars.len() && env.vars[i].bound && cap_has(used, m.vars[i]) {
-            out = env_set_var_idx(out, i, env.vars[i].value.clone())
+            if env.vars[i].aref != NO_ARENA_REF {
+                out = env_set_var_ref_idx(out, i, env.vars[i].aref)
+            } else {
+                out = env_set_var_idx(out, i, env.vars[i].value.clone())
+            }
         }
     }
     for i in 0..m.vars.len() {
         if i < env.next.len() && env.next[i].bound && cap_has(used, m.vars[i]) {
-            out = env_set_next_idx(out, i, env.next[i].value.clone())
+            if env.next[i].aref != NO_ARENA_REF {
+                out = env_set_next_ref_idx(out, i, env.next[i].aref)
+            } else {
+                out = env_set_next_idx(out, i, env.next[i].value.clone())
+            }
         }
     }
     for i in 0..env.next_extra.len() {
@@ -6831,7 +6887,7 @@ priv fn eval_let_module(m: view Module, defs: Vec<(str, Vec<str>, Expr)>, body: 
             }
         }
     }
-    let extended = Module { name: m.name.clone(), vars: m.vars.clone(), var_index: m.var_index.clone(), var_hash: m.var_hash.clone(), defs: local_defs, extends: [], instances: [], constants: m.constants.clone(), intern_marks: m.intern_marks.clone(), index: idx, tok_index: m.tok_index.clone(), tok_texts: m.tok_texts.clone(), assumes: m.assumes.clone(), binop_aliases: m.binop_aliases.clone(), plan_fg: m.plan_fg.clone(), plan_gd: m.plan_gd.clone(), plan_fg_v: m.plan_fg_v.clone(), plan_gd_v: m.plan_gd_v.clone(), plan_body: [], def_binds_next: m.def_binds_next.clone(), def_has_prime: m.def_has_prime.clone(), def_single: m.def_single.clone() }
+    let extended = Module { name: m.name.clone(), vars: m.vars.clone(), var_index: m.var_index.clone(), var_hash: m.var_hash.clone(), defs: local_defs, extends: [], instances: [], constants: m.constants.clone(), intern_marks: m.intern_marks.clone(), index: idx, tok_index: m.tok_index.clone(), tok_texts: m.tok_texts.clone(), cached: m.cached.clone(), arena: m.arena.clone(), assumes: m.assumes.clone(), binop_aliases: m.binop_aliases.clone(), plan_fg: m.plan_fg.clone(), plan_gd: m.plan_gd.clone(), plan_fg_v: m.plan_fg_v.clone(), plan_gd_v: m.plan_gd_v.clone(), plan_body: [], def_binds_next: m.def_binds_next.clone(), def_has_prime: m.def_has_prime.clone(), def_single: m.def_single.clone() }
     let extended = with_arity_indexes(extended)
     extended.def_writes_next = compute_writes_next_flags(extended)
     match m.index.lookup(STACK_BUDGET_KEY) {
@@ -21640,6 +21696,7 @@ pub fn with_const_cache_roots(move m: Module, roots: Vec<str>) -> Module {
         arity_index: m.arity_index.clone(),
         infix_index: m.infix_index.clone(),
         cached: m.cached.clone(),
+        arena: m.arena.clone(),
         assumes: m.assumes.clone(),
         binop_aliases: m.binop_aliases.clone(),
         plan_fg: m.plan_fg.clone(),
