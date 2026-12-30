@@ -412,11 +412,7 @@ priv fn make_state_cached(m: Module, move values: Vec<Value>, prev: view Vec<u64
 }
 
 priv fn env_from_state_tlc(m: view Module, state: view State, tlc: view Vec<(str, Value)>) -> Env {
-    let vars: Map<str, Value> = Map.with_capacity(m.vars.len())
-    for i in 0..m.vars.len() {
-        vars.insert(m.vars[i].clone(), state.values[i].clone())
-    }
-    let env = Env.with_vars(move vars)
+    let env = Env.with_values(m, state.values)
     for l in tlc {
         env.locals.push(l.clone())
     }
@@ -573,10 +569,10 @@ priv fn prop_action_violation(m: view Module, props: view Vec<(str, Expr)>, cur:
 priv fn prop_action_violation_base(m: view Module, props: view Vec<(str, Expr)>, base: view Env, nxt: view State) -> str fails { EvalError } {
     if props.len() == 0 { return "" }
     let env = base.to_owned()
-    env.next = Map.with_capacity(m.vars.len())
+    env.next = []
     for i in 0..m.vars.len() {
         if i < nxt.values.len() {
-            env.next.insert(m.vars[i].clone(), nxt.values[i].clone())
+            env = env_set_next_idx(env, i, nxt.values[i].clone())
         }
     }
     for i in 0..props.len() {
@@ -631,7 +627,7 @@ priv fn track_action_possibles(m: Module, preds: view Vec<(str, Expr)>, cur: vie
     if preds.len() == 0 { return out.clone() }
     let env = state_env_at(m, cur, level)
     for i in 0..m.vars.len() {
-        env.next.insert(m.vars[i].clone(), nxt.values[i].clone())
+        env = env_set_next_idx(env, i, nxt.values[i].clone())
     }
     for i in 0..preds.len() {
         let p = preds[i]
@@ -1143,7 +1139,7 @@ pub fn action_constraint_holds(m: Module, constraints: view Vec<str>, cur: view 
     }
     let env = state_env_at(m, cur, level)
     for i in 0..m.vars.len() {
-        env.next.insert(m.vars[i].clone(), nxt.values[i].clone())
+        env = env_set_next_idx(env, i, nxt.values[i].clone())
     }
     let ok = true
     for c in constraints {
@@ -1181,7 +1177,7 @@ priv fn check_postconditions(m: Module, posts: Vec<str>, generated: u64, distinc
 priv fn state_from_vars(m: Module, env: Env) -> State fails { EvalError } {
     let values: Vec<Value> = []
     for v in m.vars {
-        match env.vars.lookup(v) {
+        match env_var_get(m, env, v) {
             .Some(val) => values.push(val),
             .None => fail EvalError { message: "variable '$v' is not assigned" },
         }
@@ -2149,7 +2145,7 @@ priv fn successors_with_view(m: view Module, next_idx: u64, next_body: view Expr
     }
     let states: Vec<State> = []
     let regs: Vec<(str, Value)> = []
-    for o in mut outcomes {
+    for o in move outcomes {
         let tl = extract_tlc_locals(o.env)
         if tl.len() > 0 {
             regs = merge_tlc_regs(regs, tl.clone())
@@ -2158,22 +2154,26 @@ priv fn successors_with_view(m: view Module, next_idx: u64, next_body: view Expr
             Value.Bool(true) => {
                 let values: Vec<Value> = Vec.with_capacity(m.vars.len())
                 let reuse: Vec<bool> = Vec.with_capacity(m.vars.len())
-                for i in 0..m.vars.len() {
-                    let var_name = m.vars[i]
-                    match o.env.next.remove(var_name) {
-                        .Some(v) => {
-                            if i < cur.vhash.len() && state_value_reuse(cur.values[i], v) {
-                                values.push(v)
+                let next_slots = env_next_values(m, move o.env)
+                let i = 0
+                for slot in move next_slots {
+                    if i < m.vars.len() {
+                        match slot {
+                            .Some(v) => {
+                                if i < cur.vhash.len() && state_value_reuse(cur.values[i], v) {
+                                    values.push(v)
+                                    reuse.push(true)
+                                } else {
+                                    values.push(v)
+                                    reuse.push(false)
+                                }
+                            },
+                            .None => {
+                                values.push(cur.values[i].clone())
                                 reuse.push(true)
-                            } else {
-                                values.push(v)
-                                reuse.push(false)
-                            }
-                        },
-                        .None => {
-                            values.push(cur.values[i].clone())
-                            reuse.push(true)
-                        },
+                            },
+                        }
+                        i += 1
                     }
                 }
                 let st0 = make_state_cached(m, values, cur.vhash, reuse, cur.vtok)?
@@ -2252,22 +2252,17 @@ priv fn inject_regs(move env: Env, regs: Vec<(str, Value)>) -> Env {
 
 priv fn merge_regs(base: Vec<(str, Value)>, env: Env) -> Vec<(str, Value)> {
     let out = merge_tlc_regs(base, env.locals.clone())
-    let ckeys = env.tlc_cache.keys_view()
-    for ci in 0..ckeys.len() {
-        let k = ckeys[ci].clone()
-        match env.tlc_cache.lookup(k) {
-            .Some(v) => {
-                let found = false
-                for i in 0..out.len() {
-                    if out[i].0 == k {
-                        out[i].1 = v.clone()
-                        found = true
-                    }
-                }
-                if !found { out.push((k.clone(), v)) }
-            },
-            .None => (),
+    for ci in 0..env.tlc_cache.len() {
+        let k = env.tlc_cache[ci].0.clone()
+        let v = env.tlc_cache[ci].1.clone()
+        let found = false
+        for i in 0..out.len() {
+            if out[i].0 == k {
+                out[i].1 = v.clone()
+                found = true
+            }
         }
+        if !found { out.push((k, v)) }
     }
     out
 }
