@@ -13,6 +13,7 @@ pub struct Atom {
     pub key: str
     pub lax: bool = false
     pub id: u64 = 0
+    pub consts: Vec<(str, Value)> = []
 }
 
 pub enum LFormula {
@@ -313,9 +314,210 @@ fn lets_key(lets: Vec<(str, Vec<str>, Expr)>) -> str {
     out
 }
 
+fn atom_local_sub(subs: view Vec<(str, str)>, name: str) -> Option<str> {
+    for i in 0..subs.len() {
+        if subs[i].0 == name {
+            return .Some(subs[i].1.clone())
+        }
+    }
+    .None
+}
+
+fn rename_atom_locals(e: Expr, subs: view Vec<(str, str)>, bound: view Vec<str>, depth: u64) -> Expr {
+    if depth > 40 { return e.clone() }
+    match e.clone() {
+        Expr.Var(n) => {
+            if bound.contains(n.clone()) {
+                Expr.Var(n.clone())
+            } else {
+                match atom_local_sub(subs, n.clone()) {
+                    .Some(syn) => Expr.Var(syn),
+                    .None => Expr.Var(n.clone()),
+                }
+            }
+        },
+        Expr.Binary(op, l, r) => Expr.Binary(op,
+            rename_atom_locals(l.clone(), subs, bound, depth + 1),
+            rename_atom_locals(r, subs, bound, depth + 1)),
+        Expr.Unary(op, x) => Expr.Unary(op, rename_atom_locals(x, subs, bound, depth + 1)),
+        Expr.OpCall(n, args) => {
+            let out: Vec<Expr> = []
+            for a in args { out.push(rename_atom_locals(a.clone(), subs, bound, depth + 1)) }
+            Expr.OpCall(n.clone(), out)
+        },
+        Expr.Apply(f, args) => {
+            let out: Vec<Expr> = []
+            for a in args { out.push(rename_atom_locals(a.clone(), subs, bound, depth + 1)) }
+            Expr.Apply(rename_atom_locals(f.clone(), subs, bound, depth + 1), out)
+        },
+        Expr.Field(b, n) => Expr.Field(rename_atom_locals(b, subs, bound, depth + 1), n.clone()),
+        Expr.If(c, a, b) => Expr.If(
+            rename_atom_locals(c.clone(), subs, bound, depth + 1),
+            rename_atom_locals(a.clone(), subs, bound, depth + 1),
+            rename_atom_locals(b, subs, bound, depth + 1)),
+        Expr.Tuple(items) | Expr.SetEnum(items) => {
+            let out: Vec<Expr> = []
+            for x in items { out.push(rename_atom_locals(x.clone(), subs, bound, depth + 1)) }
+            if e is Expr.Tuple { Expr.Tuple(out) } else { Expr.SetEnum(out) }
+        },
+        Expr.Record(fs) | Expr.RecordSet(fs) => {
+            let out: Vec<(str, Expr)> = []
+            for f in fs { out.push((f.0.clone(), rename_atom_locals(f.1.clone(), subs, bound, depth + 1))) }
+            if e is Expr.Record { Expr.Record(out) } else { Expr.RecordSet(out) }
+        },
+        Expr.Quant(kind, binders, body) => {
+            let nb: Vec<str> = bound.to_owned()
+            let b2: Vec<Binder> = []
+            for b in binders {
+                b2.push(Binder { name: b.name.clone(), domain: rename_atom_locals(b.domain.clone(), subs, nb, depth + 1) })
+                if !nb.contains(b.name.clone()) { nb.push(b.name.clone()) }
+            }
+            Expr.Quant(kind, b2, rename_atom_locals(body, subs, nb, depth + 1))
+        },
+        Expr.SetFilter(binders, body) => {
+            let nb: Vec<str> = bound.to_owned()
+            let b2: Vec<Binder> = []
+            for b in binders {
+                b2.push(Binder { name: b.name.clone(), domain: rename_atom_locals(b.domain.clone(), subs, nb, depth + 1) })
+                if !nb.contains(b.name.clone()) { nb.push(b.name.clone()) }
+            }
+            Expr.SetFilter(b2, rename_atom_locals(body, subs, nb, depth + 1))
+        },
+        Expr.SetMap(body, binders) => {
+            let nb: Vec<str> = bound.to_owned()
+            let b2: Vec<Binder> = []
+            for b in binders {
+                b2.push(Binder { name: b.name.clone(), domain: rename_atom_locals(b.domain.clone(), subs, nb, depth + 1) })
+                if !nb.contains(b.name.clone()) { nb.push(b.name.clone()) }
+            }
+            Expr.SetMap(rename_atom_locals(body, subs, nb, depth + 1), b2)
+        },
+        Expr.FuncCtor(binders, body) => {
+            let nb: Vec<str> = bound.to_owned()
+            let b2: Vec<Binder> = []
+            for b in binders {
+                b2.push(Binder { name: b.name.clone(), domain: rename_atom_locals(b.domain.clone(), subs, nb, depth + 1) })
+                if !nb.contains(b.name.clone()) { nb.push(b.name.clone()) }
+            }
+            Expr.FuncCtor(b2, rename_atom_locals(body, subs, nb, depth + 1))
+        },
+        Expr.Let(defs, body) => {
+            let nb: Vec<str> = bound.to_owned()
+            for d in defs.clone() {
+                if !nb.contains(d.0.clone()) { nb.push(d.0.clone()) }
+                for p in d.1.clone() { if !nb.contains(p.clone()) { nb.push(p.clone()) } }
+            }
+            let nd: Vec<(str, Vec<str>, Expr)> = []
+            for d in defs {
+                nd.push((d.0.clone(), d.1.clone(), rename_atom_locals(d.2.clone(), subs, nb, depth + 1)))
+            }
+            Expr.Let(nd, rename_atom_locals(body, subs, nb, depth + 1))
+        },
+        Expr.Case(arms, def) => {
+            let na: Vec<(Expr, Expr)> = []
+            for a in arms { na.push((rename_atom_locals(a.0.clone(), subs, bound, depth + 1), rename_atom_locals(a.1.clone(), subs, bound, depth + 1))) }
+            let nd: Option<Expr> = match def {
+                .Some(d) => .Some(rename_atom_locals(d.clone(), subs, bound, depth + 1)),
+                .None => .None,
+            }
+            Expr.Case(na, nd)
+        },
+        Expr.Except(base, updates) => {
+            let nu: Vec<ExceptUpdate> = []
+            for u in updates {
+                let path: Vec<ExceptPath> = []
+                for p in u.path {
+                    match p {
+                        ExceptPath.Index(ix) => path.push(ExceptPath.Index(rename_atom_locals(ix.clone(), subs, bound, depth + 1))),
+                        ExceptPath.Field(f) => path.push(ExceptPath.Field(f.clone())),
+                    }
+                }
+                nu.push(ExceptUpdate { path, value: rename_atom_locals(u.value.clone(), subs, bound, depth + 1) })
+            }
+            Expr.Except(rename_atom_locals(base, subs, bound, depth + 1), nu)
+        },
+        Expr.Lambda(params, body) => {
+            let nb: Vec<str> = bound.to_owned()
+            for p in params.clone() { if !nb.contains(p.clone()) { nb.push(p.clone()) } }
+            Expr.Lambda(params.clone(), rename_atom_locals(body, subs, nb, depth + 1))
+        },
+        Expr.Choose(binders, body) => {
+            let nb: Vec<str> = bound.to_owned()
+            let b2: Vec<Binder> = []
+            for b in binders {
+                b2.push(Binder { name: b.name.clone(), domain: rename_atom_locals(b.domain.clone(), subs, nb, depth + 1) })
+                if !nb.contains(b.name.clone()) { nb.push(b.name.clone()) }
+            }
+            Expr.Choose(b2, rename_atom_locals(body, subs, nb, depth + 1))
+        },
+        Expr.ChooseAny(name, body) => {
+            let nb: Vec<str> = bound.to_owned()
+            if !nb.contains(name.clone()) { nb.push(name.clone()) }
+            Expr.ChooseAny(name.clone(), rename_atom_locals(body, subs, nb, depth + 1))
+        },
+        Expr.ActionOp(inner, names) => Expr.ActionOp(rename_atom_locals(inner, subs, bound, depth + 1), names.clone()),
+        Expr.Always(inner) => Expr.Always(rename_atom_locals(inner, subs, bound, depth + 1)),
+        Expr.Eventually(inner) => Expr.Eventually(rename_atom_locals(inner, subs, bound, depth + 1)),
+        Expr.PrimeExpr(inner) => Expr.PrimeExpr(rename_atom_locals(inner, subs, bound, depth + 1)),
+        Expr.Unchanged(inner) => Expr.Unchanged(rename_atom_locals(inner, subs, bound, depth + 1)),
+        Expr.FuncSet(a, b) => Expr.FuncSet(rename_atom_locals(a, subs, bound, depth + 1), rename_atom_locals(b, subs, bound, depth + 1)),
+        other => other,
+    }
+}
+
+fn value_has_lazy_t(v: view Value) -> bool {
+    match v {
+        Value.LazySet(_, _, _, _, _) => true,
+        Value.LazyFunc(_, _, _, _, _, _) => true,
+        Value.Thunk(_) => true,
+        Value.Set(xs) | Value.Seq(xs) | Value.Tuple(xs) => {
+            let found = false
+            for i in 0..xs.len() { if value_has_lazy_t(xs[i]) { found = true } }
+            found
+        },
+        Value.Func(xs) => {
+            let found = false
+            for i in 0..xs.len() {
+                if value_has_lazy_t(xs[i].0) || value_has_lazy_t(xs[i].1) { found = true }
+            }
+            found
+        },
+        Value.Rec(fs) => {
+            let found = false
+            for i in 0..fs.len() { if value_has_lazy_t(fs[i].1) { found = true } }
+            found
+        },
+        Value.RecordSet(fs) => {
+            let found = false
+            for i in 0..fs.len() { if value_has_lazy_t(fs[i].1) { found = true } }
+            found
+        },
+        Value.Product(a, b) | Value.FuncSet(a, b) | Value.UnionSet(a, b) | Value.DiffSet(a, b) => value_has_lazy_t(a) || value_has_lazy_t(b),
+        Value.Powerset(a) | Value.SeqSet(a) => value_has_lazy_t(a),
+        Value.ConstFunc(a, b) => value_has_lazy_t(a) || value_has_lazy_t(b),
+        _ => false,
+    }
+}
+
 fn make_atom(m: view Module, e: Expr, neg: bool, action: bool, locals: Vec<(str, Value)>, lets: Vec<(str, Vec<str>, Expr)>) -> Atom {
-    let key = "${action}|${neg}|${levels_key(m, locals, lets.clone())}${expr_key(e.clone())}"
-    Atom { expr: e.clone(), neg, action, locals: locals.clone(), lets: lets.clone(), key }
+    let key = "${action}|${neg}|${levels_key(m, locals.clone(), lets.clone())}${expr_key(e.clone())}"
+    let can_hoist = locals.len() > 0
+    for l in locals.clone() {
+        if value_has_lazy_t(l.1) { can_hoist = false }
+    }
+    if !can_hoist {
+        return Atom { expr: e.clone(), neg, action, locals: locals.clone(), lets: lets.clone(), key }
+    }
+    let consts: Vec<(str, Value)> = []
+    let subs: Vec<(str, str)> = []
+    for l in locals.clone() {
+        let dg = value_digest(m, l.1.clone())
+        let syn = "$$tl_${l.0}_${dg}"
+        subs.push((l.0.clone(), syn.clone()))
+        consts.push((syn, l.1.clone()))
+    }
+    let e2 = rename_atom_locals(e.clone(), subs, [], 0)
+    Atom { expr: e2, neg, action, locals: [], lets: lets.clone(), key, consts }
 }
 
 fn levels_key(m: view Module, locals: Vec<(str, Value)>, lets: Vec<(str, Vec<str>, Expr)>) -> str {
@@ -3520,7 +3722,7 @@ for v in __pe {
 
 fn atom_negated(a: Atom, neg: bool) -> Atom {
     let key = if neg { "!${a.key}" } else { "!${a.key}" }
-    Atom { expr: a.expr.clone(), neg, action: a.action, locals: a.locals.clone(), lets: a.lets.clone(), key, lax: a.lax, id: 0 }
+    Atom { expr: a.expr.clone(), neg, action: a.action, locals: a.locals.clone(), lets: a.lets.clone(), key, lax: a.lax, id: 0, consts: a.consts.clone() }
 }
 
 fn strong_fairness_ltl(f: FairnessObligation) -> LFormula {
@@ -3924,12 +4126,63 @@ priv fn assign_obligation_ids(f: FairnessObligation, mut cache: LitCache) -> Fai
     out
 }
 
+fn collect_atom_consts(a: view Atom, mut out: Vec<(str, Value)>) {
+    for i in 0..a.consts.len() {
+        out.push((a.consts[i].0.clone(), a.consts[i].1.clone()))
+    }
+}
+
+fn collect_formula_consts(f: view LFormula, mut out: Vec<(str, Value)>) {
+    match f {
+        LFormula.At(a) => collect_atom_consts(a, mut out),
+        LFormula.And(x, y) => {
+            collect_formula_consts(x, mut out)
+            collect_formula_consts(y, mut out)
+        },
+        LFormula.Or(x, y) => {
+            collect_formula_consts(x, mut out)
+            collect_formula_consts(y, mut out)
+        },
+        LFormula.U(x, y) => {
+            collect_formula_consts(x, mut out)
+            collect_formula_consts(y, mut out)
+        },
+        LFormula.R(x, y) => {
+            collect_formula_consts(x, mut out)
+            collect_formula_consts(y, mut out)
+        },
+        LFormula.GF(x) => collect_formula_consts(x, mut out),
+        _ => (),
+    }
+}
+
+fn with_atom_consts(move m: Module, phi: view LFormula, gf: view Vec<LFormula>, fair: view Vec<FairnessObligation>) -> Module {
+    let out = m
+    let found: Vec<(str, Value)> = []
+    collect_formula_consts(phi, mut found)
+    for i in 0..gf.len() {
+        collect_formula_consts(gf[i], mut found)
+    }
+    for i in 0..fair.len() {
+        collect_atom_consts(fair[i].action, mut found)
+        collect_atom_consts(fair[i].enabled, mut found)
+    }
+    for i in 0..found.len() {
+        let k = found[i].0.clone()
+        if !out.cached.contains(k.clone()) {
+            out.cached.insert(k, found[i].1.clone())
+        }
+    }
+    out
+}
+
 fn check_ltl(m: Module, graph: view StateGraph, phi: LFormula, until_keys: Vec<str>, fairness: Vec<FairnessObligation>, gf: Vec<LFormula>, product_limit: u64, rep_state: bool, mut s_cache: LitCache, mut a_cache: LitCache, mut ecache: Map<u64, Vec<VarSlot>>, live_cutoff: u64) -> PropertyResult fails { EvalError } {
     let phi = assign_formula_ids(phi, mut s_cache)
     let gfs: Vec<LFormula> = []
     for g0 in gf.clone() { gfs.push(assign_formula_ids(g0, mut s_cache)) }
     let fair_list: Vec<FairnessObligation> = []
     for f0 in fairness.clone() { fair_list.push(assign_obligation_ids(f0, mut s_cache)) }
+    let m = with_atom_consts(m.clone(), phi, gfs, fair_list)
     let auto_nodes: Vec<AutoNode> = []
     let auto_index: Map<str, u64> = Map.new()
     let auto_succs: Vec<Vec<u64>> = []
