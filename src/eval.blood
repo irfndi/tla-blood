@@ -3791,7 +3791,12 @@ priv fn disjunction_plan_slots(m: view Module, plan: view Value, args: view Vec<
         .Some(v) => v,
         .None => return .None,
     }
-    if local_index(env, gvar) is .Some(_) || op_local_has(env, gvar) { return .None }
+    if env.locals.len() > 0 {
+        if local_index(env, gvar.clone()) is .Some(_) { return .None }
+    }
+    if env.oplocals.len() > 0 {
+        if op_local_has(env, gvar.clone()) { return .None }
+    }
     let entry: view Value = match env_var_view(m, env, gvar) {
         .Some(gv) => match gv {
             Value.Func(pairs) => match func_lookup_view(m, pairs, av) {
@@ -8341,8 +8346,10 @@ priv fn simple_arg_value(m: view Module, env: view Env, a: view Expr) -> Option<
 }
 
 priv fn eval_op_call_direct(m: view Module, di: u64, name: str, args: view Vec<Expr>, move env: Env) -> Vec<Outcome> fails { EvalError } {
-    if op_local_lookup(env, name) is .Some(_) {
-        return eval_op_call(m, name, args, move env)?
+    if env.oplocals.len() > 0 {
+        if op_local_view(env, name) is .Some(_) {
+            return eval_op_call(m, name, args, move env)?
+        }
     }
     if args.len() == 0 {
         match m.cached.lookup(name) {
@@ -8359,7 +8366,6 @@ priv fn eval_op_call_direct(m: view Module, di: u64, name: str, args: view Vec<E
                 .Some(slots) => {
                     if slots.len() == 0 { return outcome(Value.Bool(false), move env) }
                     if slots.len() == 1 {
-                        let cname = m.defs[slots[0]].name.clone()
                         let sub = eval_plan_slot_action(m, slots[0], args, move env)?
                         let outs: Vec<Outcome> = []
                         let fenv: Option<Env> = .None
@@ -9647,8 +9653,11 @@ priv fn resolve_selector_expr(m: view Module, e: view Expr, depth: u64) -> Optio
 
 priv fn eval_plan_slot_action(m: view Module, idx: u64, args: view Vec<Expr>, move env: Env) -> Vec<Outcome> fails { EvalError } {
     if idx < m.defs.len() && idx < m.plan_body.len() && idx < m.plan_fg.len() && m.plan_fg[idx] && idx < m.plan_gd.len() && !m.plan_gd[idx] && idx < m.plan_fg_v.len() {
-        let cname = m.defs[idx].name.clone()
-        if op_local_lookup(env, cname) is .None {
+        let shadowed = env.oplocals.len() > 0
+        if shadowed {
+            if op_local_view(env, m.defs[idx].name.clone()) is .None { shadowed = false }
+        }
+        if !shadowed {
             if fast_guard_status(m, env, args, m.plan_fg_v[idx]) == 1 {
                 return eval_compiled_action(m, idx, args, env)?
             }
@@ -9705,28 +9714,34 @@ priv fn eval_compiled_action(m: view Module, idx: u64, args: view Vec<Expr>, mov
 }
 
 priv fn eval_op_call(m: view Module, name: str, args: view Vec<Expr>, move env: Env) -> Vec<Outcome> fails { EvalError } {
-    if name.starts_with("__") && name == "__ACTION_SUB__" && args.len() == 2 {
-        return eval_action_sub(m, args[0], args[1], move env)?
-    }
-    if name.starts_with("__") && name == "__LABEL__" && args.len() == 2 {
-        return eval_expr(m, args[1], move env)?
-    }
-    if name.starts_with("__") && name == "__SCOPE__" && args.len() == 2 {
-        let defs = decode_scope_defs(args[0])
-        let body = Expr.Let(defs, args[1].clone())
-        return eval_expr(m, body, move env)?
-    }
-    if name.starts_with("__") && name == "__JUNC_AND__" && args.len() == 1 {
-        return eval_expr(m, args[0], move env)?
-    }
-    if name.starts_with("__") && name == "__JUNC_OR__" && args.len() == 1 {
-        return eval_expr(m, args[0], move env)?
-    }
-    if name.starts_with("__") && name == "__JUNC_AND__" && args.len() == 2 {
-        return eval_binary(m, BinOp.And, args[0], args[1], move env)?
-    }
-    if name.starts_with("__") && name == "__JUNC_OR__" && args.len() == 2 {
-        return eval_binary(m, BinOp.Or, args[0], args[1], move env)?
+    if name.starts_with("__") {
+        if name == "__ACTION_SUB__" && args.len() == 2 {
+            return eval_action_sub(m, args[0], args[1], move env)?
+        }
+        if name == "__LABEL__" && args.len() == 2 {
+            return eval_expr(m, args[1], move env)?
+        }
+        if name == "__SCOPE__" && args.len() == 2 {
+            let defs = decode_scope_defs(args[0])
+            let body = Expr.Let(defs, args[1].clone())
+            return eval_expr(m, body, move env)?
+        }
+        if name == "__JUNC_AND__" && args.len() == 1 {
+            return eval_expr(m, args[0], move env)?
+        }
+        if name == "__JUNC_OR__" && args.len() == 1 {
+            return eval_expr(m, args[0], move env)?
+        }
+        if name == "__JUNC_AND__" && args.len() == 2 {
+            return eval_binary(m, BinOp.And, args[0], args[1], move env)?
+        }
+        if name == "__JUNC_OR__" && args.len() == 2 {
+            return eval_binary(m, BinOp.Or, args[0], args[1], move env)?
+        }
+        if name == "__TLCCacheConst" && args.len() == 1 {
+            let o = eval_single(m, args[0], env)?
+            return outcome(vref_take(o.value), o.env)
+        }
     }
     if name == "!" && args.len() == 2 {
         match args[1] {
@@ -9774,10 +9789,6 @@ priv fn eval_op_call(m: view Module, name: str, args: view Vec<Expr>, move env: 
             }
         }
     }
-    if name.starts_with("__") && name == "__TLCCacheConst" && args.len() == 1 {
-        let o = eval_single(m, args[0], env)?
-        return outcome(vref_take(o.value), o.env)
-    }
     if name == "TLCCache" && args.len() == 2 {
         let co = eval_single(m, args[1], env.clone())?
         let key = "__tlc_cache:${expr_fingerprint(args[0])}:${value_digest(m, vref_view(co.value))}"
@@ -9805,8 +9816,11 @@ priv fn eval_op_call(m: view Module, name: str, args: view Vec<Expr>, move env: 
             _ => (),
         }
     }
-    let local_op = op_local_lookup(env, name)
-    let local_present = local_op.is_some()
+    let local_present = env.oplocals.len() > 0
+    if local_present {
+        if op_local_view(env, name) is .None { local_present = false }
+    }
+    let local_op: Option<Expr> = if local_present { op_local_lookup(env, name) } else { .None }
     if !local_present {
         let user_def = match def_idx {
             .Some(i) => i < m.defs.len() && !m.defs[i].stdlib,
@@ -9916,7 +9930,6 @@ priv fn eval_op_call(m: view Module, name: str, args: view Vec<Expr>, move env: 
                             .Some(slots) => {
                                 if slots.len() == 0 { return outcome(Value.Bool(false), move env) }
                                 if slots.len() == 1 {
-                                    let cname = m.defs[slots[0]].name.clone()
                                     let sub = eval_plan_slot_action(m, slots[0], args, move env)?
                                     let outs: Vec<Outcome> = []
                                     let fenv: Option<Env> = .None
