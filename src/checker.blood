@@ -2793,8 +2793,11 @@ priv fn disp_add(m: view Module, mut groups: Vec<DispGroup>, binds: view Vec<(st
         }
     }
     if gi >= 0 {
+        let u = gi.to_u64()
+        let g0 = groups[u].clone()
         let bd0: Expr = body.clone()
-        groups[gi.to_u64()].entries.push((key_val.clone(), bd0))
+        g0.entries.push((key_val.clone(), bd0))
+        groups[u] = g0
     } else {
         let g = DispGroup { binds: [], has_key: has_key, key_expr: Expr.Bool(false), entries: [] }
         g.key_expr = own_expr(key_expr)
@@ -2843,17 +2846,39 @@ priv fn disp_leaf(m: view Module, e: view Expr, binds: view Vec<(str, Value)>, m
     groups
 }
 
+priv fn disp_merge(m: view Module, mut acc: Vec<DispGroup>, move more: Vec<DispGroup>) {
+    for g in more {
+        let kf = expr_key(g.key_expr.clone())
+        let gi: i64 = -1
+        for i in 0..acc.len() {
+            if gi < 0 && acc[i].has_key == g.has_key && disp_same_binds(m, acc[i].binds, g.binds) {
+                if !g.has_key || expr_key(acc[i].key_expr.clone()) == kf {
+                    gi = i.to_i64()
+                }
+            }
+        }
+        if gi >= 0 {
+            let u = gi.to_u64()
+            let a0 = acc[u].clone()
+            for e in g.entries { a0.entries.push(e.clone()) }
+            acc[u] = a0
+        } else {
+            acc.push(g.clone())
+        }
+    }
+}
+
 priv fn disp_expand(m: view Module, e: view Expr, binds: view Vec<(str, Value)>, depth: u64) -> Option<Vec<DispGroup>> {
     if depth > 24 { return .None }
     match e {
         Expr.Binary(BinOp.Or, l, r) => {
             let gr: Vec<DispGroup> = []
             match disp_expand(m, l, binds, depth + 1) {
-                .Some(g1) => { for g in g1 { gr.push(g.clone()) } },
+                .Some(g1) => disp_merge(m, mut gr, g1),
                 .None => return .None,
             }
             match disp_expand(m, r, binds, depth + 1) {
-                .Some(g2) => { for g in g2 { gr.push(g.clone()) } },
+                .Some(g2) => disp_merge(m, mut gr, g2),
                 .None => return .None,
             }
             if gr.len() > 512 { return .None }
@@ -2863,7 +2888,7 @@ priv fn disp_expand(m: view Module, e: view Expr, binds: view Vec<(str, Value)>,
             let gr: Vec<DispGroup> = []
             for ai in 0..args.len() {
                 match disp_expand(m, args[ai], binds, depth + 1) {
-                    .Some(g2) => { for g in g2 { gr.push(g.clone()) } },
+                    .Some(g2) => disp_merge(m, mut gr, g2),
                     .None => return .None,
                 }
             }
@@ -2934,7 +2959,7 @@ priv fn disp_expand(m: view Module, e: view Expr, binds: view Vec<(str, Value)>,
                 for bx in binds { nb.push((bx.0.clone(), bx.1.clone())) }
                 for bc in cb { nb.push((bc.0.clone(), bc.1.clone())) }
                 match disp_expand(m, inner, nb, depth + 1) {
-                    .Some(g2) => { for g in g2 { gr.push(g.clone()) } },
+                    .Some(g2) => disp_merge(m, mut gr, g2),
                     .None => return .None,
                 }
                 if gr.len() > 512 { return .None }
@@ -2993,14 +3018,17 @@ priv fn disp_outcomes(mut m: Module, plan: view ActPlan, env: view Env) -> Optio
         e2.locals.truncate(base_locals)
         for b in g.binds { e2.locals.push((b.0.clone(), b.1.clone())) }
         let kv: Option<Value> = if g.has_key {
-            match eval_expr_try(m, g.key_expr, e2.clone())? {
-                .Some(os) => if os.len() > 0 {
-                    let ov = os[0].value.clone()
-                    .Some(vref_take(move ov))
-                } else {
-                    .None
+            match fast_key_value(m, e2, g.key_expr) {
+                .Some(fv) => .Some(fv),
+                .None => match eval_expr_try(m, g.key_expr, e2.clone())? {
+                    .Some(os) => if os.len() > 0 {
+                        let ov = os[0].value.clone()
+                        .Some(vref_take(move ov))
+                    } else {
+                        .None
+                    },
+                    .None => return .None,
                 },
-                .None => return .None,
             }
         } else {
             .None
@@ -3008,7 +3036,7 @@ priv fn disp_outcomes(mut m: Module, plan: view ActPlan, env: view Env) -> Optio
         if g.has_key && kv is .None { return .None }
         for k in 0..g.entries.len() {
             let hit = if g.has_key {
-                match kv.clone() {
+                match kv {
                     .Some(kv0) => value_eq(m, kv0, g.entries[k].0),
                     .None => false,
                 }
