@@ -3131,6 +3131,14 @@ def wave76_nested_funcset_membership():
 
 
 @case
+def wave77_unused_binder_quantifier_hoist():
+    r, d = check_counts(SPEC_DIR / 'Wave77UnusedBinderQuant.tla',
+                        {'status': 'deadlock', 'generated': 3, 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'Wave77UnusedBinderQuant.cfg')])
+    assert r.returncode == 11, (r.returncode, d)
+
+
+@case
 def wave19_binding_and_operator_resolution():
     r, d = check_counts(SPEC_DIR / 'Wave19WfFalse.tla',
                         {'status': 'ok', 'generated': 3, 'distinct': 2},
