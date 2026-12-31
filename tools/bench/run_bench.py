@@ -67,6 +67,13 @@ def out_base(out):
     return s[:-5] if s.endswith(".json") else s
 
 
+def loadavg1():
+    try:
+        return os.getloadavg()[0]
+    except (OSError, AttributeError):
+        return 0.0
+
+
 def bin_tag(path):
     p = str(Path(path).resolve())
     try:
@@ -358,7 +365,7 @@ def summarize(results):
     return by_source, groups
 
 
-def render_md(results, use_es, elapsed_s):
+def render_md(results, use_es, elapsed_s, skipped_load=None):
     by_source, groups = summarize(results)
     md = []
     total = sum(s["total"] for s in by_source.values())
@@ -369,6 +376,8 @@ def render_md(results, use_es, elapsed_s):
     md.append(f"# tla-blood benchmark results\n\nRaw: {passing}/{total} cases produce ok/violated ({100*passing/max(total,1):.1f}%), elapsed {elapsed_s:.0f}s, everystate={'on' if use_es else 'off'}.")
     if use_es:
         md.append(f"Valid-input oracle (everystate returns ok/violated): {len(vtb)}/{len(valid)} produce a verdict ({100*len(vtb)/max(len(valid),1):.1f}%); exact match (verdict, invariant name, distinct count): {len(vmatch)}/{len(valid)} ({100*len(vmatch)/max(len(valid),1):.1f}%).\n")
+    if skipped_load:
+        md.append(f"\n**Load-gated:** {len(skipped_load)} configs were skipped because the 1-minute load average stayed above the threshold; rerun with `--resume` (or raise `--max-load`) to cover them.\n")
     md.append("| source | cases | pass | violated | error | timeout | es compared | match | mismatch | es-error (tb ok) |")
     md.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
     for src in sorted(by_source):
@@ -414,6 +423,13 @@ def main():
     ap.add_argument("--cases-file", default="", help="run only the configs listed in this file, one cfg path per line (from a results.json 'cfg' value or a corpus-relative path)")
     ap.add_argument("--corpus", default=str(CORPUS), help="corpus root directory (default: tools/bench/corpus)")
     ap.add_argument("--recalc", action="store_true", help="recompute <out>.md from an existing <out>.json without running cases")
+    ap.add_argument("--max-load", type=float, default=-1.0,
+                    help="skip/defer a config while the 1-minute load average is above this "
+                         "(default: number of CPUs; 0 disables the gate)")
+    ap.add_argument("--load-wait", type=float, default=30.0,
+                    help="seconds to wait for load to drop below --max-load before deferring a config (default 30)")
+    ap.add_argument("--load-retries", type=int, default=2,
+                    help="retry rounds for load-deferred configs before skipping them (default 2)")
     args = ap.parse_args()
     if args.workers > 4 and not args.allow_many_workers:
         print(f"warning: --workers {args.workers} exceeds the shared-device cap of 4; using 4 "
@@ -430,7 +446,8 @@ def main():
         if use_es:
             for r in results:
                 r["_cmp"] = compare(r)
-        text, _, _ = render_md(results, use_es, data.get("elapsed_s", 0))
+        text, _, _ = render_md(results, use_es, data.get("elapsed_s", 0),
+                               data.get("skipped_load") or [])
         atomic_write_text(outmd, text)
         print(f"recomputed {outmd} from {outjson}")
         return
@@ -513,11 +530,44 @@ def main():
     case_keys = {(c.get("spec"), c.get("cfg")) for c in cases}
     done = {k: v for k, v in done.items() if k in case_keys}
     todo = [c for c in cases if (c.get("spec"), c.get("cfg")) not in done]
-    print(f"{len(done)} resumed, {len(todo)} to run", file=sys.stderr)
+    max_load = args.max_load
+    if max_load < 0:
+        max_load = float(os.cpu_count() or 4)
+    load_start = loadavg1()
+    load_peak = [load_start]
+    load_lock = threading.Lock()
+    load_gate_lock = threading.Lock()
+
+    def sample_load():
+        v = loadavg1()
+        with load_lock:
+            if v > load_peak[0]:
+                load_peak[0] = v
+        return v
+
+    def load_ok():
+        if max_load <= 0:
+            return True
+        if sample_load() <= max_load:
+            return True
+        with load_gate_lock:
+            deadline = time.monotonic() + max(0.0, args.load_wait)
+            while True:
+                if sample_load() <= max_load:
+                    return True
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                time.sleep(min(1.0, remaining))
+
+    print(f"{len(done)} resumed, {len(todo)} to run, load {load_start:.2f}"
+          + (f", gate {max_load:g}" if max_load > 0 else ", gate off"), file=sys.stderr)
     results = list(done.values())
     write_lock = threading.Lock()
     with open(partial, "a" if args.resume else "w") as pf:
         def work(c):
+            if not load_ok():
+                return None
             if oracle_cache is not None and c["spec"]:
                 k = (c["spec"], c["cfg"], args.timeout, args.max_states, oracle_tag)
                 with cache_lock:
@@ -535,24 +585,62 @@ def main():
                 pf.flush()
             return r
         workers = args.workers or min(4, os.cpu_count() or 1)
-        if workers <= 1:
-            for c in todo:
-                results.append(work(c))
-        else:
-            with ThreadPoolExecutor(max_workers=workers) as ex:
-                for r in ex.map(work, todo):
-                    results.append(r)
+
+        def run_batch(batch):
+            batch_results, skipped = [], []
+            if workers <= 1:
+                for c in batch:
+                    r = work(c)
+                    if r is None:
+                        skipped.append(c)
+                    else:
+                        batch_results.append(r)
+            else:
+                with ThreadPoolExecutor(max_workers=workers) as ex:
+                    futs = {ex.submit(work, c): c for c in batch}
+                    for fut in futs:
+                        r = fut.result()
+                        if r is None:
+                            skipped.append(futs[fut])
+                        else:
+                            batch_results.append(r)
+            return batch_results, skipped
+
+        pending = todo
+        for attempt in range(max(0, args.load_retries) + 1):
+            if not pending:
+                break
+            if attempt:
+                print(f"load retry {attempt}/{args.load_retries}: {len(pending)} deferred, "
+                      f"1-min load {sample_load():.2f} > {max_load:g}", file=sys.stderr)
+            batch_results, pending = run_batch(pending)
+            results.extend(batch_results)
+        skipped_load = pending
+        if skipped_load:
+            print(f"warning: skipped {len(skipped_load)} configs: 1-min load "
+                  f"{sample_load():.2f} stayed above {max_load:g} after {args.load_retries} "
+                  f"retries; rerun with --resume (or raise --max-load)", file=sys.stderr)
     if oracle_cache is not None:
         print(f"oracle cache: {cache_stats['hit']} hits, {cache_stats['miss']} fresh runs ({args.oracle_cache})", file=sys.stderr)
     for r in results:
         if use_es:
             r["_cmp"] = compare(r)
     elapsed_s = round(time.time() - t0, 1)
+    load_end = sample_load()
     atomic_write_text(outjson, json.dumps({"elapsed_s": elapsed_s,
-                                           "everystate": use_es, "results": results}, indent=1))
-    text, passing, total = render_md(results, use_es, elapsed_s)
+                                           "everystate": use_es,
+                                           "load_start": round(load_start, 2),
+                                           "load_end": round(load_end, 2),
+                                           "load_peak": round(load_peak[0], 2),
+                                           "max_load": max_load if max_load > 0 else 0,
+                                           "skipped_load": [c["cfg"] for c in skipped_load],
+                                           "results": results}, indent=1))
+    text, passing, total = render_md(results, use_es, elapsed_s,
+                                     [c["cfg"] for c in skipped_load])
     atomic_write_text(outmd, text)
-    print(f"wrote {outjson} and {outmd}; pass {passing}/{total}")
+    print(f"load: start {load_start:.2f}, end {load_end:.2f}, peak {load_peak[0]:.2f}", file=sys.stderr)
+    print(f"wrote {outjson} and {outmd}; pass {passing}/{total}"
+          + (f"; skipped {len(skipped_load)} load-gated" if skipped_load else ""))
 
 
 if __name__ == "__main__":

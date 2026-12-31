@@ -142,6 +142,25 @@ cached (see above), so a repeat bench only pays for tla-blood.
   in the background and awaited; sleep loops burned ~200 s per bench in TLAB-30.
 - **Use the oracle cache.** First run populates `tools/bench/.oracle-cache.jsonl`;
   reruns skip everystate unless `--oracle-cache ''` is passed.
+- **Let the load gate protect the numbers.** Keep the default `--max-load`
+  (CPU count) on full benches; a load-gated config is reported in
+  `skipped_load` and rerun with `--resume` instead of polluting the verdicts.
+
+### Load safety
+
+A full bench is only trustworthy when the device is quiet, so `run_bench.py`
+watches the 1-minute load average:
+
+- `--max-load X` (default: number of CPUs; `0` disables): while the 1-minute
+  load average is above X, a config waits up to `--load-wait` seconds (default
+  30) for the load to drop, then is deferred to a retry round
+  (`--load-retries`, default 2). Configs still blocked after the retries are
+  not run and are listed in the top-level `skipped_load` array (and marked
+  load-gated in the `.md`); `--resume` picks them up once the machine is quiet.
+- Every results JSON records `load_start`, `load_end`, `load_peak` and
+  `max_load` alongside the existing `elapsed_s` / `everystate` / `results`
+  fields, so a noisy run is visible from the log alone. All existing flags and
+  fields are unchanged; older logs still re-render with `--recalc`.
 
 ## Corpus layout
 
