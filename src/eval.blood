@@ -20587,6 +20587,7 @@ priv enum QuantFast {
 /// evaluate).
 priv fn eval_quant_single_pure_fast(m: view Module, kind: QuantKind, bname: str, domain: view Expr, body: view Expr, move env: Env) -> QuantFast {
     if bname.contains(",") { return QuantFast.Fallback(env) }
+    if expr_writes_next(m, body, 0) { return QuantFast.Fallback(env) }
     let dom_v: Value = match fast_operand_value(m, env, domain) {
         .Some(v) => v,
         .None => return QuantFast.Fallback(env),
@@ -21192,7 +21193,110 @@ priv fn expr_may_assign_unbound(m: view Module, env: Env, e: view Expr, depth: u
     }
 }
 
+priv enum QFilt {
+    Done(Vec<Outcome>)
+    Fallback(Env)
+}
+
+/// Single-binder filtered set enumeration over a side-effect-free domain whose
+/// body the value walker can decide: binds items in place and moves the
+/// environment through the loop instead of cloning it up front.
+priv fn q_set_filter_single_fast(m: view Module, b: Binder, body: view Expr, move env: Env) -> QFilt fails { EvalError } {
+    let bname = b.name.clone()
+    let domv = match fast_set_operand(m, env, b.domain, 0) {
+        .Some(v) => v,
+        .None => match b.domain {
+            Expr.At => match local_index(env, "@") {
+                .Some(li) => match env.locals[li].1 {
+                    Value.Thunk(_) => return QFilt.Fallback(env),
+                    v => v.clone(),
+                },
+                .None => return QFilt.Fallback(env),
+            },
+            _ => return QFilt.Fallback(env),
+        },
+    }
+    let items = match enumerable_set(m, domv.clone())? {
+        .Some(xs) => xs,
+        .None => {
+            let cap = capture_env(m, env, split_names(bname.clone()), body)
+            let key = "filt:${bname}:${value_digest(m, domv)}:${expr_fingerprint(body)}:${capture_env_digest(m, cap)}"
+            return QFilt.Done(outcome(Value.LazySet(domv, bname.clone(), body.to_owned(), cap, key), env))
+        },
+    }
+    let comma = bname.contains(",")
+    let names = if comma { bname.split(",") } else { let ns: Vec<str> = []; ns }
+    let items_out: Vec<Value> = []
+    let cur = env
+    let base_locals = cur.locals.len()
+    let aborted = false
+    for item in move items {
+        if !aborted {
+            cur.locals.truncate(base_locals)
+            if comma {
+                match item {
+                    Value.Tuple(ps) => {
+                        for j in 0..names.len() { if j < ps.len() { cur.locals.push((names[j].clone(), ps[j].clone())) } }
+                    },
+                    Value.Seq(ps) => {
+                        for j in 0..names.len() { if j < ps.len() { cur.locals.push((names[j].clone(), ps[j].clone())) } }
+                    },
+                    _ => cur.locals.push((bname.clone(), item.clone())),
+                }
+            } else {
+                cur.locals.push((bname.clone(), item.clone()))
+            }
+            let fast_b: Option<bool> = try {
+                match eval_value_scoped(m, body, mut cur)? {
+                    Value.Bool(b) => .Some(b),
+                    _ => .None,
+                }
+            } catch {
+                NotPure { .. } => .None,
+                EvalError { .. } => .None,
+            }
+            match fast_b {
+                .Some(true) => {
+                    if comma {
+                        let parts: Vec<Value> = []
+                        match item {
+                            Value.Tuple(ps) => {
+                                for j in 0..names.len() { if j < ps.len() { parts.push(ps[j].clone()) } }
+                            },
+                            Value.Seq(ps) => {
+                                for j in 0..names.len() { if j < ps.len() { parts.push(ps[j].clone()) } }
+                            },
+                            _ => parts.push(item.clone()),
+                        }
+                        items_out.push(Value.Tuple(parts))
+                    } else {
+                        items_out.push(item)
+                    }
+                },
+                .Some(false) => (),
+                .None => { aborted = true },
+            }
+        }
+    }
+    cur.locals.truncate(base_locals)
+    if aborted {
+        return QFilt.Fallback(cur)
+    }
+    QFilt.Done(outcome(make_set(m, items_out), cur))
+}
+
 priv fn eval_set_filter(m: view Module, binders: view Vec<Binder>, body: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+    if binders.len() == 1 {
+        let env0 = match q_set_filter_single_fast(m, binders[0].clone(), body, env)? {
+            QFilt.Done(outs) => return outs,
+            QFilt.Fallback(e) => e,
+        };
+        return eval_set_filter_single_slow(m, binders, body, env0)?
+    }
+    eval_set_filter_multi(m, binders, body, env)?
+}
+
+priv fn eval_set_filter_single_slow(m: view Module, binders: view Vec<Binder>, body: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     if binders.len() == 1 {
         let bname = binders[0].name.clone()
         let dom = eval_single(m, binders[0].domain, env.clone())?
@@ -21299,6 +21403,10 @@ priv fn eval_set_filter(m: view Module, binders: view Vec<Binder>, body: view Ex
             },
         }
     }
+    outcome(make_set(m, []), env)
+}
+
+priv fn eval_set_filter_multi(m: view Module, binders: view Vec<Binder>, body: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     let first_name = binders[0].name.clone()
     let items: Vec<Value> = []
     let count: u64 = 0
