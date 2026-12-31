@@ -3325,6 +3325,7 @@ priv fn invariant_eval_body_regs(m: view Module, body: view Expr, env: view Env,
 priv struct InvPlan {
     body: Expr
     conjuncts: Vec<Expr>
+    plans: Vec<Option<EPlan>>
     uses_regs: bool
 }
 
@@ -3349,7 +3350,8 @@ priv fn build_inv_plan(m: view Module, move body: Expr, uses_regs: bool) -> InvP
     let flat: Vec<Expr> = []
     flatten_inv_conjuncts(body, mut flat)
     if uses_regs {
-        return InvPlan { body, conjuncts: flat, uses_regs: true }
+        let no_plans: Vec<Option<EPlan>> = []
+        return InvPlan { body, conjuncts: flat, plans: no_plans, uses_regs: true }
     }
     let kept: Vec<Expr> = []
     for c in move flat {
@@ -3370,7 +3372,9 @@ priv fn build_inv_plan(m: view Module, move body: Expr, uses_regs: bool) -> InvP
             kept.push(c)
         }
     }
-    InvPlan { body, conjuncts: kept, uses_regs: false }
+    let plans: Vec<Option<EPlan>> = []
+    for c in kept { plans.push(compile_expr_plan(m, c)) }
+    InvPlan { body, conjuncts: kept, plans, uses_regs: false }
 }
 
 priv fn invariant_eval_plan(m: view Module, plan: view InvPlan, mut env: Env, regs: Vec<(str, Value)>) -> (bool, Vec<(str, Value)>) fails { EvalError } {
@@ -3386,11 +3390,24 @@ priv fn invariant_eval_plan(m: view Module, plan: view InvPlan, mut env: Env, re
     }
     let ok = true
     let pure = true
-    for c in plan.conjuncts {
+    let i = 0
+    while i < plan.conjuncts.len() {
+        let c = plan.conjuncts[i]
+        let compiled: Option<Value> = .None
+        if !has_regs && env.locals.len() == 0 && i < plan.plans.len() {
+            match plan.plans[i] {
+                .Some(ep) => compiled = eval_compiled_plan(m, ep, env),
+                .None => (),
+            }
+        }
         let b: Option<bool> = try {
-            match eval_value_scoped(m, c, mut env)? {
-                Value.Bool(x) => .Some(x),
-                _ => fail EvalError { message: "invariant must be a boolean" },
+            match compiled {
+                .Some(Value.Bool(x)) => .Some(x),
+                .Some(_) => fail EvalError { message: "invariant must be a boolean" },
+                .None => match eval_value_scoped(m, c, mut env)? {
+                    Value.Bool(x) => .Some(x),
+                    _ => fail EvalError { message: "invariant must be a boolean" },
+                },
             }
         } catch {
             NotPure { .. } => .None,
@@ -3401,6 +3418,7 @@ priv fn invariant_eval_plan(m: view Module, plan: view InvPlan, mut env: Env, re
             .Some(false) => { ok = false; break },
             .None => { pure = false; break },
         }
+        i += 1
     }
     if env.locals.len() > base_len { env.locals.truncate(base_len) }
     if pure {
