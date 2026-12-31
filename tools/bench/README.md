@@ -58,6 +58,69 @@ normalised message with one minimal repro. Differentials are listed separately
 Limits applied per case: `--timeout 2` seconds, `--max-states 100000`, and a
 per-process address-space cap so one runaway spec cannot OOM the machine.
 
+## Hot-subset iteration
+
+Scoring a targeted change does not need the full corpus. `hot.py` runs a list
+of config ids and prints per-config user CPU, verdict, generated/distinct
+counts and the everystate comparison, and resumes where it stopped:
+
+```sh
+export PATH="$HOME/.capy/work/tlab236/bin:$PATH"   # directory holding everystate
+ulimit -s unlimited
+
+# config ids as in results.json ("corpus/<source>/.../X.cfg"), corpus-relative
+# ("<source>/.../X.cfg") or a unique basename ("X.cfg"); or --ids-file FILE
+python3 tools/bench/hot.py --bin ./tla-blood --timeout 30 \
+  --ids-file ~/.capy/work/hot.txt --out ~/.capy/work/hot/run.json
+
+# interrupt or add configs, then continue where it left off
+python3 tools/bench/hot.py --bin ./tla-blood --timeout 30 \
+  --ids-file ~/.capy/work/hot.txt --out ~/.capy/work/hot/run.json --resume
+```
+
+- `user_s` is the child's own user CPU from `wait4`, so it stays comparable
+  when the machine is busy; wall time (`ms`) and the verdict are still
+  load-sensitive, hence `--workers 1` by default (up to 4 allowed) and the
+  recorded `load_start` / `load_end`.
+- The oracle uses the same cache and comparison rules as `run_bench.py`, so a
+  30 s replay reuses warm oracle verdicts when the timeout matches.
+- Output JSON is in the `run_bench.py` schema (`elapsed_s`, `everystate`,
+  `results` with `tb`/`es`/`_run`/`_cmp`, plus `tb.user_s`/`tb.sys_s`), so it
+  can be diffed against full-bench logs or re-rendered with
+  `run_bench.py --recalc`.
+- Partial progress is written to `<out>.partial.jsonl` as each config finishes;
+  `--resume` skips completed ids run with the same binary, timeout, max-states
+  and oracle setting.
+
+### Picking timeout targets
+
+`slowest.py` ranks the timed-out configs of an existing full bench without
+re-running anything. With no tla-blood progress data, it uses the everystate
+wall time (`es.ms`, then `es.distinct`) as the size proxy and puts
+oracle-valid configs first:
+
+```sh
+python3 tools/bench/slowest.py \
+  ~/.capy/artifacts/captain-tla-blood-asus-ezb6ak/logs/TLAB-237/full-main.json \
+  --top 20 --oracle-valid-only \
+  --cfg-out ~/.capy/work/hot-top.txt
+# then feed the same list to the hot runner
+python3 tools/bench/hot.py --bin ./tla-blood --timeout 30 \
+  --ids-file ~/.capy/work/hot-top.txt --out ~/.capy/work/hot/top.json
+```
+
+It accepts a results `.json` or a `.partial.jsonl` log; pass `--json-out FILE`
+to save the selected rows.
+
+### Bench tooling tests
+
+```sh
+python3 -m unittest discover -s tools/bench -p 'test_*.py' -v
+```
+
+The tests use a fake checker/oracle and a tiny temporary corpus, so they need
+no binary, corpus, or everystate.
+
 ## Compute budget and bench protocol
 
 The device is shared by every crew thread (12 cores / 23 GB). A full
