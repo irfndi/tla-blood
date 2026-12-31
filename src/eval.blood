@@ -22296,48 +22296,60 @@ priv fn eager_ctor_body_safe(e: view Expr, depth: u64) -> bool {
 
 priv fn eval_func_ctor(m: view Module, binders: view Vec<Binder>, body: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     if binders.len() == 1 {
-        let b = binders[0].clone()
-        let dom = eval_single(m, b.domain.clone(), move env)?
-        let from_one = match b.domain.clone() {
+        let bname = binders[0].name.clone()
+        let dom = eval_single(m, binders[0].domain, move env)?
+        let from_one = match binders[0].domain {
             Expr.Binary(BinOp.Range, lo, _) => match lo { Expr.Int(1) => true, _ => false },
             _ => false,
         }
         if from_one {
-            match vref_view(dom.value.clone()) {
+            match vref_view(dom.value) {
                 Value.Set(items) => {
                     if items.len() <= 64 {
                         let out: Vec<Value> = []
-                        let cur = dom.env.clone()
-                        let base_locals = cur.locals.len()
+                        let cur_opt: Option<Env> = .Some(dom.env.clone())
+                        let base_locals = dom.env.locals.len()
                         let failed = false
                         for i in 0..items.len() {
-                            cur.locals.truncate(base_locals)
-                            push_bound_item(m, mut cur, b.name.clone(), items[i])
-                            let bo = try { eval_single(m, body, cur.clone())? } catch {
-                                EvalError { .. } => { failed = true; Outcome { value: VRef.Own(Value.Int(0)), env: cur.clone() } },
+                            match move cur_opt {
+                                .Some(cur) => {
+                                    cur.locals.truncate(base_locals)
+                                    push_bound_item(m, mut cur, bname.clone(), items[i])
+                                    let step: Option<Env> = try {
+                                        let bo = eval_single(m, body, move cur)?
+                                        if env_any_next(bo.env) {
+                                            .None
+                                        } else {
+                                            out.push(vref_take(bo.value))
+                                            .Some(bo.env)
+                                        }
+                                    } catch {
+                                        EvalError { .. } => .None,
+                                    }
+                                    match step {
+                                        .Some(ne) => { cur_opt = .Some(ne) },
+                                        .None => { failed = true; cur_opt = .None; break },
+                                    }
+                                },
+                                .None => { cur_opt = .None; break },
                             }
-                            if failed { break }
-                            if env_any_next(bo.env) { failed = true; break }
-                            out.push(vref_take(bo.value))
-                            cur = bo.env
                         }
                         if !failed {
-                            return outcome(Value.Seq(out), cur)
+                            match cur_opt {
+                                .Some(cur) => return outcome(Value.Seq(out), cur),
+                                .None => (),
+                            }
                         }
                     }
                 },
                 _ => (),
             }
         }
-        match vref_view(dom.value.clone()) {
-            Value.Set(_) => (),
-            _ => (),
-        }
         match body {
             Expr.Var(vn) => {
-                let bnames = split_names(b.name.clone())
+                let bnames = split_names(bname.clone())
                 if bnames.len() == 1 && bnames[0] == vn {
-                    match vref_view(dom.value.clone()) {
+                    match vref_view(dom.value) {
                         Value.Set(items) => {
                             let pairs: Vec<(Value, Value)> = []
                             for it in items { pairs.push((it.clone(), it.clone())) }
@@ -22350,13 +22362,13 @@ priv fn eval_func_ctor(m: view Module, binders: view Vec<Binder>, body: view Exp
             _ => (),
         }
         let body_ok = match body {
-            Expr.Var(vn) => vn == b.name,
+            Expr.Var(vn) => vn == bname,
             _ => true,
         }
-        let eager_hit: Option<Value> = match vref_view(dom.value.clone()) {
-            Value.Set(items) => if body_ok && items.len() <= 64 && eager_ctor_body_safe(body, 0) && eager_ctor_items_ok(items) && eager_ctor_env_ok(m, dom.env, body, [b.name.clone()], 0) {
+        let eager_hit: Option<Value> = match vref_view(dom.value) {
+            Value.Set(items) => if body_ok && items.len() <= 64 && eager_ctor_body_safe(body, 0) && eager_ctor_items_ok(items) && eager_ctor_env_ok(m, dom.env, body, [bname.clone()], 0) {
                 try {
-                    .Some(force_lazy_func(m, items.clone(), b.name.clone(), body.to_owned(), dom.env.clone(), [])?)
+                    .Some(force_lazy_func(m, items.clone(), bname.clone(), body.to_owned(), dom.env.clone(), [])?)
                 } catch {
                     EvalError { .. } => .None,
                 }
@@ -22367,9 +22379,9 @@ priv fn eval_func_ctor(m: view Module, binders: view Vec<Binder>, body: view Exp
             .Some(v) => return outcome(v, dom.env),
             .None => (),
         }
-        let cap = capture_env(m, dom.env, split_names(b.name.clone()), body)
-        let key = "fn:${b.name}:${value_digest(m, vref_view(dom.value))}:${expr_fingerprint(body)}:${capture_env_digest(m, cap)}"
-        return outcome(Value.LazyFunc(vref_take(dom.value), b.name.clone(), body.to_owned(), cap, [], key), dom.env)
+        let cap = capture_env(m, dom.env, split_names(bname.clone()), body)
+        let key = "fn:${bname}:${value_digest(m, vref_view(dom.value))}:${expr_fingerprint(body)}:${capture_env_digest(m, cap)}"
+        return outcome(Value.LazyFunc(vref_take(dom.value), bname.clone(), body.to_owned(), cap, [], key), dom.env)
     }
     let rev = binders_reverse_order(binders)
     if rev {
