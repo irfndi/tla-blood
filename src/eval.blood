@@ -21246,6 +21246,38 @@ priv fn quant_exists_assigned(m: view Module, binders: view Vec<Binder>, rev: bo
     c
 }
 
+priv fn qa_collect_enum_order(binders: view Vec<Binder>, body: view Expr, mut order: Vec<Binder>, depth: u64) -> Option<Expr> {
+    if depth > 8 { return .None }
+    let rev = binders_reverse_order(binders)
+    let n = binders.len()
+    for i in 0..n {
+        let bi = if rev { n - 1 - i } else { i }
+        let b = binders[bi]
+        if b.name.contains(",") { return .None }
+        for o in order {
+            if o.name == b.name { return .None }
+        }
+        order.push(b.clone())
+    }
+    match body {
+        Expr.Quant(QuantKind.Exists, nb, nbody) => qa_collect_enum_order(nb, nbody, mut order, depth + 1),
+        _ => .Some(body.to_owned()),
+    }
+}
+
+priv fn qa_flatten_exists(m: view Module, binders: view Vec<Binder>, body: view Expr) -> Option<(Vec<Binder>, Expr)> {
+    let order: Vec<Binder> = []
+    let inner = qa_collect_enum_order(binders, body, mut order, 0)?
+    if order.len() <= binders.len() { return .None }
+    if !quant_binders_independent(order) { return .None }
+    let flat: Vec<Binder> = []
+    let n = order.len()
+    for i in 0..n {
+        flat.push(order[n - 1 - i].clone())
+    }
+    .Some((move flat, inner))
+}
+
 priv fn eval_quant_raw_general(m: view Module, kind: QuantKind, binders: view Vec<Binder>, body: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     if binders.len() > 1 {
         for i in 0..binders.len() {
@@ -21612,13 +21644,51 @@ priv fn eval_quant_raw_general(m: view Module, kind: QuantKind, binders: view Ve
             QuantKind.Exists => {
                 let outs: Vec<Outcome> = []
                 let count = 0
-                match qa_compile(m, binders, rev, body) {
-                    .Some(plan) => {
-                        let _ = quant_exists_assigned(m, binders, rev, all_items, 0, plan, body, move cur2, need_vars_save, bind_next, saved_next, saved_next_extra, saved_vars, mut outs, mut count)?
+                let flat_done = false
+                match qa_flatten_exists(m, binders, body) {
+                    .Some(flat) => {
+                        let fbinders = flat.0
+                        let fbody = flat.1
+                        let frev = binders_reverse_order(fbinders)
+                        let f_items: Vec<Vec<Value>> = []
+                        let fcur = env.clone()
+                        let fcur2 = fcur
+                        let f_dom_ok = true
+                        for step in 0..fbinders.len() {
+                            let bi = if frev { fbinders.len() - 1 - step } else { step }
+                            let dom = eval_single(m, fbinders[bi].domain, fcur2.clone())?
+                            match enumerable_set(m, move vref_take(dom.value))? {
+                                .Some(items) => f_items.push(items),
+                                .None => { f_dom_ok = false; break },
+                            }
+                            fcur2 = dom.env
+                        }
+                        if f_dom_ok {
+                            let f_need = expr_may_assign_unbound(m, fcur2, fbody, 0)
+                            let f_bind = expr_binds_next(m, fbody, 0)
+                            match qa_compile(m, fbinders, frev, fbody) {
+                                .Some(plan) => {
+                                    let f_saved_next: Vec<VarSlot> = if f_bind { fcur2.next.clone() } else { [] }
+                                    let f_saved_extra: Vec<(str, Value)> = if f_bind { fcur2.next_extra.clone() } else { [] }
+                                    let f_saved_vars: Vec<VarSlot> = if f_need { fcur2.vars.clone() } else { [] }
+                                    let _ = quant_exists_assigned(m, fbinders, frev, f_items, 0, plan, fbody, move fcur2, f_need, f_bind, f_saved_next, f_saved_extra, f_saved_vars, mut outs, mut count)?
+                                    flat_done = true
+                                },
+                                .None => (),
+                            }
+                        }
                     },
-                    .None => {
-                        quant_exists_indep(m, binders, rev, all_items, 0, body, move cur2, need_vars_save, bind_next, saved_next, saved_next_extra, saved_vars, mut outs, mut count)?
-                    },
+                    .None => (),
+                }
+                if !flat_done {
+                    match qa_compile(m, binders, rev, body) {
+                        .Some(plan) => {
+                            let _ = quant_exists_assigned(m, binders, rev, all_items, 0, plan, body, move cur2, need_vars_save, bind_next, saved_next, saved_next_extra, saved_vars, mut outs, mut count)?
+                        },
+                        .None => {
+                            quant_exists_indep(m, binders, rev, all_items, 0, body, move cur2, need_vars_save, bind_next, saved_next, saved_next_extra, saved_vars, mut outs, mut count)?
+                        },
+                    }
                 }
                 if outs.len() == 0 {
                     outcome(Value.Bool(false), env)
