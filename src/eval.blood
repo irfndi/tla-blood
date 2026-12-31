@@ -1329,6 +1329,14 @@ priv fn values_equal_forced(m: view Module, lv: view Value, rv: view Value) -> b
     value_eq(m, a, b)
 }
 
+priv fn cached_const_view(m: view Module, name: str) -> Option<view Value> {
+    if m.cached.len() == 0 { return .None }
+    match m.cached.get_view_str(name) {
+        .Some(v) => .Some(v),
+        .None => .None,
+    }
+}
+
 priv fn fast_lookup_var_view(m: view Module, env: view Env, name: str) -> Option<view Value> {
     for k in 0..env.locals.len() {
         let i = env.locals.len() - 1 - k
@@ -1344,10 +1352,7 @@ priv fn fast_lookup_var_view(m: view Module, env: view Env, name: str) -> Option
     } else {
         match env_var_view(m, env, name) {
             .Some(v) => .Some(v),
-            .None => match m.cached.get_view_str(name) {
-                .Some(v) => .Some(v),
-                .None => .None,
-            },
+            .None => cached_const_view(m, name),
         }
     }
 }
@@ -5570,7 +5575,7 @@ priv fn member_in_expr_depth(m: view Module, needle: view Value, right: view Exp
                     } else {
                         match env_var_view(m, env, name) {
                             .Some(v) => .Some(Value.Bool(set_member(m, needle, v)?)),
-                            .None => match m.cached.get_view_str(name) {
+                            .None => match cached_const_view(m, name) {
                                 .Some(cv) => .Some(Value.Bool(set_member(m, needle, cv)?)),
                                 .None => match find_with_arity_idx(m, name, 0) {
                                     .Some(idx) => {
@@ -14975,7 +14980,7 @@ priv fn eval_value_ro(m: view Module, e: view Expr, env: view Env, depth: u64) -
                     if op_local_has(env, name) { return .None }
                     match env_var_view(m, env, name) {
                         .Some(v) => .Some(VRef.Ref(v)),
-                        .None => match m.cached.get_view_str(name) {
+                        .None => match cached_const_view(m, name) {
                             .Some(v) => .Some(VRef.Ref(v)),
                             .None => match find_with_arity_idx(m, name, 0) {
                                 .Some(idx) => {
@@ -15484,10 +15489,6 @@ pub fn eval_value_walk(m: view Module, e: view Expr, mut env: Env) -> Value fail
             }
         },
         Expr.Field(base, name) => {
-            match fast_chain_view(m, env, e) {
-                .Some(fv) => return fv.to_owned(),
-                .None => (),
-            }
             match base {
                 Expr.Var(vn) => {
                     if !has_local(env, vn) && !op_local_has(env, vn) {
@@ -15521,10 +15522,6 @@ pub fn eval_value_walk(m: view Module, e: view Expr, mut env: Env) -> Value fail
             }
         },
         Expr.Apply(f, args) => {
-            match fast_chain_view(m, env, e) {
-                .Some(fv) => return fv.to_owned(),
-                .None => (),
-            }
             match f {
                 Expr.Var(fn_) => {
                     if !has_local(env, fn_) && !op_local_has(env, fn_) && env_has_var(m, env, fn_) {
@@ -15914,12 +15911,6 @@ pub fn eval_value_walk(m: view Module, e: view Expr, mut env: Env) -> Value fail
                     return eval_value_walk(m, Expr.OpCall(dname, a), mut env)?
                 },
                 .None => (),
-            }
-            if op is .And || op is .Or || op is .Implies || op is .Iff {
-                match fast_bool_view(m, env, e) {
-                    .Some(b) => return Value.Bool(b),
-                    .None => (),
-                }
             }
             match op {
                 BinOp.And => {
