@@ -3692,6 +3692,14 @@ def liveness_action_op_subscripts():
 
 
 @case
+def liveness_nested_temporal_simplification():
+    r, d = check_counts(SPEC_DIR / 'LivenessNestedTemporal.tla',
+                        {'status': 'ok', 'generated': 12, 'distinct': 6},
+                        ['--cfg', str(SPEC_DIR / 'LivenessNestedTemporal.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
+@case
 def qualified_call_dispatch_fast_paths():
     r, d = check_counts(SPEC_DIR / 'QualifiedCallDispatch.tla',
                         {'status': 'deadlock', 'generated': 7, 'distinct': 5},

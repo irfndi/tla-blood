@@ -651,6 +651,162 @@ fn levels_key(m: view Module, locals: Vec<(str, Value)>, lets: Vec<(str, Vec<str
     "[${locals_key(m, locals)}|${lets_key(lets)}]"
 }
 
+
+
+fn ltl_same(a: LFormula, b: LFormula) -> bool {
+    match a {
+        LFormula.T => match b { LFormula.T => true, _ => false },
+        LFormula.F => match b { LFormula.F => true, _ => false },
+        LFormula.At(x) => match b { LFormula.At(y) => x.key == y.key, _ => false },
+        LFormula.And(a1, b1) => match b { LFormula.And(c, d) => ltl_same(a1, c) && ltl_same(b1, d), _ => false },
+        LFormula.Or(a1, b1) => match b { LFormula.Or(c, d) => ltl_same(a1, c) && ltl_same(b1, d), _ => false },
+        LFormula.U(a1, b1) => match b { LFormula.U(c, d) => ltl_same(a1, c) && ltl_same(b1, d), _ => false },
+        LFormula.R(a1, b1) => match b { LFormula.R(c, d) => ltl_same(a1, c) && ltl_same(b1, d), _ => false },
+        LFormula.GF(x) => match b { LFormula.GF(y) => ltl_same(x, y), _ => false },
+    }
+}
+
+fn ltl_is_true(f: LFormula) -> bool {
+    match f {
+        LFormula.T => true,
+        _ => false,
+    }
+}
+
+fn ltl_is_false(f: LFormula) -> bool {
+    match f {
+        LFormula.F => true,
+        _ => false,
+    }
+}
+
+fn ltl_always_inner(f: LFormula) -> Option<LFormula> {
+    match f {
+        LFormula.R(a, b) => if ltl_is_false(a.clone()) { .Some(b.clone()) } else { .None },
+        _ => .None,
+    }
+}
+
+fn ltl_event_inner(f: LFormula) -> Option<LFormula> {
+    match f {
+        LFormula.U(a, b) => if ltl_is_true(a.clone()) { .Some(b.clone()) } else { .None },
+        _ => .None,
+    }
+}
+
+fn ltl_mk_and(move a: LFormula, move b: LFormula) -> LFormula {
+    if ltl_is_true(a.clone()) { return b }
+    if ltl_is_true(b.clone()) { return a }
+    if ltl_is_false(a.clone()) || ltl_is_false(b.clone()) { return LFormula.F }
+    if ltl_same(a.clone(), b.clone()) { return a }
+    match ltl_always_inner(a.clone()) {
+        .Some(x) => if ltl_same(x, b.clone()) { return a },
+        .None => (),
+    }
+    match ltl_always_inner(b.clone()) {
+        .Some(x) => if ltl_same(x, a.clone()) { return b },
+        .None => (),
+    }
+    match ltl_event_inner(a.clone()) {
+        .Some(x) => if ltl_same(x, b.clone()) { return b },
+        .None => (),
+    }
+    match ltl_event_inner(b.clone()) {
+        .Some(x) => if ltl_same(x, a.clone()) { return a },
+        .None => (),
+    }
+    LFormula.And(a.clone(), b.clone())
+}
+
+fn ltl_mk_or(move a: LFormula, move b: LFormula) -> LFormula {
+    if ltl_is_false(a.clone()) { return b }
+    if ltl_is_false(b.clone()) { return a }
+    if ltl_is_true(a.clone()) || ltl_is_true(b.clone()) { return LFormula.T }
+    if ltl_same(a.clone(), b.clone()) { return a }
+    match ltl_always_inner(a.clone()) {
+        .Some(x) => if ltl_same(x, b.clone()) { return b },
+        .None => (),
+    }
+    match ltl_always_inner(b.clone()) {
+        .Some(x) => if ltl_same(x, a.clone()) { return a },
+        .None => (),
+    }
+    match ltl_event_inner(a.clone()) {
+        .Some(x) => if ltl_same(x, b.clone()) { return a },
+        .None => (),
+    }
+    match ltl_event_inner(b.clone()) {
+        .Some(x) => if ltl_same(x, a.clone()) { return b },
+        .None => (),
+    }
+    LFormula.Or(a.clone(), b.clone())
+}
+
+fn ltl_mk_until(move a: LFormula, move b: LFormula) -> LFormula {
+    if ltl_is_false(a.clone()) { return b }
+    if ltl_is_false(b.clone()) { return LFormula.F }
+    if ltl_is_true(b.clone()) { return LFormula.T }
+    if ltl_same(a.clone(), b.clone()) { return a }
+    if ltl_is_true(a.clone()) {
+        match ltl_event_inner(b.clone()) {
+            .Some(_) => return b,
+            .None => (),
+        }
+    }
+    LFormula.U(a.clone(), b.clone())
+}
+
+fn ltl_mk_release(move a: LFormula, move b: LFormula) -> LFormula {
+    if ltl_is_true(a.clone()) { return b }
+    if ltl_is_true(b.clone()) { return LFormula.T }
+    if ltl_is_false(b.clone()) { return LFormula.F }
+    if ltl_same(a.clone(), b.clone()) { return a }
+    if ltl_is_false(a.clone()) {
+        match ltl_always_inner(b.clone()) {
+            .Some(_) => return b,
+            .None => (),
+        }
+    }
+    LFormula.R(a.clone(), b.clone())
+}
+
+fn ltl_simplify(f: LFormula, depth: u64) -> LFormula {
+    if depth > 200 { return f.clone() }
+    match f {
+        LFormula.And(a, b) => {
+            let x = ltl_simplify(a, depth + 1)
+            let y = ltl_simplify(b, depth + 1)
+            ltl_mk_and(x, y)
+        },
+        LFormula.Or(a, b) => {
+            let x = ltl_simplify(a, depth + 1)
+            let y = ltl_simplify(b, depth + 1)
+            ltl_mk_or(x, y)
+        },
+        LFormula.U(a, b) => {
+            let x = ltl_simplify(a, depth + 1)
+            let y = ltl_simplify(b, depth + 1)
+            ltl_mk_until(x, y)
+        },
+        LFormula.R(a, b) => {
+            let x = ltl_simplify(a, depth + 1)
+            let y = ltl_simplify(b, depth + 1)
+            ltl_mk_release(x, y)
+        },
+        LFormula.GF(a) => {
+            let x = ltl_simplify(a, depth + 1)
+            ltl_simplify_gf(x)
+        },
+        other => other.clone(),
+    }
+}
+
+fn ltl_simplify_gf(x: LFormula) -> LFormula {
+    if ltl_is_true(x.clone()) { return LFormula.T }
+    if ltl_is_false(x.clone()) { return LFormula.F }
+    LFormula.GF(x.clone())
+}
+
 pub fn ltl_key(f: LFormula) -> str {
     match f {
         LFormula.T => "T",
@@ -5050,7 +5206,7 @@ pub fn prepare_live_monitor(m: Module, first_state: State, req: LiveReq) -> Live
                 let ef = to_ltl(m, ex, false, ctx.clone(), 0)?
                 acc2 = LFormula.And(ef, acc2)
             }
-            let (phi2, gfs) = pull_gf(acc2, [])
+            let (phi2, gfs) = pull_gf(ltl_simplify(acc2, 0), [])
             let untils = collect_untils(phi2.clone(), [])
             let rep_state = match conj.clone() {
                 Expr.Always(inner) => match inner.clone() {
@@ -5160,7 +5316,7 @@ priv fn check_property_on_graph(m: Module, graph: view StateGraph, pname: str, p
             acc = LFormula.And(ef, acc)
         }
         let phi = acc
-        let (phi2, gfs) = pull_gf(phi.clone(), [])
+        let (phi2, gfs) = pull_gf(ltl_simplify(phi.clone(), 0), [])
         let untils = collect_untils(phi2.clone(), [])
         let rep_state = match conj.clone() {
             Expr.Always(inner) => match inner.clone() {
