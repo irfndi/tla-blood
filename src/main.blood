@@ -31,6 +31,14 @@ fn current_stack_bytes() -> u64 needs { Rlimit } {
     if Rlimit.getrlimit(3, mut rl) == 0 { rl.cur } else { 0u64 }
 }
 
+fn address_space_limited() -> bool needs { Rlimit } {
+    let rl = RLimit { cur: 0, max: 0 }
+    if Rlimit.getrlimit(9, mut rl) == 0 {
+        if rl.cur != 18446744073709551615u64 && rl.cur < 1610612736u64 { return true }
+    }
+    false
+}
+
 const TOOL_VERSION: str = "0.3.0"
 const DEFAULT_REPORT_DIR: str = "tla-blood-report"
 
@@ -4988,7 +4996,9 @@ priv fn run_cli_args(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, st
     }
     if opts.workers == 0 {
         let width = std.tasks.Tasks.width()
-        opts.workers = if width < 2 { 1u64 } else if width > 3 { 3u64 } else { width }
+        let cap = if width > 3 { 3u64 } else if width < 1 { 1u64 } else { width }
+        let capped = if cap > 2 && address_space_limited() { 2u64 } else { cap }
+        opts.workers = if capped < 2 { 1u64 } else { capped }
     }
     if opts.spec_path == "" {
         std.sys.Stdio.eprintln("Error: Missing input TLA+ module.")

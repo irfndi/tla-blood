@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/assets/badges.svg" alt="tla-blood badges: version v0.3.0, language Blood 0.0.26, license MIT, status pre-alpha" width="598">
+<img src="docs/assets/badges.svg" alt="tla-blood badges: version v0.3.0, language Blood 0.0.29, license MIT, status pre-alpha" width="598">
 
 # tla-blood
 
@@ -53,7 +53,7 @@ TLA+ the checker covers (see [Benchmark corpus](#benchmark-corpus)).
 
 ## Install
 
-Requires the [Blood](https://github.com/anomalyco/blood) toolchain (v0.0.26 at the time of
+Requires the [Blood](https://github.com/anomalyco/blood) toolchain (v0.0.29 at the time of
 writing).
 
 ```sh
@@ -380,7 +380,7 @@ tla-blood check <source> [--lang ts|js|py|go|java|cs|cpp|rust|php|rb] [--bound N
 | `-continue` | Report every invariant violation and keep searching; exits with the violation code (`12`) when any violation was found. |
 | `-tool` | Wrap output in TLC's `@!@!@STARTMSG`/`@!@!@ENDMSG` framing. |
 | `-dump [dot\|projected:VAR] FILE` | Write the explored state graph as DOT or a value-projected JSON graph. |
-| `-workers N\|auto` | Parallel successor evaluation on the states of a BFS batch. Default is auto (`min(3, cores)`), falling back to 1 for specs using TLC registers or side-effecting builtins; `-workers 1` forces the sequential path. |
+| `-workers N\|auto` | Parallel successor evaluation on the states of a BFS batch. Default is auto (`min(3, cores)`, or `min(2, cores)` under a 1.5 GiB address-space limit), falling back to 1 for specs using TLC registers or side-effecting builtins; `-workers 1` forces the sequential path. |
 | `-XmxSIZE`, `-DTLA-Library=DIR`, `-store`, `-lncheck`, `-fp`, `-metadir` | Accepted and ignored (TLC/everystate compatibility). |
 | unknown flags | Print `Error: unknown option '...'` plus the usage summary and exit `2`. |
 

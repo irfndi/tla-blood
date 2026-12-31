@@ -3123,6 +3123,14 @@ def wave18_funcset_operand_membership():
 
 
 @case
+def wave76_nested_funcset_membership():
+    r, d = check_counts(SPEC_DIR / 'Wave76NestedFuncSet.tla',
+                        {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'Wave76NestedFuncSet.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
+@case
 def wave19_binding_and_operator_resolution():
     r, d = check_counts(SPEC_DIR / 'Wave19WfFalse.tla',
                         {'status': 'ok', 'generated': 3, 'distinct': 2},
