@@ -21162,7 +21162,101 @@ priv fn unchanged_var_names(e: view Expr, mut out: Vec<str>) {
     }
 }
 
+priv fn unchanged_fast_ok(m: view Module, env: view Env, e: view Expr) -> bool {
+    if env.aliases.len() > 0 { return false }
+    match e {
+        Expr.Var(n) => {
+            if has_local(env, n) { return false }
+            match op_local_view(env, n.clone()) { .Some(_) => return false, .None => () }
+            is_module_var(m, n.clone())
+        },
+        Expr.Tuple(items) => {
+            for x in items {
+                match x {
+                    Expr.Var(n) => {
+                        if has_local(env, n) { return false }
+                        match op_local_view(env, n.clone()) { .Some(_) => return false, .None => () }
+                        if !is_module_var(m, n.clone()) { return false }
+                    },
+                    _ => return false,
+                }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn set_unchanged_slot(m: view Module, move env: Env, name: str, mut conflict: bool) -> (Env, bool) fails { EvalError } {
+    let e2 = env
+    match var_slot_of(m, name) {
+        .Some(idx) => {
+            if idx < e2.next.len() && e2.next[idx].bound {
+                if !(idx < e2.vars.len() && e2.vars[idx].bound) {
+                    if !is_module_var(m, name) {
+                        fail EvalError { message: "UNCHANGED applies to a state variable" }
+                    }
+                    fail EvalError { message: "UNCHANGED '${name}' is not bound in the current state" }
+                }
+                let conflict_here = match (env_slot_read(m, e2.next, idx), env_slot_read(m, e2.vars, idx)) {
+                    (.Some(old), .Some(cur)) => {
+                        if value_has_lazy(old) || value_has_lazy(cur) {
+                            let ov = force_value(m, old.to_owned())?
+                            let cv = force_value(m, cur.to_owned())?
+                            !value_eq(m, ov, cv)
+                        } else {
+                            !value_eq(m, old, cur)
+                        }
+                    },
+                    _ => false,
+                }
+                if conflict_here { conflict = true }
+                (e2, conflict)
+            } else if idx < e2.vars.len() && e2.vars[idx].bound {
+                if e2.vars[idx].aref != NO_ARENA_REF {
+                    let rid = e2.vars[idx].aref
+                    (env_set_next_ref_idx(e2, idx, rid), conflict)
+                } else {
+                    let cur = e2.vars[idx].value.clone()
+                    (env_set_next_idx(e2, idx, cur), conflict)
+                }
+            } else {
+                fail EvalError { message: "UNCHANGED '${name}' is not bound in the current state" }
+            }
+        },
+        .None => fail EvalError { message: "UNCHANGED applies to a state variable" },
+    }
+}
+
 priv fn eval_unchanged(m: view Module, inner: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+    if unchanged_fast_ok(m, env, inner) {
+        let e2 = env
+        let conflict = false
+        match inner {
+            Expr.Var(n) => {
+                let (ne, nc) = set_unchanged_slot(m, e2, n, mut conflict)?
+                e2 = ne
+                conflict = nc
+            },
+            Expr.Tuple(items) => {
+                for x in items {
+                    match x {
+                        Expr.Var(n) => {
+                            let (ne, nc) = set_unchanged_slot(m, e2, n, mut conflict)?
+                            e2 = ne
+                            conflict = nc
+                        },
+                        _ => (),
+                    }
+                }
+            },
+            _ => (),
+        }
+        if conflict {
+            return outcome(Value.Bool(false), e2)
+        }
+        return outcome(Value.Bool(true), e2)
+    }
     if unchanged_vars_only(inner) && unchanged_vars_module(m, env, inner) {
         let vars: Vec<str> = []
         unchanged_var_names(inner, mut vars)
