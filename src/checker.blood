@@ -2673,10 +2673,274 @@ priv fn compiled_arm_rec(mut m: Module, arm: view ActArm, cur: view State, mut e
     env.locals.truncate(base_len)
 }
 
+priv fn disp_const(m: view Module, e: view Expr, binds: view Vec<(str, Value)>) -> Option<Value> {
+    let e0 = Env.new()
+    for b in binds { e0.locals.push((b.0.clone(), b.1.clone())) }
+    try {
+        .Some(eval_value_scoped(m, e, mut e0)?)
+    } catch {
+        EvalError { .. } => .None,
+        NotPure { .. } => .None,
+    }
+}
+
+priv fn disp_same_binds(m: view Module, a: view Vec<(str, Value)>, b: view Vec<(str, Value)>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i].0 != b[i].0 { return false }
+        if !value_eq(m, a[i].1, b[i].1) { return false }
+    }
+    true
+}
+
+priv fn disp_add(m: view Module, mut groups: Vec<DispGroup>, binds: view Vec<(str, Value)>, has_key: bool, key_expr: view Expr, key_val: Value, body: Expr) {
+    let kf = expr_key(own_expr(key_expr))
+    let gi: i64 = -1
+    for i in 0..groups.len() {
+        if gi < 0 && groups[i].has_key == has_key && disp_same_binds(m, groups[i].binds, binds) {
+            if !has_key || expr_key(groups[i].key_expr.clone()) == kf {
+                gi = i.to_i64()
+            }
+        }
+    }
+    if gi >= 0 {
+        let bd0: Expr = body.clone()
+        groups[gi.to_u64()].entries.push((key_val.clone(), bd0))
+    } else {
+        let g = DispGroup { binds: [], has_key: has_key, key_expr: Expr.Bool(false), entries: [] }
+        g.key_expr = own_expr(key_expr)
+        for x in binds { g.binds.push((x.0.clone(), x.1.clone())) }
+        let bd: Expr = body.clone()
+        g.entries.push((key_val.clone(), bd))
+        groups.push(g)
+    }
+}
+
+priv fn disp_scan_key(m: view Module, e: view Expr, binds: view Vec<(str, Value)>, depth: u64) -> (bool, bool, Expr, Value) {
+    if depth > 8 { return (true, false, Expr.Bool(false), Value.Bool(false)) }
+    match e {
+        Expr.Let(_, body) => disp_scan_key(m, body, binds, depth + 1),
+        Expr.Binary(BinOp.And, l, _) => disp_scan_key(m, l, binds, depth + 1),
+        Expr.OpCall(nm, args) => if nm == "__JUNC_AND__" && args.len() >= 1 {
+            disp_scan_key(m, args[0], binds, depth + 1)
+        } else {
+            match disp_const(m, e, binds) {
+                .Some(Value.Bool(false)) => (false, false, Expr.Bool(false), Value.Bool(false)),
+                .Some(_) => (true, false, Expr.Bool(false), Value.Bool(false)),
+                .None => (true, false, Expr.Bool(false), Value.Bool(false)),
+            }
+        },
+        Expr.Binary(BinOp.Eq, l, r) => match disp_const(m, r, binds) {
+            .Some(kv) => match disp_const(m, l, binds) {
+                .Some(lv) => if value_eq(m, lv, kv) { (true, false, Expr.Bool(false), Value.Bool(false)) } else { (false, false, Expr.Bool(false), Value.Bool(false)) },
+                .None => (true, true, own_expr(l), kv),
+            },
+            .None => match disp_const(m, l, binds) {
+                .Some(kv) => (true, true, own_expr(r), kv),
+                .None => (true, false, Expr.Bool(false), Value.Bool(false)),
+            },
+        },
+        _ => match disp_const(m, e, binds) {
+            .Some(Value.Bool(false)) => (false, false, Expr.Bool(false), Value.Bool(false)),
+            _ => (true, false, Expr.Bool(false), Value.Bool(false)),
+        },
+    }
+}
+
+priv fn disp_leaf(m: view Module, e: view Expr, binds: view Vec<(str, Value)>, move groups: Vec<DispGroup>) -> Vec<DispGroup> {
+    let sc = disp_scan_key(m, e, binds, 0)
+    if !sc.0 { return groups }
+    disp_add(m, mut groups, binds, sc.1, sc.2, sc.3, own_expr(e))
+    groups
+}
+
+priv fn disp_expand(m: view Module, e: view Expr, binds: view Vec<(str, Value)>, depth: u64) -> Option<Vec<DispGroup>> {
+    if depth > 24 { return .None }
+    match e {
+        Expr.Binary(BinOp.Or, l, r) => {
+            let gr: Vec<DispGroup> = []
+            match disp_expand(m, l, binds, depth + 1) {
+                .Some(g1) => { for g in g1 { gr.push(g.clone()) } },
+                .None => return .None,
+            }
+            match disp_expand(m, r, binds, depth + 1) {
+                .Some(g2) => { for g in g2 { gr.push(g.clone()) } },
+                .None => return .None,
+            }
+            if gr.len() > 512 { return .None }
+            .Some(gr)
+        },
+        Expr.OpCall(nm, args) => if nm == "__JUNC_OR__" && args.len() >= 1 {
+            let gr: Vec<DispGroup> = []
+            for ai in 0..args.len() {
+                match disp_expand(m, args[ai], binds, depth + 1) {
+                    .Some(g2) => { for g in g2 { gr.push(g.clone()) } },
+                    .None => return .None,
+                }
+            }
+            if gr.len() > 512 { return .None }
+            .Some(gr)
+        } else if args.len() == 0 {
+            match m.index.lookup(nm.clone()) {
+                .Some(di) => if di < m.defs.len() && m.defs[di].params.len() == 0 && !m.defs[di].stdlib {
+                    disp_expand(m, m.defs[di].body, binds, depth + 1)
+                } else {
+                    .Some(disp_leaf(m, e, binds, []))
+                },
+                .None => .Some(disp_leaf(m, e, binds, [])),
+            }
+        } else {
+            match find_with_arity_idx(m, nm.clone(), args.len()) {
+                .Some(di) => if di < m.defs.len() && !m.defs[di].stdlib && m.defs[di].params.len() == args.len() {
+                    let nb: Vec<(str, Value)> = []
+                    for bx in binds { nb.push((bx.0.clone(), bx.1.clone())) }
+                    let ok = true
+                    for k in 0..args.len() {
+                        match disp_const(m, args[k], binds) {
+                            .Some(v) => {
+                                let pn = m.defs[di].params[k].clone()
+                                let dup = false
+                                for eb in nb { if eb.0 == pn && value_eq(m, eb.1, v) { dup = true } }
+                                if !dup { nb.push((pn, v)) }
+                            },
+                            .None => { ok = false },
+                        }
+                    }
+                    if ok {
+                        disp_expand(m, m.defs[di].body, nb, depth + 1)
+                    } else {
+                        .Some(disp_leaf(m, e, binds, []))
+                    }
+                } else {
+                    .Some(disp_leaf(m, e, binds, []))
+                },
+                .None => .Some(disp_leaf(m, e, binds, [])),
+            }
+        },
+        Expr.Quant(QuantKind.Exists, binders, inner) => {
+            let bnames: Vec<str> = []
+            let domains: Vec<Vec<Value>> = []
+            for b in binders {
+                bnames.push(b.name.clone())
+                match disp_const(m, b.domain, binds) {
+                    .Some(dv) => {
+                        let items_opt: Option<Vec<Value>> = try { enumerable_set(m, dv)? } catch { EvalError { .. } => .None };
+                        match items_opt {
+                            .Some(items) => if items.len() > 48 { return .None } else { domains.push(items) },
+                            .None => return .None,
+                        }
+                    },
+                    .None => return .None,
+                }
+            }
+            if domains.len() != binders.len() || domains.len() == 0 { return .None }
+            let n = binders.len()
+            let rev = binders_reverse_order(binders)
+            let combos: Vec<Vec<(str, Value)>> = []
+            let cur: Vec<(str, Value)> = []
+            if !disp_combos(bnames, domains, rev, 0, cur, mut combos) { return .None }
+            let gr: Vec<DispGroup> = []
+            for cb in combos {
+                let nb: Vec<(str, Value)> = []
+                for bx in binds { nb.push((bx.0.clone(), bx.1.clone())) }
+                for bc in cb { nb.push((bc.0.clone(), bc.1.clone())) }
+                match disp_expand(m, inner, nb, depth + 1) {
+                    .Some(g2) => { for g in g2 { gr.push(g.clone()) } },
+                    .None => return .None,
+                }
+                if gr.len() > 512 { return .None }
+            }
+            .Some(gr)
+        },
+        _ => .Some(disp_leaf(m, e, binds, [])),
+    }
+}
+
+priv fn disp_combos(names: view Vec<str>, domains: view Vec<Vec<Value>>, rev: bool, k: u64, move cur: Vec<(str, Value)>, mut out: Vec<Vec<(str, Value)>>) -> bool {
+    let n = names.len()
+    if k >= n {
+        if out.len() >= 48 { return false }
+        out.push(cur.clone())
+        return true
+    }
+    let bi = if rev { n - 1 - k } else { k }
+    let items = domains[bi]
+    if items.len() == 0 { return false }
+    for v in items {
+        let nxt = cur.clone()
+        nxt.push((names[bi].clone(), v.clone()))
+        if !disp_combos(names, domains, rev, k + 1, nxt, mut out) { return false }
+    }
+    true
+}
+
+priv fn build_disp(m: view Module, next_idx: u64, body: view Expr) -> (bool, Vec<DispGroup>) {
+    let bind0: Vec<(str, Value)> = []
+    match disp_expand(m, body, bind0, 0) {
+        .Some(gs) => {
+            if gs.len() == 0 { return (false, []) }
+            let keyed = false
+            for g in gs { if g.has_key { keyed = true } }
+            if !keyed { return (false, []) }
+            (true, gs)
+        },
+        .None => (false, []),
+    }
+}
+
 priv fn build_act_plan(m: view Module, next_idx: u64, body: view Expr) -> ActPlan {
     let arms = compile_next_plan(m, next_idx, body)
     let ok = act_safe_verify(m, arms)
-    ActPlan { ok: ok, next_idx: next_idx.to_i64(), arms: arms }
+    let (dok, dgroups) = build_disp(m, next_idx, body)
+    ActPlan { ok: ok, next_idx: next_idx.to_i64(), arms: arms, disp_ok: dok, disp: dgroups }
+}
+
+priv fn disp_outcomes(mut m: Module, plan: view ActPlan, env: view Env) -> Option<Vec<Outcome>> fails { EvalError } {
+    let outs: Vec<Outcome> = []
+    let e2: Env = env.to_owned()
+    let base_locals = e2.locals.len()
+    for gi in 0..plan.disp.len() {
+        let g = plan.disp[gi]
+        e2.locals.truncate(base_locals)
+        for b in g.binds { e2.locals.push((b.0.clone(), b.1.clone())) }
+        let kv: Option<Value> = if g.has_key {
+            match eval_expr_try(m, g.key_expr, e2.clone())? {
+                .Some(os) => if os.len() > 0 {
+                    let ov = os[0].value.clone()
+                    .Some(vref_take(move ov))
+                } else {
+                    .None
+                },
+                .None => return .None,
+            }
+        } else {
+            .None
+        };
+        if g.has_key && kv is .None { return .None }
+        for k in 0..g.entries.len() {
+            let hit = if g.has_key {
+                match kv.clone() {
+                    .Some(kv0) => value_eq(m, kv0, g.entries[k].0),
+                    .None => false,
+                }
+            } else {
+                true
+            }
+            if hit {
+                let ores: Option<Vec<Outcome>> = eval_expr_try(m, g.entries[k].1, e2.clone())?
+                match ores {
+                    .Some(os) => {
+                        for kk in 0..os.len() {
+                            let oc: Outcome = os[kk].clone()
+                            outs.push(oc)
+                        }
+                    },
+                    .None => return .None,
+                }
+            }
+        }
+    }
+    .Some(outs)
 }
 
 priv fn compiled_next_states(mut m: Module, plan: view ActPlan, cur: view State, mut env: Env) -> Vec<State> fails { EvalError, NotPure } {
@@ -2707,17 +2971,29 @@ priv fn successors_with_view(mut m: Module, plan: view ActPlan, next_idx: u64, n
             .None => (),
         }
     }
-    let raw_outcomes = match eval_expr_try(m, next_body, env)? {
+    let douts: Option<Vec<Outcome>> = if plan.disp_ok && plan.next_idx == next_idx.to_i64() && trace.len() == 0 && stats.len() == 0 {
+        try {
+            disp_outcomes(mut m, plan, env)?
+        } catch {
+            EvalError { .. } => .None,
+        }
+    } else {
+        .None
+    };
+    let raw_outcomes = match douts {
         .Some(o) => o,
-        .None => {
-            let env2 = apply_stats(env_from_state(m, cur), stats)
-            if level > 0 {
-                env2.locals.push(("__tlc_level", Value.Int(level.to_i64())))
-            }
-            if trace.len() > 0 {
-                env2.locals.push(("Trace", states_trace_value(m, trace)))
-            }
-            lazy_next_outcomes(m, next_body, env2)?
+        .None => match eval_expr_try(m, next_body, env)? {
+            .Some(o) => o,
+            .None => {
+                let env2 = apply_stats(env_from_state(m, cur), stats)
+                if level > 0 {
+                    env2.locals.push(("__tlc_level", Value.Int(level.to_i64())))
+                }
+                if trace.len() > 0 {
+                    env2.locals.push(("Trace", states_trace_value(m, trace)))
+                }
+                lazy_next_outcomes(m, next_body, env2)?
+            },
         },
     }
     let outcomes: Vec<Outcome> = []
