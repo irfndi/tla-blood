@@ -20647,6 +20647,57 @@ priv fn eval_quant_raw(m: view Module, kind: QuantKind, binders: view Vec<Binder
     eval_quant_raw_general(m, kind, binders, body, move env)?
 }
 
+priv fn fast_quant_eq_result(m: view Module, env: view Env, bname: str, body: view Expr, items: view Vec<Value>, for_all: bool) -> Option<bool> {
+    if bname.contains(",") { return .None }
+    match body {
+        Expr.Binary(op, l, r) => {
+            if !(op is .Eq) { return .None }
+            if binop_alias_def(m, op) is .Some(_) { return .None }
+            let other: Option<view Expr> = .None
+            match l {
+                Expr.Var(vn) => if vn == bname { other = .Some(r) },
+                _ => (),
+            }
+            match r {
+                Expr.Var(vn) => if vn == bname { other = .Some(l) },
+                _ => (),
+            }
+            match other {
+                .None => .None,
+                .Some(oe) => {
+                    if expr_uses_name(oe, bname) { return .None }
+                    match fast_operand_value(m, env, oe) {
+                        .Some(rv) => {
+                            if value_has_lazy(rv) { return .None }
+                            let result = for_all
+                            let stop = false
+                            for i in 0..items.len() {
+                                if !stop {
+                                    let item = items[i]
+                                    if value_has_lazy(item) || override_cmp_mismatch(item, rv) {
+                                        return .None
+                                    }
+                                    let eq = value_eq(m, item, rv)
+                                    if for_all && !eq {
+                                        result = false
+                                        stop = true
+                                    } else if !for_all && eq {
+                                        result = true
+                                        stop = true
+                                    }
+                                }
+                            }
+                            .Some(result)
+                        },
+                        .None => .None,
+                    }
+                },
+            }
+        },
+        _ => .None,
+    }
+}
+
 priv fn eval_quant_raw_general(m: view Module, kind: QuantKind, binders: view Vec<Binder>, body: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     if binders.len() > 1 {
         for i in 0..binders.len() {
@@ -20732,6 +20783,10 @@ priv fn eval_quant_raw_general(m: view Module, kind: QuantKind, binders: view Ve
                 }
                 let cur_fast = dom.env
                 let base_fl = cur_fast.locals.len()
+                match fast_quant_eq_result(m, cur_fast, bname.clone(), body, items, kind is .Forall) {
+                    .Some(v) => return outcome(Value.Bool(v), env),
+                    .None => (),
+                }
                 let fast_ok = true
                 let fast_val = if kind is .Forall { true } else { false }
                 let fast_stop = false
