@@ -2418,6 +2418,8 @@ fn state_values_map(m: Module, st: view State) -> Vec<VarSlot> {
     for i in 0..m.vars.len() {
         if i < st.values.len() {
             out.push(VarSlot { value: st.values[i].clone(), bound: true })
+        } else if i < st.ids.len() {
+            out.push(VarSlot { value: arena_value(m, st.ids[i]).to_owned(), bound: true })
         } else {
             out.push(VarSlot {})
         }
@@ -2766,6 +2768,8 @@ fn expand_nodes(formulas: Vec<LFormula>, pending: Vec<LFormula>) -> Vec<AutoNode
 
 // ---------- property checking ----------
 
+const LIT_KEY_STRIDE: u64 = 4194304u64
+
 pub struct LitCache {
     pub ids: Map<str, u64> = Map.new()
     pub next: u64 = 1
@@ -2807,7 +2811,7 @@ fn eval_bool_atom(m: Module, a: Atom, s: State, t: State, graph: view StateGraph
 fn lit_state_holds(m: Module, a: view Atom, st: view State, sid: u64, graph: view StateGraph, mut cache: LitCache, mut ecache: Map<u64, Vec<VarSlot>>) -> bool fails { EvalError } {
     let n = graph.states.len()
     if !graph.view_merged && n < 4000000u64 {
-        let stride = n + 1
+        let stride = LIT_KEY_STRIDE
         let aid = if a.id > 0 { a.id } else { lit_id(mut cache, a.key.clone()) }
         let key = aid * stride + sid
         match cache.fast.lookup(key) {
@@ -2832,7 +2836,7 @@ fn lit_state_holds(m: Module, a: view Atom, st: view State, sid: u64, graph: vie
 fn lit_action_holds(m: Module, a: view Atom, s: view State, t: view State, sid: u64, tid: u64, graph: view StateGraph, mut cache: LitCache, mut ecache: Map<u64, Vec<VarSlot>>) -> bool fails { EvalError } {
     let n = graph.states.len()
     if !graph.view_merged && !graph.sym_used && n < 4000000u64 {
-        let stride = n + 1
+        let stride = LIT_KEY_STRIDE
         let aid = if a.id > 0 { a.id } else { lit_id(mut cache, a.key.clone()) }
         let sv = tid / 1000000u64
         let key = (aid * stride + sid) * stride + sv
@@ -2872,7 +2876,7 @@ fn class_action_holds(m: Module, graph: view StateGraph, a: view Atom, su: u64, 
     let n = graph.states.len()
     let trusted = !graph.view_merged && !graph.sym_used && n < 4000000u64
     let ckey: u64 = if trusted {
-        let stride = n + 1
+        let stride = LIT_KEY_STRIDE
         let aid = if a.id > 0 { a.id } else { lit_id(mut cache, a.key.clone()) }
         (aid * stride + su) * stride + sv
     } else {
@@ -2921,7 +2925,7 @@ fn class_action_holds(m: Module, graph: view StateGraph, a: view Atom, su: u64, 
 }
 
 fn with_rep_stats(target: State, rep: State) -> State {
-    let out = State { values: target.values.clone(), key: target.key.clone(), tlc: target.tlc.clone(), hash: target.hash }
+    let out = State { ids: target.ids.clone(), values: target.values.clone(), key: target.key.clone(), tlc: target.tlc.clone(), hash: target.hash }
     for r in rep.tlc.clone() {
         let has = false
         for x in out.tlc.clone() {
@@ -3740,7 +3744,7 @@ priv fn assign_obligation_ids(f: FairnessObligation, mut cache: LitCache) -> Fai
     out
 }
 
-fn check_ltl(m: Module, graph: view StateGraph, phi: LFormula, until_keys: Vec<str>, fairness: Vec<FairnessObligation>, gf: Vec<LFormula>, product_limit: u64, rep_state: bool, mut s_cache: LitCache, mut a_cache: LitCache, mut ecache: Map<u64, Vec<VarSlot>>) -> PropertyResult fails { EvalError } {
+fn check_ltl(m: Module, graph: view StateGraph, phi: LFormula, until_keys: Vec<str>, fairness: Vec<FairnessObligation>, gf: Vec<LFormula>, product_limit: u64, rep_state: bool, mut s_cache: LitCache, mut a_cache: LitCache, mut ecache: Map<u64, Vec<VarSlot>>, live_cutoff: u64) -> PropertyResult fails { EvalError } {
     let phi = assign_formula_ids(phi, mut s_cache)
     let gfs: Vec<LFormula> = []
     for g0 in gf.clone() { gfs.push(assign_formula_ids(g0, mut s_cache)) }
@@ -3803,6 +3807,7 @@ fn check_ltl(m: Module, graph: view StateGraph, phi: LFormula, until_keys: Vec<s
         let s_edges = graph.edges[s]
         for ek in 0..s_edges.len() {
             let t = s_edges[ek]
+            if live_cutoff > 0 && t >= live_cutoff { continue }
             let t_state = graph.states[t]
             let has_target = s < graph.edge_states.len() && ek < graph.edge_states[s].len()
             let aok = if has_target {
@@ -4127,6 +4132,100 @@ fn pull_gf(f: LFormula, out: Vec<LFormula>) -> (LFormula, Vec<LFormula>) {
     }
 }
 
+pub struct LiveReq {
+    pub properties: Vec<(str, Expr)> = []
+    pub spec_name: str = ""
+    pub product_limit: u64 = 200000u64
+}
+
+pub struct LiveTask {
+    pub name: str
+    pub phi: LFormula
+    pub untils: Vec<str>
+    pub rep_state: bool
+    pub gfs: Vec<LFormula>
+}
+
+pub struct LiveMonitor {
+    pub tasks: Vec<LiveTask> = []
+    pub fair: Vec<FairnessObligation> = []
+    pub product_limit: u64 = 200000u64
+    pub active: bool = false
+    pub next_expanded: u64 = 512u64
+    pub attempts: u64 = 0
+}
+
+pub struct LiveHit {
+    pub name: str
+    pub trace_ids: Vec<u64>
+    pub loop_to: Option<u64>
+    pub message: str
+}
+
+pub fn prepare_live_monitor(m: Module, first_state: State, req: LiveReq) -> LiveMonitor fails { EvalError } {
+    let none_tasks: Vec<LiveTask> = []
+    if req.properties.len() == 0 {
+        return LiveMonitor { tasks: none_tasks, fair: [], product_limit: req.product_limit, active: false }
+    }
+    let empty_edges: Vec<Vec<u64>> = []
+    empty_edges.push([])
+    let tiny = StateGraph { states: [first_state.clone()], edges: empty_edges, inits: [0u64], limit_hit: false, generated: 1u64 }
+    let fairness = extract_fairness(m, req.spec_name.clone(), tiny)?
+    let rep_env = state_env(m, first_state.clone(), [])
+    let fair: Vec<FairnessObligation> = []
+    let extras: Vec<Expr> = []
+    for f in fairness {
+        if f.extra {
+            extras.push(f.raw.clone())
+        } else {
+            fair.push(f.clone())
+        }
+    }
+    let tasks: Vec<LiveTask> = []
+    for pair in req.properties.clone() {
+        let pname = pair.0.clone()
+        let pexpr = pair.1.clone()
+        let conjs = split_conjuncts(m, pexpr, [], 0)
+        let temporal_conjs: Vec<Expr> = []
+        for c in conjs.clone() {
+            if expr_is_temporal(m, c.clone(), 0) {
+                temporal_conjs.push(c.clone())
+            }
+        }
+        for conj in temporal_conjs {
+            let ctx = Ctx { locals: [], lets: [], env: rep_env.clone() }
+            let acc = to_ltl(m, conj.clone(), true, ctx.clone(), 0)?
+            let acc2 = acc
+            for ex in extras.clone() {
+                let ef = to_ltl(m, ex, false, ctx.clone(), 0)?
+                acc2 = LFormula.And(ef, acc2)
+            }
+            let (phi2, gfs) = pull_gf(acc2, [])
+            let untils = collect_untils(phi2.clone(), [])
+            let rep_state = match conj.clone() {
+                Expr.Always(inner) => match inner.clone() {
+                    Expr.Eventually(b) => !expr_is_temporal(m, b.clone(), 0),
+                    _ => false,
+                },
+                _ => false,
+            }
+            tasks.push(LiveTask { name: pname.clone(), phi: phi2, untils, rep_state, gfs })
+        }
+    }
+    LiveMonitor { tasks, fair, product_limit: req.product_limit, active: tasks.len() > 0, next_expanded: 512u64 }
+}
+
+pub fn live_check_partial(m: Module, mon: view LiveMonitor, sub: view StateGraph, live_cutoff: u64, mut s_cache: LitCache, mut a_cache: LitCache, mut ecache: Map<u64, Vec<VarSlot>>) -> Option<LiveHit> fails { EvalError } {
+    if !mon.active { return .None }
+    for t in mon.tasks.clone() {
+        let res = check_ltl(m, sub, t.phi.clone(), t.untils.clone(), mon.fair.clone(), t.gfs.clone(), mon.product_limit, t.rep_state, mut s_cache, mut a_cache, mut ecache, live_cutoff)?
+        if res.violated {
+            return .Some(LiveHit { name: t.name.clone(), trace_ids: res.trace_ids.clone(), loop_to: res.loop_to, message: res.message.clone() })
+        }
+    }
+    .None
+}
+
 pub fn check_temporal_properties(m: Module, graph: view StateGraph, properties: Vec<(str, Expr)>, fairness: Vec<FairnessObligation>, product_limit: u64) -> CheckResult fails { EvalError } {
     let m = with_fast_guards(with_const_cache(with_intern_tokens(m.clone())))
     if graph.limit_hit {
@@ -4218,7 +4317,7 @@ pub fn check_temporal_properties(m: Module, graph: view StateGraph, properties: 
                 },
                 _ => false,
             }
-            let res = check_ltl(m, graph, phi2, untils, fair.clone(), gfs, product_limit, rep_state, mut prop_scache, mut prop_acache, mut prop_ecache)?
+            let res = check_ltl(m, graph, phi2, untils, fair.clone(), gfs, product_limit, rep_state, mut prop_scache, mut prop_acache, mut prop_ecache, 0u64)?
             if res.incomplete {
                 return CheckResult {
                     status: Status.Incomplete,

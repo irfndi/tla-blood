@@ -3574,6 +3574,28 @@ def wave48_enumeration_paths():
     assert len(tr) == 2 and tr[1]['state']['s'] == '{3}', tr
 
 
+@case
+def wave49_on_the_fly_liveness():
+    r, d = check_counts(SPEC_DIR / 'OnTheFlyLiveness.tla',
+                        {'status': 'liveness', 'name': 'Violated',
+                         'distinct': 513, 'generated': 513},
+                        ['--cfg', str(SPEC_DIR / 'OnTheFlyLivenessFail.cfg')])
+    assert r.returncode == 13, (r.returncode, d)
+    assert d['depth'] < 1001, d
+    r, d = check_counts(SPEC_DIR / 'OnTheFlyLiveness.tla',
+                        {'status': 'ok', 'distinct': 1001, 'generated': 1002},
+                        ['--cfg', str(SPEC_DIR / 'OnTheFlyLivenessOk.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
+@case
+def wave49_lazy_function_view_canonical_key():
+    r, d = check_counts(SPEC_DIR / 'ViewLazyFunction.tla',
+                        {'status': 'ok', 'generated': 4, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'ViewLazyFunction.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
 if __name__ == '__main__':
     sys.exit(main())
 

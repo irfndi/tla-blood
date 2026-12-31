@@ -5569,7 +5569,12 @@ priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs
                             initial_regs: assume_regs.clone(),
                         }
                         try {
-                            let g = build_graph(module.clone(), opts.max_states, init_name.clone(), next_name.clone(), gcfg)?
+                            let live_plimit = match opts.max_states {
+                                .Some(lim) => lim * 4,
+                                .None => 200000u64,
+                            }
+                            let live_req = LiveReq { properties: split.temporal.clone(), spec_name: cfg.spec.clone(), product_limit: live_plimit }
+                            let g = build_graph_live(module.clone(), opts.max_states, init_name.clone(), next_name.clone(), gcfg, live_req)?
                             if g.limit_hit && split.local_liveness.len() > 0 {
                                 let lr = try { local_liveness_on_partial(module.clone(), g.clone(), split.local_liveness.clone())? } catch {
                                     EvalError { .. } => {
@@ -5600,32 +5605,38 @@ priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs
                     match single_graph {
                         .Some(graph) => {
                             let base = check_result_from_graph(graph, deadlock_check)
-                            if base.status is .Ok || (base.status is .Deadlock && split_any_safety_prop(module.clone(), split.temporal)) {
-                                let props: Vec<(str, Expr)> = split.temporal.clone()
-                                let fairness = extract_fairness(module.clone(), cfg.spec.clone(), graph)?
-                                let plimit = match opts.max_states {
-                                    .Some(lim) => lim * 4,
-                                    .None => 200000u64,
-                                }
-                                let lr_opt: Option<CheckResult> = try {
-                                    .Some(check_temporal_properties(module.clone(), graph, props, fairness, plimit)?)
-                                } catch {
-                                    EvalError { message } => if base.status is .Deadlock { .None } else { fail EvalError { message } },
-                                }
-                                match lr_opt {
-                                    .Some(lr) => {
-                                        if lr.status is .Ok {
-                                            base
-                                        } else if base.status is .Deadlock {
-                                            if lr.status is .Liveness && liveness_precedes_deadlock(graph, lr) && split_prop_is_safety(module.clone(), split.temporal, lr.invariant.clone()) { lr } else { base }
-                                        } else {
-                                            lr
+                            let live_res = graph.live_result.clone()
+                            match live_res {
+                                .Some(lr) => lr,
+                                .None => {
+                                    if base.status is .Ok || (base.status is .Deadlock && split_any_safety_prop(module.clone(), split.temporal)) {
+                                        let props: Vec<(str, Expr)> = split.temporal.clone()
+                                        let fairness = extract_fairness(module.clone(), cfg.spec.clone(), graph)?
+                                        let plimit = match opts.max_states {
+                                            .Some(lim) => lim * 4,
+                                            .None => 200000u64,
                                         }
-                                    },
-                                    .None => base,
-                                }
-                            } else {
-                                base
+                                        let lr_opt: Option<CheckResult> = try {
+                                            .Some(check_temporal_properties(module.clone(), graph, props, fairness, plimit)?)
+                                        } catch {
+                                            EvalError { message } => if base.status is .Deadlock { .None } else { fail EvalError { message } },
+                                        }
+                                        match lr_opt {
+                                            .Some(lr) => {
+                                                if lr.status is .Ok {
+                                                    base
+                                                } else if base.status is .Deadlock {
+                                                    if lr.status is .Liveness && liveness_precedes_deadlock(graph, lr) && split_prop_is_safety(module.clone(), split.temporal, lr.invariant.clone()) { lr } else { base }
+                                                } else {
+                                                    lr
+                                                }
+                                            },
+                                            .None => base,
+                                        }
+                                    } else {
+                                        base
+                                    }
+                                },
                             }
                         },
                         .None => match early_result.clone() {

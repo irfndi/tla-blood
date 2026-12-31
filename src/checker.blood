@@ -1194,7 +1194,8 @@ priv fn identity_key(mut m: Module, st: view State, view: str, sym: view Symmetr
     if sym.perms.len() == 0 {
         if view.len() > 0 {
             let base = eval_cfg_operator(m, view.clone(), state_env_at(m, st, level))?
-            return value_key(m, base)
+            let forced = force_value(m, base)?
+            return value_key(m, forced)
         }
         return value_key(m, Value.Tuple(svals))
     }
@@ -4534,6 +4535,7 @@ pub struct StateGraph {
     pub sym_used: bool = false
     pub violation: str = ""
     pub violation_trace: Vec<State> = []
+    pub live_result: Option<CheckResult> = .None
 }
 
 fn graph_path(states: Vec<State>, parents: Vec<Option<u64>>, id: u64) -> Vec<State> {
@@ -4561,7 +4563,15 @@ fn graph_path(states: Vec<State>, parents: Vec<Option<u64>>, id: u64) -> Vec<Sta
 
 /// Explore the reachable state graph and record its edges (every state gets a
 /// stuttering self-loop for temporal evaluation).  Invariants are checked separately.
-pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name: str, cfg: CheckCfg) -> StateGraph fails { EvalError } {
+pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name: str, cfg: CheckCfg) -> StateGraph needs { std.sys.Clock } fails { EvalError } {
+    return build_graph_impl(m, max_states, init_name, next_name, cfg, .None)?
+}
+
+pub fn build_graph_live(m: Module, max_states: Option<u64>, init_name: str, next_name: str, cfg: CheckCfg, live_req: LiveReq) -> StateGraph needs { std.sys.Clock } fails { EvalError } {
+    return build_graph_impl(m, max_states, init_name, next_name, cfg, .Some(live_req.clone()))?
+}
+
+priv fn build_graph_impl(m: Module, max_states: Option<u64>, init_name: str, next_name: str, cfg: CheckCfg, live_req: Option<LiveReq>) -> StateGraph needs { std.sys.Clock } fails { EvalError } {
     let gr: Vec<str> = [init_name.clone(), next_name.clone()]
     for c in cfg.constraints.clone() { gr.push(c.clone()) }
     for c in cfg.action_constraints.clone() { gr.push(c.clone()) }
@@ -4708,7 +4718,18 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
     }
     let inlined_next = inline_zero_arg_op(m, m.defs[next_idx].body, 0)
     let gplan = ActPlan {}
-    while head < queue.len() && !limit_hit && !stop_exit && violation.len() == 0 {
+    let live_mon = match live_req.clone() {
+        .Some(req) => {
+            if states.len() > 0 { prepare_live_monitor(m, states[0].clone(), req)? } else { LiveMonitor {} }
+        },
+        .None => LiveMonitor {},
+    }
+    let live_t0 = std.sys.Clock.now()
+    let live_sc: LitCache = LitCache {}
+    let live_ac: LitCache = LitCache {}
+    let live_ec: Map<u64, Vec<VarSlot>> = Map.new()
+    let live_hit: Option<LiveHit> = .None
+    while head < queue.len() && !limit_hit && !stop_exit && violation.len() == 0 && live_hit is .None {
         let id = queue[head]
         head += 1
         let trace: Vec<State> = if graph_trace { graph_path(states, parents, id) } else { [] }
@@ -4870,6 +4891,78 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
             let qlen = queue.len() - head
             states[id] = set_state_stat(states[id].clone(), "__tlc_queue", Value.Int(qlen.to_i64()))
         }
+        if live_mon.active && live_hit is .None && head >= live_mon.next_expanded && head <= 2048u64 && violation.len() == 0 && !limit_hit && !stop_exit && (std.sys.Clock.now() - live_t0) >= 1000000000u64 {
+            let total = states.len()
+            let in_set: Vec<bool> = []
+            for i in 0..total { in_set.push(i < head) }
+            let sub_states = states.clone()
+            let sub_edges: Vec<Vec<u64>> = []
+            let sub_es: Vec<Vec<State>> = []
+            let sub_inits: Vec<u64> = []
+            for i in 0..total {
+                if in_set[i] {
+                    let row = edges[i].clone()
+                    let esrow = if fast_id { [] } else { edge_states[i].clone() }
+                    let has_self = false
+                    for t in row.clone() { if t == i { has_self = true } }
+                    if !has_self {
+                        row.push(i)
+                        if !fast_id {
+                            if i < reps.len() { esrow.push(reps[i].clone()) } else { esrow.push(states[i].clone()) }
+                        }
+                    }
+                    sub_edges.push(row)
+                    sub_es.push(esrow)
+                    sub_inits.push(i)
+                } else {
+                    sub_edges.push([])
+                    sub_es.push([])
+                }
+            }
+            if sub_inits.len() > 0 {
+                let sub = StateGraph {
+                    states: sub_states,
+                    edges: sub_edges,
+                    inits: sub_inits,
+                    limit_hit: false,
+                    generated,
+                    edge_states: sub_es,
+                    reps: if fast_id { [] } else { reps.clone() },
+                    real_self: real_self.clone(),
+                    view_merged: view.len() > 0,
+                    sym_used: sym.perms.len() > 0,
+                }
+                let hit = live_check_partial(m, live_mon, sub, head, mut live_sc, mut live_ac, mut live_ec)?
+                match hit {
+                    .Some(h) => {
+                        let first_id = h.trace_ids[0]
+                        let pre: Vec<u64> = []
+                        let cur0 = first_id
+                        let more = true
+                        while more {
+                            pre.push(cur0)
+                            match parents[cur0] {
+                                .Some(p) => { cur0 = p },
+                                .None => { more = false },
+                            }
+                        }
+                        let combined: Vec<u64> = []
+                        for pi in 0..pre.len() { combined.push(pre[pre.len() - 1 - pi]) }
+                        for ti in 1..h.trace_ids.len() { combined.push(h.trace_ids[ti]) }
+                        let new_loop: Option<u64> = .None
+                        match h.loop_to {
+                            .Some(l) => { new_loop = .Some(l + pre.len() - 1) },
+                            .None => (),
+                        }
+                        live_hit = .Some(LiveHit { name: h.name.clone(), trace_ids: combined, loop_to: new_loop, message: h.message.clone() })
+                    },
+                    .None => (),
+                }
+            }
+            live_mon.attempts += 1
+            let next_at = head * 4
+            live_mon.next_expanded = if next_at > head { next_at } else { head + 1 }
+        }
     }
     for i in 0..edges.len() {
         let has_self = false
@@ -4892,7 +4985,28 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
     while edge_states.len() < edges.len() {
         edge_states.push([])
     }
-    materialize_graph(m, StateGraph { states, edges, inits, limit_hit, generated, edge_states, reps, real_self, view_merged: view.len() > 0, sym_used: sym.perms.len() > 0, violation, violation_trace })
+    let out_graph = materialize_graph(m, StateGraph { states, edges, inits, limit_hit, generated, edge_states, reps, real_self, view_merged: view.len() > 0, sym_used: sym.perms.len() > 0, violation, violation_trace })
+    match live_hit {
+        .Some(h) => {
+            let trace: Vec<State> = []
+            for tid in h.trace_ids.clone() {
+                if tid < out_graph.states.len() { trace.push(out_graph.states[tid].clone()) }
+            }
+            out_graph.live_result = .Some(CheckResult {
+                status: Status.Liveness,
+                invariant: h.name.clone(),
+                message: h.message.clone(),
+                generated,
+                distinct: out_graph.states.len(),
+                queue: 0,
+                depth: trace.len(),
+                trace,
+                loop_to: h.loop_to,
+            })
+        },
+        .None => (),
+    }
+    out_graph
 }
 
 priv fn next_random(seed: u64) -> u64 {
