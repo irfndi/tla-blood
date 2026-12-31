@@ -291,7 +291,7 @@ fn locals_key(m: view Module, locals: Vec<(str, Value)>) -> str {
     for l in locals {
         out.push(kstr(l.0.clone()))
         out.push("=")
-        out.push(value_key(m, l.1.clone()))
+        out.push(value_key(m, l.1))
         out.push(";")
     }
     out
@@ -314,7 +314,7 @@ fn lets_key(lets: Vec<(str, Vec<str>, Expr)>) -> str {
 }
 
 fn make_atom(m: view Module, e: Expr, neg: bool, action: bool, locals: Vec<(str, Value)>, lets: Vec<(str, Vec<str>, Expr)>) -> Atom {
-    let key = "${action}|${neg}|${levels_key(m, locals.clone(), lets.clone())}${expr_key(e.clone())}"
+    let key = "${action}|${neg}|${levels_key(m, locals, lets.clone())}${expr_key(e.clone())}"
     Atom { expr: e.clone(), neg, action, locals: locals.clone(), lets: lets.clone(), key }
 }
 
@@ -1638,7 +1638,7 @@ fn make_ltl_leaf(m: Module, e: Expr, neg: bool, ctx: Ctx) -> LFormula {
     let clean = expand_primed_defs(m, expanded, ctx.lets.clone(), 0)
     let clean = rewrite_unchanged(m, clean, [], 0)
     let action = expr_has_action(clean.clone())
-    LFormula.At(make_atom(m, clean, neg, action, ctx.locals.clone(), ctx.lets.clone()))
+    LFormula.At(make_atom(m, clean, neg, action, ctx.locals, ctx.lets.clone()))
 }
 
 fn quant_values(m: Module, dom: Expr, env: Env) -> Vec<Value> fails { EvalError } {
@@ -1674,7 +1674,7 @@ fn expand_bindings(m: Module, binders: Vec<Binder>, idx: u64, base_env: Env, ctx
         return out
     }
     let b = binders[idx].clone()
-    let env2 = Env { vars: base_env.vars.clone(), next: base_env.next.clone(), locals: build_locals(ctx_locals.clone(), acc.clone()), aliases: [], oplocals: base_env.oplocals.clone(), tlc_cache: base_env.tlc_cache.clone() }
+    let env2 = Env { vars: base_env.vars.clone(), next: base_env.next.clone(), locals: build_locals(ctx_locals, acc), aliases: [], oplocals: base_env.oplocals.clone(), tlc_cache: base_env.tlc_cache.clone() }
     let vals = quant_values(m, b.domain.clone(), env2)?
     let results: Vec<Vec<(str, Value)>> = []
     for v in vals {
@@ -1683,7 +1683,7 @@ fn expand_bindings(m: Module, binders: Vec<Binder>, idx: u64, base_env: Env, ctx
             next_acc.push(x.clone())
         }
         next_acc.push((b.name.clone(), v.clone()))
-        let sub = expand_bindings(m, binders.clone(), idx + 1, base_env.clone(), ctx_locals.clone(), next_acc)?
+        let sub = expand_bindings(m, binders.clone(), idx + 1, base_env.clone(), ctx_locals, next_acc)?
         for s in sub {
             results.push(s.clone())
         }
@@ -2043,7 +2043,7 @@ fn to_ltl(m: Module, e: Expr, neg: bool, ctx: Ctx, depth: u64) -> LFormula fails
             }
         },
         Expr.Quant(kind, binders, body) => {
-            let combos = expand_bindings(m, binders.clone(), 0, ctx.env.clone(), ctx.locals.clone(), [])?
+            let combos = expand_bindings(m, binders.clone(), 0, ctx.env.clone(), ctx.locals, [])?
             let items: Vec<LFormula> = []
             let body_neg = neg
             let want_and = match kind {
@@ -2051,7 +2051,7 @@ fn to_ltl(m: Module, e: Expr, neg: bool, ctx: Ctx, depth: u64) -> LFormula fails
                 QuantKind.Exists => neg,
             }
             for combo in combos {
-                let ctx2 = Ctx { locals: write_ctx_locals(ctx.locals.clone(), combo.clone()), lets: ctx.lets.clone(), env: ctx.env.clone() }
+                let ctx2 = Ctx { locals: write_ctx_locals(ctx.locals, combo), lets: ctx.lets.clone(), env: ctx.env.clone() }
                 items.push(to_ltl(m, body.clone(), body_neg, ctx2, depth + 1)?)
             }
             if want_and {
@@ -2185,7 +2185,7 @@ fn collect_fairness_exprs(m: Module, e: Expr, out: Vec<(Expr, Vec<(str, Value)>)
     }
     match e {
         Expr.Binary(BinOp.And, l, r) => {
-            let r1 = collect_fairness_exprs(m, l.clone(), res, locals.clone(), env.clone(), depth + 1)?
+            let r1 = collect_fairness_exprs(m, l.clone(), res, locals, env.clone(), depth + 1)?
             collect_fairness_exprs(m, r.clone(), r1, locals, env, depth + 1)?
         },
         Expr.OpCall(name, args) => {
@@ -2225,10 +2225,10 @@ fn collect_fairness_exprs(m: Module, e: Expr, out: Vec<(Expr, Vec<(str, Value)>)
             }
         },
         Expr.Quant(_, binders, body) => {
-            let combos = expand_bindings(m, binders, 0, env.clone(), locals.clone(), [])?
+            let combos = expand_bindings(m, binders, 0, env.clone(), locals, [])?
             let all: Vec<(Expr, Vec<(str, Value)>)> = res
             for combo in combos {
-                let l2 = write_ctx_locals(locals.clone(), combo.clone())
+                let l2 = write_ctx_locals(locals, combo)
                 let sub = collect_fairness_exprs(m, body.clone(), [], l2, env.clone(), depth + 1)?
                 for x in sub {
                     all.push(x.clone())
@@ -2236,12 +2236,12 @@ fn collect_fairness_exprs(m: Module, e: Expr, out: Vec<(Expr, Vec<(str, Value)>)
             }
             all
         },
-        Expr.Always(inner) => collect_fairness_exprs(m, inner, res, locals.clone(), env.clone(), depth + 1)?,
-        Expr.Eventually(inner) => collect_fairness_exprs(m, inner, res, locals.clone(), env.clone(), depth + 1)?,
+        Expr.Always(inner) => collect_fairness_exprs(m, inner, res, locals, env.clone(), depth + 1)?,
+        Expr.Eventually(inner) => collect_fairness_exprs(m, inner, res, locals, env.clone(), depth + 1)?,
         Expr.Let(defs, body) => {
             let cur = res
             for d in defs {
-                cur = collect_fairness_exprs(m, d.2.clone(), cur, locals.clone(), env.clone(), depth + 1)?
+                cur = collect_fairness_exprs(m, d.2.clone(), cur, locals, env.clone(), depth + 1)?
             }
             collect_fairness_exprs(m, body, cur, locals, env, depth + 1)?
         },
@@ -2278,8 +2278,8 @@ pub fn extract_fairness(m: Module, spec_name: str, graph: view StateGraph) -> Ve
                 let act_changed = Expr.Binary(BinOp.And, act, changed)
                 let enabled = Expr.OpCall("ENABLED", [act_changed.clone()])
                 let strong = name.starts_with("SF_")
-                let action_atom = make_atom(m, act_changed, false, true, locals.clone(), [])
-                let enabled_atom = make_atom(m, enabled, false, false, locals.clone(), [])
+                let action_atom = make_atom(m, act_changed, false, true, locals, [])
+                let enabled_atom = make_atom(m, enabled, false, false, locals, [])
                 out.push(FairnessObligation { strong, action: action_atom, enabled: enabled_atom, raw: Expr.OpCall(name.clone(), args.clone()), extra: false })
             },
             _ => (),
@@ -2532,7 +2532,7 @@ fn atom_holds(m: Module, a: view Atom, s: view State, t: view State, graph: view
             Expr.OpCall(nm, args) => if nm == "ENABLED" && args.len() == 1 {
                 let act = args[0]
                 let local_ok: Option<bool> = try {
-                    let lenv = if use_cache { state_env_cached(m, s, gsid, a.locals.clone(), mut ecache) } else { state_env(m, s, a.locals.clone()) }
+                    let lenv = if use_cache { state_env_cached(m, s, gsid, a.locals, mut ecache) } else { state_env(m, s, a.locals) }
                     .Some(eval_truth_lets(m, a.lets, act, lenv)?)
                 } catch {
                     EvalError { .. } => .None,
@@ -2548,11 +2548,11 @@ fn atom_holds(m: Module, a: view Atom, s: view State, t: view State, graph: view
                         if !any {
                             let sv = graph.edges[gsid][k]
                             let env = if has_es && k < graph.edge_states[gsid].len() {
-                                if use_cache { step_env_cached(m, s, gsid, graph.edge_states[gsid][k], sv, a.locals.clone(), mut ecache) } else { step_env(m, s, graph.edge_states[gsid][k], a.locals.clone()) }
+                                if use_cache { step_env_cached(m, s, gsid, graph.edge_states[gsid][k], sv, a.locals, mut ecache) } else { step_env(m, s, graph.edge_states[gsid][k], a.locals) }
                             } else if sv < graph.states.len() {
-                                if use_cache { step_env_cached(m, s, gsid, graph.states[sv], sv, a.locals.clone(), mut ecache) } else { step_env(m, s, graph.states[sv], a.locals.clone()) }
+                                if use_cache { step_env_cached(m, s, gsid, graph.states[sv], sv, a.locals, mut ecache) } else { step_env(m, s, graph.states[sv], a.locals) }
                             } else {
-                                if use_cache { step_env_cached(m, s, gsid, s, gsid, a.locals.clone(), mut ecache) } else { step_env(m, s, s, a.locals.clone()) }
+                                if use_cache { step_env_cached(m, s, gsid, s, gsid, a.locals, mut ecache) } else { step_env(m, s, s, a.locals) }
                             }
                             let tv = if a.lax {
                                 try { eval_truth_lets(m, a.lets, act, env)? } catch { EvalError { .. } => false }
@@ -2570,11 +2570,11 @@ fn atom_holds(m: Module, a: view Atom, s: view State, t: view State, graph: view
     }
     let env = if a.action {
         match sid_t {
-            .Some(stid) => if use_cache { step_env_cached(m, s, gsid, t, stid, a.locals.clone(), mut ecache) } else { step_env(m, s, t, a.locals.clone()) },
-            .None => step_env(m, s, t, a.locals.clone()),
+            .Some(stid) => if use_cache { step_env_cached(m, s, gsid, t, stid, a.locals, mut ecache) } else { step_env(m, s, t, a.locals) },
+            .None => step_env(m, s, t, a.locals),
         }
     } else {
-        if use_cache { state_env_cached(m, s, gsid, a.locals.clone(), mut ecache) } else { state_env(m, s, a.locals.clone()) }
+        if use_cache { state_env_cached(m, s, gsid, a.locals, mut ecache) } else { state_env(m, s, a.locals) }
     }
     let v = if a.lax {
         try { eval_truth_lets(m, a.lets, a.expr, env)? } catch { EvalError { .. } => false }
@@ -4555,7 +4555,7 @@ priv fn prop_expand_leaf(m: Module, e: Expr, src: Expr, split: bool, depth: u64,
                             let out: Vec<PropLeaf> = []
                             let ok_all = true
                             for item in items.clone() {
-                                match value_prop_literal(m, item.clone()) {
+                                match value_prop_literal(m, item) {
                                     .Some(lit) => {
                                         let inst = subst_prop_var(body.clone(), binders[0].name.clone(), lit)
                                         let sub = prop_expand_leaf(m, inst, body.clone(), true, depth + 1, vis.clone())
