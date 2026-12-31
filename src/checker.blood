@@ -243,7 +243,7 @@ priv fn scan_atom_hash(m: view Module, v: view Value) -> u64 {
         },
         Value.Bool(b) => hmix(12u64, if b { 1u64 } else { 0u64 }),
         Value.Model(s, _) => hmix(13u64, hash_str64(s)),
-        Value.Str(t) => hmix(14u64, hash_str64(tok_text(m, t))),
+        Value.Str(t) => hmix(14u64, hash_str64(tok_text_v(m, t))),
         Value.DynStr(_, s) => hmix(14u64, hash_str64(s)),
         other => hmix(15u64, hash_str64(value_key(m, other))),
     }
@@ -322,7 +322,7 @@ priv fn scan_state_value(m: view Module, v: view Value, check_enum: bool, mut sc
                         if scan.has_lazy { return 0u64 }
                         match pair.0 {
                             Value.Str(_) | Value.DynStr(_, _) => {
-                                let h = hmix(hash_str64(str_val_text(m, pair.0)), scan_state_value(m, pair.1, check_enum, mut scan))
+                                let h = hmix(hash_str64(str_text_v(m, pair.0)), scan_state_value(m, pair.1, check_enum, mut scan))
                                 let (n1, n2) = hash_unordered(a1, a2, h)
                                 a1 = n1
                                 a2 = n2
@@ -352,7 +352,7 @@ priv fn scan_state_value(m: view Module, v: view Value, check_enum: bool, mut sc
             let a2: u64 = 0
             for f in fields {
                 if scan.has_lazy { return 0u64 }
-                let h = hmix(hash_str64(rec_name_text(m, f.0)), scan_state_value(m, f.1, check_enum, mut scan))
+                let h = hmix(hash_str64(rec_name_v(m, f.0)), scan_state_value(m, f.1, check_enum, mut scan))
                 let (n1, n2) = hash_unordered(a1, a2, h)
                 a1 = n1
                 a2 = n2
@@ -544,75 +544,98 @@ priv fn state_env_at(m: view Module, state: view State, level: u64) -> Env {
     env
 }
 
-priv fn absorb_tok_value(mut m: Module, v: view Value, mut next_tok: u64, mut next_model: u64, mut saw_s: bool, mut saw_m: bool) {
+priv struct TokScan {
+    next_tok: u64
+    next_model: u64
+    saw_s: bool = false
+    saw_m: bool = false
+    dyn_s: Vec<(str, u64)> = []
+    dyn_m: Vec<(str, u64)> = []
+}
+
+priv fn collect_tok_value(m: view Module, v: view Value, mut ts: TokScan) {
     match v {
-        Value.Str(t) => {
-            if t > 0 {
-                saw_s = true
-                if t >= next_tok { next_tok = t + 1 }
-            }
+        Value.Str(t) => if t > 0 {
+            ts.saw_s = true
+            if t >= ts.next_tok { ts.next_tok = t + 1 }
         },
-        Value.DynStr(t, s) => {
-            if t > 0 {
-                saw_s = true
-                if t >= next_tok { next_tok = t + 1 }
-                match m.tok_index.get_view_str(s) {
-                    .Some(_) => (),
-                    .None => {
-                        m.tok_index.insert(s.clone(), t)
-                        let key = "$$tok:${s}"
-                        if m.index.lookup(key.clone()) is .None { m.index.insert(key, t) }
-                    },
-                }
-            }
+        Value.DynStr(t, s) => if t > 0 {
+            ts.saw_s = true
+            if t >= ts.next_tok { ts.next_tok = t + 1 }
+            ts.dyn_s.push((s.clone(), t))
         },
         Value.Model(s, t) => if t > 0 {
-            saw_m = true
-            if t >= next_model { next_model = t + 1 }
-            let key = "$$mtok:${s}"
-            if m.index.lookup(key) is .None { m.index.insert(key, t) }
+            ts.saw_m = true
+            if t >= ts.next_model { ts.next_model = t + 1 }
+            ts.dyn_m.push((s.clone(), t))
         },
         Value.Set(xs) | Value.Seq(xs) | Value.Tuple(xs) => {
-            for x in xs { absorb_tok_value(mut m, x, mut next_tok, mut next_model, mut saw_s, mut saw_m) }
+            for x in xs { collect_tok_value(m, x, mut ts) }
         },
         Value.Func(ps) => {
             for p in ps {
-                absorb_tok_value(mut m, p.0, mut next_tok, mut next_model, mut saw_s, mut saw_m)
-                absorb_tok_value(mut m, p.1, mut next_tok, mut next_model, mut saw_s, mut saw_m)
+                collect_tok_value(m, p.0, mut ts)
+                collect_tok_value(m, p.1, mut ts)
             }
         },
-        Value.Rec(fs) => { for f in fs { absorb_tok_value(mut m, f.1, mut next_tok, mut next_model, mut saw_s, mut saw_m) } },
+        Value.Rec(fs) => { for f in fs { collect_tok_value(m, f.1, mut ts) } },
         Value.Product(a, b) | Value.UnionSet(a, b) | Value.DiffSet(a, b) | Value.FuncSet(a, b) => {
-            absorb_tok_value(mut m, a, mut next_tok, mut next_model, mut saw_s, mut saw_m)
-            absorb_tok_value(mut m, b, mut next_tok, mut next_model, mut saw_s, mut saw_m)
+            collect_tok_value(m, a, mut ts)
+            collect_tok_value(m, b, mut ts)
         },
-        Value.RecordSet(fs) => { for f in fs { absorb_tok_value(mut m, f.1, mut next_tok, mut next_model, mut saw_s, mut saw_m) } },
-        Value.Powerset(a) | Value.SeqSet(a) => absorb_tok_value(mut m, a, mut next_tok, mut next_model, mut saw_s, mut saw_m),
+        Value.RecordSet(fs) => { for f in fs { collect_tok_value(m, f.1, mut ts) } },
+        Value.Powerset(a) | Value.SeqSet(a) => collect_tok_value(m, a, mut ts),
         _ => (),
     }
 }
 
 /// Keep runtime-interned string/model tokens visible across states so a
 /// value created in an earlier state keeps its creation-order identity.
+/// Each arena node is scanned once, borrowed in place, then marked absorbed.
 priv fn absorb_state_tokens(mut m: Module, values: view Vec<u32>) {
     let any = false
     for id0 in values {
         let gu = id0.to_u64()
-        if gu < m.arena.has_toks.len() && m.arena.has_toks[gu] { any = true }
+        if gu < m.arena.has_toks.len() && m.arena.has_toks[gu] && (gu >= m.arena.absorbed.len() || !m.arena.absorbed[gu]) { any = true }
     }
     if !any { return }
     let next_tok: u64 = match m.index.lookup("$$tok_next".clone()) { .Some(n) => n, .None => 1000 }
     let next_model: u64 = match m.index.lookup("$$mtok_next".clone()) { .Some(n) => n, .None => 1000 }
-    let saw_s = false
-    let saw_m = false
-    let nt = next_tok
-    let nm = next_model
+    let ts = TokScan { next_tok: next_tok, next_model: next_model }
+    let fresh: Vec<u64> = []
     for i in 0..values.len() {
-        let vv = arena_value(m, values[i]).to_owned()
-        absorb_tok_value(mut m, vv, mut nt, mut nm, mut saw_s, mut saw_m)
+        let id0 = values[i]
+        let gu = id0.to_u64()
+        if gu >= m.arena.nodes.len() { continue }
+        if gu < m.arena.absorbed.len() && m.arena.absorbed[gu] { continue }
+        if gu < m.arena.has_toks.len() && !m.arena.has_toks[gu] { continue }
+        collect_tok_value(m, arena_value(m, id0), mut ts)
+        fresh.push(gu)
     }
-    if saw_s { m.index.insert("$$tok_next".clone(), nt) }
-    if saw_m { m.index.insert("$$mtok_next".clone(), nm) }
+    for k in 0..fresh.len() {
+        let gu = fresh[k]
+        if gu < m.arena.absorbed.len() { m.arena.absorbed[gu] = true }
+    }
+    for k in 0..ts.dyn_s.len() {
+        let s = ts.dyn_s[k].0.clone()
+        let t = ts.dyn_s[k].1
+        match m.tok_index.get_view_str(s.clone()) {
+            .Some(_) => (),
+            .None => {
+                m.tok_index.insert(s.clone(), t)
+                let key = "$$tok:${s}"
+                if m.index.lookup(key.clone()) is .None { m.index.insert(key, t) }
+            },
+        }
+    }
+    for k in 0..ts.dyn_m.len() {
+        let s = ts.dyn_m[k].0.clone()
+        let t = ts.dyn_m[k].1
+        let key = "$$mtok:${s}"
+        if m.index.lookup(key.clone()) is .None { m.index.insert(key, t) }
+    }
+    if ts.saw_s { m.index.insert("$$tok_next".clone(), ts.next_tok) }
+    if ts.saw_m { m.index.insert("$$mtok_next".clone(), ts.next_model) }
 }
 
 pub struct CheckCfg {

@@ -16,9 +16,11 @@ pub enum RecName {
 /// and unchanged state variables stay one node.
 pub struct ValueArena {
     pub nodes: Vec<Value> = []
-    pub index: Map<u64, Vec<u32>> = Map.new()
+    pub index: Map<u64, u32> = Map.new()
+    pub chain: Vec<u32> = []
     pub hashes: Vec<u64> = []
     pub has_toks: Vec<bool> = []
+    pub absorbed: Vec<bool> = []
 }
 
 pub const NO_ARENA_REF: u32 = 4294967295u32
@@ -33,41 +35,32 @@ pub fn arena_value(m: view Module, id: u32) -> view Value {
 }
 
 pub fn arena_intern(mut m: Module, move v: Value, h: u64, has_tok: bool) -> u32 {
-    let found = false
-    let fid: u32 = 0
+    let fid = NO_ARENA_REF
+    let old_head = NO_ARENA_REF
     match m.arena.index.lookup(h.clone()) {
-        .Some(bucket) => {
-            let i = 0
-            while i < bucket.len() && !found {
-                let id = bucket[i]
-                if value_eq(m, m.arena.nodes[id.to_u64()], v) {
-                    found = true
-                    fid = id
+        .Some(head) => {
+            old_head = head
+            let cur = head
+            while cur != NO_ARENA_REF {
+                if value_eq(m, m.arena.nodes[cur.to_u64()], v) {
+                    fid = cur
                 }
-                i += 1
+                let cu = cur.to_u64()
+                cur = if cu < m.arena.chain.len() { m.arena.chain[cu] } else { NO_ARENA_REF }
             }
         },
         .None => (),
     }
-    if found {
+    if fid != NO_ARENA_REF {
         return fid
     }
     let id = m.arena.nodes.len().to_u32()
     m.arena.nodes.push(v)
     m.arena.hashes.push(h)
     m.arena.has_toks.push(has_tok)
-    match m.arena.index.lookup(h.clone()) {
-        .Some(bucket) => {
-            let b2 = bucket.clone()
-            b2.push(id)
-            m.arena.index.insert(h, b2)
-        },
-        .None => {
-            let b: Vec<u32> = []
-            b.push(id)
-            m.arena.index.insert(h, b)
-        },
-    }
+    m.arena.absorbed.push(false)
+    m.arena.chain.push(old_head)
+    m.arena.index.insert(h, id)
     id
 }
 
@@ -205,6 +198,15 @@ pub fn str_val_text(m: view Module, v: view Value) -> str {
     match v {
         Value.Str(t) => tok_text(m, t),
         Value.DynStr(_, s) => s.clone(),
+        _ => "",
+    }
+}
+
+@inline(always)
+pub fn str_text_v(m: view Module, v: view Value) -> view str {
+    match v {
+        Value.Str(t) => tok_text_v(m, t),
+        Value.DynStr(_, s) => s,
         _ => "",
     }
 }
@@ -782,80 +784,149 @@ priv fn dg_str(h: u64, s: str) -> u64 {
     x
 }
 
-priv fn digest_into(m: view Module, v: view Value, h: u64) -> u64 {
-    let x = h
+priv struct Dig2 {
+    a: u64
+    b: u64
+}
+
+priv fn dg2_u64(mut d: Dig2, x: u64) {
+    d.a = dg_u64(d.a, x)
+    d.b = dg_u64(d.b, x)
+}
+
+priv fn dg2_str(mut d: Dig2, s: str) {
+    dg2_u64(mut d, s.len())
+    for c in s.chars() {
+        dg2_u64(mut d, c.to_u64())
+    }
+}
+
+priv fn digest_into(m: view Module, v: view Value, mut d: Dig2) {
     match v {
-        Value.Int(n) => dg_u64(dg_u64(x, 1), n.to_u64()),
-        Value.Bool(b) => dg_u64(x, if b { 3 } else { 2 }),
-        Value.Model(s, _) => dg_str(dg_u64(x, 4), s),
-        Value.Str(t) => dg_str(dg_u64(x, 5), tok_text(m, t)),
-        Value.DynStr(_, s) => dg_str(dg_u64(x, 5), s),
+        Value.Int(n) => {
+            dg2_u64(mut d, 1)
+            dg2_u64(mut d, n.to_u64())
+        },
+        Value.Bool(b) => dg2_u64(mut d, if b { 3 } else { 2 }),
+        Value.Model(s, _) => {
+            dg2_u64(mut d, 4)
+            dg2_str(mut d, s)
+        },
+        Value.Str(t) => {
+            dg2_u64(mut d, 5)
+            dg2_str(mut d, tok_text_v(m, t))
+        },
+        Value.DynStr(_, s) => {
+            dg2_u64(mut d, 5)
+            dg2_str(mut d, s)
+        },
         Value.Set(items) => {
-            x = dg_u64(dg_u64(x, 6), items.len())
-            for i in 0..items.len() { x = digest_into(m, items[i], x) }
-            x
+            dg2_u64(mut d, 6)
+            dg2_u64(mut d, items.len())
+            for i in 0..items.len() { digest_into(m, items[i], mut d) }
         },
         Value.Seq(items) => {
-            x = dg_u64(dg_u64(x, 7), items.len())
-            for i in 0..items.len() { x = digest_into(m, items[i], x) }
-            x
+            dg2_u64(mut d, 7)
+            dg2_u64(mut d, items.len())
+            for i in 0..items.len() { digest_into(m, items[i], mut d) }
         },
         Value.Tuple(items) => {
-            x = dg_u64(dg_u64(x, 8), items.len())
-            for i in 0..items.len() { x = digest_into(m, items[i], x) }
-            x
+            dg2_u64(mut d, 8)
+            dg2_u64(mut d, items.len())
+            for i in 0..items.len() { digest_into(m, items[i], mut d) }
         },
         Value.Func(pairs) => {
-            x = dg_u64(dg_u64(x, 9), pairs.len())
+            dg2_u64(mut d, 9)
+            dg2_u64(mut d, pairs.len())
             for i in 0..pairs.len() {
-                x = digest_into(m, pairs[i].0, x)
-                x = digest_into(m, pairs[i].1, x)
+                digest_into(m, pairs[i].0, mut d)
+                digest_into(m, pairs[i].1, mut d)
             }
-            x
         },
         Value.Rec(fields) => {
-            let base = dg_u64(dg_u64(x, 10), fields.len())
+            dg2_u64(mut d, 10)
+            dg2_u64(mut d, fields.len())
+            let base_a = d.a
+            let base_b = d.b
             let acc1: u64 = 0
             let acc2: u64 = 0
             for i in 0..fields.len() {
-                let fh = dg_str(1469598103934665603u64, rec_name_text(m, fields[i].0))
-                let fv = digest_into(m, fields[i].1, fh)
+                let fh = dg_str(1469598103934665603u64, rec_name_v(m, fields[i].0))
+                let fd = Dig2 { a: fh, b: fh }
+                digest_into(m, fields[i].1, mut fd)
+                let fv = fd.a
                 acc1 = acc1 ^ dg_rotl(fv, 17)
                 acc2 = std.u64.wrapping_add(acc2, fv ^ 0x9e3779b97f4a7c15u64)
             }
-            dg_u64(dg_u64(base, acc1), acc2)
+            d.a = dg_u64(dg_u64(base_a, acc1), acc2)
+            d.b = dg_u64(dg_u64(base_b, acc1), acc2)
         },
-        Value.NatSet => dg_u64(x, 11),
-        Value.IntSet => dg_u64(x, 12),
-        Value.StrSet => dg_u64(x, 13),
-        Value.Interval(lo, hi) => dg_u64(dg_u64(x, 25), dg_u64(lo.to_u64(), hi.to_u64())),
-        Value.Product(a, b) => digest_into(m, b, digest_into(m, a, dg_u64(x, 14))),
-        Value.FuncSet(a, b) => digest_into(m, b, digest_into(m, a, dg_u64(x, 15))),
+        Value.NatSet => dg2_u64(mut d, 11),
+        Value.IntSet => dg2_u64(mut d, 12),
+        Value.StrSet => dg2_u64(mut d, 13),
+        Value.Interval(lo, hi) => {
+            dg2_u64(mut d, 25)
+            dg2_u64(mut d, dg_u64(lo.to_u64(), hi.to_u64()))
+        },
+        Value.Product(a, b) => {
+            dg2_u64(mut d, 14)
+            digest_into(m, a, mut d)
+            digest_into(m, b, mut d)
+        },
+        Value.FuncSet(a, b) => {
+            dg2_u64(mut d, 15)
+            digest_into(m, a, mut d)
+            digest_into(m, b, mut d)
+        },
         Value.RecordSet(fs) => {
-            x = dg_u64(dg_u64(x, 16), fs.len())
+            dg2_u64(mut d, 16)
+            dg2_u64(mut d, fs.len())
             for i in 0..fs.len() {
-                x = dg_str(x, fs[i].0)
-                x = digest_into(m, fs[i].1, x)
+                dg2_str(mut d, fs[i].0)
+                digest_into(m, fs[i].1, mut d)
             }
-            x
         },
-        Value.Powerset(a) => digest_into(m, a, dg_u64(x, 17)),
-        Value.SeqSet(a) => digest_into(m, a, dg_u64(x, 18)),
-        Value.UnionSet(a, b) => digest_into(m, b, digest_into(m, a, dg_u64(x, 19))),
-        Value.DiffSet(a, b) => digest_into(m, b, digest_into(m, a, dg_u64(x, 20))),
-        Value.LazySet(_, _, _, _, k) => dg_str(dg_u64(x, 21), k),
-        Value.LazyFunc(_, _, _, _, _, k) => dg_str(dg_u64(x, 22), k),
-        Value.ConstFunc(a, b) => digest_into(m, b, digest_into(m, a, dg_u64(x, 23))),
-        Value.Thunk(_) => dg_u64(x, 24),
+        Value.Powerset(a) => {
+            dg2_u64(mut d, 17)
+            digest_into(m, a, mut d)
+        },
+        Value.SeqSet(a) => {
+            dg2_u64(mut d, 18)
+            digest_into(m, a, mut d)
+        },
+        Value.UnionSet(a, b) => {
+            dg2_u64(mut d, 19)
+            digest_into(m, a, mut d)
+            digest_into(m, b, mut d)
+        },
+        Value.DiffSet(a, b) => {
+            dg2_u64(mut d, 20)
+            digest_into(m, a, mut d)
+            digest_into(m, b, mut d)
+        },
+        Value.LazySet(_, _, _, _, k) => {
+            dg2_u64(mut d, 21)
+            dg2_str(mut d, k)
+        },
+        Value.LazyFunc(_, _, _, _, _, k) => {
+            dg2_u64(mut d, 22)
+            dg2_str(mut d, k)
+        },
+        Value.ConstFunc(a, b) => {
+            dg2_u64(mut d, 23)
+            digest_into(m, a, mut d)
+            digest_into(m, b, mut d)
+        },
+        Value.Thunk(_) => dg2_u64(mut d, 24),
     }
 }
 
 /// Compact structural digest (two accumulated 64-bit lanes) used for lazy
 /// value cache keys instead of materialising a full value_key string.
 pub fn value_digest(m: view Module, v: view Value) -> str {
-    let h = digest_into(m, v, 1469598103934665603u64)
-    let g = digest_into(m, v, 0x9e3779b97f4a7c15u64)
-    "d$h:$g"
+    let d = Dig2 { a: 1469598103934665603u64, b: 0x9e3779b97f4a7c15u64 }
+    digest_into(m, v, mut d)
+    "d${d.a}:${d.b}"
 }
 
 pub fn value_key(m: view Module, v: view Value) -> str {
@@ -878,7 +949,7 @@ priv fn value_key_into(m: view Module, v: view Value, mut out: str) {
             out.push(";")
         },
         Value.Str(t) => {
-            let s = tok_text(m, t)
+            let s = tok_text_v(m, t)
             out.push("s${s.len()}:")
             out.push(s)
             out.push(";")
@@ -926,7 +997,7 @@ priv fn value_key_into(m: view Module, v: view Value, mut out: str) {
                     let p = pairs[i]
                     match p.0 {
                         Value.Str(t) => {
-                            let k = tok_text(m, t)
+                            let k = tok_text_v(m, t)
                             out.push("${k.len()}:")
                             out.push(k)
                             out.push("=>")
@@ -958,7 +1029,7 @@ priv fn value_key_into(m: view Module, v: view Value, mut out: str) {
             out.push("rec{")
             for j in 0..order.len() {
                 let k = order[j]
-                let nm = rec_name_text(m, fields[k].0)
+                let nm = rec_name_v(m, fields[k].0)
                 out.push("${nm.len()}:")
                 out.push(nm)
                 out.push("=>")
@@ -1053,12 +1124,12 @@ pub fn str_vals_eq(m: view Module, a: view Value, b: view Value) -> bool {
     match a {
         Value.Str(x) => match b {
             Value.Str(y) => x == y,
-            Value.DynStr(_, y) => tok_text(m, x) == y,
+            Value.DynStr(_, y) => tok_text_v(m, x) == y,
             _ => false,
         },
         Value.DynStr(_, x) => match b {
             Value.DynStr(_, y) => x == y,
-            Value.Str(y) => x == tok_text(m, y),
+            Value.Str(y) => x == tok_text_v(m, y),
             _ => false,
         },
         _ => false,
@@ -1636,7 +1707,7 @@ pub fn value_show(m: view Module, v: Value) -> str {
                 if i > 0 {
                     out.push(", ")
                 }
-                out.push(rec_name_text(m, fields[i].0))
+                out.push(rec_name_v(m, fields[i].0))
                 out.push(" |-> ")
                 out.push(value_show(m, fields[i].1))
             }
@@ -1870,7 +1941,7 @@ priv fn tlc_cmp_name_v(m: view Module, nm: view str, b: view Value) -> std.Order
             } else if tg > 0 {
                 .Less
             } else {
-                nm.cmp(tok_text(m, tg))
+                nm.cmp(tok_text_v(m, tg))
             }
         },
         Value.DynStr(tg, sg) => {
