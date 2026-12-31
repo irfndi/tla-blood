@@ -2247,9 +2247,9 @@ fn action_sub_names(m: Module, names: Vec<str>, depth: u64) -> Option<Vec<Expr>>
     if ok { .Some(out) } else { .None }
 }
 
-fn expand_action_ops(m: Module, e: Expr, depth: u64) -> Expr {
+fn expand_action_ops(m: Module, move e: Expr, depth: u64) -> Expr {
     if depth > 40 { return e.clone() }
-    match e.clone() {
+    match e {
         Expr.ActionOp(inner, names) => {
             let angle = inner is Expr.Tuple
             let act = match inner.clone() {
@@ -2268,7 +2268,7 @@ fn expand_action_ops(m: Module, e: Expr, depth: u64) -> Expr {
                 },
                 _ => inner.clone(),
             }
-            let act2 = expand_action_ops(m, act, depth + 1)
+            let act2 = expand_action_ops(m, act.clone(), depth + 1)
             let inner2 = expand_action_ops(m, inner.clone(), depth + 1)
             match action_sub_names(m, names.clone(), 0) {
                 .None => Expr.ActionOp(inner2, names.clone()),
@@ -2289,26 +2289,26 @@ fn expand_action_ops(m: Module, e: Expr, depth: u64) -> Expr {
                 },
             }
         },
-        Expr.Binary(op, l, r) => Expr.Binary(op, expand_action_ops(m, l, depth + 1), expand_action_ops(m, r, depth + 1)),
-        Expr.Unary(op, x) => Expr.Unary(op, expand_action_ops(m, x, depth + 1)),
+        Expr.Binary(op, l, r) => Expr.Binary(op, expand_action_ops(m, l.clone(), depth + 1), expand_action_ops(m, r.clone(), depth + 1)),
+        Expr.Unary(op, x) => Expr.Unary(op, expand_action_ops(m, x.clone(), depth + 1)),
         Expr.OpCall(n, args) => {
             if n == "ENABLED" || n.starts_with("WF_") || n.starts_with("SF_") {
                 return e.clone()
             }
             let out: Vec<Expr> = []
-            for a in args { out.push(expand_action_ops(m, a, depth + 1)) }
+            for a in args { out.push(expand_action_ops(m, a.clone(), depth + 1)) }
             Expr.OpCall(n.clone(), out)
         },
         Expr.Apply(f, args) => {
             let out: Vec<Expr> = []
-            for a in args { out.push(expand_action_ops(m, a, depth + 1)) }
-            Expr.Apply(expand_action_ops(m, f, depth + 1), out)
+            for a in args { out.push(expand_action_ops(m, a.clone(), depth + 1)) }
+            Expr.Apply(expand_action_ops(m, f.clone(), depth + 1), out)
         },
-        Expr.Field(b, n) => Expr.Field(expand_action_ops(m, b, depth + 1), n.clone()),
-        Expr.If(c, a, b) => Expr.If(expand_action_ops(m, c, depth + 1), expand_action_ops(m, a, depth + 1), expand_action_ops(m, b, depth + 1)),
+        Expr.Field(b, n) => Expr.Field(expand_action_ops(m, b.clone(), depth + 1), n.clone()),
+        Expr.If(c, a, b) => Expr.If(expand_action_ops(m, c.clone(), depth + 1), expand_action_ops(m, a.clone(), depth + 1), expand_action_ops(m, b.clone(), depth + 1)),
         Expr.Tuple(items) | Expr.SetEnum(items) => {
             let out: Vec<Expr> = []
-            for x in items { out.push(expand_action_ops(m, x, depth + 1)) }
+            for x in items { out.push(expand_action_ops(m, x.clone(), depth + 1)) }
             if e is Expr.Tuple { Expr.Tuple(out) } else { Expr.SetEnum(out) }
         },
         Expr.Record(fs) | Expr.RecordSet(fs) => {
@@ -2318,34 +2318,34 @@ fn expand_action_ops(m: Module, e: Expr, depth: u64) -> Expr {
         },
         Expr.Quant(kind, binders, body) => {
             let b2: Vec<Binder> = []
-            for b in binders { b2.push(Binder { name: b.name.clone(), domain: expand_action_ops(m, b.domain, depth + 1) }) }
-            Expr.Quant(kind, b2, expand_action_ops(m, body, depth + 1))
+            for b in binders { b2.push(Binder { name: b.name.clone(), domain: expand_action_ops(m, b.domain.clone(), depth + 1) }) }
+            Expr.Quant(kind, b2, expand_action_ops(m, body.clone(), depth + 1))
         },
         Expr.SetFilter(binders, body) => {
             let b2: Vec<Binder> = []
-            for b in binders { b2.push(Binder { name: b.name.clone(), domain: expand_action_ops(m, b.domain, depth + 1) }) }
-            Expr.SetFilter(b2, expand_action_ops(m, body, depth + 1))
+            for b in binders { b2.push(Binder { name: b.name.clone(), domain: expand_action_ops(m, b.domain.clone(), depth + 1) }) }
+            Expr.SetFilter(b2, expand_action_ops(m, body.clone(), depth + 1))
         },
         Expr.SetMap(body, binders) => {
             let b2: Vec<Binder> = []
-            for b in binders { b2.push(Binder { name: b.name.clone(), domain: expand_action_ops(m, b.domain, depth + 1) }) }
-            Expr.SetMap(expand_action_ops(m, body, depth + 1), b2)
+            for b in binders { b2.push(Binder { name: b.name.clone(), domain: expand_action_ops(m, b.domain.clone(), depth + 1) }) }
+            Expr.SetMap(expand_action_ops(m, body.clone(), depth + 1), b2)
         },
         Expr.FuncCtor(binders, body) => {
             let b2: Vec<Binder> = []
-            for b in binders { b2.push(Binder { name: b.name.clone(), domain: expand_action_ops(m, b.domain, depth + 1) }) }
-            Expr.FuncCtor(b2, expand_action_ops(m, body, depth + 1))
+            for b in binders { b2.push(Binder { name: b.name.clone(), domain: expand_action_ops(m, b.domain.clone(), depth + 1) }) }
+            Expr.FuncCtor(b2, expand_action_ops(m, body.clone(), depth + 1))
         },
         Expr.Let(defs, body) => {
             let nd: Vec<(str, Vec<str>, Expr)> = []
-            for d in defs { nd.push((d.0.clone(), d.1.clone(), expand_action_ops(m, d.2, depth + 1))) }
-            Expr.Let(nd, expand_action_ops(m, body, depth + 1))
+            for d in defs { nd.push((d.0.clone(), d.1.clone(), expand_action_ops(m, d.2.clone(), depth + 1))) }
+            Expr.Let(nd, expand_action_ops(m, body.clone(), depth + 1))
         },
         Expr.Case(arms, def) => {
             let na: Vec<(Expr, Expr)> = []
-            for a in arms { na.push((expand_action_ops(m, a.0, depth + 1), expand_action_ops(m, a.1, depth + 1))) }
+            for a in arms { na.push((expand_action_ops(m, a.0.clone(), depth + 1), expand_action_ops(m, a.1.clone(), depth + 1))) }
             let nd: Option<Expr> = match def {
-                .Some(d) => .Some(expand_action_ops(m, d, depth + 1)),
+                .Some(d) => .Some(expand_action_ops(m, d.clone(), depth + 1)),
                 .None => .None,
             }
             Expr.Case(na, nd)
@@ -2356,25 +2356,25 @@ fn expand_action_ops(m: Module, e: Expr, depth: u64) -> Expr {
                 let path: Vec<ExceptPath> = []
                 for p in u.path {
                     match p {
-                        ExceptPath.Index(ix) => path.push(ExceptPath.Index(expand_action_ops(m, ix, depth + 1))),
+                        ExceptPath.Index(ix) => path.push(ExceptPath.Index(expand_action_ops(m, ix.clone(), depth + 1))),
                         ExceptPath.Field(f) => path.push(ExceptPath.Field(f.clone())),
                     }
                 }
-                nu.push(ExceptUpdate { path, value: expand_action_ops(m, u.value, depth + 1) })
+                nu.push(ExceptUpdate { path, value: expand_action_ops(m, u.value.clone(), depth + 1) })
             }
-            Expr.Except(expand_action_ops(m, base, depth + 1), nu)
+            Expr.Except(expand_action_ops(m, base.clone(), depth + 1), nu)
         },
-        Expr.Always(inner) => Expr.Always(expand_action_ops(m, inner, depth + 1)),
-        Expr.Eventually(inner) => Expr.Eventually(expand_action_ops(m, inner, depth + 1)),
-        Expr.PrimeExpr(inner) => Expr.PrimeExpr(expand_action_ops(m, inner, depth + 1)),
-        Expr.Lambda(params, body) => Expr.Lambda(params.clone(), expand_action_ops(m, body, depth + 1)),
+        Expr.Always(inner) => Expr.Always(expand_action_ops(m, inner.clone(), depth + 1)),
+        Expr.Eventually(inner) => Expr.Eventually(expand_action_ops(m, inner.clone(), depth + 1)),
+        Expr.PrimeExpr(inner) => Expr.PrimeExpr(expand_action_ops(m, inner.clone(), depth + 1)),
+        Expr.Lambda(params, body) => Expr.Lambda(params.clone(), expand_action_ops(m, body.clone(), depth + 1)),
         Expr.Choose(binders, body) => {
             let b2: Vec<Binder> = []
-            for b in binders { b2.push(Binder { name: b.name.clone(), domain: expand_action_ops(m, b.domain, depth + 1) }) }
-            Expr.Choose(b2, expand_action_ops(m, body, depth + 1))
+            for b in binders { b2.push(Binder { name: b.name.clone(), domain: expand_action_ops(m, b.domain.clone(), depth + 1) }) }
+            Expr.Choose(b2, expand_action_ops(m, body.clone(), depth + 1))
         },
-        Expr.ChooseAny(name, body) => Expr.ChooseAny(name.clone(), expand_action_ops(m, body, depth + 1)),
-        other => other,
+        Expr.ChooseAny(name, body) => Expr.ChooseAny(name.clone(), expand_action_ops(m, body.clone(), depth + 1)),
+        other => other.clone(),
     }
 }
 
@@ -2664,11 +2664,11 @@ fn const_guard_bool(m: Module, e: Expr, ctx: Ctx) -> Option<bool> {
     res
 }
 
-fn to_ltl(m: Module, e: Expr, neg: bool, ctx: Ctx, depth: u64) -> LFormula fails { EvalError } {
+fn to_ltl(m: Module, move e: Expr, neg: bool, ctx: Ctx, depth: u64) -> LFormula fails { EvalError } {
     if depth > 40 {
         fail EvalError { message: "temporal formula nesting is too deep" }
     }
-    match e.clone() {
+    match e {
         Expr.Let(defs, body) => {
             let mut_lets: Vec<(str, Vec<str>, Expr)> = []
             for d in ctx.lets.clone() {
@@ -2678,7 +2678,7 @@ fn to_ltl(m: Module, e: Expr, neg: bool, ctx: Ctx, depth: u64) -> LFormula fails
                 mut_lets.push((d.0.clone(), d.1.clone(), d.2.clone()))
             }
             let ctx2 = Ctx { locals: ctx.locals.clone(), lets: mut_lets, env: ctx.env.clone() }
-            let r = to_ltl(m, body, neg, ctx2, depth + 1)?
+            let r = to_ltl(m, body.clone(), neg, ctx2, depth + 1)?
             return r
         },
         Expr.OpCall(nm, args) => {
@@ -2696,7 +2696,7 @@ fn to_ltl(m: Module, e: Expr, neg: bool, ctx: Ctx, depth: u64) -> LFormula fails
                     }
                     let replaced = subst_expr(body, subs.clone(), [])
                     let renamed = rename_fairness_subs(replaced, subs, 0)
-                    let r = to_ltl(m, renamed, neg, ctx, depth + 1)?
+                    let r = to_ltl(m, renamed.clone(), neg, ctx, depth + 1)?
                     return r
                 },
                 .None => (),
@@ -2711,7 +2711,7 @@ fn to_ltl(m: Module, e: Expr, neg: bool, ctx: Ctx, depth: u64) -> LFormula fails
             }
             match found {
                 .Some(body) => {
-                    let r = to_ltl(m, body, neg, ctx, depth + 1)?
+                    let r = to_ltl(m, body.clone(), neg, ctx, depth + 1)?
                     return r
                 },
                 .None => (),
@@ -2725,67 +2725,67 @@ fn to_ltl(m: Module, e: Expr, neg: bool, ctx: Ctx, depth: u64) -> LFormula fails
     match e {
         Expr.Always(inner) => {
             if neg {
-                LFormula.U(LFormula.T, to_ltl(m, inner, true, ctx, depth + 1)?)
+                LFormula.U(LFormula.T, to_ltl(m, inner.clone(), true, ctx, depth + 1)?)
             } else {
-                LFormula.R(LFormula.F, to_ltl(m, inner, false, ctx, depth + 1)?)
+                LFormula.R(LFormula.F, to_ltl(m, inner.clone(), false, ctx, depth + 1)?)
             }
         },
         Expr.Eventually(inner) => {
             if neg {
                 match inner.clone() {
                     Expr.Always(a) => {
-                        let g = to_ltl(m, a, true, ctx, depth + 1)?
+                        let g = to_ltl(m, a.clone(), true, ctx, depth + 1)?
                         return LFormula.GF(g)
                     },
                     _ => (),
                 }
-                LFormula.R(LFormula.F, to_ltl(m, inner, true, ctx, depth + 1)?)
+                LFormula.R(LFormula.F, to_ltl(m, inner.clone(), true, ctx, depth + 1)?)
             } else {
-                LFormula.U(LFormula.T, to_ltl(m, inner, false, ctx, depth + 1)?)
+                LFormula.U(LFormula.T, to_ltl(m, inner.clone(), false, ctx, depth + 1)?)
             }
         },
-        Expr.Unary(UnOp.Not, inner) => to_ltl(m, inner, !neg, ctx, depth + 1)?,
+        Expr.Unary(UnOp.Not, inner) => to_ltl(m, inner.clone(), !neg, ctx, depth + 1)?,
         Expr.Binary(BinOp.And, a, b) => {
             if neg {
-                LFormula.Or(to_ltl(m, a, true, ctx.clone(), depth + 1)?, to_ltl(m, b, true, ctx, depth + 1)?)
+                LFormula.Or(to_ltl(m, a.clone(), true, ctx.clone(), depth + 1)?, to_ltl(m, b.clone(), true, ctx, depth + 1)?)
             } else {
-                LFormula.And(to_ltl(m, a, false, ctx.clone(), depth + 1)?, to_ltl(m, b, false, ctx, depth + 1)?)
+                LFormula.And(to_ltl(m, a.clone(), false, ctx.clone(), depth + 1)?, to_ltl(m, b.clone(), false, ctx, depth + 1)?)
             }
         },
         Expr.Binary(BinOp.Or, a, b) => {
             if neg {
-                LFormula.And(to_ltl(m, a, true, ctx.clone(), depth + 1)?, to_ltl(m, b, true, ctx, depth + 1)?)
+                LFormula.And(to_ltl(m, a.clone(), true, ctx.clone(), depth + 1)?, to_ltl(m, b.clone(), true, ctx, depth + 1)?)
             } else {
-                LFormula.Or(to_ltl(m, a, false, ctx.clone(), depth + 1)?, to_ltl(m, b, false, ctx, depth + 1)?)
+                LFormula.Or(to_ltl(m, a.clone(), false, ctx.clone(), depth + 1)?, to_ltl(m, b.clone(), false, ctx, depth + 1)?)
             }
         },
         Expr.Binary(BinOp.Implies, a, b) => {
             if neg {
-                LFormula.And(to_ltl(m, a, false, ctx.clone(), depth + 1)?, to_ltl(m, b, true, ctx, depth + 1)?)
+                LFormula.And(to_ltl(m, a.clone(), false, ctx.clone(), depth + 1)?, to_ltl(m, b.clone(), true, ctx, depth + 1)?)
             } else {
-                LFormula.Or(to_ltl(m, a, true, ctx.clone(), depth + 1)?, to_ltl(m, b, false, ctx, depth + 1)?)
+                LFormula.Or(to_ltl(m, a.clone(), true, ctx.clone(), depth + 1)?, to_ltl(m, b.clone(), false, ctx, depth + 1)?)
             }
         },
         Expr.Binary(BinOp.Iff, a, b) => {
             if neg {
                 LFormula.Or(
-                    LFormula.And(to_ltl(m, a, false, ctx.clone(), depth + 1)?, to_ltl(m, b, true, ctx.clone(), depth + 1)?),
-                    LFormula.And(to_ltl(m, a, true, ctx.clone(), depth + 1)?, to_ltl(m, b, false, ctx, depth + 1)?))
+                    LFormula.And(to_ltl(m, a.clone(), false, ctx.clone(), depth + 1)?, to_ltl(m, b.clone(), true, ctx.clone(), depth + 1)?),
+                    LFormula.And(to_ltl(m, a.clone(), true, ctx.clone(), depth + 1)?, to_ltl(m, b.clone(), false, ctx, depth + 1)?))
             } else {
                 LFormula.Or(
-                    LFormula.And(to_ltl(m, a, false, ctx.clone(), depth + 1)?, to_ltl(m, b, false, ctx.clone(), depth + 1)?),
-                    LFormula.And(to_ltl(m, a, true, ctx.clone(), depth + 1)?, to_ltl(m, b, true, ctx, depth + 1)?))
+                    LFormula.And(to_ltl(m, a.clone(), false, ctx.clone(), depth + 1)?, to_ltl(m, b.clone(), false, ctx.clone(), depth + 1)?),
+                    LFormula.And(to_ltl(m, a.clone(), true, ctx.clone(), depth + 1)?, to_ltl(m, b.clone(), true, ctx, depth + 1)?))
             }
         },
         Expr.Binary(BinOp.LeadsTo, a, b) => {
             if neg {
                 LFormula.U(LFormula.T,
-                    LFormula.And(to_ltl(m, a, false, ctx.clone(), depth + 1)?,
-                        LFormula.R(LFormula.F, to_ltl(m, b, true, ctx, depth + 1)?)))
+                    LFormula.And(to_ltl(m, a.clone(), false, ctx.clone(), depth + 1)?,
+                        LFormula.R(LFormula.F, to_ltl(m, b.clone(), true, ctx, depth + 1)?)))
             } else {
                 LFormula.R(LFormula.F,
-                    LFormula.Or(to_ltl(m, a, true, ctx.clone(), depth + 1)?,
-                        LFormula.U(LFormula.T, to_ltl(m, b, false, ctx, depth + 1)?)))
+                    LFormula.Or(to_ltl(m, a.clone(), true, ctx.clone(), depth + 1)?,
+                        LFormula.U(LFormula.T, to_ltl(m, b.clone(), false, ctx, depth + 1)?)))
             }
         },
         Expr.Quant(kind, binders, body) => {
@@ -2808,20 +2808,20 @@ fn to_ltl(m: Module, e: Expr, neg: bool, ctx: Ctx, depth: u64) -> LFormula fails
         },
         Expr.If(c, a, b) => {
             match const_guard_bool(m, c.clone(), ctx.clone()) {
-                .Some(true) => return to_ltl(m, a, neg, ctx, depth + 1)?,
-                .Some(false) => return to_ltl(m, b, neg, ctx, depth + 1)?,
+                .Some(true) => return to_ltl(m, a.clone(), neg, ctx, depth + 1)?,
+                .Some(false) => return to_ltl(m, b.clone(), neg, ctx, depth + 1)?,
                 .None => (),
             }
             let cond_pos = mark_lax_formula(to_ltl(m, c.clone(), false, ctx.clone(), depth + 1)?)
-            let cond_neg = mark_lax_formula(to_ltl(m, c, true, ctx.clone(), depth + 1)?)
+            let cond_neg = mark_lax_formula(to_ltl(m, c.clone(), true, ctx.clone(), depth + 1)?)
             if neg {
                 LFormula.Or(
-                    LFormula.And(cond_pos, to_ltl(m, a, true, ctx.clone(), depth + 1)?),
-                    LFormula.And(cond_neg, to_ltl(m, b, true, ctx, depth + 1)?))
+                    LFormula.And(cond_pos, to_ltl(m, a.clone(), true, ctx.clone(), depth + 1)?),
+                    LFormula.And(cond_neg, to_ltl(m, b.clone(), true, ctx, depth + 1)?))
             } else {
                 LFormula.Or(
-                    LFormula.And(cond_pos, to_ltl(m, a, false, ctx.clone(), depth + 1)?),
-                    LFormula.And(cond_neg, to_ltl(m, b, false, ctx, depth + 1)?))
+                    LFormula.And(cond_pos, to_ltl(m, a.clone(), false, ctx.clone(), depth + 1)?),
+                    LFormula.And(cond_neg, to_ltl(m, b.clone(), false, ctx, depth + 1)?))
             }
         },
         Expr.Let(defs, body) => {
@@ -2833,17 +2833,17 @@ fn to_ltl(m: Module, e: Expr, neg: bool, ctx: Ctx, depth: u64) -> LFormula fails
                 mut_lets.push((d.0.clone(), d.1.clone(), d.2.clone()))
             }
             let ctx2 = Ctx { locals: ctx.locals.clone(), lets: mut_lets, env: ctx.env.clone() }
-            to_ltl(m, body, neg, ctx2, depth + 1)?
+            to_ltl(m, body.clone(), neg, ctx2, depth + 1)?
         },
         Expr.Var(name) => {
             match find_def_exact(m, name.clone(), 0) {
-                .Some(d) => to_ltl(m, d.body, neg, ctx, depth + 1)?,
+                .Some(d) => to_ltl(m, d.body.clone(), neg, ctx, depth + 1)?,
                 .None => fail EvalError { message: "temporal operator '$name' is not defined" },
             }
         },
         Expr.OpCall(name, args) => {
             if name == "__LABEL__" && args.len() == 2 {
-                return to_ltl(m, args[1], neg, ctx, depth + 1)?
+                return to_ltl(m, args[1].clone(), neg, ctx, depth + 1)?
             }
             if name == "__WF_SUB__" || name == "__SF_SUB__" {
                 if args.len() != 2 {
@@ -2851,7 +2851,7 @@ fn to_ltl(m: Module, e: Expr, neg: bool, ctx: Ctx, depth: u64) -> LFormula fails
                 }
                 let kind = if name == "__SF_SUB__" { "SF_" } else { "WF_" }
                 let fair = fairness_formula_expr(kind.clone(), args[0].clone(), args[1].clone())
-                return to_ltl(m, fair, neg, ctx, depth + 1)?
+                return to_ltl(m, fair.clone(), neg, ctx, depth + 1)?
             }
             if (name == "__JUNC_AND__" || name == "__JUNC_OR__") && args.len() >= 1 {
                 let is_and = name == "__JUNC_AND__"
@@ -2867,18 +2867,18 @@ fn to_ltl(m: Module, e: Expr, neg: bool, ctx: Ctx, depth: u64) -> LFormula fails
                 }
             } else if name.starts_with("WF_") || name.starts_with("SF_") {
                 let fair = fairness_formula(m, name.clone(), args)?
-                to_ltl(m, fair, neg, ctx, depth + 1)?
+                to_ltl(m, fair.clone(), neg, ctx, depth + 1)?
             } else if name == "!" {
                 match resolve_expr_call(m, e.clone()) {
                     .Some((d, cargs)) => {
                         let body = apply_call_def(m, d.clone(), cargs)
-                        return to_ltl(m, body, neg, ctx, depth + 1)?
+                        return to_ltl(m, body.clone(), neg, ctx, depth + 1)?
                     },
                     .None => (),
                 }
                 match resolve_selector_expr(m, Expr.OpCall(name.clone(), args.clone()), 0) {
                     .Some(res) => {
-                        return to_ltl(m, res, neg, ctx, depth + 1)?
+                        return to_ltl(m, res.clone(), neg, ctx, depth + 1)?
                     },
                     .None => fail EvalError { message: "unsupported temporal operator '$name'" },
                 }
@@ -2886,7 +2886,7 @@ fn to_ltl(m: Module, e: Expr, neg: bool, ctx: Ctx, depth: u64) -> LFormula fails
                 match find_def_exact(m, name.clone(), args.len()) {
                     .Some(d) => {
                         let body = apply_call_def(m, d.clone(), args.clone())
-                        to_ltl(m, body, neg, ctx, depth + 1)?
+                        to_ltl(m, body.clone(), neg, ctx, depth + 1)?
                     },
                     .None => fail EvalError { message: "temporal operator '$name' is not defined" },
                 }
@@ -2895,14 +2895,14 @@ fn to_ltl(m: Module, e: Expr, neg: bool, ctx: Ctx, depth: u64) -> LFormula fails
         Expr.Apply(_, _) => {
             match resolve_selector_expr(m, e.clone(), 0) {
                 .Some(res) => {
-                    return to_ltl(m, res, neg, ctx, depth + 1)?
+                    return to_ltl(m, res.clone(), neg, ctx, depth + 1)?
                 },
                 .None => (),
             }
             match resolve_expr_call(m, e.clone()) {
                 .Some((d, cargs)) => {
                     let body = apply_call_def(m, d.clone(), cargs)
-                    to_ltl(m, body, neg, ctx, depth + 1)?
+                    to_ltl(m, body.clone(), neg, ctx, depth + 1)?
                 },
                 .None => fail EvalError { message: "unsupported temporal application" },
             }
@@ -3553,6 +3553,8 @@ pub struct LitCache {
     pub next: u64 = 1
     pub fast: Map<u64, bool> = Map.new()
     pub slow: Map<str, bool> = Map.new()
+    pub any_edge: Map<u64, bool> = Map.new()
+    pub any_ready: bool = false
 }
 
 fn lit_id(mut cache: LitCache, move key: str) -> u64 {
@@ -3948,7 +3950,15 @@ fn fairness_enabled_eval(m: Module, graph: view StateGraph, f: FairnessObligatio
         Expr.OpCall(nm, args) => if nm == "ENABLED" && args.len() == 1 {
             let act = args[0]
             let any = false
-            if su < graph.edges.len() {
+            if acache.any_ready {
+                let aid = if f.action.id > 0 { f.action.id } else { lit_id(mut acache, f.action.key.clone()) }
+                match acache.any_edge.lookup(aid * LIT_KEY_STRIDE + su) {
+                    .Some(v) => {
+                        any = v
+                    },
+                    .None => (),
+                }
+            } else if su < graph.edges.len() {
                 for k in 0..graph.edges[su].len() {
                     if !any {
                         let sv = graph.edges[su][k]
@@ -4676,6 +4686,7 @@ struct PrePart {
 }
 
 fn precompute_atom_tables(m: Module, graph: view StateGraph, phi: view LFormula, gfs: view Vec<LFormula>, fair: view Vec<FairnessObligation>, workers: u64, mut s_cache: LitCache, mut a_cache: LitCache, ecache: Map<u64, Vec<VarSlot>>) -> bool needs { std.tasks.Tasks } {
+    a_cache.any_ready = false
     if workers <= 1 || graph.view_merged || graph.sym_used {
         return false
     }
@@ -4819,14 +4830,23 @@ fn precompute_atom_tables(m: Module, graph: view StateGraph, phi: view LFormula,
     if !ok_all {
         return false
     }
+    let any_edge: Map<u64, bool> = Map.new()
+    let stride2 = LIT_KEY_STRIDE * LIT_KEY_STRIDE
     for i in 0..merged.len() {
         let row = merged[i].clone()
         if row.kind == 0 {
             s_cache.fast.insert(row.key, row.value)
         } else {
             a_cache.fast.insert(row.key, row.value)
+            if row.value {
+                let aid = row.key / stride2
+                let su = (row.key / LIT_KEY_STRIDE) % LIT_KEY_STRIDE
+                any_edge.insert(aid * LIT_KEY_STRIDE + su, true)
+            }
         }
     }
+    a_cache.any_edge = any_edge
+    a_cache.any_ready = true
     true
 }
 
@@ -5284,7 +5304,7 @@ pub fn prepare_live_monitor(m: Module, first_state: State, req: LiveReq) -> Live
             let acc = to_ltl(m, conj.clone(), true, ctx.clone(), 0)?
             let acc2 = acc
             for ex in extras.clone() {
-                let ef = to_ltl(m, ex, false, ctx.clone(), 0)?
+                let ef = to_ltl(m, ex.clone(), false, ctx.clone(), 0)?
                 acc2 = LFormula.And(ef, acc2)
             }
             let (phi2, gfs) = pull_gf(ltl_simplify(acc2, 0), [])
@@ -5391,9 +5411,9 @@ priv fn check_property_on_graph(m: Module, graph: view StateGraph, pname: str, p
     }
     for conj in active_conjs {
         let ctx = Ctx { locals: [], lets: [], env: rep_env.clone() }
-        let acc = to_ltl(m, conj, true, ctx.clone(), 0)?
+        let acc = to_ltl(m, conj.clone(), true, ctx.clone(), 0)?
         for ex in extras.clone() {
-            let ef = to_ltl(m, ex, false, ctx.clone(), 0)?
+            let ef = to_ltl(m, ex.clone(), false, ctx.clone(), 0)?
             acc = LFormula.And(ef, acc)
         }
         let phi = acc
