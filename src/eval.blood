@@ -20671,15 +20671,16 @@ priv fn fast_quant_eq_result(m: view Module, env: view Env, bname: str, body: vi
     if bname.contains(",") { return .None }
     match body {
         Expr.Binary(op, l, r) => {
-            if !(op is .Eq) { return .None }
+            if !(op is .Eq || op is .Neq || op is .Lt || op is .Le || op is .Gt || op is .Ge) { return .None }
             if binop_alias_def(m, op) is .Some(_) { return .None }
             let other: Option<view Expr> = .None
+            let binder_left = true
             match l {
                 Expr.Var(vn) => if vn == bname { other = .Some(r) },
                 _ => (),
             }
             match r {
-                Expr.Var(vn) => if vn == bname { other = .Some(l) },
+                Expr.Var(vn) => if vn == bname { other = .Some(l); binder_left = false },
                 _ => (),
             }
             match other {
@@ -20689,6 +20690,11 @@ priv fn fast_quant_eq_result(m: view Module, env: view Env, bname: str, body: vi
                     match fast_operand_value(m, env, oe) {
                         .Some(rv) => {
                             if value_has_lazy(rv) { return .None }
+                            let int_rhs: Option<i64> = match rv {
+                                Value.Int(k) => .Some(k),
+                                _ => .None,
+                            }
+                            if !(op is .Eq || op is .Neq) && int_rhs is .None { return .None }
                             let result = for_all
                             let stop = false
                             for i in 0..items.len() {
@@ -20697,11 +20703,30 @@ priv fn fast_quant_eq_result(m: view Module, env: view Env, bname: str, body: vi
                                     if value_has_lazy(item) || override_cmp_mismatch(item, rv) {
                                         return .None
                                     }
-                                    let eq = value_eq(m, item, rv)
-                                    if for_all && !eq {
+                                    let cond = if op is .Eq || op is .Neq {
+                                        let eq = value_eq(m, item, rv)
+                                        if op is .Neq { !eq } else { eq }
+                                    } else {
+                                        match item {
+                                            Value.Int(x) => match int_rhs {
+                                                .Some(k) => if op is .Lt {
+                                                    if binder_left { x < k } else { k < x }
+                                                } else if op is .Le {
+                                                    if binder_left { x <= k } else { k <= x }
+                                                } else if op is .Gt {
+                                                    if binder_left { x > k } else { k > x }
+                                                } else {
+                                                    if binder_left { x >= k } else { k >= x }
+                                                },
+                                                .None => return .None,
+                                            },
+                                            _ => return .None,
+                                        }
+                                    }
+                                    if for_all && !cond {
                                         result = false
                                         stop = true
-                                    } else if !for_all && eq {
+                                    } else if !for_all && cond {
                                         result = true
                                         stop = true
                                     }
