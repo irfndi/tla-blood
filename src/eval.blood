@@ -5563,6 +5563,35 @@ priv fn rec_lookup_view(m: view Module, fields: view Vec<(RecName, Value)>, name
     .None
 }
 
+/// Evaluate a pure set expression for membership: function sets stay symbolic
+/// instead of materialising every function they contain.
+priv fn set_expr_value_fast(m: view Module, env: view Env, e: view Expr, depth: u64) -> Option<(Value, Env)> fails { EvalError } {
+    if depth > 8 {
+        return .None
+    }
+    match fast_set_operand(m, env, e, 0) {
+        .Some(v) => return .Some((v, env.to_owned())),
+        .None => (),
+    }
+    match e {
+        Expr.FuncSet(d, c) => {
+            let dv = match set_expr_value_fast(m, env, d, depth + 1)? {
+                .Some(x) => x,
+                .None => return .None,
+            }
+            let cv = match set_expr_value_fast(m, dv.1, c, depth + 1)? {
+                .Some(x) => x,
+                .None => return .None,
+            }
+            .Some((Value.FuncSet(dv.0, cv.0), cv.1))
+        },
+        _ => {
+            let o = eval_single(m, e, env.to_owned())?
+            .Some((vref_take(o.value), o.env))
+        },
+    }
+}
+
 priv fn member_in_expr_depth(m: view Module, needle: view Value, right: view Expr, env: view Env, depth: u64) -> Option<Value> fails { EvalError } {
     if depth > 8 {
         return .None
@@ -5610,35 +5639,10 @@ priv fn member_in_expr_depth(m: view Module, needle: view Value, right: view Exp
             }
         },
         Expr.FuncSet(dom_e, cod_e) => {
-            let cur_env: Option<Env> = .None
-            let dom = match fast_set_operand(m, env, dom_e, 0) {
-                .Some(Value.Set(items)) => items,
-                .Some(_) => return .None,
-                .None => {
-                    let o = eval_single(m, dom_e, env.to_owned())?
-                    cur_env = .Some(o.env)
-                    match vref_take(o.value) {
-                        Value.Set(items) => items,
-                        _ => return .None,
-                    }
-                },
+            match set_expr_value_fast(m, env, right, depth)? {
+                .Some((fv, _)) => .Some(Value.Bool(set_member(m, needle, fv)?)),
+                .None => .None,
             }
-            let cod = match fast_set_operand(m, env, cod_e, 0) {
-                .Some(Value.Set(items)) => items,
-                .Some(_) => return .None,
-                .None => {
-                    let e0 = match move cur_env {
-                        .Some(x) => x,
-                        .None => env.to_owned(),
-                    }
-                    let o = eval_single(m, cod_e, e0)?
-                    match vref_take(o.value) {
-                        Value.Set(items) => items,
-                        _ => return .None,
-                    }
-                },
-            }
-            .Some(Value.Bool(member_in_func_set(m, needle, dom, cod)))
         },
         Expr.SetFilter(binders, body) => {
             if binders.len() != 1 || binders[0].name.contains(",") {
