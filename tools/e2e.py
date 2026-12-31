@@ -3588,6 +3588,14 @@ def wave49_on_the_fly_liveness():
     assert r.returncode == 0, (r.returncode, d)
 
 
+@case
+def wave49_lazy_function_view_canonical_key():
+    r, d = check_counts(SPEC_DIR / 'ViewLazyFunction.tla',
+                        {'status': 'ok', 'generated': 4, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'ViewLazyFunction.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
 if __name__ == '__main__':
     sys.exit(main())
 
