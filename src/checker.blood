@@ -2447,7 +2447,64 @@ priv fn act_expr_safe(m: view Module, e: view Expr, depth: u64) -> bool {
         Expr.FuncSet(a, b) => act_expr_safe(m, a, depth + 1) && act_expr_safe(m, b, depth + 1),
         Expr.Lambda(_, b) => act_expr_safe(m, b, depth + 1),
         Expr.ChooseAny(_, b) => act_expr_safe(m, b, depth + 1),
-        _ => false,
+        Expr.Except(base, updates) => {
+            if !act_expr_safe(m, base, depth + 1) { return false }
+            for u in updates {
+                for pp in u.path {
+                    match pp {
+                        ExceptPath.Index(ke) => if !act_expr_safe(m, ke, depth + 1) { return false },
+                        ExceptPath.Field(_) => (),
+                    }
+                }
+                if !act_expr_safe(m, u.value, depth + 1) { return false }
+            }
+            true
+        },
+        Expr.Record(fields) => {
+            for f in fields { if !act_expr_safe(m, f.1, depth + 1) { return false } }
+            true
+        },
+        Expr.Let(defs, body) => {
+            for d in defs {
+                if d.1.len() > 0 || d.0.contains("!") { return false }
+                if !act_expr_safe(m, d.2, depth + 1) { return false }
+            }
+            act_expr_safe(m, body, depth + 1)
+        },
+        Expr.Quant(_, binders, body) => {
+            for b in binders { if !act_expr_safe(m, b.domain, depth + 1) { return false } }
+            act_expr_safe(m, body, depth + 1)
+        },
+        Expr.SetFilter(binders, body) => {
+            for b in binders { if !act_expr_safe(m, b.domain, depth + 1) { return false } }
+            act_expr_safe(m, body, depth + 1)
+        },
+        Expr.SetMap(body, binders) => {
+            for b in binders { if !act_expr_safe(m, b.domain, depth + 1) { return false } }
+            act_expr_safe(m, body, depth + 1)
+        },
+        Expr.Case(arms, default) => {
+            for arm in arms {
+                if !act_expr_safe(m, arm.0, depth + 1) { return false }
+                if !act_expr_safe(m, arm.1, depth + 1) { return false }
+            }
+            match default {
+                .Some(d) => act_expr_safe(m, d, depth + 1),
+                .None => true,
+            }
+        },
+        Expr.FuncCtor(binders, body) => {
+            for b in binders { if !act_expr_safe(m, b.domain, depth + 1) { return false } }
+            act_expr_safe(m, body, depth + 1)
+        },
+        Expr.RecordSet(fields) => {
+            for f in fields { if !act_expr_safe(m, f.1, depth + 1) { return false } }
+            true
+        },
+        Expr.Choose(binders, body) => {
+            for b in binders { if !act_expr_safe(m, b.domain, depth + 1) { return false } }
+            act_expr_safe(m, body, depth + 1)
+        },
     }
 }
 
