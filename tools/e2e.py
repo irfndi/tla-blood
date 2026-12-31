@@ -3552,6 +3552,14 @@ def wave45_arena_state_values():
     assert st['hist'] == '<<1, 2, 3>>' and st['m'] == '<<3, 2>>', st
 
 
+@case
+def wave47_borrowed_outcomes():
+    r, d = check_counts(SPEC_DIR / 'Wave47BorrowedOutcomes.tla',
+                        {'status': 'ok', 'generated': 6, 'distinct': 6, 'depth': 6},
+                        ['--cfg', str(SPEC_DIR / 'Wave47BorrowedOutcomes.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
 if __name__ == '__main__':
     sys.exit(main())
 
