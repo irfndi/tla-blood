@@ -3639,6 +3639,13 @@ def wave52_record_set_symbolic():
                         ['--cfg', str(SPEC_DIR / 'Wave52RecordSetSymbolic.cfg')])
     assert r.returncode == 0, (r.returncode, d)
 
+@case
+def wave60_unchanged_alias():
+    r, d = check_counts(SPEC_DIR / 'Wave60UnchangedAlias.tla',
+                        {'status': 'ok', 'generated': 4, 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'Wave60UnchangedAlias.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
 if __name__ == '__main__':
     sys.exit(main())
 
