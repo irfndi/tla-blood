@@ -3809,7 +3809,7 @@ priv fn disjunction_plan_slots(m: view Module, plan: view Value, args: view Vec<
         .Some(v) => v,
         .None => return .None,
     }
-    let pairs = match pairs_view {
+    let pairs: view Vec<(Value, Value)> = match pairs_view {
         Value.Func(ps) => ps,
         _ => return .None,
     }
@@ -23756,27 +23756,10 @@ pub fn with_const_cache(move m: Module) -> Module {
 
 // ---- Compiled pure-expression plans ---------------------------------------
 
-pub enum EPlan {
-    Bool(bool)
-    Int(i64)
-    Str(str)
-    VarSlot(u64)
-    Local(u64)
-    Unary(UnOp, EPlan)
-    Binary(BinOp, EPlan, EPlan)
-    If(EPlan, EPlan, EPlan)
-    Field(EPlan, str)
-    Index(EPlan, EPlan)
-    Tuple(Vec<EPlan>)
-    SetEnum(Vec<EPlan>)
-    Record(Vec<(str, EPlan)>)
-    Quant(QuantKind, Vec<u64>, EPlan, EPlan)
-    Call(Vec<EPlan>, EPlan)
-}
-
 struct PlanCompileCtx {
     next_slot: u64 = 0
     budget: u64 = 0
+    named: Vec<str> = []
 }
 
 priv fn plan_compile_lookup(locals: view Vec<(str, u64)>, name: str) -> Option<u64> {
@@ -23830,10 +23813,80 @@ priv fn plan_compile_node(m: view Module, e: view Expr, locals: view Vec<(str, u
             .Some(_) => .Some(EPlan.Str(s.clone())),
             .None => .None,
         },
+        Expr.Prime(name) => {
+            if is_module_var(m, name) {
+                match var_slot_of(m, name) {
+                    .Some(slot) => .Some(EPlan.PrimeSlot(slot)),
+                    .None => .None,
+                }
+            } else {
+                .None
+            }
+        },
+        Expr.At => match plan_compile_lookup(locals, "@") {
+            .Some(slot) => .Some(EPlan.Local(slot)),
+            .None => .None,
+        },
+        Expr.Except(base, updates) => {
+            let bp = match plan_compile_node(m, base, locals, depth + 1, mut ctx, stack) {
+                .Some(p) => p,
+                .None => return .None,
+            }
+            let ups: Vec<PlanExceptUpdate> = []
+            for u in updates {
+                let pps: Vec<PlanExceptPath> = []
+                for pp in u.path {
+                    match pp {
+                        ExceptPath.Field(nm) => pps.push(PlanExceptPath.Field(nm.clone())),
+                        ExceptPath.Index(ke) => match plan_compile_node(m, ke, locals, depth + 1, mut ctx, stack) {
+                            .Some(kp) => pps.push(PlanExceptPath.Index(kp)),
+                            .None => return .None,
+                        },
+                    }
+                }
+                match plan_compile_node(m, u.value, locals, depth + 1, mut ctx, stack) {
+                    .Some(vp) => ups.push(PlanExceptUpdate { path: pps, value: vp }),
+                    .None => return .None,
+                }
+            }
+            .Some(EPlan.Except(bp, ups))
+        },
+        Expr.Let(defs, body) => {
+            let names: Vec<str> = []
+            for d in defs {
+                if d.1.len() > 0 || d.0.contains("!") { return .None }
+                names.push(d.0.clone())
+            }
+            for d in defs {
+                for nm in names.clone() {
+                    if expr_uses_name(d.2, nm) { return .None }
+                }
+            }
+            let def_plans: Vec<PlanLetDef> = []
+            let inner = locals.to_owned()
+            for d in defs {
+                match plan_compile_node(m, d.2, inner, depth + 1, mut ctx, stack) {
+                    .Some(vp) => {
+                        let slot = ctx.next_slot
+                        ctx.next_slot += 1
+                        def_plans.push(PlanLetDef { slot: slot, value: vp })
+                        inner.push((d.0.clone(), slot))
+                    },
+                    .None => return .None,
+                }
+            }
+            match plan_compile_node(m, body, inner, depth + 1, mut ctx, stack) {
+                .Some(bp) => .Some(EPlan.Let(def_plans, bp)),
+                .None => .None,
+            }
+        },
         Expr.Var(name) => {
             match plan_compile_lookup(locals, name) {
                 .Some(slot) => return .Some(EPlan.Local(slot)),
                 .None => (),
+            }
+            for nm in ctx.named {
+                if nm == name { return .Some(EPlan.NamedLocal(name.clone())) }
             }
             match var_slot_of(m, name) {
                 .Some(slot) => return .Some(EPlan.VarSlot(slot)),
@@ -23981,6 +24034,9 @@ priv fn plan_compile_node(m: view Module, e: view Expr, locals: view Vec<(str, u
                 return .Some(acc)
             }
             if plan_compile_lookup(locals, name) is .Some(_) { return .None }
+            for nm in ctx.named {
+                if nm == name { return .None }
+            }
             match find_with_arity_idx(m, name, args.len()) {
                 .Some(idx) => {
                     let d = m.defs[idx]
@@ -24001,11 +24057,23 @@ priv fn plan_compile_node(m: view Module, e: view Expr, locals: view Vec<(str, u
     }
 }
 
-pub fn compile_expr_plan(m: view Module, e: view Expr) -> Option<EPlan> {
+pub fn compile_expr_plan_named(m: view Module, e: view Expr, named: view Vec<str>) -> Option<EPlan> {
     let locals: Vec<(str, u64)> = []
     let stack: Vec<u64> = []
-    let ctx = PlanCompileCtx {}
+    let ctx = PlanCompileCtx { named: named.to_owned() }
     plan_compile_node(m, e, locals, 0, mut ctx, stack)
+}
+
+pub fn compile_expr_plan_locals(m: view Module, e: view Expr, locals: view Vec<(str, u64)>, next_slot: u64) -> Option<EPlan> {
+    let lcopy = locals.to_owned()
+    let stack: Vec<u64> = []
+    let ctx = PlanCompileCtx { next_slot: next_slot, budget: 0 }
+    plan_compile_node(m, e, lcopy, 0, mut ctx, stack)
+}
+
+pub fn compile_expr_plan(m: view Module, e: view Expr) -> Option<EPlan> {
+    let locals: Vec<(str, u64)> = []
+    compile_expr_plan_locals(m, e, locals, 0)
 }
 
 priv fn plan_chain_view(m: view Module, p: view EPlan, env: view Env, locals: view Vec<Value>, base: u64) -> Option<view Value> {
@@ -24036,6 +24104,111 @@ priv fn plan_chain_view(m: view Module, p: view EPlan, env: view Env, locals: vi
             .None => .None,
         },
         _ => .None,
+    }
+}
+
+priv enum PlanPathVal {
+    Field(str)
+    Index(Value)
+}
+
+priv fn plan_except_update(m: view Module, move base: Value, path: view Vec<PlanPathVal>, pi: u64, move newval: Value) -> Option<Value> {
+    if pi >= path.len() { return .Some(newval) }
+    match path[pi] {
+        PlanPathVal.Field(name) => match base {
+            Value.Rec(fields) => {
+                let mi: i64 = -1
+                for i in 0..fields.len() {
+                    if mi < 0 && rec_name_eq(m, fields[i].0, name) { mi = i.to_i64() }
+                }
+                if mi < 0 { return .Some(Value.Rec(fields)) }
+                let idx = mi.to_u64()
+                let old_v = std.mem.replace(mut fields[idx].1, Value.Int(0))
+                let new_v = plan_except_update(m, old_v, path, pi + 1, newval)?
+                fields[idx].1 = new_v
+                .Some(Value.Rec(fields))
+            },
+            Value.Func(pairs) => {
+                let key = mk_str_val(m, name.clone())
+                let mi: i64 = match bsearch_pairs(m, pairs, key) {
+                    .Some(idx) => idx,
+                    .None => {
+                        let lin: i64 = -1
+                        for i in 0..pairs.len() {
+                            if lin < 0 {
+                                if is_str_value(pairs[i].0) && str_val_text(m, pairs[i].0) == name { lin = i.to_i64() }
+                            }
+                        }
+                        lin
+                    },
+                }
+                if mi < 0 { return .Some(Value.Func(pairs)) }
+                let idx = mi.to_u64()
+                let old_v = std.mem.replace(mut pairs[idx].1, Value.Int(0))
+                let new_v = plan_except_update(m, old_v, path, pi + 1, newval)?
+                pairs[idx].1 = new_v
+                .Some(Value.Func(pairs))
+            },
+            _ => .None,
+        },
+        PlanPathVal.Index(key) => match base {
+            Value.Func(pairs) => {
+                let mi: i64 = match bsearch_pairs(m, pairs, key) {
+                    .Some(idx) => idx,
+                    .None => {
+                        let lin: i64 = -1
+                        for i in 0..pairs.len() {
+                            if lin < 0 && value_eq(m, pairs[i].0, key) { lin = i.to_i64() }
+                        }
+                        lin
+                    },
+                }
+                if mi < 0 { return .Some(Value.Func(pairs)) }
+                let idx = mi.to_u64()
+                let old_v = std.mem.replace(mut pairs[idx].1, Value.Int(0))
+                let new_v = plan_except_update(m, old_v, path, pi + 1, newval)?
+                pairs[idx].1 = new_v
+                .Some(Value.Func(pairs))
+            },
+            Value.Rec(fields) => if is_str_value(key) {
+                let name = str_val_text(m, key)
+                let mi: i64 = -1
+                for i in 0..fields.len() {
+                    if mi < 0 && rec_name_eq(m, fields[i].0, name) { mi = i.to_i64() }
+                }
+                if mi < 0 { return .Some(Value.Rec(fields)) }
+                let idx = mi.to_u64()
+                let old_v = std.mem.replace(mut fields[idx].1, Value.Int(0))
+                let new_v = plan_except_update(m, old_v, path, pi + 1, newval)?
+                fields[idx].1 = new_v
+                .Some(Value.Rec(fields))
+            } else { .None },
+            Value.Seq(items) => match key {
+                Value.Int(i) => {
+                    if i >= 1 && i <= items.len().to_i64() {
+                        let idx = (i - 1).to_u64()
+                        let old_v = std.mem.replace(mut items[idx], Value.Int(0))
+                        let new_v = plan_except_update(m, old_v, path, pi + 1, newval)?
+                        items[idx] = new_v
+                        .Some(Value.Seq(items))
+                    } else { .Some(Value.Seq(items)) }
+                },
+                _ => .Some(Value.Seq(items)),
+            },
+            Value.Tuple(items) => match key {
+                Value.Int(i) => {
+                    if i >= 1 && i <= items.len().to_i64() {
+                        let idx = (i - 1).to_u64()
+                        let old_v = std.mem.replace(mut items[idx], Value.Int(0))
+                        let new_v = plan_except_update(m, old_v, path, pi + 1, newval)?
+                        items[idx] = new_v
+                        .Some(Value.Tuple(items))
+                    } else { .Some(Value.Tuple(items)) }
+                },
+                _ => .Some(Value.Tuple(items)),
+            },
+            _ => .None,
+        },
     }
 }
 
@@ -24073,6 +24246,16 @@ priv fn plan_eval_node(m: view Module, p: view EPlan, env: view Env, locals: vie
         EPlan.Local(slot) => {
             let idx = base + slot
             if idx < locals.len() { .Some(VRef.Own(locals[idx].clone())) } else { .None }
+        },
+        EPlan.NamedLocal(name) => {
+            let n = env.locals.len()
+            let k = 0
+            while k < n {
+                let i = n - 1 - k
+                if env.locals[i].0 == name { return .Some(VRef.Ref(env.locals[i].1)) }
+                k += 1
+            }
+            .None
         },
         EPlan.Unary(op, inner) => match plan_eval_node(m, inner, env, locals, base) {
             .Some(iv) => match vref_view(iv) {
@@ -24401,6 +24584,54 @@ priv fn plan_eval_node(m: view Module, p: view EPlan, env: view Env, locals: vie
             }
             .Some(VRef.Own(Value.Bool(forall)))
         },
+        EPlan.PrimeSlot(slot) => match env_slot_read(m, env.next, slot) {
+            .Some(v) => .Some(VRef.Ref(v)),
+            .None => .None,
+        },
+        EPlan.Except(basep, updates) => {
+            let bv = match plan_eval_node(m, basep, env, locals, base) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let cur = vref_take(bv)
+            for u in updates {
+                let pathvals: Vec<PlanPathVal> = []
+                for pp in u.path {
+                    match pp {
+                        PlanExceptPath.Field(nm) => pathvals.push(PlanPathVal.Field(nm.clone())),
+                        PlanExceptPath.Index(kp) => match plan_eval_node(m, kp, env, locals, base) {
+                            .Some(kv) => pathvals.push(PlanPathVal.Index(vref_take(kv))),
+                            .None => return .None,
+                        },
+                    }
+                }
+                let nv = match plan_eval_node(m, u.value, env, locals, base) {
+                    .Some(v) => vref_take(v),
+                    .None => return .None,
+                }
+                cur = match plan_except_update(m, cur, pathvals, 0, nv) {
+                    .Some(v) => v,
+                    .None => return .None,
+                }
+            }
+            .Some(VRef.Own(cur))
+        },
+        EPlan.Let(defs, bodyp) => {
+            let nl = locals.to_owned()
+            for d in defs {
+                let v = match plan_eval_node(m, d.value, env, nl, base) {
+                    .Some(vr) => vref_take(vr),
+                    .None => return .None,
+                }
+                let idx = base + d.slot
+                while nl.len() <= idx { nl.push(Value.Bool(false)) }
+                nl[idx] = v
+            }
+            match plan_eval_node(m, bodyp, env, nl, base) {
+                .Some(vr) => .Some(VRef.Own(vref_take(vr))),
+                .None => .None,
+            }
+        },
         EPlan.Call(argps, bodyp) => {
             let argvals: Vec<Value> = []
             for ap in argps {
@@ -24425,10 +24656,14 @@ priv fn plan_eval_node(m: view Module, p: view EPlan, env: view Env, locals: vie
     }
 }
 
-pub fn eval_compiled_plan(m: view Module, p: view EPlan, env: view Env) -> Option<Value> {
-    let locals: Vec<Value> = []
+pub fn eval_compiled_plan_locals(m: view Module, p: view EPlan, env: view Env, locals: view Vec<Value>) -> Option<Value> {
     match plan_eval_node(m, p, env, locals, 0) {
         .Some(vr) => .Some(vref_take(vr)),
         .None => .None,
     }
+}
+
+pub fn eval_compiled_plan(m: view Module, p: view EPlan, env: view Env) -> Option<Value> {
+    let locals: Vec<Value> = []
+    eval_compiled_plan_locals(m, p, env, locals)
 }
