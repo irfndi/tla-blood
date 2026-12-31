@@ -7278,6 +7278,31 @@ priv fn module_def_is_user(m: view Module, name: str, arity: u64) -> bool {
     }
 }
 
+priv fn op_qual_special_field(field: str) -> bool {
+    return field == "TLCGet" || field == "TLCSet" || field == "TLCGetAndSet" || field == "TLCGetOrDefault" || field == "TLCCache"
+}
+
+priv fn op_qual_direct_name(m: view Module, head: view Expr, field: str, arity: u64) -> Option<str> {
+    match head {
+        Expr.Var(vn) => {
+            if op_qual_special_field(field.clone()) {
+                return .None
+            }
+            let qn = "${vn}!${field}"
+            match find_def_idx(m, qn.clone()) {
+                .Some(di) => {
+                    if di < m.defs.len() && m.defs[di].params.len() == arity {
+                        return .Some(qn)
+                    }
+                },
+                .None => (),
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
 priv fn eval_qualified_call(m: view Module, head: view Expr, field: str, args: view Vec<Expr>, move env: Env) -> Option<Vec<Outcome>> fails { EvalError } {
     let full = Expr.OpCall("!".clone(), [head.to_owned(), Expr.Str(field.clone())])
     match flatten_qual_call(full) {
@@ -7298,12 +7323,12 @@ priv fn eval_qualified_call(m: view Module, head: view Expr, field: str, args: v
             if std_alias && (field == "TLCGet" || field == "TLCSet" || field == "TLCGetAndSet" || field == "TLCGetOrDefault" || field == "TLCCache") {
                 return .Some(eval_op_call(m, field.clone(), all.clone(), move env)?)
             }
-            match m.find(name.clone()) {
-                .Some(d) => {
-                    if d.params.len() == all.len() {
+            match find_def_idx(m, name.clone()) {
+                .Some(di) => {
+                    if di < m.defs.len() && m.defs[di].params.len() == all.len() {
                         return .Some(eval_op_call(m, name.clone(), all, move env)?)
                     }
-                    if d.params.len() == 0 && all.len() > 0 {
+                    if di < m.defs.len() && m.defs[di].params.len() == 0 && all.len() > 0 {
                         let noargs: Vec<Expr> = []
                         let valo = eval_op_call(m, name.clone(), noargs, env.clone())?
                         let keys: Vec<Value> = []
@@ -9603,6 +9628,10 @@ priv fn eval_op_call(m: view Module, name: str, args: view Vec<Expr>, move env: 
         match args[1] {
             Expr.Str(field) => {
                 let noargs: Vec<Expr> = []
+                match op_qual_direct_name(m, args[0], field.clone(), 0) {
+                    .Some(qn) => return eval_op_call(m, qn, noargs, move env)?,
+                    .None => (),
+                }
                 match eval_qualified_call(m, args[0].clone(), field.clone(), noargs, env.clone())? {
                     .Some(outs) => return outs,
                     .None => (),
@@ -14469,9 +14498,15 @@ priv fn eval_apply(m: view Module, f: view Expr, args: view Vec<Expr>, move env:
         Expr.OpCall(nm, a) => {
             if nm == "!" && a.len() == 2 {
                 match a[1] {
-                    Expr.Str(field) => match eval_qualified_call(m, a[0].clone(), field.clone(), args.clone(), env.clone())? {
-                        .Some(outs) => return outs,
-                        .None => (),
+                    Expr.Str(field) => {
+                        match op_qual_direct_name(m, a[0], field.clone(), args.len()) {
+                            .Some(qn) => return eval_op_call(m, qn, args, move env)?,
+                            .None => (),
+                        }
+                        match eval_qualified_call(m, a[0].clone(), field.clone(), args.clone(), env.clone())? {
+                            .Some(outs) => return outs,
+                            .None => (),
+                        }
                     },
                     _ => (),
                 }
@@ -14495,9 +14530,9 @@ priv fn eval_apply(m: view Module, f: view Expr, args: view Vec<Expr>, move env:
                         match a[0].clone() {
                             Expr.OpCall(an, iargs) => {
                                 let joined = "${an}!${field}"
-                                match m.find(joined.clone()) {
-                                    .Some(d) => {
-                                        if d.params.len() == iargs.len() + args.len() {
+                                match find_def_idx(m, joined.clone()) {
+                                    .Some(di) => {
+                                        if di < m.defs.len() && m.defs[di].params.len() == iargs.len() + args.len() {
                                             let all: Vec<Expr> = []
                                             for ia in iargs.clone() { all.push(ia.clone()) }
                                             for i in 0..args.len() { all.push(args[i].clone()) }
@@ -14512,7 +14547,7 @@ priv fn eval_apply(m: view Module, f: view Expr, args: view Vec<Expr>, move env:
                         let full = Expr.Apply(Expr.OpCall("!".clone(), [a[0].clone(), Expr.Str(field.clone())]), args.to_owned())
                         match flatten_qual_call(full) {
                             .Some((base, all)) => {
-                                if m.find(base.clone()) is .Some(_) {
+                                if find_def_idx(m, base.clone()) is .Some(_) {
                                     return eval_op_call(m, base, all, move env)?
                                 }
                                 let first = one_segment(base.clone());
