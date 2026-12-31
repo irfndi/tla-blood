@@ -7,7 +7,7 @@ The same rules live in the repo at `AGENTS.md`, with procedures under `docs/skil
 - Repository: `irfndi/tla-blood`. Base branch is **`main`**. The GitHub default branch
   `feat/vertical-slice` is stale: open every PR with `--base main` and check
   `gh pr view <n> --json baseRefName`.
-- Blood toolchain: `export PATH="$HOME/.blood/bin:$PATH"` (v0.0.26). Build with
+- Blood toolchain: `export PATH="$HOME/.blood/bin:$PATH"` (v0.0.29). Build with
   `blood build tla_blood.main -o ./tla-blood`.
 - Verify before reporting: run `tools/verify.sh` (it does `blood check`, `blood test`, rebuilds
   `./tla-blood` and runs `python3 tools/e2e.py --binary ./tla-blood`). It must pass after your
