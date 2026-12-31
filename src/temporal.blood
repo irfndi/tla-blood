@@ -1633,9 +1633,189 @@ fn rewrite_unchanged_lets(m: Module, e: Expr, bound: Vec<str>, lets: Vec<(str, V
     }
 }
 
+fn action_sub_vars(m: Module, e: Expr, depth: u64) -> Option<Vec<str>> {
+    if depth > 12 { return .None }
+    match e.clone() {
+        Expr.Var(n) => {
+            if m.vars.contains(n.clone()) {
+                .Some([n])
+            } else {
+                match find_def_exact(m.clone(), n.clone(), 0) {
+                    .Some(d) => action_sub_vars(m, d.body, depth + 1),
+                    .None => .None,
+                }
+            }
+        },
+        Expr.Tuple(items) => {
+            let out: Vec<str> = []
+            let ok = true
+            for x in items {
+                match action_sub_vars(m.clone(), x.clone(), depth + 1) {
+                    .Some(vs) => { for v in vs { out.push(v.clone()) } },
+                    .None => { ok = false },
+                }
+            }
+            if ok { .Some(out) } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+fn action_sub_names(m: Module, names: Vec<str>, depth: u64) -> Option<Vec<Expr>> {
+    if depth > 12 { return .None }
+    let out: Vec<Expr> = []
+    let ok = true
+    for n in names {
+        if m.vars.contains(n.clone()) {
+            out.push(Expr.Var(n.clone()))
+        } else {
+            match find_def_exact(m.clone(), n.clone(), 0) {
+                .Some(d) => match action_sub_vars(m.clone(), d.body, depth + 1) {
+                    .Some(vs) => { for v in vs { out.push(Expr.Var(v.clone())) } },
+                    .None => { ok = false },
+                },
+                .None => { ok = false },
+            }
+        }
+    }
+    if ok { .Some(out) } else { .None }
+}
+
+fn expand_action_ops(m: Module, e: Expr, depth: u64) -> Expr {
+    if depth > 40 { return e.clone() }
+    match e.clone() {
+        Expr.ActionOp(inner, names) => {
+            let angle = inner is Expr.Tuple
+            let act = match inner.clone() {
+                Expr.Tuple(items) => {
+                    if items.len() == 1 {
+                        items[0].clone()
+                    } else if items.len() == 0 {
+                        Expr.Bool(true)
+                    } else {
+                        let acc = items[0].clone()
+                        for i in 1..items.len() {
+                            acc = Expr.Binary(BinOp.And, acc, items[i].clone())
+                        }
+                        acc
+                    }
+                },
+                _ => inner.clone(),
+            }
+            let act2 = expand_action_ops(m.clone(), act, depth + 1)
+            let inner2 = expand_action_ops(m.clone(), inner.clone(), depth + 1)
+            match action_sub_names(m.clone(), names.clone(), 0) {
+                .None => Expr.ActionOp(inner2, names.clone()),
+                .Some(vars) => {
+                    if angle && vars.len() == 0 { return Expr.Bool(false) }
+                    let unch = if vars.len() == 0 {
+                        Expr.Bool(true)
+                    } else if vars.len() == 1 {
+                        Expr.Unchanged(vars[0].clone())
+                    } else {
+                        Expr.Unchanged(Expr.Tuple(vars.clone()))
+                    }
+                    if angle {
+                        Expr.Binary(BinOp.And, act2, Expr.Unary(UnOp.Not, unch))
+                    } else {
+                        Expr.Binary(BinOp.Or, act2, unch)
+                    }
+                },
+            }
+        },
+        Expr.Binary(op, l, r) => Expr.Binary(op, expand_action_ops(m.clone(), l, depth + 1), expand_action_ops(m, r, depth + 1)),
+        Expr.Unary(op, x) => Expr.Unary(op, expand_action_ops(m, x, depth + 1)),
+        Expr.OpCall(n, args) => {
+            if n == "ENABLED" || n.starts_with("WF_") || n.starts_with("SF_") {
+                return e.clone()
+            }
+            let out: Vec<Expr> = []
+            for a in args { out.push(expand_action_ops(m.clone(), a, depth + 1)) }
+            Expr.OpCall(n.clone(), out)
+        },
+        Expr.Apply(f, args) => {
+            let out: Vec<Expr> = []
+            for a in args { out.push(expand_action_ops(m.clone(), a, depth + 1)) }
+            Expr.Apply(expand_action_ops(m, f, depth + 1), out)
+        },
+        Expr.Field(b, n) => Expr.Field(expand_action_ops(m, b, depth + 1), n.clone()),
+        Expr.If(c, a, b) => Expr.If(expand_action_ops(m.clone(), c, depth + 1), expand_action_ops(m.clone(), a, depth + 1), expand_action_ops(m, b, depth + 1)),
+        Expr.Tuple(items) | Expr.SetEnum(items) => {
+            let out: Vec<Expr> = []
+            for x in items { out.push(expand_action_ops(m.clone(), x, depth + 1)) }
+            if e is Expr.Tuple { Expr.Tuple(out) } else { Expr.SetEnum(out) }
+        },
+        Expr.Record(fs) | Expr.RecordSet(fs) => {
+            let out: Vec<(str, Expr)> = []
+            for f in fs { out.push((f.0.clone(), expand_action_ops(m.clone(), f.1.clone(), depth + 1))) }
+            if e is Expr.Record { Expr.Record(out) } else { Expr.RecordSet(out) }
+        },
+        Expr.Quant(kind, binders, body) => {
+            let b2: Vec<Binder> = []
+            for b in binders { b2.push(Binder { name: b.name.clone(), domain: expand_action_ops(m.clone(), b.domain, depth + 1) }) }
+            Expr.Quant(kind, b2, expand_action_ops(m, body, depth + 1))
+        },
+        Expr.SetFilter(binders, body) => {
+            let b2: Vec<Binder> = []
+            for b in binders { b2.push(Binder { name: b.name.clone(), domain: expand_action_ops(m.clone(), b.domain, depth + 1) }) }
+            Expr.SetFilter(b2, expand_action_ops(m, body, depth + 1))
+        },
+        Expr.SetMap(body, binders) => {
+            let b2: Vec<Binder> = []
+            for b in binders { b2.push(Binder { name: b.name.clone(), domain: expand_action_ops(m.clone(), b.domain, depth + 1) }) }
+            Expr.SetMap(expand_action_ops(m, body, depth + 1), b2)
+        },
+        Expr.FuncCtor(binders, body) => {
+            let b2: Vec<Binder> = []
+            for b in binders { b2.push(Binder { name: b.name.clone(), domain: expand_action_ops(m.clone(), b.domain, depth + 1) }) }
+            Expr.FuncCtor(b2, expand_action_ops(m, body, depth + 1))
+        },
+        Expr.Let(defs, body) => {
+            let nd: Vec<(str, Vec<str>, Expr)> = []
+            for d in defs { nd.push((d.0.clone(), d.1.clone(), expand_action_ops(m.clone(), d.2, depth + 1))) }
+            Expr.Let(nd, expand_action_ops(m, body, depth + 1))
+        },
+        Expr.Case(arms, def) => {
+            let na: Vec<(Expr, Expr)> = []
+            for a in arms { na.push((expand_action_ops(m.clone(), a.0, depth + 1), expand_action_ops(m.clone(), a.1, depth + 1))) }
+            let nd: Option<Expr> = match def {
+                .Some(d) => .Some(expand_action_ops(m.clone(), d, depth + 1)),
+                .None => .None,
+            }
+            Expr.Case(na, nd)
+        },
+        Expr.Except(base, updates) => {
+            let nu: Vec<ExceptUpdate> = []
+            for u in updates {
+                let path: Vec<ExceptPath> = []
+                for p in u.path {
+                    match p {
+                        ExceptPath.Index(ix) => path.push(ExceptPath.Index(expand_action_ops(m.clone(), ix, depth + 1))),
+                        ExceptPath.Field(f) => path.push(ExceptPath.Field(f.clone())),
+                    }
+                }
+                nu.push(ExceptUpdate { path, value: expand_action_ops(m.clone(), u.value, depth + 1) })
+            }
+            Expr.Except(expand_action_ops(m, base, depth + 1), nu)
+        },
+        Expr.Always(inner) => Expr.Always(expand_action_ops(m, inner, depth + 1)),
+        Expr.Eventually(inner) => Expr.Eventually(expand_action_ops(m, inner, depth + 1)),
+        Expr.PrimeExpr(inner) => Expr.PrimeExpr(expand_action_ops(m, inner, depth + 1)),
+        Expr.Lambda(params, body) => Expr.Lambda(params.clone(), expand_action_ops(m, body, depth + 1)),
+        Expr.Choose(binders, body) => {
+            let b2: Vec<Binder> = []
+            for b in binders { b2.push(Binder { name: b.name.clone(), domain: expand_action_ops(m.clone(), b.domain, depth + 1) }) }
+            Expr.Choose(b2, expand_action_ops(m, body, depth + 1))
+        },
+        Expr.ChooseAny(name, body) => Expr.ChooseAny(name.clone(), expand_action_ops(m, body, depth + 1)),
+        other => other,
+    }
+}
+
 fn make_ltl_leaf(m: Module, e: Expr, neg: bool, ctx: Ctx) -> LFormula {
     let expanded = expand_atom_defs(m, e, [], [], 0)
     let clean = expand_primed_defs(m, expanded, ctx.lets.clone(), 0)
+    let clean = expand_action_ops(m.clone(), clean, 0)
     let clean = rewrite_unchanged(m, clean, [], 0)
     let action = expr_has_action(clean.clone())
     LFormula.At(make_atom(m, clean, neg, action, ctx.locals, ctx.lets.clone()))
@@ -2419,7 +2599,7 @@ fn state_values_map(m: Module, st: view State) -> Vec<VarSlot> {
         if i < st.values.len() {
             out.push(VarSlot { value: st.values[i].clone(), bound: true })
         } else if i < st.ids.len() {
-            out.push(VarSlot { value: arena_value(m, st.ids[i]).to_owned(), bound: true })
+            out.push(VarSlot { aref: st.ids[i], bound: true })
         } else {
             out.push(VarSlot {})
         }
@@ -2459,7 +2639,7 @@ fn cached_state_values(m: view Module, st: view State, sid: u64, mut cache: Map<
     }
 }
 
-fn state_env_cached(m: view Module, st: view State, sid: u64, locals: Vec<(str, Value)>, mut cache: Map<u64, Vec<VarSlot>>) -> Env {
+fn state_env_cached(m: view Module, st: view State, sid: u64, locals: view Vec<(str, Value)>, mut cache: Map<u64, Vec<VarSlot>>) -> Env {
     if locals.len() == 0 && st.tlc.len() == 0 {
         return Env { vars: cached_state_values(m, st, sid, mut cache), next: [], locals: [], aliases: [], oplocals: [], tlc_cache: [] }
     }
@@ -2467,7 +2647,7 @@ fn state_env_cached(m: view Module, st: view State, sid: u64, locals: Vec<(str, 
     Env { vars: cached_state_values(m, st, sid, mut cache), next: [], locals: l, aliases: [], oplocals: [], tlc_cache: [] }
 }
 
-fn step_env_cached(m: view Module, s: view State, sid_s: u64, t: view State, sid_t: u64, locals: Vec<(str, Value)>, mut cache: Map<u64, Vec<VarSlot>>) -> Env {
+fn step_env_cached(m: view Module, s: view State, sid_s: u64, t: view State, sid_t: u64, locals: view Vec<(str, Value)>, mut cache: Map<u64, Vec<VarSlot>>) -> Env {
     let sv = cached_state_values(m, s, sid_s, mut cache)
     let tv = cached_state_values(m, t, sid_t, mut cache)
     if locals.len() == 0 && t.tlc.len() == 0 {
