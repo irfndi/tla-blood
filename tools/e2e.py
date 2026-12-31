@@ -3646,6 +3646,23 @@ def wave60_unchanged_alias():
                         ['--cfg', str(SPEC_DIR / 'Wave60UnchangedAlias.cfg')])
     assert r.returncode == 0, (r.returncode, d)
 
+@case
+def liveness_action_op_subscripts():
+    spec = SPEC_DIR / 'LivenessActionOp.tla'
+    r, d = check_counts(spec, {'status': 'liveness', 'name': 'Live', 'generated': 3, 'distinct': 2},
+                        ['--cfg', str(SPEC_DIR / 'LivenessActionOp.cfg')])
+    assert r.returncode == 13, (r.returncode, d)
+    r, d = check_counts(spec, {'status': 'liveness', 'name': 'Bad', 'generated': 3, 'distinct': 2},
+                        ['--cfg', str(SPEC_DIR / 'LivenessActionOpBad.cfg')])
+    assert r.returncode == 13, (r.returncode, d)
+    r, d = check_counts(spec, {'status': 'ok', 'generated': 3, 'distinct': 2},
+                        ['--cfg', str(SPEC_DIR / 'LivenessActionOpSquare.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(spec, {'status': 'ok', 'generated': 3, 'distinct': 2},
+                        ['--cfg', str(SPEC_DIR / 'LivenessActionOpNeg.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
 if __name__ == '__main__':
     sys.exit(main())
 
