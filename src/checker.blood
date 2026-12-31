@@ -222,8 +222,9 @@ priv fn hmix(a: u64, b: u64) -> u64 {
 @overflow(wrap)
 priv fn hash_str64(s: str) -> u64 {
     let h: u64 = 14695981039346656037u64
-    for c in s.chars() {
-        h = (h ^ c.to_u64()) * 1099511628211u64
+    let n = s.len()
+    for i in 0..n {
+        h = (h ^ s.byte(i).to_u64()) * 1099511628211u64
     }
     mix64(h)
 }
@@ -293,42 +294,38 @@ priv fn scan_state_value(m: view Module, v: view Value, check_enum: bool, mut sc
         },
         Value.Func(pairs) => {
             let seq_ok = true
-            let seq_acc = hmix(22u64, pairs.len())
+            let rec_ok = true
             for i in 0..pairs.len() {
                 match pairs[i].0 {
-                    Value.Int(k) => if k != (i + 1).to_i64() { seq_ok = false },
-                    _ => { seq_ok = false },
+                    Value.Int(k) => {
+                        rec_ok = false
+                        if k != (i + 1).to_i64() { seq_ok = false }
+                    },
+                    Value.Str(_) | Value.DynStr(_, _) => { seq_ok = false },
+                    _ => {
+                        seq_ok = false
+                        rec_ok = false
+                    },
                 }
-                if seq_ok {
+                if !seq_ok && !rec_ok { break }
+            }
+            if seq_ok {
+                let seq_acc = hmix(22u64, pairs.len())
+                for i in 0..pairs.len() {
                     if scan.has_lazy { return 0u64 }
                     seq_acc = hmix(seq_acc, scan_state_value(m, pairs[i].1, check_enum, mut scan))
                 }
-            }
-            if scan.has_lazy { return 0u64 }
-            if seq_ok {
                 seq_acc
             } else {
-                let rec_ok = true
-                for i in 0..pairs.len() {
-                    match pairs[i].0 {
-                        Value.Str(_) | Value.DynStr(_, _) => (),
-                        _ => { rec_ok = false },
-                    }
-                }
                 if rec_ok {
                     let a1: u64 = 0
                     let a2: u64 = 0
                     for pair in pairs {
                         if scan.has_lazy { return 0u64 }
-                        match pair.0 {
-                            Value.Str(_) | Value.DynStr(_, _) => {
-                                let h = hmix(hash_str64(str_text_v(m, pair.0)), scan_state_value(m, pair.1, check_enum, mut scan))
-                                let (n1, n2) = hash_unordered(a1, a2, h)
-                                a1 = n1
-                                a2 = n2
-                            },
-                            _ => (),
-                        }
+                        let h = hmix(hash_str64(str_text_v(m, pair.0)), scan_state_value(m, pair.1, check_enum, mut scan))
+                        let (n1, n2) = hash_unordered(a1, a2, h)
+                        a1 = n1
+                        a2 = n2
                     }
                     hmix(23u64, hmix(a1 * 4294967296u64 + a2, pairs.len()))
                 } else {
