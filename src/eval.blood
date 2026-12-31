@@ -15215,33 +15215,16 @@ priv fn eval_value_ro(m: view Module, e: view Expr, env: view Env, depth: u64) -
 }
 
 pub fn eval_value(m: view Module, e: view Expr, env: view Env) -> Value fails { EvalError, NotPure } {
-    let fast: Option<VRef> = eval_value_ro(m, e, env, 0)
-    match fast {
-        .Some(v) => vref_take(v),
-        .None => {
-            let cur = env.to_owned()
-            eval_value_walk(m, e, mut cur)?
-        },
-    }
+    let cur = env.to_owned()
+    eval_value_walk(m, e, mut cur)?
 }
 
 pub fn eval_value_owned(m: view Module, e: view Expr, move env: Env) -> Value fails { EvalError, NotPure } {
-    let fast: Option<VRef> = eval_value_ro(m, e, env, 0)
-    match fast {
-        .Some(v) => vref_take(v),
-        .None => {
-            let cur = env
-            eval_value_walk(m, e, mut cur)?
-        },
-    }
+    let cur = env
+    eval_value_walk(m, e, mut cur)?
 }
 
 pub fn eval_value_scoped(m: view Module, e: view Expr, mut env: Env) -> Value fails { EvalError, NotPure } {
-    let fast: Option<VRef> = eval_value_ro(m, e, env, 0)
-    match fast {
-        .Some(v) => return vref_take(v),
-        .None => (),
-    }
     let bl = env.locals.len()
     let bo = env.oplocals.len()
     let ba = env.aliases.len()
@@ -16098,6 +16081,13 @@ pub fn eval_value_walk(m: view Module, e: view Expr, mut env: Env) -> Value fail
             }
             make_rec(m, vals)
         },
+        Expr.Except(base, updates) => {
+            let v = eval_value_walk(m, base, mut env)?
+            for u in updates {
+                v = value_except_update(m, v, u.path, 0, u.value, mut env)?
+            }
+            v
+        },
         Expr.Quant(kind, binders, body) => eval_value_quant(m, kind, binders, 0, body, mut env)?,
         Expr.FuncSet(d, c) => {
             let dv = eval_value_walk(m, d, mut env)?
@@ -16217,6 +16207,122 @@ pub fn eval_value_walk(m: view Module, e: view Expr, mut env: Env) -> Value fail
             }
         },
         _ => fail NotPure {},
+    }
+}
+
+priv fn value_except_update(m: view Module, move base: Value, path: view Vec<ExceptPath>, pi: u64, value_expr: view Expr, mut env: Env) -> Value fails { EvalError, NotPure } {
+    if pi >= path.len() {
+        let bl = env.locals.len()
+        env.locals.push(("@", base))
+        let out = eval_value_walk(m, value_expr, mut env)?
+        env.locals.truncate(bl)
+        return out
+    }
+    let head = path[pi]
+    match head {
+        ExceptPath.Field(name) => match base {
+            Value.Rec(fields) => {
+                let mi: i64 = -1
+                for i in 0..fields.len() {
+                    if mi < 0 && rec_name_eq(m, fields[i].0, name) { mi = i.to_i64() }
+                }
+                if mi < 0 { return Value.Rec(fields) }
+                let idx = mi.to_u64()
+                let old_v = std.mem.replace(mut fields[idx].1, Value.Int(0))
+                let new_v = value_except_update(m, old_v, path, pi + 1, value_expr, mut env)?
+                fields[idx].1 = new_v
+                Value.Rec(fields)
+            },
+            Value.Func(pairs) => {
+                let key = mk_str_val(m, name.clone())
+                let mi: i64 = match bsearch_pairs(m, pairs, key) {
+                    .Some(idx) => idx,
+                    .None => {
+                        let lin: i64 = -1
+                        for i in 0..pairs.len() {
+                            if lin < 0 {
+                                if is_str_value(pairs[i].0) && str_val_text(m, pairs[i].0) == name { lin = i.to_i64() }
+                            }
+                        }
+                        lin
+                    },
+                }
+                if mi < 0 { return Value.Func(pairs) }
+                let idx = mi.to_u64()
+                let old_v = std.mem.replace(mut pairs[idx].1, Value.Int(0))
+                let new_v = value_except_update(m, old_v, path, pi + 1, value_expr, mut env)?
+                pairs[idx].1 = new_v
+                Value.Func(pairs)
+            },
+            _ => fail NotPure {},
+        },
+        ExceptPath.Index(key_expr) => {
+            let key = eval_value_walk(m, key_expr, mut env)?
+            match base {
+                Value.Func(pairs) => {
+                    let mi: i64 = match bsearch_pairs(m, pairs, key) {
+                        .Some(idx) => idx,
+                        .None => {
+                            let lin: i64 = -1
+                            for i in 0..pairs.len() {
+                                if lin < 0 && value_eq(m, pairs[i].0, key) { lin = i.to_i64() }
+                            }
+                            lin
+                        },
+                    }
+                    if mi < 0 { return Value.Func(pairs) }
+                    let idx = mi.to_u64()
+                    let old_v = std.mem.replace(mut pairs[idx].1, Value.Int(0))
+                    let new_v = value_except_update(m, old_v, path, pi + 1, value_expr, mut env)?
+                    pairs[idx].1 = new_v
+                    Value.Func(pairs)
+                },
+                Value.Rec(fields) => if is_str_value(key) {
+                    let name = str_val_text(m, key)
+                    let mi: i64 = -1
+                    for i in 0..fields.len() {
+                        if mi < 0 && rec_name_eq(m, fields[i].0, name) { mi = i.to_i64() }
+                    }
+                    if mi < 0 { return Value.Rec(fields) }
+                    let idx = mi.to_u64()
+                    let old_v = std.mem.replace(mut fields[idx].1, Value.Int(0))
+                    let new_v = value_except_update(m, old_v, path, pi + 1, value_expr, mut env)?
+                    fields[idx].1 = new_v
+                    Value.Rec(fields)
+                } else {
+                    fail EvalError { message: "record EXCEPT index must be a string" }
+                },
+                Value.Seq(items) => match key {
+                    Value.Int(i) => {
+                        if i >= 1 && i <= items.len().to_i64() {
+                            let idx = (i - 1).to_u64()
+                            let old_v = std.mem.replace(mut items[idx], Value.Int(0))
+                            let new_v = value_except_update(m, old_v, path, pi + 1, value_expr, mut env)?
+                            items[idx] = new_v
+                            Value.Seq(items)
+                        } else {
+                            Value.Seq(items)
+                        }
+                    },
+                    _ => Value.Seq(items),
+                },
+                Value.Tuple(items) => match key {
+                    Value.Int(i) => {
+                        if i >= 1 && i <= items.len().to_i64() {
+                            let idx = (i - 1).to_u64()
+                            let old_v = std.mem.replace(mut items[idx], Value.Int(0))
+                            let new_v = value_except_update(m, old_v, path, pi + 1, value_expr, mut env)?
+                            items[idx] = new_v
+                            Value.Tuple(items)
+                        } else {
+                            Value.Tuple(items)
+                        }
+                    },
+                    _ => Value.Tuple(items),
+                },
+                _ => fail NotPure {},
+            }
+        },
     }
 }
 

@@ -3625,6 +3625,13 @@ def wave52_eager_func_ctor_and_let_guards():
                         ['--cfg', str(SPEC_DIR / 'Wave52Eval.cfg')])
     assert r.returncode == 0, (r.returncode, d)
 
+@case
+def wave52_value_walk_except():
+    r, d = check_counts(SPEC_DIR / 'Wave52ValueExcept.tla',
+                        {'status': 'ok', 'generated': 2, 'distinct': 2, 'depth': 2},
+                        ['--cfg', str(SPEC_DIR / 'Wave52ValueExcept.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
 if __name__ == '__main__':
     sys.exit(main())
 
