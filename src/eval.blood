@@ -1210,7 +1210,13 @@ priv fn expr_uses_name_in_env(e: view Expr, env: view Env, names: view Vec<str>)
 }
 
 priv fn bool_uses_local(e: view Env, expr: view Expr) -> bool {
-    if e.locals.len() == 0 && e.oplocals.len() == 0 { return false }
+    let any = e.oplocals.len() > 0
+    if !any {
+        for l in e.locals {
+            if !l.0.starts_with("__") { any = true }
+        }
+    }
+    if !any { return false }
     let none: Vec<str> = []
     expr_uses_name_in_env(expr, e, none)
 }
@@ -1437,7 +1443,7 @@ priv fn fast_operand_view(m: view Module, env: view Env, e: view Expr) -> Option
     match e {
         Expr.Var(name) => fast_lookup_var_view(m, env, name),
         Expr.Prime(name) => {
-            let real = canonical_name(env, resolve_prime_env(m, env, name))
+            let real = resolved_name(m, env, name)
             env_next_view(m, env, real)
         },
         Expr.Field(base, name) => match fast_operand_view(m, env, base) {
@@ -4003,7 +4009,7 @@ priv fn eval_expr_slow(m: view Module, e: view Expr, move env: Env) -> Vec<Outco
         },
         Expr.Var(name) => eval_var(m, name, move env)?,
         Expr.Prime(name) => {
-            let real = canonical_name(env, resolve_prime_env(m, env, name.clone()))
+            let real = resolved_name(m, env, name)
             if is_module_var(m, real.clone()) || env_has_next(m, env, real) {
                 match env_next_arena_id(m, env, real) {
                     .Some(id) => {
@@ -7737,7 +7743,7 @@ priv fn expr_arg_is_unbound(m: view Module, env: view Env, e: view Expr) -> bool
     match e {
         Expr.Var(n) => is_unbound_var(m, env, n) && find_with_arity_idx(m, n, 0) is .None,
         Expr.Prime(n) => {
-            let real = canonical_name(env, resolve_prime_env(m, env, n.clone()));
+            let real = resolved_name(m, env, n);
             !env_has_next(m, env, real)
         },
         Expr.Field(b, _) => expr_arg_is_unbound(m, env, b),
@@ -8033,7 +8039,7 @@ priv fn simple_arg_value(m: view Module, env: view Env, a: view Expr) -> Option<
         Expr.Str(st) => .Some(mk_str_val(m, st.clone())),
         Expr.Var(n) => fast_lookup_var(m, env, n),
         Expr.Prime(n) => {
-            let real = canonical_name(env, resolve_prime_env(m, env, n))
+            let real = resolved_name(m, env, n)
             env_next_get(m, env, real)
         },
         Expr.Tuple(items) => {
@@ -13140,7 +13146,7 @@ priv fn eval_single_var(m: view Module, name: str, move env: Env) -> Outcome fai
 }
 
 priv fn eval_single_prime(m: view Module, name: str, move env: Env) -> Outcome fails { EvalError } {
-    let nm = canonical_name(env, resolve_prime_env(m, env, name))
+    let nm = resolved_name(m, env, name)
     if is_module_var(m, nm) || env_has_next(m, env, nm) {
         match env_next_arena_id(m, env, nm) {
             .Some(id) => {
@@ -13871,6 +13877,26 @@ pub fn expr_uses_prime(m: view Module, e: view Expr, depth: u64) -> bool {
             false
         },
     }
+}
+
+priv fn resolved_name(m: view Module, env: view Env, name: str) -> str {
+    if env.aliases.len() == 0 {
+        let aliased = match m.index.lookup(name) {
+            .Some(i) => if m.defs[i].params.len() == 0 {
+                match m.defs[i].body {
+                    Expr.Var(v) => is_module_var(m, v.clone()),
+                    _ => false,
+                }
+            } else {
+                false
+            },
+            .None => false,
+        }
+        if !aliased && (env.oplocals.len() == 0 || op_local_view(env, name) is .None) {
+            return name.clone()
+        }
+    }
+    canonical_name(env, resolve_prime_env(m, env, name))
 }
 
 priv fn resolve_prime_env(m: view Module, env: view Env, name: str) -> str {
@@ -16283,7 +16309,7 @@ priv fn fast_operand_value(m: view Module, env: view Env, e: view Expr) -> Optio
         },
         Expr.Var(name) => fast_lookup_var(m, env, name),
         Expr.Prime(name) => {
-            let real = canonical_name(env, resolve_prime_env(m, env, name))
+            let real = resolved_name(m, env, name)
             env_next_get(m, env, real)
         },
         Expr.Field(base, name) => {
@@ -16813,7 +16839,7 @@ priv fn eval_binary(m: view Module, op: BinOp, left: view Expr, right: view Expr
     if op is .Eq {
         match left {
             Expr.Prime(pname) => {
-                let target = canonical_name(env, resolve_prime_env(m, env, pname.clone()))
+                let target = resolved_name(m, env, pname)
                 match right {
                     Expr.Var(rn) => {
                         if env_next_view(m, env, target.clone()) is .None {
@@ -16978,7 +17004,7 @@ priv fn eval_binary_subseteq(m: view Module, left: view Expr, right: view Expr, 
     let bind_kind = match left_dl.clone() {
         Expr.Var(name) => if is_unbound_var(m, env, name.clone()) { 1u64 } else { 0u64 },
         Expr.Prime(name) => {
-            let real = canonical_name(env, resolve_prime_env(m, env, name.clone()))
+            let real = resolved_name(m, env, name)
             if !env_has_next(m, env, real) { 2u64 } else { 0u64 }
         },
         _ => 0u64,
@@ -17015,7 +17041,7 @@ priv fn eval_binary_subseteq(m: view Module, left: view Expr, right: view Expr, 
                 },
                 _ => {
                     let name = match left_dl.clone() { Expr.Prime(n) => n, _ => "" }
-                    let real = canonical_name(ro.env, resolve_prime_env(m, ro.env, name))
+                    let real = resolved_name(m, ro.env, name)
                     let e2 = env_set_next(m, ro.env.clone(), real.clone(), sv)
                     outs.push(Outcome { value: VRef.Own(Value.Bool(true)), env: e2 })
                 },
@@ -17756,7 +17782,7 @@ priv fn eval_eq(m: view Module, left0: view Expr, right0: view Expr, move env: E
     }
     match left {
         Expr.Prime(pname) => {
-            let target = canonical_name(env, resolve_prime_env(m, env, pname.clone()))
+            let target = resolved_name(m, env, pname)
             let ro = eval_single(m, right, move env)?
             {
                 let bn = bind_next(m, ro.env, target, vref_take(ro.value))?
@@ -17778,7 +17804,7 @@ priv fn eval_eq(m: view Module, left0: view Expr, right0: view Expr, move env: E
     }
     match right {
         Expr.Prime(pname) => {
-            let target = canonical_name(env, resolve_prime_env(m, env, pname.clone()))
+            let target = resolved_name(m, env, pname)
             let lo = eval_single(m, left, move env)?
             {
                 let bn = bind_next(m, lo.env, target, vref_take(lo.value))?
@@ -17804,7 +17830,7 @@ priv fn eval_eq(m: view Module, left0: view Expr, right0: view Expr, move env: E
     let right = normalize_prime_expr(m, deref_def_expr(m, expand_identity(m, right), 0))
     match prime_of(left) {
         .Some(pn) => {
-            let target = canonical_name(env, resolve_prime_env(m, env, pn.clone()))
+            let target = resolved_name(m, env, pn)
             match right {
                 Expr.Var(rn) => {
                     if env_next_view(m, env, target.clone()) is .None {
@@ -17842,7 +17868,7 @@ priv fn eval_eq(m: view Module, left0: view Expr, right0: view Expr, move env: E
     }
     match prime_of(right) {
         .Some(pn2) => {
-            let target = canonical_name(env, resolve_prime_env(m, env, pn2.clone()))
+            let target = resolved_name(m, env, pn2)
             let lo = eval_single(m, left, move env)?
             {
                 let bn = bind_next(m, lo.env, target, vref_take(lo.value))?
@@ -18138,7 +18164,7 @@ priv fn eval_in(m: view Module, left: view Expr, right: view Expr, move env: Env
         Expr.Binary(BinOp.Range, rlo, rhi) => {
             let bind_left = match left {
                 Expr.Prime(pn) => {
-                    let real = canonical_name(env, resolve_prime_env(m, env, pn))
+                    let real = resolved_name(m, env, pn)
                     !env_has_next(m, env, real)
                 },
                 Expr.Var(vn) => is_unbound_var(m, env, vn),
@@ -18195,7 +18221,7 @@ priv fn eval_in(m: view Module, left: view Expr, right: view Expr, move env: Env
         Expr.Var(_) | Expr.SetEnum(_) => {
             let binds = match left {
                 Expr.Prime(pn) => {
-                    let real = canonical_name(env, resolve_prime_env(m, env, pn))
+                    let real = resolved_name(m, env, pn)
                     !env_has_next(m, env, real)
                 },
                 Expr.Var(vn) => if m.index.lookup(vn) is .Some(_) { true } else { is_unbound_var(m, env, vn) },
@@ -18226,7 +18252,7 @@ priv fn eval_in(m: view Module, left: view Expr, right: view Expr, move env: Env
     let ro = eval_single(m, right, move env)?
     let must_bind = match left_dl {
         Expr.Prime(name) => {
-            let real = canonical_name(ro.env, resolve_prime_env(m, ro.env, name.clone()))
+            let real = resolved_name(m, ro.env, name)
             !env_has_next(m, ro.env, real)
         },
         Expr.Var(name) => is_unbound_var(m, ro.env, name.clone()),
@@ -18269,7 +18295,7 @@ priv fn eval_in(m: view Module, left: view Expr, right: view Expr, move env: Env
         let dl = left_dl
         match dl {
             Expr.Prime(name) => {
-                let real = canonical_name(ro.env, resolve_prime_env(m, ro.env, name))
+                let real = resolved_name(m, ro.env, name)
                 if env_has_next(m, ro.env, real) {
                     let lo = eval_single(m, left, ro.env)?
                     let inside = contains_value(m, items, vref_take(lo.value))?
@@ -20322,7 +20348,7 @@ priv fn target_binds_unbound(m: view Module, env: Env, e: view Expr) -> bool {
     match e {
         Expr.Var(n) => is_unbound_var(m, env, n.clone()),
         Expr.Prime(n) => {
-            let real = canonical_name(env, resolve_prime_env(m, env, n))
+            let real = resolved_name(m, env, n)
             !env_has_next(m, env, real) && !is_module_var(m, n.clone())
         },
         _ => false,
@@ -20335,7 +20361,7 @@ priv fn expr_may_assign_unbound(m: view Module, env: Env, e: view Expr, depth: u
         Expr.Int(_) | Expr.Bool(_) | Expr.Str(_) | Expr.At => false,
         Expr.Var(n) => is_unbound_var(m, env, n.clone()),
         Expr.Prime(n) => {
-            let real = canonical_name(env, resolve_prime_env(m, env, n))
+            let real = resolved_name(m, env, n)
             !env_has_next(m, env, real) && !is_module_var(m, n.clone())
         },
         Expr.Unary(_, x) => expr_may_assign_unbound(m, env, x, depth + 1),
