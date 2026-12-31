@@ -5662,11 +5662,17 @@ priv fn member_in_expr_depth(m: view Module, needle: view Value, right: view Exp
             if !value_has_lazy(needle) && !is_set_like_v(needle) {
                 let hit = false
                 let all_fast = true
+                let needle_is_str = is_str_value(needle)
+                let needle_str: view str = match needle {
+                    Value.Str(t) => tok_text_v(m, t),
+                    Value.DynStr(_, s) => s,
+                    _ => "",
+                }
                 for item in items {
                     match item {
                         Expr.Int(n) => match needle { Value.Int(x) => if x == n { hit = true }, _ => () },
                         Expr.Bool(b) => match needle { Value.Bool(x) => if x == b { hit = true }, _ => () },
-                        Expr.Str(st) => if is_str_value(needle) && str_val_text(m, needle) == st { hit = true },
+                        Expr.Str(st) => if needle_is_str && needle_str == st { hit = true },
                         _ => match fast_operand_view(m, env, item) {
                             .Some(v) => {
                                 if value_has_lazy(v) {
@@ -6448,6 +6454,23 @@ priv fn set_member_int_fast(elem: view Value, items: view Vec<Value>) -> Option<
     .Some(false)
 }
 
+priv fn set_member_str_fast(m: view Module, elem: view Value, items: view Vec<Value>) -> Option<bool> {
+    let es: view str = match elem {
+        Value.Str(t) => tok_text_v(m, t),
+        Value.DynStr(_, s) => s,
+        _ => return .None,
+    }
+    let hit = false
+    for i in 0..items.len() {
+        match items[i] {
+            Value.Str(t) => if tok_text_v(m, t) == es { hit = true },
+            Value.DynStr(_, s) => if s == es { hit = true },
+            _ => return .None,
+        }
+    }
+    .Some(hit)
+}
+
 priv fn set_member(m: view Module, elem: view Value, setv: view Value) -> bool fails { EvalError } {
     match setv {
         Value.Set(items) => {
@@ -6456,6 +6479,10 @@ priv fn set_member(m: view Module, elem: view Value, setv: view Value) -> bool f
                 .None => (),
             }
             match set_member_int_fast(elem, items) {
+                .Some(r) => return r,
+                .None => (),
+            }
+            match set_member_str_fast(m, elem, items) {
                 .Some(r) => return r,
                 .None => (),
             }
