@@ -2925,15 +2925,47 @@ fn collect_spec_temporal_conjuncts(m: Module, body: Expr, out: Vec<Expr>, depth:
 fn state_values_map(m: Module, st: view State) -> Vec<VarSlot> {
     let out: Vec<VarSlot> = []
     for i in 0..m.vars.len() {
-        if i < st.values.len() {
-            out.push(VarSlot { value: st.values[i].clone(), bound: true })
-        } else if i < st.ids.len() {
+        if i < st.ids.len() {
             out.push(VarSlot { aref: st.ids[i], bound: true })
+        } else if i < st.values.len() {
+            out.push(VarSlot { value: st.values[i].clone(), bound: true })
         } else {
             out.push(VarSlot {})
         }
     }
     out
+}
+
+fn intern_state_slots(mut m: Module, st: view State) -> Vec<VarSlot> fails { EvalError } {
+    let out: Vec<VarSlot> = []
+    for i in 0..m.vars.len() {
+        if i < st.ids.len() {
+            out.push(VarSlot { aref: st.ids[i], bound: true })
+        } else if i < st.values.len() {
+            let sc = StateScan {}
+            let h = scan_state_value(m, st.values[i], true, mut sc)
+            if sc.has_lazy || sc.err.len() > 0 {
+                out.push(VarSlot { value: st.values[i].clone(), bound: true })
+            } else {
+                let id = arena_intern(mut m, st.values[i].clone(), h, sc.has_tok)
+                out.push(VarSlot { aref: id, bound: true })
+            }
+        } else {
+            out.push(VarSlot {})
+        }
+    }
+    out
+}
+
+fn seed_state_value_cache(mut m: Module, graph: view StateGraph) -> Map<u64, Vec<VarSlot>> fails { EvalError } {
+    let cache: Map<u64, Vec<VarSlot>> = Map.new()
+    for sid in 0..graph.states.len() {
+        if graph.states[sid].ids.len() == 0 && graph.states[sid].values.len() > 0 {
+            let slots = intern_state_slots(mut m, graph.states[sid])?
+            cache.insert(sid, slots)
+        }
+    }
+    cache
 }
 
 fn append_env_locals(locals: view Vec<(str, Value)>, tlc: view Vec<(str, Value)>) -> Vec<(str, Value)> {
@@ -2958,7 +2990,14 @@ fn step_env(m: Module, s: view State, t: view State, locals: Vec<(str, Value)>) 
 }
 
 fn cached_state_values(m: view Module, st: view State, sid: u64, mut cache: Map<u64, Vec<VarSlot>>) -> Vec<VarSlot> {
-    state_values_map(m.clone(), st)
+    match cache.lookup(sid) {
+        .Some(mp) => mp,
+        .None => {
+            let mp = state_values_map(m.clone(), st)
+            cache.insert(sid, mp.clone())
+            mp
+        },
+    }
 }
 
 fn state_env_cached(m: view Module, st: view State, sid: u64, locals: view Vec<(str, Value)>, mut cache: Map<u64, Vec<VarSlot>>) -> Env {
@@ -4995,7 +5034,7 @@ pub fn check_temporal_properties(m: Module, graph: view StateGraph, properties: 
     let extras: Vec<Expr> = []
     let prop_scache: LitCache = LitCache {}
     let prop_acache: LitCache = LitCache {}
-    let prop_ecache: Map<u64, Vec<VarSlot>> = Map.new()
+    let prop_ecache: Map<u64, Vec<VarSlot>> = seed_state_value_cache(mut m, graph)?
     for f in fairness {
         if f.extra {
             extras.push(f.raw.clone())
