@@ -4215,15 +4215,152 @@ pub fn prepare_live_monitor(m: Module, first_state: State, req: LiveReq) -> Live
     LiveMonitor { tasks, fair, product_limit: req.product_limit, active: tasks.len() > 0, next_expanded: 512u64 }
 }
 
+priv fn view_edge_graph(g: view StateGraph) -> StateGraph {
+    StateGraph {
+        states: g.states.clone(),
+        edges: g.edges.clone(),
+        inits: g.inits.clone(),
+        limit_hit: g.limit_hit,
+        generated: g.generated,
+        edge_states: [],
+        reps: g.reps.clone(),
+        real_self: g.real_self.clone(),
+        view_merged: g.view_merged,
+        sym_used: g.sym_used,
+    }
+}
+
 pub fn live_check_partial(m: Module, mon: view LiveMonitor, sub: view StateGraph, live_cutoff: u64, mut s_cache: LitCache, mut a_cache: LitCache, mut ecache: Map<u64, Vec<VarSlot>>) -> Option<LiveHit> fails { EvalError } {
     if !mon.active { return .None }
-    for t in mon.tasks.clone() {
+    let tasks = mon.tasks.clone()
+    for ti in 0..tasks.len() {
+        let t = tasks[ti]
         let res = check_ltl(m, sub, t.phi.clone(), t.untils.clone(), mon.fair.clone(), t.gfs.clone(), mon.product_limit, t.rep_state, mut s_cache, mut a_cache, mut ecache, live_cutoff)?
         if res.violated {
+            if ti > 0 && sub.view_merged {
+                let vg = view_edge_graph(sub)
+                for j in 0..ti {
+                    let tj = tasks[j]
+                    let sc0: LitCache = LitCache {}
+                    let ac0: LitCache = LitCache {}
+                    let ec0: Map<u64, Vec<VarSlot>> = Map.new()
+                    let r2 = check_ltl(m, vg, tj.phi.clone(), tj.untils.clone(), mon.fair.clone(), tj.gfs.clone(), mon.product_limit, tj.rep_state, mut sc0, mut ac0, mut ec0, live_cutoff)?
+                    if r2.violated {
+                        return .Some(LiveHit { name: tj.name.clone(), trace_ids: r2.trace_ids.clone(), loop_to: r2.loop_to, message: r2.message.clone() })
+                    }
+                }
+            }
             return .Some(LiveHit { name: t.name.clone(), trace_ids: res.trace_ids.clone(), loop_to: res.loop_to, message: res.message.clone() })
         }
     }
     .None
+}
+
+priv fn check_property_on_graph(m: Module, graph: view StateGraph, pname: str, pexpr: Expr, extras: Vec<Expr>, fair: Vec<FairnessObligation>, product_limit: u64, mut prop_scache: LitCache, mut prop_acache: LitCache, mut prop_ecache: Map<u64, Vec<VarSlot>>) -> CheckResult fails { EvalError } {
+    let rep_env = if graph.states.len() > 0 {
+        state_env(m, graph.states[0].clone(), [])
+    } else {
+        Env.new()
+    }
+    let conjs = split_conjuncts(m, pexpr, [], 0)
+    let temporal_conjs: Vec<Expr> = []
+    let state_conjs: Vec<Expr> = []
+    for c in conjs.clone() {
+        if expr_is_temporal(m, c.clone(), 0) {
+            temporal_conjs.push(c.clone())
+        } else {
+            state_conjs.push(c.clone())
+        }
+    }
+    let active_conjs = if temporal_conjs.len() > 0 && state_conjs.len() > 0 {
+        for sc in state_conjs.clone() {
+            for s0 in graph.inits.clone() {
+                let env0 = state_env(m, graph.states[s0].clone(), [])
+                let expanded = expand_atom_defs(m, sc.clone(), [], [], 0)
+                let holds = try {
+                    eval_truth(m, expanded, env0)?
+                } catch {
+                    EvalError { .. } => true,
+                }
+                if !holds {
+                    let trace: Vec<State> = [graph.states[s0].clone()]
+                    return CheckResult {
+                        status: Status.Liveness,
+                        invariant: pname.clone(),
+                        message: "Temporal property violated",
+                        generated: graph.generated,
+                        distinct: graph.states.len(),
+                        queue: 0,
+                        depth: 1,
+                        trace,
+                        loop_to: .Some(0u64),
+                    }
+                }
+            }
+        }
+        temporal_conjs
+    } else {
+        conjs
+    }
+    for conj in active_conjs {
+        let ctx = Ctx { locals: [], lets: [], env: rep_env.clone() }
+        let acc = to_ltl(m, conj, true, ctx.clone(), 0)?
+        for ex in extras.clone() {
+            let ef = to_ltl(m, ex, false, ctx.clone(), 0)?
+            acc = LFormula.And(ef, acc)
+        }
+        let phi = acc
+        let (phi2, gfs) = pull_gf(phi.clone(), [])
+        let untils = collect_untils(phi2.clone(), [])
+        let rep_state = match conj.clone() {
+            Expr.Always(inner) => match inner.clone() {
+                Expr.Eventually(b) => !expr_is_temporal(m, b.clone(), 0),
+                _ => false,
+            },
+            _ => false,
+        }
+        let res = check_ltl(m, graph, phi2, untils, fair.clone(), gfs, product_limit, rep_state, mut prop_scache, mut prop_acache, mut prop_ecache, 0u64)?
+        if res.incomplete {
+            return CheckResult {
+                status: Status.Incomplete,
+                invariant: "",
+                message: "Reached liveness product limit",
+                generated: graph.generated,
+                distinct: graph.states.len(),
+                queue: 0,
+                depth: 0,
+                trace: [],
+            }
+        }
+        if res.violated {
+            let trace: Vec<State> = []
+            for id in res.trace_ids {
+                trace.push(graph.states[id].clone())
+            }
+            let depth = trace.len()
+            return CheckResult {
+                status: Status.Liveness,
+                invariant: pname.clone(),
+                message: res.message,
+                generated: graph.generated,
+                distinct: graph.states.len(),
+                queue: 0,
+                depth,
+                trace,
+                loop_to: res.loop_to,
+            }
+        }
+    }
+    CheckResult {
+        status: Status.Ok,
+        invariant: "",
+        message: "",
+        generated: graph.generated,
+        distinct: graph.states.len(),
+        queue: 0,
+        depth: 0,
+        trace: [],
+    }
 }
 
 pub fn check_temporal_properties(m: Module, graph: view StateGraph, properties: Vec<(str, Expr)>, fairness: Vec<FairnessObligation>, product_limit: u64) -> CheckResult fails { EvalError } {
@@ -4240,11 +4377,6 @@ pub fn check_temporal_properties(m: Module, graph: view StateGraph, properties: 
             trace: [],
         }
     }
-    let rep_env = if graph.states.len() > 0 {
-        state_env(m, graph.states[0].clone(), [])
-    } else {
-        Env.new()
-    }
     let fair: Vec<FairnessObligation> = []
     let extras: Vec<Expr> = []
     let prop_scache: LitCache = LitCache {}
@@ -4257,97 +4389,40 @@ pub fn check_temporal_properties(m: Module, graph: view StateGraph, properties: 
             fair.push(f.clone())
         }
     }
-    for pair in properties {
+    let total_props = properties.len()
+    for pi in 0..total_props {
+        let pair = properties[pi].clone()
         let pname = pair.0.clone()
         let pexpr = pair.1.clone()
-        let conjs = split_conjuncts(m, pexpr, [], 0)
-        let temporal_conjs: Vec<Expr> = []
-        let state_conjs: Vec<Expr> = []
-        for c in conjs.clone() {
-            if expr_is_temporal(m, c.clone(), 0) {
-                temporal_conjs.push(c.clone())
-            } else {
-                state_conjs.push(c.clone())
-            }
+        let res = check_property_on_graph(m, graph, pname.clone(), pexpr, extras.clone(), fair.clone(), product_limit, mut prop_scache, mut prop_acache, mut prop_ecache)?
+        if res.status is .Incomplete {
+            return res
         }
-        let active_conjs = if temporal_conjs.len() > 0 && state_conjs.len() > 0 {
-            for sc in state_conjs.clone() {
-                for s0 in graph.inits.clone() {
-                    let env0 = state_env(m, graph.states[s0].clone(), [])
-                    let expanded = expand_atom_defs(m, sc.clone(), [], [], 0)
-                    let holds = try {
-                        eval_truth(m, expanded, env0)?
-                    } catch {
-                        EvalError { .. } => true,
-                    }
-                    if !holds {
-                        let trace: Vec<State> = [graph.states[s0].clone()]
+        if res.status is .Liveness {
+            if pi > 0 && total_props > 1 && graph.view_merged {
+                let vg = view_edge_graph(graph)
+                for j in 0..pi {
+                    let earlier = properties[j].clone()
+                    let sc0: LitCache = LitCache {}
+                    let ac0: LitCache = LitCache {}
+                    let ec0: Map<u64, Vec<VarSlot>> = Map.new()
+                    let r2 = check_property_on_graph(m, vg, earlier.0.clone(), earlier.1.clone(), extras.clone(), fair.clone(), product_limit, mut sc0, mut ac0, mut ec0)?
+                    if r2.status is .Liveness {
                         return CheckResult {
                             status: Status.Liveness,
-                            invariant: pname.clone(),
-                            message: "Temporal property violated",
+                            invariant: r2.invariant,
+                            message: r2.message,
                             generated: graph.generated,
                             distinct: graph.states.len(),
                             queue: 0,
-                            depth: 1,
-                            trace,
-                            loop_to: .Some(0u64),
+                            depth: r2.depth,
+                            trace: r2.trace,
+                            loop_to: r2.loop_to,
                         }
                     }
                 }
             }
-            temporal_conjs
-        } else {
-            conjs
-        }
-        for conj in active_conjs {
-            let ctx = Ctx { locals: [], lets: [], env: rep_env.clone() }
-            let acc = to_ltl(m, conj, true, ctx.clone(), 0)?
-            for ex in extras.clone() {
-                let ef = to_ltl(m, ex, false, ctx.clone(), 0)?
-                acc = LFormula.And(ef, acc)
-            }
-            let phi = acc
-            let (phi2, gfs) = pull_gf(phi.clone(), [])
-            let untils = collect_untils(phi2.clone(), [])
-            let rep_state = match conj.clone() {
-                Expr.Always(inner) => match inner.clone() {
-                    Expr.Eventually(b) => !expr_is_temporal(m, b.clone(), 0),
-                    _ => false,
-                },
-                _ => false,
-            }
-            let res = check_ltl(m, graph, phi2, untils, fair.clone(), gfs, product_limit, rep_state, mut prop_scache, mut prop_acache, mut prop_ecache, 0u64)?
-            if res.incomplete {
-                return CheckResult {
-                    status: Status.Incomplete,
-                    invariant: "",
-                    message: "Reached liveness product limit",
-                    generated: graph.generated,
-                    distinct: graph.states.len(),
-                    queue: 0,
-                    depth: 0,
-                    trace: [],
-                }
-            }
-            if res.violated {
-                let trace: Vec<State> = []
-                for id in res.trace_ids {
-                    trace.push(graph.states[id].clone())
-                }
-                let depth = trace.len()
-                return CheckResult {
-                    status: Status.Liveness,
-                    invariant: pname.clone(),
-                    message: res.message,
-                    generated: graph.generated,
-                    distinct: graph.states.len(),
-                    queue: 0,
-                    depth,
-                    trace,
-                    loop_to: res.loop_to,
-                }
-            }
+            return res
         }
     }
     CheckResult {

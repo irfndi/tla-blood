@@ -3589,6 +3589,23 @@ def wave49_on_the_fly_liveness():
 
 
 @case
+def multi_property_violation_name():
+    spec = SPEC_DIR / 'MultiProperty.tla'
+    r, d = check_counts(spec, {'status': 'liveness', 'name': 'P',
+                              'distinct': 1, 'generated': 2},
+                        ['--cfg', str(SPEC_DIR / 'MultiPropertyPFirst.cfg')])
+    assert r.returncode == 13, (r.returncode, d)
+    r, d = check_counts(spec, {'status': 'liveness', 'name': 'Q',
+                              'distinct': 1, 'generated': 2},
+                        ['--cfg', str(SPEC_DIR / 'MultiPropertyQFirst.cfg')])
+    assert r.returncode == 13, (r.returncode, d)
+    r, d = check_counts(spec, {'status': 'liveness', 'name': 'P',
+                              'distinct': 2, 'generated': 3},
+                        ['--cfg', str(SPEC_DIR / 'MultiPropertyNoView.cfg')])
+    assert r.returncode == 13, (r.returncode, d)
+
+
+@case
 def wave49_lazy_function_view_canonical_key():
     r, d = check_counts(SPEC_DIR / 'ViewLazyFunction.tla',
                         {'status': 'ok', 'generated': 4, 'distinct': 1},
