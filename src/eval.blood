@@ -23253,3 +23253,682 @@ pub fn with_const_cache(move m: Module) -> Module {
     return with_const_cache_roots(m, roots)
 }
 
+
+// ---- Compiled pure-expression plans ---------------------------------------
+
+pub enum EPlan {
+    Bool(bool)
+    Int(i64)
+    Str(str)
+    VarSlot(u64)
+    Local(u64)
+    Unary(UnOp, EPlan)
+    Binary(BinOp, EPlan, EPlan)
+    If(EPlan, EPlan, EPlan)
+    Field(EPlan, str)
+    Index(EPlan, EPlan)
+    Tuple(Vec<EPlan>)
+    SetEnum(Vec<EPlan>)
+    Record(Vec<(str, EPlan)>)
+    Quant(QuantKind, Vec<u64>, EPlan, EPlan)
+    Call(Vec<EPlan>, EPlan)
+}
+
+struct PlanCompileCtx {
+    next_slot: u64 = 0
+    budget: u64 = 0
+}
+
+priv fn plan_compile_lookup(locals: view Vec<(str, u64)>, name: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for p in locals {
+        if p.0 == name { found = .Some(p.1) }
+    }
+    found
+}
+
+priv fn plan_split_binder_names(name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let parts = name.split(",")
+    for p in parts {
+        let t = p.trim()
+        if t.len() > 0 { out.push(t.clone()) }
+    }
+    out
+}
+
+priv fn plan_compile_call(m: view Module, idx: u64, move args: Vec<EPlan>, depth: u64, mut ctx: PlanCompileCtx, stack: view Vec<u64>) -> Option<EPlan> {
+    if depth > 18 || idx >= m.defs.len() { return .None }
+    for s in stack {
+        if s == idx { return .None }
+    }
+    let d = m.defs[idx]
+    if d.params.len() != args.len() || d.op_params.len() > 0 { return .None }
+    if contains_prime(d.body) { return .None }
+    let locs: Vec<(str, u64)> = []
+    let i = 0
+    while i < d.params.len() {
+        locs.push((d.params[i].clone(), i))
+        i += 1
+    }
+    let cctx = PlanCompileCtx { next_slot: d.params.len(), budget: 0 }
+    let st2 = stack.to_owned()
+    st2.push(idx)
+    match plan_compile_node(m, d.body, locs, depth + 1, mut cctx, st2) {
+        .Some(body) => .Some(EPlan.Call(args, body)),
+        .None => .None,
+    }
+}
+
+priv fn plan_compile_node(m: view Module, e: view Expr, locals: view Vec<(str, u64)>, depth: u64, mut ctx: PlanCompileCtx, stack: view Vec<u64>) -> Option<EPlan> {
+    if depth > 24 || ctx.budget > 12000 { return .None }
+    ctx.budget += 1
+    match e {
+        Expr.Int(n) => .Some(EPlan.Int(n)),
+        Expr.Bool(b) => .Some(EPlan.Bool(b)),
+        Expr.Str(s) => match tok_of(m, s) {
+            .Some(_) => .Some(EPlan.Str(s.clone())),
+            .None => .None,
+        },
+        Expr.Var(name) => {
+            match plan_compile_lookup(locals, name) {
+                .Some(slot) => return .Some(EPlan.Local(slot)),
+                .None => (),
+            }
+            match var_slot_of(m, name) {
+                .Some(slot) => return .Some(EPlan.VarSlot(slot)),
+                .None => (),
+            }
+            match find_with_arity_idx(m, name, 0) {
+                .Some(idx) => {
+                    let d = m.defs[idx]
+                    if d.params.len() == 0 && d.op_params.len() == 0 && !d.stdlib {
+                        return plan_compile_call(m, idx, [], depth + 1, mut ctx, stack)
+                    }
+                    .None
+                },
+                .None => .None,
+            }
+        },
+        Expr.Unary(op, inner) => {
+            if op is .Neg || op is .Not {
+                match plan_compile_node(m, inner, locals, depth + 1, mut ctx, stack) {
+                    .Some(p) => .Some(EPlan.Unary(op, p)),
+                    .None => .None,
+                }
+            } else {
+                .None
+            }
+        },
+        Expr.Binary(op, left, right) => {
+            match binop_alias_def(m, op) {
+                .Some(_) => return .None,
+                .None => (),
+            }
+            let supported = match op {
+                BinOp.And | BinOp.Or | BinOp.Implies | BinOp.Iff
+                | BinOp.Eq | BinOp.Neq | BinOp.In | BinOp.NotIn | BinOp.Subseteq
+                | BinOp.Add | BinOp.Sub | BinOp.Mul | BinOp.Div | BinOp.Mod
+                | BinOp.Lt | BinOp.Le | BinOp.Gt | BinOp.Ge | BinOp.Range => true,
+                _ => false,
+            }
+            if !supported { return .None }
+            match plan_compile_node(m, left, locals, depth + 1, mut ctx, stack) {
+                .Some(lp) => match plan_compile_node(m, right, locals, depth + 1, mut ctx, stack) {
+                    .Some(rp) => .Some(EPlan.Binary(op, lp, rp)),
+                    .None => .None,
+                },
+                .None => .None,
+            }
+        },
+        Expr.If(c, t, f) => {
+            match plan_compile_node(m, c, locals, depth + 1, mut ctx, stack) {
+                .Some(cp) => match plan_compile_node(m, t, locals, depth + 1, mut ctx, stack) {
+                    .Some(tp) => match plan_compile_node(m, f, locals, depth + 1, mut ctx, stack) {
+                        .Some(fp) => .Some(EPlan.If(cp, tp, fp)),
+                        .None => .None,
+                    },
+                    .None => .None,
+                },
+                .None => .None,
+            }
+        },
+        Expr.Field(base, name) => {
+            match plan_compile_node(m, base, locals, depth + 1, mut ctx, stack) {
+                .Some(bp) => .Some(EPlan.Field(bp, name.clone())),
+                .None => .None,
+            }
+        },
+        Expr.Apply(f, args) => {
+            if args.len() != 1 { return .None }
+            match plan_compile_node(m, f, locals, depth + 1, mut ctx, stack) {
+                .Some(fp) => match plan_compile_node(m, args[0], locals, depth + 1, mut ctx, stack) {
+                    .Some(ap) => .Some(EPlan.Index(fp, ap)),
+                    .None => .None,
+                },
+                .None => .None,
+            }
+        },
+        Expr.Tuple(items) => {
+            let ps: Vec<EPlan> = []
+            for it in items {
+                match plan_compile_node(m, it, locals, depth + 1, mut ctx, stack) {
+                    .Some(p) => ps.push(p),
+                    .None => return .None,
+                }
+            }
+            .Some(EPlan.Tuple(ps))
+        },
+        Expr.SetEnum(items) => {
+            let ps: Vec<EPlan> = []
+            for it in items {
+                match plan_compile_node(m, it, locals, depth + 1, mut ctx, stack) {
+                    .Some(p) => ps.push(p),
+                    .None => return .None,
+                }
+            }
+            .Some(EPlan.SetEnum(ps))
+        },
+        Expr.Record(fields) => {
+            let ps: Vec<(str, EPlan)> = []
+            for f in fields {
+                match plan_compile_node(m, f.1, locals, depth + 1, mut ctx, stack) {
+                    .Some(p) => ps.push((f.0.clone(), p)),
+                    .None => return .None,
+                }
+            }
+            .Some(EPlan.Record(ps))
+        },
+        Expr.Quant(kind, binders, body) => {
+            if binders.len() != 1 { return .None }
+            let b = binders[0]
+            let names = plan_split_binder_names(b.name)
+            if names.len() == 0 { return .None }
+            let domp = match plan_compile_node(m, b.domain, locals, depth + 1, mut ctx, stack) {
+                .Some(p) => p,
+                .None => return .None,
+            }
+            let inner = locals.to_owned()
+            let slots: Vec<u64> = []
+            for nm in names {
+                let s = ctx.next_slot
+                ctx.next_slot += 1
+                slots.push(s)
+                inner.push((nm.clone(), s))
+            }
+            match plan_compile_node(m, body, inner, depth + 1, mut ctx, stack) {
+                .Some(bp) => .Some(EPlan.Quant(kind, slots, domp, bp)),
+                .None => .None,
+            }
+        },
+        Expr.OpCall(name, args) => {
+            if name == "__JUNC_AND__" || name == "__JUNC_OR__" {
+                if args.len() == 0 { return .None }
+                let is_and = name == "__JUNC_AND__"
+                let acc = match plan_compile_node(m, args[0], locals, depth + 1, mut ctx, stack) {
+                    .Some(p) => p,
+                    .None => return .None,
+                }
+                let i = 1
+                while i < args.len() {
+                    let rp = match plan_compile_node(m, args[i], locals, depth + 1, mut ctx, stack) {
+                        .Some(p) => p,
+                        .None => return .None,
+                    }
+                    acc = EPlan.Binary(if is_and { BinOp.And } else { BinOp.Or }, acc, rp)
+                    i += 1
+                }
+                return .Some(acc)
+            }
+            if plan_compile_lookup(locals, name) is .Some(_) { return .None }
+            match find_with_arity_idx(m, name, args.len()) {
+                .Some(idx) => {
+                    let d = m.defs[idx]
+                    if d.stdlib || d.params.len() != args.len() || d.op_params.len() > 0 { return .None }
+                    let aps: Vec<EPlan> = []
+                    for a in args {
+                        match plan_compile_node(m, a, locals, depth + 1, mut ctx, stack) {
+                            .Some(p) => aps.push(p),
+                            .None => return .None,
+                        }
+                    }
+                    plan_compile_call(m, idx, aps, depth + 1, mut ctx, stack)
+                },
+                .None => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+pub fn compile_expr_plan(m: view Module, e: view Expr) -> Option<EPlan> {
+    let locals: Vec<(str, u64)> = []
+    let stack: Vec<u64> = []
+    let ctx = PlanCompileCtx {}
+    plan_compile_node(m, e, locals, 0, mut ctx, stack)
+}
+
+priv fn plan_chain_view(m: view Module, p: view EPlan, env: view Env, locals: view Vec<Value>, base: u64) -> Option<view Value> {
+    match p {
+        EPlan.VarSlot(slot) => env_slot_read(m, env.vars, slot),
+        EPlan.Field(basep, name) => match plan_chain_view(m, basep, env, locals, base) {
+            .Some(bv) => fast_field_view(m, bv, name),
+            .None => .None,
+        },
+        EPlan.Index(fp, kp) => match plan_chain_view(m, fp, env, locals, base) {
+            .Some(fv) => match kp {
+                EPlan.Int(n) => fast_index_int_view(fv, n),
+                EPlan.Str(_) => .None,
+                EPlan.VarSlot(slot) => match env_slot_read(m, env.vars, slot) {
+                    .Some(kv) => fast_index_view(m, fv, kv),
+                    .None => .None,
+                },
+                EPlan.Local(slot) => {
+                    let idx = base + slot
+                    if idx < locals.len() {
+                        fast_index_view(m, fv, locals[idx])
+                    } else {
+                        .None
+                    }
+                },
+                _ => .None,
+            },
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn plan_eval_eq(m: view Module, left: view Value, right: view Value) -> Option<bool> {
+    if interval_eq_guard(left, right).len() > 0 { return .None }
+    match scalar_eq_opt(m, left, right) {
+        .Some(eq) => .Some(eq),
+        .None => {
+            if value_has_lazy(left) || value_has_lazy(right) { return .None }
+            if override_cmp_mismatch(left, right) { return .None }
+            .Some(value_eq_relaxed(m, left, right))
+        },
+    }
+}
+
+priv fn plan_eval_node(m: view Module, p: view EPlan, env: view Env, locals: view Vec<Value>, base: u64) -> Option<VRef> {
+    match p {
+        EPlan.Field(_, _) | EPlan.Index(_, _) => match plan_chain_view(m, p, env, locals, base) {
+            .Some(v) => return .Some(VRef.Ref(v)),
+            .None => (),
+        },
+        _ => (),
+    }
+    match p {
+        EPlan.Bool(b) => .Some(VRef.Own(Value.Bool(b))),
+        EPlan.Int(n) => .Some(VRef.Own(Value.Int(n))),
+        EPlan.Str(s) => match tok_of(m, s) {
+            .Some(t) => .Some(VRef.Own(tok_str_val(m, t, s.clone()))),
+            .None => .None,
+        },
+        EPlan.VarSlot(slot) => match env_slot_read(m, env.vars, slot) {
+            .Some(v) => .Some(VRef.Ref(v)),
+            .None => .None,
+        },
+        EPlan.Local(slot) => {
+            let idx = base + slot
+            if idx < locals.len() { .Some(VRef.Own(locals[idx].clone())) } else { .None }
+        },
+        EPlan.Unary(op, inner) => match plan_eval_node(m, inner, env, locals, base) {
+            .Some(iv) => match vref_view(iv) {
+                Value.Int(n) => if op is .Neg { .Some(VRef.Own(Value.Int(-n))) } else { .None },
+                Value.Bool(b) => if op is .Not { .Some(VRef.Own(Value.Bool(!b))) } else { .None },
+                _ => .None,
+            },
+            .None => .None,
+        },
+        EPlan.Binary(op, lp, rp) => match op {
+            BinOp.And => {
+                let lb: Option<bool> = match plan_eval_node(m, lp, env, locals, base) {
+                    .Some(lv) => match vref_view(lv) {
+                        Value.Bool(v) => .Some(v),
+                        _ => .None,
+                    },
+                    .None => .None,
+                }
+                match lb {
+                    .Some(false) => .Some(VRef.Own(Value.Bool(false))),
+                    .Some(true) => match plan_eval_node(m, rp, env, locals, base) {
+                        .Some(rv) => match vref_view(rv) {
+                            Value.Bool(v) => .Some(VRef.Own(Value.Bool(v))),
+                            _ => .None,
+                        },
+                        .None => .None,
+                    },
+                    .None => .None,
+                }
+            },
+            BinOp.Or => {
+                let lb: Option<bool> = match plan_eval_node(m, lp, env, locals, base) {
+                    .Some(lv) => match vref_view(lv) {
+                        Value.Bool(v) => .Some(v),
+                        _ => .None,
+                    },
+                    .None => .None,
+                }
+                match lb {
+                    .Some(true) => .Some(VRef.Own(Value.Bool(true))),
+                    .Some(false) => match plan_eval_node(m, rp, env, locals, base) {
+                        .Some(rv) => match vref_view(rv) {
+                            Value.Bool(v) => .Some(VRef.Own(Value.Bool(v))),
+                            _ => .None,
+                        },
+                        .None => .None,
+                    },
+                    .None => .None,
+                }
+            },
+            BinOp.Implies => {
+                let lb: Option<bool> = match plan_eval_node(m, lp, env, locals, base) {
+                    .Some(lv) => match vref_view(lv) {
+                        Value.Bool(v) => .Some(v),
+                        _ => .None,
+                    },
+                    .None => .None,
+                }
+                match lb {
+                    .Some(false) => .Some(VRef.Own(Value.Bool(true))),
+                    .Some(true) => match plan_eval_node(m, rp, env, locals, base) {
+                        .Some(rv) => match vref_view(rv) {
+                            Value.Bool(v) => .Some(VRef.Own(Value.Bool(v))),
+                            _ => .None,
+                        },
+                        .None => .None,
+                    },
+                    .None => .None,
+                }
+            },
+            BinOp.Iff => {
+                let lb: Option<bool> = match plan_eval_node(m, lp, env, locals, base) {
+                    .Some(lv) => match vref_view(lv) {
+                        Value.Bool(v) => .Some(v),
+                        _ => .None,
+                    },
+                    .None => .None,
+                }
+                match lb {
+                    .Some(a) => match plan_eval_node(m, rp, env, locals, base) {
+                        .Some(rv) => match vref_view(rv) {
+                            Value.Bool(b) => .Some(VRef.Own(Value.Bool(a == b))),
+                            _ => .None,
+                        },
+                        .None => .None,
+                    },
+                    .None => .None,
+                }
+            },
+            BinOp.Eq | BinOp.Neq => {
+                match plan_eval_node(m, lp, env, locals, base) {
+                    .Some(lv) => match plan_eval_node(m, rp, env, locals, base) {
+                        .Some(rv) => match plan_eval_eq(m, vref_view(lv), vref_view(rv)) {
+                            .Some(eq) => .Some(VRef.Own(Value.Bool(if op is .Neq { !eq } else { eq }))),
+                            .None => .None,
+                        },
+                        .None => .None,
+                    },
+                    .None => .None,
+                }
+            },
+            BinOp.Add | BinOp.Sub | BinOp.Mul | BinOp.Div | BinOp.Mod
+            | BinOp.Lt | BinOp.Le | BinOp.Gt | BinOp.Ge => {
+                let ai: Option<i64> = match plan_eval_node(m, lp, env, locals, base) {
+                    .Some(lv) => match vref_view(lv) {
+                        Value.Int(a) => .Some(a),
+                        _ => .None,
+                    },
+                    .None => .None,
+                }
+                match ai {
+                    .Some(a) => match plan_eval_node(m, rp, env, locals, base) {
+                        .Some(rv) => match vref_view(rv) {
+                            Value.Int(b) => match op {
+                                BinOp.Add => .Some(VRef.Own(Value.Int(a + b))),
+                                BinOp.Sub => .Some(VRef.Own(Value.Int(a - b))),
+                                BinOp.Mul => .Some(VRef.Own(Value.Int(a * b))),
+                                BinOp.Div => if b == 0 { .None } else { .Some(VRef.Own(Value.Int(euclid_div(a, b)))) },
+                                BinOp.Mod => if b == 0 { .None } else { .Some(VRef.Own(Value.Int(euclid_mod(a, b)))) },
+                                BinOp.Lt => .Some(VRef.Own(Value.Bool(a < b))),
+                                BinOp.Le => .Some(VRef.Own(Value.Bool(a <= b))),
+                                BinOp.Gt => .Some(VRef.Own(Value.Bool(a > b))),
+                                _ => .Some(VRef.Own(Value.Bool(a >= b))),
+                            },
+                            _ => .None,
+                        },
+                        .None => .None,
+                    },
+                    .None => .None,
+                }
+            },
+            BinOp.In | BinOp.NotIn => {
+                match plan_eval_node(m, lp, env, locals, base) {
+                    .Some(lv) => match plan_eval_node(m, rp, env, locals, base) {
+                        .Some(rv) => {
+                            let a = vref_view(lv)
+                            let b = vref_view(rv)
+                            if value_has_lazy(a) || value_has_lazy(b) { return .None }
+                            let inside: Option<bool> = try { .Some(set_member(m, a, b)?) } catch { EvalError { .. } => .None }
+                            match inside {
+                                .Some(v) => .Some(VRef.Own(Value.Bool(if op is .NotIn { !v } else { v }))),
+                                .None => .None,
+                            }
+                        },
+                        .None => .None,
+                    },
+                    .None => .None,
+                }
+            },
+            BinOp.Subseteq => {
+                let lv_opt: Option<Value> = match plan_eval_node(m, lp, env, locals, base) {
+                    .Some(lv) => .Some(vref_take(lv)),
+                    .None => .None,
+                }
+                match lv_opt {
+                    .Some(lv) => match plan_eval_node(m, rp, env, locals, base) {
+                        .Some(rv) => {
+                            let b = vref_view(rv)
+                            if value_has_lazy(lv) || value_has_lazy(b) { return .None }
+                            let ok: Option<bool> = try { .Some(set_subseteq(m, lv.clone(), b.to_owned())?) } catch { EvalError { .. } => .None }
+                            match ok {
+                                .Some(v) => .Some(VRef.Own(Value.Bool(v))),
+                                .None => .None,
+                            }
+                        },
+                        .None => .None,
+                    },
+                    .None => .None,
+                }
+            },
+            BinOp.Range => {
+                let ai: Option<i64> = match plan_eval_node(m, lp, env, locals, base) {
+                    .Some(lv) => match vref_view(lv) {
+                        Value.Int(a) => .Some(a),
+                        _ => .None,
+                    },
+                    .None => .None,
+                }
+                match ai {
+                    .Some(a) => match plan_eval_node(m, rp, env, locals, base) {
+                        .Some(rv) => match vref_view(rv) {
+                            Value.Int(b) => {
+                                if range_over(a, b, 1024) {
+                                    .Some(VRef.Own(Value.Interval(a, b)))
+                                } else {
+                                    let items: Vec<Value> = []
+                                    let i = a
+                                    while i <= b {
+                                        items.push(Value.Int(i))
+                                        i += 1
+                                    }
+                                    .Some(VRef.Own(make_set(m, items)))
+                                }
+                            },
+                            _ => .None,
+                        },
+                        .None => .None,
+                    },
+                    .None => .None,
+                }
+            },
+            _ => .None,
+        },
+        EPlan.If(c, t, f) => {
+            let cb: Option<bool> = match plan_eval_node(m, c, env, locals, base) {
+                .Some(cv) => match vref_view(cv) {
+                    Value.Bool(b) => .Some(b),
+                    _ => .None,
+                },
+                .None => .None,
+            }
+            match cb {
+                .Some(true) => plan_eval_node(m, t, env, locals, base),
+                .Some(false) => plan_eval_node(m, f, env, locals, base),
+                .None => .None,
+            }
+        },
+        EPlan.Field(basep, name) => match plan_eval_node(m, basep, env, locals, base) {
+            .Some(bv) => {
+                if value_has_lazy(vref_view(bv)) { return .None }
+                let got: Option<Option<Value>> = try { .Some(view_field(m, vref_view(bv), name)?) } catch { EvalError { .. } => .None }
+                match got {
+                    .Some(.Some(fv)) => .Some(VRef.Own(fv)),
+                    _ => .None,
+                }
+            },
+            .None => .None,
+        },
+        EPlan.Index(fp, kp) => {
+            let kv_opt: Option<Value> = match plan_eval_node(m, kp, env, locals, base) {
+                .Some(kv) => .Some(vref_take(kv)),
+                .None => .None,
+            }
+            match kv_opt {
+                .Some(kv) => match plan_eval_node(m, fp, env, locals, base) {
+                    .Some(fv) => {
+                        if value_has_lazy(vref_view(fv)) { return .None }
+                        let got: Option<Option<Value>> = try { .Some(view_index(m, vref_view(fv), kv)?) } catch { EvalError { .. } => .None }
+                        match got {
+                            .Some(.Some(v)) => .Some(VRef.Own(v)),
+                            _ => .None,
+                        }
+                    },
+                    .None => .None,
+                },
+                .None => .None,
+            }
+        },
+        EPlan.Tuple(ps) => {
+            let vals: Vec<Value> = []
+            for it in ps {
+                match plan_eval_node(m, it, env, locals, base) {
+                    .Some(v) => vals.push(vref_take(v)),
+                    .None => return .None,
+                }
+            }
+            .Some(VRef.Own(Value.Tuple(vals)))
+        },
+        EPlan.SetEnum(ps) => {
+            let vals: Vec<Value> = []
+            for it in ps {
+                match plan_eval_node(m, it, env, locals, base) {
+                    .Some(v) => vals.push(vref_take(v)),
+                    .None => return .None,
+                }
+            }
+            .Some(VRef.Own(make_set(m, vals)))
+        },
+        EPlan.Record(ps) => {
+            let vals: Vec<(str, Value)> = []
+            for f in ps {
+                match plan_eval_node(m, f.1, env, locals, base) {
+                    .Some(v) => vals.push((f.0.clone(), vref_take(v))),
+                    .None => return .None,
+                }
+            }
+            .Some(VRef.Own(make_rec(m, vals)))
+        },
+        EPlan.Quant(kind, slots, domp, bodyp) => {
+            let domr = match plan_eval_node(m, domp, env, locals, base) {
+                .Some(v) => v,
+                .None => return .None,
+            }
+            let dom = vref_take(domr)
+            let items_opt: Option<Option<Vec<Value>>> = try { .Some(enumerable_set(m, dom)?) } catch { EvalError { .. } => .None }
+            let items = match items_opt {
+                .Some(.Some(xs)) => xs,
+                _ => return .None,
+            }
+            let forall = kind is QuantKind.Forall
+            for item in items {
+                let next_locals = locals.to_owned()
+                if slots.len() == 1 {
+                    let idx = base + slots[0]
+                    while next_locals.len() <= idx { next_locals.push(Value.Bool(false)) }
+                    next_locals[idx] = item.clone()
+                } else {
+                    match item {
+                        Value.Tuple(parts) => {
+                            if parts.len() != slots.len() { return .None }
+                            let i = 0
+                            while i < slots.len() {
+                                let idx = base + slots[i]
+                                while next_locals.len() <= idx { next_locals.push(Value.Bool(false)) }
+                                next_locals[idx] = parts[i].clone()
+                                i += 1
+                            }
+                        },
+                        _ => return .None,
+                    }
+                }
+                let body_b: Option<bool> = match plan_eval_node(m, bodyp, env, next_locals, base) {
+                    .Some(bv) => match vref_view(bv) {
+                        Value.Bool(v) => .Some(v),
+                        _ => .None,
+                    },
+                    .None => .None,
+                }
+                match body_b {
+                    .Some(v) => {
+                        if forall && !v { return .Some(VRef.Own(Value.Bool(false))) }
+                        if !forall && v { return .Some(VRef.Own(Value.Bool(true))) }
+                    },
+                    .None => return .None,
+                }
+            }
+            .Some(VRef.Own(Value.Bool(forall)))
+        },
+        EPlan.Call(argps, bodyp) => {
+            let argvals: Vec<Value> = []
+            for ap in argps {
+                match plan_eval_node(m, ap, env, locals, base) {
+                    .Some(v) => argvals.push(vref_take(v)),
+                    .None => return .None,
+                }
+            }
+            let saved = locals.len()
+            let call_locals = locals.to_owned()
+            for v in argvals { call_locals.push(v.clone()) }
+            let outv: Option<Value> = match plan_eval_node(m, bodyp, env, call_locals, saved) {
+                .Some(vr) => .Some(vref_take(vr)),
+                .None => .None,
+            }
+            match outv {
+                .Some(v) => .Some(VRef.Own(v)),
+                .None => .None,
+            }
+        },
+
+    }
+}
+
+pub fn eval_compiled_plan(m: view Module, p: view EPlan, env: view Env) -> Option<Value> {
+    let locals: Vec<Value> = []
+    match plan_eval_node(m, p, env, locals, 0) {
+        .Some(vr) => .Some(vref_take(vr)),
+        .None => .None,
+    }
+}

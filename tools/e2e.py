@@ -3647,6 +3647,13 @@ def wave60_unchanged_alias():
     assert r.returncode == 0, (r.returncode, d)
 
 @case
+def wave64_expr_plan_invariants():
+    r, d = check_counts(SPEC_DIR / 'Wave64ExprPlan.tla',
+                        {'status': 'ok', 'generated': 13, 'distinct': 8},
+                        ['--cfg', str(SPEC_DIR / 'Wave64ExprPlan.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+@case
 def liveness_action_op_subscripts():
     spec = SPEC_DIR / 'LivenessActionOp.tla'
     r, d = check_counts(spec, {'status': 'liveness', 'name': 'Live', 'generated': 3, 'distinct': 2},
