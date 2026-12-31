@@ -288,3 +288,57 @@ from CREW.md against the PR base commit and the everystate oracle, with
 verdict, violation name and (on small configs) trace order. Replay every
 boundary flip. No phase may change the default single-thread path or trade a
 passing verdict for speed.
+
+
+## Liveness-pass probe (2027-01-01, main `0c0eea69`)
+
+The dcache liveness configs spend most of their wall time after BFS finishes.
+Measured on the shared device with the same binary, single run each:
+
+| config | workers=1 full | workers=3 full | workers=3 safety-only (PROPERTIES removed) | liveness share |
+|---|---:|---:|---:|---:|
+| `at_live_dir_kill` | 13.98 s | 9.29 s | 2.46 s | 76% |
+| `lr_live_kill_lru` | 16.56 s | 14.97 s | 1.95 s | 86% |
+| `at_live_kill_lru` | 21.20 s | 19.82 s | 2.81 s | 88% |
+| `lr_live_dir_kill` | 4.51 s | 3.12 s | 1.20 s | 58% |
+
+Worker parallelism only speeds the BFS exploration. On the liveness-dominated
+configs the total speedup collapses to 1.07-1.11x because
+`main.blood` calls `check_temporal_properties` after `build_graph_live`, and
+neither the graph builder nor `temporal.blood` receives or uses a worker
+count. The liveness caches (`LitCache`, `ecache`, `prop_scache`,
+`prop_acache`) are ordinary function-local values on one thread.
+
+### Safe extension
+
+A safe parallel extension exists but belongs in `temporal.blood`, not in this
+seam's BFS layer:
+
+1. **Precompute atom truth tables in parallel.** After `check_property_on_graph`
+   builds the property's finite atom set (`phi`, `gfs`, fairness obligations),
+   evaluate `lit_state_holds` / `lit_action_holds` over all
+   `(atom, state)` and `(atom, edge)` pairs in workers. `atom_holds` is pure
+   for specs that pass the existing `module_parallel_unsafe` / register gate;
+   each worker needs its own `LitCache` and `ecache`, and returns keyed
+   `(atom_key, state_id[, edge_id]) -> bool` rows that the main thread merges
+   into the existing fast/slow maps. Product-graph BFS, SCC ordering, and
+   counterexample construction stay on the main thread and in the same order,
+   so verdicts, traces, limits and output ordering are unchanged. Capture
+   `EvalError` per key and replay the first error in graph order; fall back to
+   the serial path on any unsupported/impure atom. This removes the atom
+   evaluation share (TLAB-225's profile put `atom_holds` at ~13% inclusive with
+   the surrounding `eval_action_op`/`node_action_ok` path another ~21%). It
+   does extra work for product-unreachable states, so gate it on graph size.
+2. **Multiple properties:** property loops in `check_temporal_properties` are
+   independent given read-only `Module`/`StateGraph` and per-property caches.
+   Parallelizing them is safe but does not help configs like these that declare
+   a single `PROPERTIES Terminates`.
+3. **Graph build:** `build_graph_impl` is also single-threaded and accounts for
+   the safety-only time above (12-42% of these configs); wiring the existing
+   `workers` batch path into that builder is the smaller, in-seam follow-up.
+
+Exact touchpoints for the atom-table extension: `src/temporal.blood`
+`check_temporal_properties` (needs a workers parameter), `check_property_on_graph`,
+`check_ltl`, `lit_state_holds`, `lit_action_holds`, `atom_holds`, `LitCache`;
+`src/main.blood` callers of `check_temporal_properties` in the liveness path.
+
