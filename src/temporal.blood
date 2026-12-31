@@ -3545,7 +3545,7 @@ for v in __pe {
     found
 }
 
-fn fairness_enabled(m: Module, graph: view StateGraph, f: FairnessObligation, su: u64, mut acache: LitCache, mut ecache: Map<u64, Vec<VarSlot>>) -> bool fails { EvalError } {
+fn fairness_enabled_eval(m: Module, graph: view StateGraph, f: FairnessObligation, su: u64, mut acache: LitCache, mut ecache: Map<u64, Vec<VarSlot>>) -> bool fails { EvalError } {
     let a = f.enabled
     let (negated, e0) = strip_nots(a.expr, a.neg)
     match e0 {
@@ -3579,6 +3579,31 @@ fn fairness_enabled(m: Module, graph: view StateGraph, f: FairnessObligation, su
     false
 }
 
+fn fairness_enabled(m: Module, graph: view StateGraph, f: FairnessObligation, su: u64, mut scache: LitCache, mut acache: LitCache, mut ecache: Map<u64, Vec<VarSlot>>) -> bool fails { EvalError } {
+    let n = graph.states.len()
+    if !graph.view_merged && n < 4000000u64 {
+        let stride = LIT_KEY_STRIDE
+        let aid = if f.enabled.id > 0 { f.enabled.id } else { lit_id(mut scache, f.enabled.key.clone()) }
+        let key = aid * stride + su
+        match scache.fast.lookup(key) {
+            .Some(v) => return v,
+            .None => (),
+        }
+        let v = fairness_enabled_eval(m, graph, f, su, mut acache, mut ecache)?
+        scache.fast.insert(key, v)
+        return v
+    }
+    let key = "S:${f.enabled.key}#${su}:${graph.states[su].key}"
+    match scache.slow.lookup(key.clone()) {
+        .Some(v) => v,
+        .None => {
+            let v = fairness_enabled_eval(m, graph, f, su, mut acache, mut ecache)?
+            scache.slow.insert(key, v)
+            v
+        },
+    }
+}
+
 fn fair_scc_ok(m: Module, graph: view StateGraph, f: FairnessObligation, members: Vec<u64>, p_edges: view Vec<Vec<u64>>, p_states: view Vec<u64>, comp: view Vec<i64>, cid: i64, mut scache: LitCache, mut acache: LitCache, mut ecache: Map<u64, Vec<VarSlot>>) -> bool fails { EvalError } {
     for ui in 0..members.len() {
         let u = members[ui]
@@ -3597,7 +3622,7 @@ fn fair_scc_ok(m: Module, graph: view StateGraph, f: FairnessObligation, members
         for ui in 0..members.len() {
             let u = members[ui]
             let su = p_states[u]
-            let en = fairness_enabled(m, graph, f, su, mut acache, mut ecache)?
+            let en = fairness_enabled(m, graph, f, su, mut scache, mut acache, mut ecache)?
             if !en {
                 return true
             }
@@ -3608,7 +3633,7 @@ fn fair_scc_ok(m: Module, graph: view StateGraph, f: FairnessObligation, members
         for ui in 0..members.len() {
             let u = members[ui]
             let su = p_states[u]
-            let en = fairness_enabled(m, graph, f, su, mut acache, mut ecache)?
+            let en = fairness_enabled(m, graph, f, su, mut scache, mut acache, mut ecache)?
             if !en {
                 disabled.insert(u, true)
             }
@@ -3697,7 +3722,7 @@ for v in __pe {
                     for u in members.clone() {
                         if !found {
                             let su = p_states[u]
-                            let en = fairness_enabled(m, graph, f, su, mut acache, mut ecache)?
+                            let en = fairness_enabled(m, graph, f, su, mut scache, mut acache, mut ecache)?
                             if !en {
                                 waypoints = push_unique(waypoints.clone(), u)
                                 found = true
@@ -3707,7 +3732,7 @@ for v in __pe {
                 } else {
                     for u in members.clone() {
                         let su = p_states[u]
-                        let en = fairness_enabled(m, graph, f, su, mut acache, mut ecache)?
+                        let en = fairness_enabled(m, graph, f, su, mut scache, mut acache, mut ecache)?
                         if !en {
                             waypoints = push_unique(waypoints.clone(), u)
                         }
@@ -3972,7 +3997,7 @@ fn strong_fair_cycle(m: Module, graph: view StateGraph, cid: i64, members: Vec<u
         let em = 0u64
         for i in 0..k {
             let f = fairness[i]
-            let en = fairness_enabled(m, graph, f, su, mut acache, mut ecache)?
+            let en = fairness_enabled(m, graph, f, su, mut scache, mut acache, mut ecache)?
             if en { em = em | (1u64 << i) }
         }
         en_list.push(em)
