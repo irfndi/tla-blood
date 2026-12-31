@@ -3618,6 +3618,13 @@ def wave49_lazy_function_view_canonical_key():
     assert r.returncode == 0, (r.returncode, d)
 
 
+@case
+def wave52_eager_func_ctor_and_let_guards():
+    r, d = check_counts(SPEC_DIR / 'Wave52Eval.tla',
+                        {'status': 'ok', 'generated': 4, 'distinct': 3, 'depth': 3},
+                        ['--cfg', str(SPEC_DIR / 'Wave52Eval.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
 if __name__ == '__main__':
     sys.exit(main())
 

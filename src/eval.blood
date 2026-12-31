@@ -2975,6 +2975,36 @@ priv fn leading_conjunct(e: view Expr) -> Option<Expr> {
     }
 }
 
+priv fn collect_let_guards(e: view Expr, names: Vec<str>, mut out: Vec<Expr>) -> bool {
+    match e {
+        Expr.Binary(BinOp.And, l, r) => {
+            if !collect_let_guards(l, names, mut out) { return false }
+            collect_let_guards(r, names, mut out)
+        },
+        Expr.OpCall(nm, args) => {
+            if nm == "__JUNC_AND__" && args.len() >= 1 {
+                for a in args {
+                    if !collect_let_guards(a, names, mut out) { return false }
+                }
+                true
+            } else if is_pure_guard(e) && !expr_mentions_any(e, names) {
+                out.push(e.to_owned())
+                true
+            } else {
+                false
+            }
+        },
+        _ => {
+            if is_pure_guard(e) && !expr_mentions_any(e, names) {
+                out.push(e.to_owned())
+                true
+            } else {
+                false
+            }
+        },
+    }
+}
+
 priv fn fast_guard_lhs(e: view Expr, param: str) -> Option<str> {
     match e {
         Expr.Apply(f, args) => if args.len() == 1 {
@@ -4133,27 +4163,23 @@ priv fn eval_expr_slow(m: view Module, e: view Expr, move env: Env) -> Vec<Outco
                 }
             }
             if simple && names_ok {
-                let mut_guard: Option<Expr> = .None
-                match leading_conjunct(body) {
-                    .Some(l) => {
-                        let names: Vec<str> = []
-                        for d in defs { names.push(d.0.clone()) }
-                        if is_pure_guard(l) && !expr_mentions_any(l, names) {
-                            mut_guard = .Some(l.clone())
-                        }
-                    },
-                    .None => (),
-                }
-                match mut_guard {
-                    .Some(g) => {
-                        let go_ = eval_single(m, g, env)?
+                let names: Vec<str> = []
+                for d in defs { names.push(d.0.clone()) }
+                let guards: Vec<Expr> = []
+                collect_let_guards(body, names, mut guards)
+                if guards.len() > 0 {
+                    let cur_env = env
+                    for gi in 0..guards.len() {
+                        let go_ = eval_single(m, guards[gi], cur_env)?
                         match vref_view(go_.value) {
-                            Value.Bool(false) => outcome(Value.Bool(false), go_.env),
-                            Value.Bool(true) => eval_let_eager(m, defs, body, go_.env)?,
+                            Value.Bool(false) => return outcome(Value.Bool(false), go_.env),
+                            Value.Bool(true) => { cur_env = go_.env },
                             _ => fail EvalError { message: "/\\ requires booleans" },
                         }
-                    },
-                    .None => eval_let_eager(m, defs, body, env)?,
+                    }
+                    eval_let_eager(m, defs, body, cur_env)?
+                } else {
+                    eval_let_eager(m, defs, body, env)?
                 }
             } else {
                 let qual = false
@@ -21080,6 +21106,209 @@ priv fn eval_set_map(m: view Module, body: view Expr, binders: view Vec<Binder>,
     outcome(make_set(m, items), env)
 }
 
+priv fn eager_ctor_plain_value(v: view Value, depth: u64) -> bool {
+    if depth > 6 { return false }
+    match v {
+        Value.Int(_) | Value.Bool(_) | Value.Str(_) | Value.DynStr(_, _) | Value.Model(_, _) => true,
+        Value.Tuple(xs) | Value.Seq(xs) => {
+            for x in xs { if !eager_ctor_plain_value(x, depth + 1) { return false } }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn eager_ctor_local_value_ok(v: view Value) -> bool {
+    match v {
+        Value.Func(_) | Value.LazyFunc(_, _, _, _, _, _) | Value.ConstFunc(_, _) | Value.Thunk(_) => false,
+        _ => true,
+    }
+}
+
+priv fn eager_ctor_const_expr(e: view Expr, depth: u64) -> bool {
+    if depth > 6 { return false }
+    match e {
+        Expr.Int(_) | Expr.Bool(_) | Expr.Str(_) => true,
+        Expr.SetEnum(xs) | Expr.Tuple(xs) => {
+            for x in xs { if !eager_ctor_const_expr(x, depth + 1) { return false } }
+            true
+        },
+        Expr.Record(fs) => {
+            for f in fs { if !eager_ctor_const_expr(f.1, depth + 1) { return false } }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn eager_ctor_name_bound(bound: view Vec<str>, name: str) -> bool {
+    for b in bound { if b == name { return true } }
+    false
+}
+
+priv fn eager_ctor_env_ok(m: view Module, env: view Env, e: view Expr, bound: Vec<str>, depth: u64) -> bool {
+    if depth > 24 { return false }
+    match e {
+        Expr.Int(_) | Expr.Bool(_) | Expr.Str(_) | Expr.At => true,
+        Expr.Var(n) => {
+            if eager_ctor_name_bound(bound, n.clone()) { return true }
+            if env_has_var(m, env, n.clone()) { return true }
+            match local_index(env, n.clone()) {
+                .Some(li) => eager_ctor_local_value_ok(env.locals[li].1),
+                .None => match find_def_idx(m, n.clone()) {
+                    .Some(di) => if di < m.defs.len() && m.defs[di].params.len() == 0 && m.defs[di].op_params.len() == 0 && eager_ctor_const_expr(m.defs[di].body, 0) { true } else { false },
+                    .None => false,
+                },
+            }
+        },
+        Expr.Prime(_) => true,
+        Expr.Unary(_, x) => eager_ctor_env_ok(m, env, x, bound, depth + 1),
+        Expr.Binary(op, l, r) => {
+            if op == BinOp.Eq || op == BinOp.Neq {
+                match l { Expr.Prime(_) => return false, _ => () }
+                match r { Expr.Prime(_) => return false, _ => () }
+            }
+            eager_ctor_env_ok(m, env, l, bound.clone(), depth + 1) && eager_ctor_env_ok(m, env, r, bound, depth + 1)
+        },
+        Expr.Field(b, _) => eager_ctor_env_ok(m, env, b, bound, depth + 1),
+        Expr.Apply(f, args) => {
+            if !eager_ctor_env_ok(m, env, f, bound.clone(), depth + 1) { return false }
+            for a in args { if !eager_ctor_env_ok(m, env, a, bound.clone(), depth + 1) { return false } }
+            true
+        },
+        Expr.OpCall(n, args) => {
+            if !eager_ctor_name_bound(bound, n.clone()) {
+                match local_index(env, n.clone()) { .Some(_) => return false, .None => () }
+                match op_local_lookup(env, n.clone()) { .Some(_) => return false, .None => () }
+                match find_def_idx(m, n.clone()) {
+                    .Some(di) => if di < m.defs.len() {
+                        match m.defs[di].body {
+                            Expr.FuncCtor(_, _) => return false,
+                            _ => (),
+                        }
+                    },
+                    .None => (),
+                }
+            }
+            for a in args { if !eager_ctor_env_ok(m, env, a, bound.clone(), depth + 1) { return false } }
+            true
+        },
+        Expr.If(c, a, b) => eager_ctor_env_ok(m, env, c, bound.clone(), depth + 1) && eager_ctor_env_ok(m, env, a, bound.clone(), depth + 1) && eager_ctor_env_ok(m, env, b, bound, depth + 1),
+        Expr.SetEnum(items) | Expr.Tuple(items) => {
+            for x in items { if !eager_ctor_env_ok(m, env, x, bound.clone(), depth + 1) { return false } }
+            true
+        },
+        Expr.Record(fs) | Expr.RecordSet(fs) => {
+            for f in fs { if !eager_ctor_env_ok(m, env, f.1, bound.clone(), depth + 1) { return false } }
+            true
+        },
+        Expr.Quant(_, bs, b) | Expr.SetFilter(bs, b) | Expr.SetMap(b, bs) | Expr.FuncCtor(bs, b) | Expr.Choose(bs, b) => {
+            for bi in bs { if !eager_ctor_env_ok(m, env, bi.domain, bound.clone(), depth + 1) { return false } }
+            let nbound: Vec<str> = bound.clone()
+            for bi in bs {
+                for nm in split_names(bi.name.clone()) { nbound.push(nm.clone()) }
+            }
+            eager_ctor_env_ok(m, env, b, nbound, depth + 1)
+        },
+        Expr.Except(base, us) => {
+            if !eager_ctor_env_ok(m, env, base, bound.clone(), depth + 1) { return false }
+            for u in us {
+                for p in u.path {
+                    match p { ExceptPath.Index(x) => if !eager_ctor_env_ok(m, env, x, bound.clone(), depth + 1) { return false }, _ => () }
+                }
+                if !eager_ctor_env_ok(m, env, u.value, bound.clone(), depth + 1) { return false }
+            }
+            true
+        },
+        Expr.Let(defs, b) => {
+            let nbound: Vec<str> = bound.clone()
+            for d in defs {
+                if !eager_ctor_env_ok(m, env, d.2, nbound.clone(), depth + 1) { return false }
+                nbound.push(d.0.clone())
+            }
+            eager_ctor_env_ok(m, env, b, nbound, depth + 1)
+        },
+        Expr.Case(arms, default) => {
+            for a in arms {
+                if !eager_ctor_env_ok(m, env, a.0, bound.clone(), depth + 1) || !eager_ctor_env_ok(m, env, a.1, bound.clone(), depth + 1) { return false }
+            }
+            match default { .Some(d) => eager_ctor_env_ok(m, env, d, bound, depth + 1), .None => true }
+        },
+        Expr.FuncSet(a, b) => eager_ctor_env_ok(m, env, a, bound.clone(), depth + 1) && eager_ctor_env_ok(m, env, b, bound, depth + 1),
+        Expr.Lambda(ps, b) => {
+            let nbound: Vec<str> = bound.clone()
+            for p in ps { nbound.push(p.clone()) }
+            eager_ctor_env_ok(m, env, b, nbound, depth + 1)
+        },
+        _ => false,
+    }
+}
+
+priv fn eager_ctor_items_ok(items: view Vec<Value>) -> bool {
+    for x in items {
+        if !eager_ctor_plain_value(x, 0) { return false }
+    }
+    true
+}
+
+priv fn eager_ctor_body_safe(e: view Expr, depth: u64) -> bool {
+    if depth > 24 { return false }
+    match e {
+        Expr.Int(_) | Expr.Bool(_) | Expr.Str(_) | Expr.At | Expr.Var(_) | Expr.Prime(_) => true,
+        Expr.OpCall(n, args) => {
+            if n == "TLCSet" || n == "TLCGet" || n == "TLCGetOrDefault" || n == "TLCGetOrDEFAULT" || n == "TLCGetAndSet" || n == "TLCGetLevel" || n == "TLCSetLevel" || n == "ENABLED" || n == "Trace" || n == "RandomElement" || n == "Assert" || n == "Print" || n == "PrintT" || n == "IOEnv" || n == "ToString" || n == "Format" || n == "TLCToString" || n == "TLCCache" || n == "TLCDefer" {
+                return false
+            }
+            for a in args { if !eager_ctor_body_safe(a, depth + 1) { return false } }
+            true
+        },
+        Expr.Unary(_, x) => eager_ctor_body_safe(x, depth + 1),
+        Expr.Binary(_, l, r) => eager_ctor_body_safe(l, depth + 1) && eager_ctor_body_safe(r, depth + 1),
+        Expr.Field(b, _) => eager_ctor_body_safe(b, depth + 1),
+        Expr.Apply(f, args) => {
+            if !eager_ctor_body_safe(f, depth + 1) { return false }
+            for a in args { if !eager_ctor_body_safe(a, depth + 1) { return false } }
+            true
+        },
+        Expr.If(c, a, b) => eager_ctor_body_safe(c, depth + 1) && eager_ctor_body_safe(a, depth + 1) && eager_ctor_body_safe(b, depth + 1),
+        Expr.SetEnum(items) | Expr.Tuple(items) => {
+            for x in items { if !eager_ctor_body_safe(x, depth + 1) { return false } }
+            true
+        },
+        Expr.Record(fs) | Expr.RecordSet(fs) => {
+            for f in fs { if !eager_ctor_body_safe(f.1, depth + 1) { return false } }
+            true
+        },
+        Expr.Quant(_, bs, b) | Expr.SetFilter(bs, b) | Expr.SetMap(b, bs) | Expr.FuncCtor(bs, b) | Expr.Choose(bs, b) => {
+            for bi in bs { if !eager_ctor_body_safe(bi.domain, depth + 1) { return false } }
+            eager_ctor_body_safe(b, depth + 1)
+        },
+        Expr.Except(base, us) => {
+            if !eager_ctor_body_safe(base, depth + 1) { return false }
+            for u in us {
+                for p in u.path {
+                    match p { ExceptPath.Index(x) => if !eager_ctor_body_safe(x, depth + 1) { return false }, _ => () }
+                }
+                if !eager_ctor_body_safe(u.value, depth + 1) { return false }
+            }
+            true
+        },
+        Expr.Let(defs, b) => {
+            for d in defs { if !eager_ctor_body_safe(d.2, depth + 1) { return false } }
+            eager_ctor_body_safe(b, depth + 1)
+        },
+        Expr.Case(arms, default) => {
+            for a in arms {
+                if !eager_ctor_body_safe(a.0, depth + 1) || !eager_ctor_body_safe(a.1, depth + 1) { return false }
+            }
+            match default { .Some(d) => eager_ctor_body_safe(d, depth + 1), .None => true }
+        },
+        Expr.FuncSet(a, b) => eager_ctor_body_safe(a, depth + 1) && eager_ctor_body_safe(b, depth + 1),
+        Expr.Lambda(_, b) => eager_ctor_body_safe(b, depth + 1),
+        _ => false,
+    }
+}
+
 priv fn eval_func_ctor(m: view Module, binders: view Vec<Binder>, body: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     if binders.len() == 1 {
         let b = binders[0].clone()
@@ -21134,6 +21363,24 @@ priv fn eval_func_ctor(m: view Module, binders: view Vec<Binder>, body: view Exp
                 }
             },
             _ => (),
+        }
+        let body_ok = match body {
+            Expr.Var(vn) => vn == b.name,
+            _ => true,
+        }
+        let eager_hit: Option<Value> = match vref_view(dom.value.clone()) {
+            Value.Set(items) => if body_ok && items.len() <= 64 && eager_ctor_body_safe(body, 0) && eager_ctor_items_ok(items) && eager_ctor_env_ok(m, dom.env, body, [b.name.clone()], 0) {
+                try {
+                    .Some(force_lazy_func(m, items.clone(), b.name.clone(), body.to_owned(), dom.env.clone(), [])?)
+                } catch {
+                    EvalError { .. } => .None,
+                }
+            } else { .None },
+            _ => .None,
+        };
+        match eager_hit {
+            .Some(v) => return outcome(v, dom.env),
+            .None => (),
         }
         let cap = capture_env(m, dom.env, split_names(b.name.clone()), body)
         let key = "fn:${b.name}:${value_digest(m, vref_view(dom.value))}:${expr_fingerprint(body)}:${capture_env_digest(m, cap)}"
