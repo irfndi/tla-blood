@@ -22318,7 +22318,31 @@ priv fn set_unchanged_slot(m: view Module, move env: Env, name: str, mut conflic
     }
 }
 
+priv fn unchanged_alias_body(m: view Module, env: view Env, inner: view Expr) -> Option<Expr> {
+    match inner {
+        Expr.Var(n) => {
+            if has_local(env, n) { return .None }
+            if op_local_view(env, n.clone()) is .Some(_) { return .None }
+            if is_module_var(m, n.clone()) { return .None }
+            match m.find(n.clone()) {
+                .Some(d) => {
+                    if d.params.len() == 0 && unchanged_vars_only(d.body) && unchanged_vars_module(m, env, d.body) {
+                        return .Some(d.body)
+                    }
+                },
+                .None => (),
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
 priv fn eval_unchanged(m: view Module, inner: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+    match unchanged_alias_body(m, env, inner) {
+        .Some(body) => return eval_unchanged(m, body, move env)?,
+        .None => (),
+    }
     if unchanged_fast_ok(m, env, inner) {
         let e2 = env
         let conflict = false
