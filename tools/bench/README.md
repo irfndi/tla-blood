@@ -112,6 +112,37 @@ python3 tools/bench/hot.py --bin ./tla-blood --timeout 30 \
 It accepts a results `.json` or a `.partial.jsonl` log; pass `--json-out FILE`
 to save the selected rows.
 
+### Timeout scoreboard (one command, one binary)
+
+`timeout_scoreboard.py` re-scores the current main against the timeout list of
+an existing bench log: it takes the top oracle-valid timeouts (ranked by
+everystate wall time, or the exact list in `--cfg-file`), replays them
+single-process at `--timeout` (default 30 s), escalates misses to `--escalate`
+(default 120 s), compares each result to the stored everystate verdict/name/
+distinct, and prints the projected corrected score (`base matches + recovered`).
+Configs whose everystate distinct count exceeds `--max-states` are reported as
+cap-blocked instead of being replayed, since the bench state cap stops them at
+`incomplete`.
+
+```sh
+ulimit -s unlimited
+python3 tools/bench/timeout_scoreboard.py \
+  --results ~/.capy/artifacts/captain-tla-blood-asus-ezb6ak/logs/TLAB-237/full-main-corrected.json \
+  --bin ./tla-blood --timeout 30 --escalate 120 --limit 120 \
+  --out ~/.capy/work/scoreboard/run
+# re-score the same config list after the next wave (skips completed entries)
+python3 tools/bench/timeout_scoreboard.py --resume \
+  --results ~/.capy/artifacts/captain-tla-blood-asus-ezb6ak/logs/TLAB-237/full-main-corrected.json \
+  --cfg-file ~/.capy/work/scoreboard/cfgs.txt --bin ./tla-blood \
+  --timeout 30 --escalate 120 --out ~/.capy/work/scoreboard/run
+```
+
+Outputs `run.json` (summary + rows), `run.csv` (per-config verdict, user CPU,
+wall ms, stage, oracle match) and the incremental `run.jsonl`. `--resume`
+skips configs already completed by the same binary, timeout and max-states.
+Use `slowest.py --cfg-out` to freeze a candidate list for repeated waves; the
+score is only meaningful on a quiet machine (see the load gate below).
+
 ### Bench tooling tests
 
 ```sh
