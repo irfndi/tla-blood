@@ -3560,6 +3560,20 @@ def wave47_borrowed_outcomes():
     assert r.returncode == 0, (r.returncode, d)
 
 
+@case
+def wave48_enumeration_paths():
+    r, d = check_counts(SPEC_DIR / 'Wave48Enumeration.tla',
+                        {'status': 'ok', 'generated': 81, 'distinct': 17, 'depth': 3},
+                        ['--cfg', str(SPEC_DIR / 'Wave48Enumeration.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Wave48Order.tla',
+                        {'status': 'invariant', 'name': 'Bad', 'generated': 5, 'distinct': 4},
+                        ['--cfg', str(SPEC_DIR / 'Wave48Order.cfg')])
+    assert r.returncode == 12, (r.returncode, d)
+    tr = d['trace']
+    assert len(tr) == 2 and tr[1]['state']['s'] == '{3}', tr
+
+
 if __name__ == '__main__':
     sys.exit(main())
 

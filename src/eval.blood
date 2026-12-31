@@ -6265,9 +6265,83 @@ priv fn value_has_token(v: view Value) -> bool {
     }
 }
 
+priv fn int_tuple_cmp(a: view Vec<Value>, b: view Vec<Value>) -> i64 {
+    let n = if a.len() < b.len() { a.len() } else { b.len() }
+    for i in 0..n {
+        let x = match a[i] { Value.Int(v) => v, _ => 0 }
+        let y = match b[i] { Value.Int(v) => v, _ => 0 }
+        if x < y { return -1 }
+        if x > y { return 1 }
+    }
+    if a.len() < b.len() { return -1 }
+    if a.len() > b.len() { return 1 }
+    0
+}
+
+priv fn tuple_ints_view(ps: view Vec<Value>) -> bool {
+    if ps.len() == 0 { return false }
+    for i in 0..ps.len() {
+        match ps[i] {
+            Value.Int(_) => (),
+            _ => return false,
+        }
+    }
+    true
+}
+
+priv fn set_member_int_tuple_fast(elem: view Value, items: view Vec<Value>) -> Option<bool> {
+    let ep: view Vec<Value> = match elem { Value.Tuple(ep) => ep, _ => return .None }
+    if !tuple_ints_view(ep) { return .None }
+    for i in 0..items.len() {
+        match items[i] {
+            Value.Tuple(ip) => if !tuple_ints_view(ip) { return .None },
+            _ => return .None,
+        }
+    }
+    let lo: u64 = 0
+    let hi = items.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let c = match items[mid] {
+            Value.Tuple(ip) => int_tuple_cmp(ep, ip),
+            _ => return .None,
+        }
+        if c == 0 { return .Some(true) }
+        if c < 0 { hi = mid } else { lo = mid + 1 }
+    }
+    .Some(false)
+}
+
+priv fn set_member_int_fast(elem: view Value, items: view Vec<Value>) -> Option<bool> {
+    let x = match elem { Value.Int(n) => n, _ => return .None }
+    for i in 0..items.len() {
+        match items[i] {
+            Value.Int(_) => (),
+            _ => return .None,
+        }
+    }
+    let lo: u64 = 0
+    let hi = items.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let y = match items[mid] { Value.Int(n) => n, _ => return .None }
+        if y == x { return .Some(true) }
+        if y < x { lo = mid + 1 } else { hi = mid }
+    }
+    .Some(false)
+}
+
 priv fn set_member(m: view Module, elem: view Value, setv: view Value) -> bool fails { EvalError } {
     match setv {
         Value.Set(items) => {
+            match set_member_int_tuple_fast(elem, items) {
+                .Some(r) => return r,
+                .None => (),
+            }
+            match set_member_int_fast(elem, items) {
+                .Some(r) => return r,
+                .None => (),
+            }
             let any_lazy = false
             if is_overridden_set(elem) {
                 for i in 0..items.len() {
@@ -17180,7 +17254,267 @@ priv fn take_single_outcome(move xs: Vec<Outcome>) -> Outcome fails { EvalError 
     }
 }
 
+/// Matches `x' \in SUBSET(E)` (or the unprimed bind form) where SUBSET is the
+/// builtin and the left side is still an unbound binding, returning
+/// (is_primed, bound_name, subset_base_expr).
+priv fn subset_bind_shape(m: view Module, env: view Env, e: view Expr) -> Option<(bool, str, Expr)> {
+    match e {
+        Expr.Binary(BinOp.In, l, r) => {
+            let sargs: Option<Vec<Expr>> = match r {
+                Expr.OpCall(nm, args) => if nm == "SUBSET" && args.len() == 1 { .Some(args.clone()) } else { .None },
+                _ => .None,
+            };
+            let sa = match sargs {
+                .Some(a) => a,
+                .None => return .None,
+            };
+            if find_with_arity_idx(m, "SUBSET".clone(), 1) is .Some(_) { return .None }
+            if op_local_has(env, "SUBSET") { return .None }
+            if local_index(env, "SUBSET") is .Some(_) { return .None }
+            match l {
+                Expr.Prime(pn) => {
+                    let real = canonical_name(env, pn)
+                    if env_has_next(m, env, real) { return .None }
+                    .Some((true, pn.clone(), sa[0].clone()))
+                },
+                Expr.Var(vn) => {
+                    if !is_unbound_var(m, env, vn) { return .None }
+                    .Some((false, vn.clone(), sa[0].clone()))
+                },
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// Rewrite primed zero-argument operator calls (`Foo'`) into their
+/// prime-substituted bodies once, so a guard evaluated for many candidate
+/// bindings does not rebuild the same expression on every pass.
+priv fn expand_guard_primed_defs(m: view Module, env: view Env, e: view Expr, depth: u64) -> Expr {
+    if depth > 12 { return e.to_owned() }
+    match e {
+        Expr.Int(n) => Expr.Int(n),
+        Expr.Bool(b) => Expr.Bool(b),
+        Expr.Str(s) => Expr.Str(s.clone()),
+        Expr.At => Expr.At,
+        Expr.Var(n) => Expr.Var(n.clone()),
+        Expr.Prime(name) => {
+            let nm = resolved_name(m, env, name.clone())
+            if is_module_var(m, nm.clone()) || env_has_next(m, env, nm) {
+                return Expr.Prime(name.clone())
+            }
+            if local_index(env, name.clone()) is .Some(_) || op_local_has(env, name.clone()) {
+                return Expr.Prime(name.clone())
+            }
+            match find_def_idx(m, name.clone()) {
+                .Some(di) => if m.defs[di].params.len() == 0 {
+                    let primed = prime_subst(m, [], m.defs[di].body.clone())
+                    expand_guard_primed_defs(m, env, primed, depth + 1)
+                } else {
+                    Expr.Prime(name.clone())
+                },
+                .None => Expr.Prime(name.clone()),
+            }
+        },
+        Expr.OpCall(n, args) => {
+            let a2: Vec<Expr> = []
+            for a in args { a2.push(expand_guard_primed_defs(m, env, a, depth + 1)) }
+            Expr.OpCall(n.clone(), a2)
+        },
+        Expr.Apply(f, args) => {
+            let a2: Vec<Expr> = []
+            for a in args { a2.push(expand_guard_primed_defs(m, env, a, depth + 1)) }
+            Expr.Apply(expand_guard_primed_defs(m, env, f, depth + 1), a2)
+        },
+        Expr.Field(b, n) => Expr.Field(expand_guard_primed_defs(m, env, b, depth + 1), n.clone()),
+        Expr.Unary(op, x) => Expr.Unary(op.clone(), expand_guard_primed_defs(m, env, x, depth + 1)),
+        Expr.Binary(op, l, r) => Expr.Binary(op.clone(), expand_guard_primed_defs(m, env, l, depth + 1), expand_guard_primed_defs(m, env, r, depth + 1)),
+        Expr.Quant(kind, binders, body) => {
+            let b2: Vec<Binder> = []
+            for b in binders {
+                b2.push(Binder { name: b.name.clone(), domain: expand_guard_primed_defs(m, env, b.domain, depth + 1) })
+            }
+            Expr.Quant(kind.clone(), b2, expand_guard_primed_defs(m, env, body, depth + 1))
+        },
+        Expr.If(c, t, f) => Expr.If(expand_guard_primed_defs(m, env, c, depth + 1), expand_guard_primed_defs(m, env, t, depth + 1), expand_guard_primed_defs(m, env, f, depth + 1)),
+        Expr.SetEnum(items) => {
+            let it2: Vec<Expr> = []
+            for i in items { it2.push(expand_guard_primed_defs(m, env, i, depth + 1)) }
+            Expr.SetEnum(it2)
+        },
+        Expr.SetFilter(binders, body) => {
+            let b2: Vec<Binder> = []
+            for b in binders {
+                b2.push(Binder { name: b.name.clone(), domain: expand_guard_primed_defs(m, env, b.domain, depth + 1) })
+            }
+            Expr.SetFilter(b2, expand_guard_primed_defs(m, env, body, depth + 1))
+        },
+        Expr.SetMap(body, binders) => {
+            let b2: Vec<Binder> = []
+            for b in binders {
+                b2.push(Binder { name: b.name.clone(), domain: expand_guard_primed_defs(m, env, b.domain, depth + 1) })
+            }
+            Expr.SetMap(expand_guard_primed_defs(m, env, body, depth + 1), b2)
+        },
+        Expr.Tuple(items) => {
+            let it2: Vec<Expr> = []
+            for i in items { it2.push(expand_guard_primed_defs(m, env, i, depth + 1)) }
+            Expr.Tuple(it2)
+        },
+        Expr.Record(fields) => {
+            let f2: Vec<(str, Expr)> = []
+            for f in fields { f2.push((f.0.clone(), expand_guard_primed_defs(m, env, f.1, depth + 1))) }
+            Expr.Record(f2)
+        },
+        Expr.FuncCtor(binders, body) => {
+            let b2: Vec<Binder> = []
+            for b in binders {
+                b2.push(Binder { name: b.name.clone(), domain: expand_guard_primed_defs(m, env, b.domain, depth + 1) })
+            }
+            Expr.FuncCtor(b2, expand_guard_primed_defs(m, env, body, depth + 1))
+        },
+        Expr.Except(base, updates) => {
+            let u2: Vec<ExceptUpdate> = []
+            for u in updates {
+                let p2: Vec<ExceptPath> = []
+                for p in u.path.clone() {
+                    match p {
+                        ExceptPath.Index(x) => p2.push(ExceptPath.Index(expand_guard_primed_defs(m, env, x, depth + 1))),
+                        ExceptPath.Field(nm) => p2.push(ExceptPath.Field(nm.clone())),
+                    }
+                }
+                u2.push(ExceptUpdate { path: p2, value: expand_guard_primed_defs(m, env, u.value, depth + 1) })
+            }
+            Expr.Except(expand_guard_primed_defs(m, env, base, depth + 1), u2)
+        },
+        Expr.Unchanged(inner) => Expr.Unchanged(expand_guard_primed_defs(m, env, inner, depth + 1)),
+        Expr.ActionOp(inner, sub) => Expr.ActionOp(expand_guard_primed_defs(m, env, inner, depth + 1), sub.clone()),
+        Expr.Let(defs, body) => {
+            let d2: Vec<(str, Vec<str>, Expr)> = []
+            for d in defs {
+                d2.push((d.0.clone(), d.1.clone(), expand_guard_primed_defs(m, env, d.2, depth + 1)))
+            }
+            Expr.Let(d2, expand_guard_primed_defs(m, env, body, depth + 1))
+        },
+        Expr.Case(arms, default) => {
+            let a2: Vec<(Expr, Expr)> = []
+            for a in arms { a2.push((expand_guard_primed_defs(m, env, a.0, depth + 1), expand_guard_primed_defs(m, env, a.1, depth + 1))) }
+            let d2: Option<Expr> = match default {
+                .Some(d) => .Some(expand_guard_primed_defs(m, env, d, depth + 1)),
+                .None => .None,
+            }
+            Expr.Case(a2, d2)
+        },
+        Expr.FuncSet(d, c) => Expr.FuncSet(expand_guard_primed_defs(m, env, d, depth + 1), expand_guard_primed_defs(m, env, c, depth + 1)),
+        Expr.Always(x) => Expr.Always(expand_guard_primed_defs(m, env, x, depth + 1)),
+        Expr.Eventually(x) => Expr.Eventually(expand_guard_primed_defs(m, env, x, depth + 1)),
+        Expr.Lambda(params, body) => Expr.Lambda(params.clone(), expand_guard_primed_defs(m, env, body, depth + 1)),
+        Expr.PrimeExpr(inner) => Expr.PrimeExpr(expand_guard_primed_defs(m, env, inner, depth + 1)),
+        Expr.Choose(binders, body) => {
+            let b2: Vec<Binder> = []
+            for b in binders {
+                b2.push(Binder { name: b.name.clone(), domain: expand_guard_primed_defs(m, env, b.domain, depth + 1) })
+            }
+            Expr.Choose(b2, expand_guard_primed_defs(m, env, body, depth + 1))
+        },
+        Expr.ChooseAny(name, body) => Expr.ChooseAny(name.clone(), expand_guard_primed_defs(m, env, body, depth + 1)),
+        Expr.RecordSet(fields) => {
+            let f2: Vec<(str, Expr)> = []
+            for f in fields { f2.push((f.0.clone(), expand_guard_primed_defs(m, env, f.1, depth + 1))) }
+            Expr.RecordSet(f2)
+        },
+    }
+}
+
+priv fn eval_and_subsets(m: view Module, right: view Expr, primed: bool, name: str, subset_arg: view Expr, env: view Env) -> Option<Vec<Outcome>> fails { EvalError } {
+    let ao = eval_single(m, subset_arg, env.to_owned())?
+    let raw: Vec<Value> = match vref_take(ao.value) {
+        Value.Set(xs) => xs,
+        _ => return .None,
+    }
+    let n = raw.len()
+    if n > 16 { return .None }
+    let items = raw
+    let sorted = true
+    for i in 1..n {
+        match value_cmp(m, items[i - 1], items[i]) {
+            .Less => (),
+            _ => { sorted = false },
+        }
+    }
+    if !sorted {
+        items.sort_by { a, b => value_cmp(m, a, b) }
+    }
+    let real = if primed { resolved_name(m, ao.env, name.clone()) } else { name.clone() }
+    let right_exp = expand_guard_primed_defs(m, ao.env, right, 0)
+    let outs: Vec<Outcome> = []
+    let fallback: Option<Env> = .None
+    let k: u64 = 0
+    while k <= n {
+        let idxs: Vec<u64> = []
+        for j in 0..k { idxs.push(j) }
+        let more = true
+        while more {
+            let sub: Vec<Value> = []
+            for j in 0..k { sub.push(items[idxs[j]].clone()) }
+            let sv = Value.Set(sub)
+            let e2 = if primed {
+                env_set_next(m, ao.env.clone(), real.clone(), sv)
+            } else {
+                env_set_var(m, ao.env.clone(), name.clone(), sv)
+            }
+            let ros = eval_expr(m, right_exp.clone(), e2)?
+            for ro in move ros {
+                match vref_view(ro.value) {
+                    Value.Bool(true) => {
+                        outs.push(ro)
+                        outcome_limit(outs.len())?
+                    },
+                    Value.Bool(false) => { fallback = .Some(ro.env) },
+                    _ => fail EvalError { message: "/\\ requires booleans" },
+                }
+            }
+            if k == 0 {
+                more = false
+            } else {
+                let pos: i64 = -1
+                for j in 0..k {
+                    if idxs[j] < n - k + j { pos = j.to_i64() }
+                }
+                if pos < 0 {
+                    more = false
+                } else {
+                    let pj = pos.to_u64()
+                    idxs[pj] = idxs[pj] + 1
+                    for q in pj + 1..k { idxs[q] = idxs[q - 1] + 1 }
+                }
+            }
+        }
+        k += 1
+    }
+    if outs.len() == 0 {
+        match fallback {
+            .Some(fe) => .Some(outcome(Value.Bool(false), fe)),
+            .None => .Some(outcome(Value.Bool(false), Env.new())),
+        }
+    } else {
+        .Some(outs)
+    }
+}
+
 priv fn eval_and_slow(m: view Module, left: view Expr, right: view Expr, already_checked: bool, move env: Env) -> Vec<Outcome> fails { EvalError } {
+    if !already_checked {
+        match subset_bind_shape(m, env, left) {
+            .Some(sh) => {
+                match eval_and_subsets(m, right, sh.0, sh.1, sh.2, env)? {
+                    .Some(outs) => return outs,
+                    .None => (),
+                }
+            },
+            .None => (),
+        }
+    }
     if !already_checked && expr_single_outcome(m, env, left, 0) && expr_single_outcome(m, env, right, 0) {
         let lo = eval_single(m, left, move env)?
         match vref_view(lo.value) {
@@ -18037,6 +18371,74 @@ priv fn eval_eq_plain(m: view Module, left: view Expr, right: view Expr, move en
 }
 
 priv fn eval_in(m: view Module, left: view Expr, right: view Expr, move env: Env, negated: bool) -> Vec<Outcome> fails { EvalError } {
+    if !negated {
+        match subset_bind_shape(m, env, Expr.Binary(BinOp.In, left.to_owned(), right.to_owned())) {
+            .Some(sh) => {
+                let ao = eval_single(m, sh.2.clone(), env.clone())?
+                let raw: Vec<Value> = match vref_take(ao.value) {
+                    Value.Set(xs) => xs,
+                    _ => return eval_in_generic(m, left, right, move env, negated)?,
+                }
+                if raw.len() > 16 {
+                    return eval_in_generic(m, left, right, move env, negated)?
+                }
+                let items = raw
+                let sorted = true
+                for i in 1..items.len() {
+                    match value_cmp(m, items[i - 1], items[i]) {
+                        .Less => (),
+                        _ => { sorted = false },
+                    }
+                }
+                if !sorted {
+                    items.sort_by { a, b => value_cmp(m, a, b) }
+                }
+                let real = if sh.0 { resolved_name(m, ao.env, sh.1.clone()) } else { sh.1.clone() }
+                let outs: Vec<Outcome> = []
+                let n = items.len()
+                let k: u64 = 0
+                while k <= n {
+                    let idxs: Vec<u64> = []
+                    for j in 0..k { idxs.push(j) }
+                    let more = true
+                    while more {
+                        let sub: Vec<Value> = []
+                        for j in 0..k { sub.push(items[idxs[j]].clone()) }
+                        let sv = Value.Set(sub)
+                        let e2 = if sh.0 {
+                            env_set_next(m, ao.env.clone(), real.clone(), sv)
+                        } else {
+                            env_set_var(m, ao.env.clone(), sh.1.clone(), sv)
+                        }
+                        outs.push(Outcome { value: VRef.Own(Value.Bool(true)), env: e2 })
+                        outcome_limit(outs.len())?
+                        if k == 0 {
+                            more = false
+                        } else {
+                            let pos: i64 = -1
+                            for j in 0..k {
+                                if idxs[j] < n - k + j { pos = j.to_i64() }
+                            }
+                            if pos < 0 {
+                                more = false
+                            } else {
+                                let pj = pos.to_u64()
+                                idxs[pj] = idxs[pj] + 1
+                                for q in pj + 1..k { idxs[q] = idxs[q - 1] + 1 }
+                            }
+                        }
+                    }
+                    k += 1
+                }
+                return outs
+            },
+            .None => (),
+        }
+    }
+    eval_in_generic(m, left, right, move env, negated)?
+}
+
+priv fn eval_in_generic(m: view Module, left: view Expr, right: view Expr, move env: Env, negated: bool) -> Vec<Outcome> fails { EvalError } {
     match right {
         Expr.OpCall(nm, sargs) => {
             if nm == "kSubset" && sargs.len() == 2 {
@@ -19030,6 +19432,32 @@ priv fn set_map_multi_rec(m: view Module, body: view Expr, binders: view Vec<Bin
     }
 }
 
+priv fn set_map_multi_rec_pre(m: view Module, body: view Expr, binders: view Vec<Binder>, rev: bool, idx: u64, move env: Env, all_items: view Vec<Vec<Value>>, mut items: Vec<Value>, mut count: u64) fails { EvalError } {
+    if idx >= binders.len() {
+        count += 1
+        if count > MAX_ENUM_SET {
+            fail EvalError { message: "quantifier bindings have too many combinations to enumerate" }
+        }
+        let ev = eval_set_map_elem(m, body, env.clone())?
+        items.push(ev)
+        return
+    }
+    let bi = if rev { binders.len() - 1 - idx } else { idx }
+    let bname = binders[bi].name.clone()
+    let cur = env
+    let base_locals = cur.locals.len()
+    let base_oplocals = cur.oplocals.len()
+    let base_aliases = cur.aliases.len()
+    let n_items = all_items[idx].len()
+    for k in 0..n_items {
+        cur.locals.truncate(base_locals)
+        cur.oplocals.truncate(base_oplocals)
+        cur.aliases.truncate(base_aliases)
+        push_bound_item(m, mut cur, bname.clone(), all_items[idx][k])
+        set_map_multi_rec_pre(m, body, binders, rev, idx + 1, cur.clone(), all_items, mut items, mut count)?
+    }
+}
+
 priv fn choose_funcset_rec(m: view Module, ds: view Vec<Value>, cs: view Vec<Value>, idx: u64, partial: Vec<(Value, Value)>, env: Env, bname: str, body: view Expr, mut picked: Option<Value>, mut count: u64) -> bool fails { EvalError } {
     if idx >= ds.len() {
         count += 1
@@ -19237,6 +19665,52 @@ priv fn filter_multi_rec(m: view Module, body: view Expr, binders: view Vec<Bind
     }
 }
 
+
+priv fn set_filter_multi_rec_pre(m: view Module, body: view Expr, binders: view Vec<Binder>, rev: bool, idx: u64, move env: Env, all_items: view Vec<Vec<Value>>, first_name: str, mut items: Vec<Value>, mut count: u64) fails { EvalError } {
+    if idx >= binders.len() {
+        count += 1
+        if count > MAX_ENUM_SET {
+            fail EvalError { message: "quantifier bindings have too many combinations to enumerate" }
+        }
+        let ores = try { eval_single(m, body, env.clone())? } catch {
+            EvalError { .. } => Outcome { value: VRef.Own(Value.Bool(false)), env: env.clone() },
+        }
+        match vref_view(ores.value) {
+            Value.Bool(true) => {
+                if first_name.contains(",") {
+                    let names = first_name.split(",")
+                    let parts: Vec<Value> = []
+                    for nm in names {
+                        match local_lookup(env, nm.clone()) {
+                            .Some(v) => parts.push(v),
+                            .None => (),
+                        }
+                    }
+                    items.push(Value.Tuple(parts))
+                } else if local_lookup(env, first_name.clone()) is .Some(v) {
+                    items.push(v)
+                }
+            },
+            Value.Bool(false) => (),
+            _ => fail EvalError { message: "set filter body must be a boolean" },
+        }
+        return
+    }
+    let bi = if rev { binders.len() - 1 - idx } else { idx }
+    let bname = binders[bi].name.clone()
+    let cur = env
+    let base_locals = cur.locals.len()
+    let base_oplocals = cur.oplocals.len()
+    let base_aliases = cur.aliases.len()
+    let n_items = all_items[idx].len()
+    for k in 0..n_items {
+        cur.locals.truncate(base_locals)
+        cur.oplocals.truncate(base_oplocals)
+        cur.aliases.truncate(base_aliases)
+        push_bound_item(m, mut cur, bname.clone(), all_items[idx][k])
+        set_filter_multi_rec_pre(m, body, binders, rev, idx + 1, cur.clone(), all_items, first_name.clone(), mut items, mut count)?
+    }
+}
 
 priv fn set_filter_multi_rec(m: view Module, body: view Expr, binders: view Vec<Binder>, rev: bool, idx: u64, env: Env, first_name: str, mut items: Vec<Value>, mut count: u64) fails { EvalError } {
     if idx >= binders.len() {
@@ -20283,7 +20757,7 @@ priv fn eval_quant_raw_general(m: view Module, kind: QuantKind, binders: view Ve
         }
     }
     let rev = binders_reverse_order(binders)
-    if binders.len() >= 4 && quant_binders_independent(binders) {
+    if binders.len() >= 2 && quant_binders_independent(binders) {
         let all_items: Vec<Vec<Value>> = []
         let cur2 = env.clone()
         for step in 0..binders.len() {
@@ -20513,7 +20987,29 @@ priv fn eval_set_filter(m: view Module, binders: view Vec<Binder>, body: view Ex
     let items: Vec<Value> = []
     let count: u64 = 0
     let rev = binders_reverse_order(binders)
-    set_filter_multi_rec(m, body, binders, rev, 0, env.clone(), first_name, mut items, mut count)?
+    if binders.len() >= 2 && rev {
+        let all_items: Vec<Vec<Value>> = []
+        let dom_env = env.clone()
+        let empty = false
+        for step in 0..binders.len() {
+            if !empty {
+                let bi = binders.len() - 1 - step
+                let (its, de) = quant_bind_next(m, binders[bi].clone(), dom_env)?
+                if its.len() == 0 {
+                    empty = true
+                } else {
+                    all_items.push(its)
+                    dom_env = de
+                }
+            }
+        }
+        if empty {
+            return outcome(make_set(m, []), env)
+        }
+        set_filter_multi_rec_pre(m, body, binders, rev, 0, dom_env, all_items, first_name, mut items, mut count)?
+    } else {
+        set_filter_multi_rec(m, body, binders, rev, 0, env.clone(), first_name, mut items, mut count)?
+    }
     outcome(make_set(m, items), env)
 }
 
@@ -20551,7 +21047,29 @@ priv fn eval_set_map(m: view Module, body: view Expr, binders: view Vec<Binder>,
     let items: Vec<Value> = []
     let count: u64 = 0
     let rev = binders_reverse_order(binders)
-    set_map_multi_rec(m, body, binders, rev, 0, env.clone(), mut items, mut count)?
+    if binders.len() >= 2 && rev {
+        let all_items: Vec<Vec<Value>> = []
+        let dom_env = env.clone()
+        let empty = false
+        for step in 0..binders.len() {
+            if !empty {
+                let bi = binders.len() - 1 - step
+                let (its, de) = quant_bind_next(m, binders[bi].clone(), dom_env)?
+                if its.len() == 0 {
+                    empty = true
+                } else {
+                    all_items.push(its)
+                    dom_env = de
+                }
+            }
+        }
+        if empty {
+            return outcome(make_set(m, []), env)
+        }
+        set_map_multi_rec_pre(m, body, binders, rev, 0, dom_env, all_items, mut items, mut count)?
+    } else {
+        set_map_multi_rec(m, body, binders, rev, 0, env.clone(), mut items, mut count)?
+    }
     outcome(make_set(m, items), env)
 }
 
