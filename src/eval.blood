@@ -7278,6 +7278,31 @@ priv fn module_def_is_user(m: view Module, name: str, arity: u64) -> bool {
     }
 }
 
+priv fn op_qual_special_field(field: str) -> bool {
+    return field == "TLCGet" || field == "TLCSet" || field == "TLCGetAndSet" || field == "TLCGetOrDefault" || field == "TLCCache"
+}
+
+priv fn op_qual_direct_name(m: view Module, head: view Expr, field: str, arity: u64) -> Option<(str, u64)> {
+    match head {
+        Expr.Var(vn) => {
+            if op_qual_special_field(field.clone()) {
+                return .None
+            }
+            let qn = "${vn}!${field}"
+            match find_def_idx(m, qn.clone()) {
+                .Some(di) => {
+                    if di < m.defs.len() && m.defs[di].params.len() == arity {
+                        return .Some((qn, di))
+                    }
+                },
+                .None => (),
+            }
+            .None
+        },
+        _ => .None,
+    }
+}
+
 priv fn eval_qualified_call(m: view Module, head: view Expr, field: str, args: view Vec<Expr>, move env: Env) -> Option<Vec<Outcome>> fails { EvalError } {
     let full = Expr.OpCall("!".clone(), [head.to_owned(), Expr.Str(field.clone())])
     match flatten_qual_call(full) {
@@ -7298,12 +7323,12 @@ priv fn eval_qualified_call(m: view Module, head: view Expr, field: str, args: v
             if std_alias && (field == "TLCGet" || field == "TLCSet" || field == "TLCGetAndSet" || field == "TLCGetOrDefault" || field == "TLCCache") {
                 return .Some(eval_op_call(m, field.clone(), all.clone(), move env)?)
             }
-            match m.find(name.clone()) {
-                .Some(d) => {
-                    if d.params.len() == all.len() {
+            match find_def_idx(m, name.clone()) {
+                .Some(di) => {
+                    if di < m.defs.len() && m.defs[di].params.len() == all.len() {
                         return .Some(eval_op_call(m, name.clone(), all, move env)?)
                     }
-                    if d.params.len() == 0 && all.len() > 0 {
+                    if di < m.defs.len() && m.defs[di].params.len() == 0 && all.len() > 0 {
                         let noargs: Vec<Expr> = []
                         let valo = eval_op_call(m, name.clone(), noargs, env.clone())?
                         let keys: Vec<Value> = []
@@ -8279,6 +8304,72 @@ priv fn simple_arg_value(m: view Module, env: view Env, a: view Expr) -> Option<
     }
 }
 
+priv fn eval_op_call_direct(m: view Module, di: u64, name: str, args: view Vec<Expr>, move env: Env) -> Vec<Outcome> fails { EvalError } {
+    if op_local_lookup(env, name) is .Some(_) {
+        return eval_op_call(m, name, args, move env)?
+    }
+    if args.len() == 0 {
+        match m.cached.lookup(name) {
+            .Some(v) => return outcome(v, env),
+            .None => (),
+        }
+    }
+    if args.len() == 1 && di < m.defs.len() && m.defs[di].params.len() == 1 {
+        let fi = di
+        let has_gd = fi < m.plan_gd.len() && m.plan_gd[fi]
+        if has_gd && fi < m.plan_gd_v.len() {
+            let dplan = m.plan_gd_v[fi]
+            match disjunction_plan_slots(m, dplan, args, env) {
+                .Some(slots) => {
+                    if slots.len() == 0 { return outcome(Value.Bool(false), move env) }
+                    if slots.len() == 1 {
+                        let cname = m.defs[slots[0]].name.clone()
+                        let sub = eval_plan_slot_action(m, slots[0], args, move env)?
+                        let outs: Vec<Outcome> = []
+                        let fenv: Option<Env> = .None
+                        for o in move sub {
+                            match vref_view(o.value) {
+                                Value.Bool(true) => outs.push(o),
+                                _ => { fenv = .Some(o.env) },
+                            }
+                        }
+                        if outs.len() > 0 { return outs }
+                        match fenv {
+                            .Some(e) => return outcome(Value.Bool(false), e),
+                            .None => fail EvalError { message: "disjunction candidate produced no outcome" },
+                        }
+                    }
+                    let outs: Vec<Outcome> = []
+                    for si in slots {
+                        let sub = eval_plan_slot_action(m, si, args, env.clone())?
+                        for o in move sub {
+                            match vref_view(o.value) {
+                                Value.Bool(true) => outs.push(o),
+                                _ => (),
+                            }
+                        }
+                    }
+                    if outs.len() == 0 { return outcome(Value.Bool(false), move env) }
+                    return outs
+                },
+                .None => (),
+            }
+        }
+        let has_fg = fi < m.plan_fg.len() && m.plan_fg[fi]
+        if has_fg && fi < m.plan_fg_v.len() {
+            let plan = m.plan_fg_v[fi]
+            let gst = fast_guard_status(m, env, args, plan)
+            if gst == 2 {
+                return outcome(Value.Bool(false), env)
+            }
+            if gst == 1 && fi < m.plan_body.len() {
+                return eval_compiled_action(m, fi, args, env)?
+            }
+        }
+    }
+    eval_op_call_generic_at(m, di, name, args, env)?
+}
+
 priv fn eval_op_call_generic(m: view Module, name: str, args: view Vec<Expr>, move env: Env) -> Vec<Outcome> fails { EvalError } {
     if (name == "\\land" || name == "/\\") && args.len() == 2 {
         let lo = eval_single(m, args[0], env)?
@@ -8304,147 +8395,90 @@ priv fn eval_op_call_generic(m: view Module, name: str, args: view Vec<Expr>, mo
     }
     match find_with_arity_idx(m, name, args.len()) {
         .None => fail EvalError { message: "unknown operator '$name'" },
-        .Some(idx) => {
-            if m.defs[idx].params.len() == 0 && args.len() > 0 {
-                let noargs: Vec<Expr> = []
-                let valo = eval_op_call(m, name.clone(), noargs, env.clone())?
-                let keys: Vec<Value> = []
-                let cur = env
-                for i in 0..args.len() {
-                    let a = args[i]
-                    let o = eval_single(m, a, move cur)?
-                    keys.push(vref_take(o.value))
-                    cur = o.env
-                }
-                let key = keys_value(keys)
-                let outs: Vec<Outcome> = []
-                for vo in move valo {
-                    let vv = vref_take(vo.value)
-                    let outv = if vv is Value.LazyFunc(_, _, _, _, _, _) || vv is Value.ConstFunc(_, _) {
-                        apply_func_value(m, vv, key, vo.env)?
-                    } else {
-                        match view_index(m, vv, key)? {
-                            .Some(v) => v,
-                            .None => fail EvalError { message: "function application: key not in domain" },
-                        }
-                    }
-                    outs.push(Outcome { value: VRef.Own(outv), env: vo.env })
-                }
-                return outs
-            }
-            if m.defs[idx].params.len() != args.len() {
-                fail EvalError { message: "'$name' takes ${m.defs[idx].params.len()} arguments, got ${args.len()}" }
-            }
-            let fast_simple = true
-            let fast_vals: Vec<Value> = []
+        .Some(idx) => eval_op_call_generic_at(m, idx, name, args, env)?,
+    }
+}
+
+priv fn eval_op_call_generic_at(m: view Module, idx: u64, name: str, args: view Vec<Expr>, move env: Env) -> Vec<Outcome> fails { EvalError } {
+        if m.defs[idx].params.len() == 0 && args.len() > 0 {
+            let noargs: Vec<Expr> = []
+            let valo = eval_op_call(m, name.clone(), noargs, env.clone())?
+            let keys: Vec<Value> = []
+            let cur = env
             for i in 0..args.len() {
-                match simple_arg_value(m, env, args[i])? {
-                    .Some(v) => fast_vals.push(v),
-                    .None => { fast_simple = false },
-                }
+                let a = args[i]
+                let o = eval_single(m, a, move cur)?
+                keys.push(vref_take(o.value))
+                cur = o.env
             }
-            if fast_simple {
-                let base_locals = env.locals.len()
-                let base_oplocals = env.oplocals.len()
-                let base_aliases = env.aliases.len()
-                let e2 = env
-                let k = 0
-                for v in move fast_vals {
-                    let pname = m.defs[idx].params[k].clone()
-                    e2.locals.push((pname.clone(), move v))
-                    match args[k] {
-                        Expr.Var(av) => {
-                            let target = canonical_name(e2, av)
-                            if is_module_var(m, target) {
-                                e2.aliases.push((pname.clone(), target))
-                            }
-                        },
-                        _ => (),
-                    }
-                    k += 1
-                }
-                let saved = e2.depth
-                let e3 = bump_depth(m, e2)?
-                let has_prime = if idx < m.def_has_prime.len() {
-                    m.def_has_prime[idx]
+            let key = keys_value(keys)
+            let outs: Vec<Outcome> = []
+            for vo in move valo {
+                let vv = vref_take(vo.value)
+                let outv = if vv is Value.LazyFunc(_, _, _, _, _, _) || vv is Value.ConstFunc(_, _) {
+                    apply_func_value(m, vv, key, vo.env)?
                 } else {
-                    match m.cached.get_view_str("$$cp:${idx}") {
-                        .Some(Value.Bool(b)) => b,
-                        .Some(_) => false,
-                        .None => contains_prime(m.defs[idx].body),
+                    match view_index(m, vv, key)? {
+                        .Some(v) => v,
+                        .None => fail EvalError { message: "function application: key not in domain" },
                     }
                 }
-                let fv: Option<Value> = if has_prime { .None } else {
-                    try { .Some(eval_value_scoped(m, m.defs[idx].body, mut e3)?) } catch {
-                        EvalError { .. } => .None,
-                        NotPure { .. } => .None,
-                    }
-                }
-                let outs: Vec<Outcome> = match fv {
-                    .Some(v) => outcome(v, e3),
-                    .None => eval_expr(m, m.defs[idx].body, e3)?,
-                }
-                if outs.len() == 1 {
-                    outs[0].env.depth = saved
-                    outs[0].env.locals.truncate(base_locals)
-                    outs[0].env.oplocals.truncate(base_oplocals)
-                    outs[0].env.aliases.truncate(base_aliases)
-                    return outs
-                }
-                let restored: Vec<Outcome> = []
-                for o in move outs {
-                    let eo = o.env
-                    eo.depth = saved
-                    eo.locals.truncate(base_locals)
-                    eo.oplocals.truncate(base_oplocals)
-                    eo.aliases.truncate(base_aliases)
-                    restored.push(Outcome { value: VRef.Own(vref_take(o.value)), env: eo })
-                }
-                return restored
+                outs.push(Outcome { value: VRef.Own(outv), env: vo.env })
             }
-            let all_bound = true
-            for i in 0..args.len() {
-                if !arg_is_bound_value(m, env, args[i]) { all_bound = false }
+            return outs
+        }
+        if m.defs[idx].params.len() != args.len() {
+            fail EvalError { message: "'$name' takes ${m.defs[idx].params.len()} arguments, got ${args.len()}" }
+        }
+        let fast_simple = true
+        let fast_vals: Vec<Value> = []
+        for i in 0..args.len() {
+            match simple_arg_value(m, env, args[i])? {
+                .Some(v) => fast_vals.push(v),
+                .None => { fast_simple = false },
             }
-            let sym_unbound = false
-            if !all_bound {
-                for i in 0..args.len() {
-                    let a = args[i]
-                    if expr_arg_is_unbound(m, env, a) { sym_unbound = true }
-                }
-            }
-            let call_has_oparg = false
-            for i in 0..args.len() {
-                if !call_has_oparg {
-                    match op_arg_expr(m, env, args[i]) {
-                        .Some(_) => call_has_oparg = true,
-                        .None => (),
-                    }
-                }
-            }
-            if sym_unbound && !call_has_oparg && m.defs[idx].params.len() == args.len() && m.defs[idx].params.len() > 0 {
-                let subs: Vec<(str, Expr)> = []
-                for i in 0..args.len() {
-                    subs.push((m.defs[idx].params[i].clone(), args[i].clone()))
-                }
-                let body = subst_expr(m.defs[idx].body.clone(), subs, [])
-                let caller_locs = env.locals.clone()
-                let caller_ops = env.oplocals.clone()
-                let caller_als = env.aliases.clone()
-                let caller_depth = env.depth
-                let e3 = bump_depth(m, env)?
-                let outs = eval_expr(m, body, e3)?
-                let restored: Vec<Outcome> = []
-                for o in move outs { restored.push(Outcome { value: VRef.Own(vref_take(o.value)), env: o.env }) }
-                return restored
-            }
+        }
+        if fast_simple {
             let base_locals = env.locals.len()
             let base_oplocals = env.oplocals.len()
             let base_aliases = env.aliases.len()
-            let e2 = bind_call_args(m, idx, args, env)?
+            let e2 = env
+            let k = 0
+            for v in move fast_vals {
+                let pname = m.defs[idx].params[k].clone()
+                e2.locals.push((pname.clone(), move v))
+                match args[k] {
+                    Expr.Var(av) => {
+                        let target = canonical_name(e2, av)
+                        if is_module_var(m, target) {
+                            e2.aliases.push((pname.clone(), target))
+                        }
+                    },
+                    _ => (),
+                }
+                k += 1
+            }
             let saved = e2.depth
             let e3 = bump_depth(m, e2)?
-            let outs = eval_expr(m, m.defs[idx].body, e3)?
+            let has_prime = if idx < m.def_has_prime.len() {
+                m.def_has_prime[idx]
+            } else {
+                match m.cached.get_view_str("$$cp:${idx}") {
+                    .Some(Value.Bool(b)) => b,
+                    .Some(_) => false,
+                    .None => contains_prime(m.defs[idx].body),
+                }
+            }
+            let fv: Option<Value> = if has_prime { .None } else {
+                try { .Some(eval_value_scoped(m, m.defs[idx].body, mut e3)?) } catch {
+                    EvalError { .. } => .None,
+                    NotPure { .. } => .None,
+                }
+            }
+            let outs: Vec<Outcome> = match fv {
+                .Some(v) => outcome(v, e3),
+                .None => eval_expr(m, m.defs[idx].body, e3)?,
+            }
             if outs.len() == 1 {
                 outs[0].env.depth = saved
                 outs[0].env.locals.truncate(base_locals)
@@ -8461,9 +8495,68 @@ priv fn eval_op_call_generic(m: view Module, name: str, args: view Vec<Expr>, mo
                 eo.aliases.truncate(base_aliases)
                 restored.push(Outcome { value: VRef.Own(vref_take(o.value)), env: eo })
             }
-            restored
-        },
-    }
+            return restored
+        }
+        let all_bound = true
+        for i in 0..args.len() {
+            if !arg_is_bound_value(m, env, args[i]) { all_bound = false }
+        }
+        let sym_unbound = false
+        if !all_bound {
+            for i in 0..args.len() {
+                let a = args[i]
+                if expr_arg_is_unbound(m, env, a) { sym_unbound = true }
+            }
+        }
+        let call_has_oparg = false
+        for i in 0..args.len() {
+            if !call_has_oparg {
+                match op_arg_expr(m, env, args[i]) {
+                    .Some(_) => call_has_oparg = true,
+                    .None => (),
+                }
+            }
+        }
+        if sym_unbound && !call_has_oparg && m.defs[idx].params.len() == args.len() && m.defs[idx].params.len() > 0 {
+            let subs: Vec<(str, Expr)> = []
+            for i in 0..args.len() {
+                subs.push((m.defs[idx].params[i].clone(), args[i].clone()))
+            }
+            let body = subst_expr(m.defs[idx].body.clone(), subs, [])
+            let caller_locs = env.locals.clone()
+            let caller_ops = env.oplocals.clone()
+            let caller_als = env.aliases.clone()
+            let caller_depth = env.depth
+            let e3 = bump_depth(m, env)?
+            let outs = eval_expr(m, body, e3)?
+            let restored: Vec<Outcome> = []
+            for o in move outs { restored.push(Outcome { value: VRef.Own(vref_take(o.value)), env: o.env }) }
+            return restored
+        }
+        let base_locals = env.locals.len()
+        let base_oplocals = env.oplocals.len()
+        let base_aliases = env.aliases.len()
+        let e2 = bind_call_args(m, idx, args, env)?
+        let saved = e2.depth
+        let e3 = bump_depth(m, e2)?
+        let outs = eval_expr(m, m.defs[idx].body, e3)?
+        if outs.len() == 1 {
+            outs[0].env.depth = saved
+            outs[0].env.locals.truncate(base_locals)
+            outs[0].env.oplocals.truncate(base_oplocals)
+            outs[0].env.aliases.truncate(base_aliases)
+            return outs
+        }
+        let restored: Vec<Outcome> = []
+        for o in move outs {
+            let eo = o.env
+            eo.depth = saved
+            eo.locals.truncate(base_locals)
+            eo.oplocals.truncate(base_oplocals)
+            eo.aliases.truncate(base_aliases)
+            restored.push(Outcome { value: VRef.Own(vref_take(o.value)), env: eo })
+        }
+        restored
 }
 
 priv fn is_builtin_op_name(name: str) -> bool {
@@ -9576,33 +9669,37 @@ priv fn eval_compiled_action(m: view Module, idx: u64, args: view Vec<Expr>, mov
 }
 
 priv fn eval_op_call(m: view Module, name: str, args: view Vec<Expr>, move env: Env) -> Vec<Outcome> fails { EvalError } {
-    if name == "__ACTION_SUB__" && args.len() == 2 {
+    if name.starts_with("__") && name == "__ACTION_SUB__" && args.len() == 2 {
         return eval_action_sub(m, args[0], args[1], move env)?
     }
-    if name == "__LABEL__" && args.len() == 2 {
+    if name.starts_with("__") && name == "__LABEL__" && args.len() == 2 {
         return eval_expr(m, args[1], move env)?
     }
-    if name == "__SCOPE__" && args.len() == 2 {
+    if name.starts_with("__") && name == "__SCOPE__" && args.len() == 2 {
         let defs = decode_scope_defs(args[0])
         let body = Expr.Let(defs, args[1].clone())
         return eval_expr(m, body, move env)?
     }
-    if name == "__JUNC_AND__" && args.len() == 1 {
+    if name.starts_with("__") && name == "__JUNC_AND__" && args.len() == 1 {
         return eval_expr(m, args[0], move env)?
     }
-    if name == "__JUNC_OR__" && args.len() == 1 {
+    if name.starts_with("__") && name == "__JUNC_OR__" && args.len() == 1 {
         return eval_expr(m, args[0], move env)?
     }
-    if name == "__JUNC_AND__" && args.len() == 2 {
+    if name.starts_with("__") && name == "__JUNC_AND__" && args.len() == 2 {
         return eval_binary(m, BinOp.And, args[0], args[1], move env)?
     }
-    if name == "__JUNC_OR__" && args.len() == 2 {
+    if name.starts_with("__") && name == "__JUNC_OR__" && args.len() == 2 {
         return eval_binary(m, BinOp.Or, args[0], args[1], move env)?
     }
     if name == "!" && args.len() == 2 {
         match args[1] {
             Expr.Str(field) => {
                 let noargs: Vec<Expr> = []
+                match op_qual_direct_name(m, args[0], field.clone(), 0) {
+                    .Some((qn, di)) => return eval_op_call_direct(m, di, qn, noargs, move env)?,
+                    .None => (),
+                }
                 match eval_qualified_call(m, args[0].clone(), field.clone(), noargs, env.clone())? {
                     .Some(outs) => return outs,
                     .None => (),
@@ -9615,6 +9712,7 @@ priv fn eval_op_call(m: view Module, name: str, args: view Vec<Expr>, move env: 
             .None => (),
         }
     }
+    let def_idx = find_with_arity_idx(m, name, args.len())
     if args.len() == 2 && !name.starts_with("__") {
         if m.infix_index.len() > 0 || m.arity_index.len() == 0 {
             match find_infix_alias_def(m, name.clone()) {
@@ -9626,8 +9724,8 @@ priv fn eval_op_call(m: view Module, name: str, args: view Vec<Expr>, move env: 
                 .None => (),
             }
         }
-        let exact_user = match find_with_arity_idx(m, name.clone(), 2) {
-            .Some(i) => !m.defs[i].stdlib,
+        let exact_user = match def_idx {
+            .Some(i) => i < m.defs.len() && !m.defs[i].stdlib,
             .None => false,
         }
         if !exact_user {
@@ -9640,7 +9738,7 @@ priv fn eval_op_call(m: view Module, name: str, args: view Vec<Expr>, move env: 
             }
         }
     }
-    if name == "__TLCCacheConst" && args.len() == 1 {
+    if name.starts_with("__") && name == "__TLCCacheConst" && args.len() == 1 {
         let o = eval_single(m, args[0], env)?
         return outcome(vref_take(o.value), o.env)
     }
@@ -9673,9 +9771,18 @@ priv fn eval_op_call(m: view Module, name: str, args: view Vec<Expr>, move env: 
     }
     let local_op = op_local_lookup(env, name)
     let local_present = local_op.is_some()
-    if is_builtin_op_name(name) && !local_present {
-        let forced_native = name == "ToCBOR" || name == "FromCBOR" || name == "CBORSerialize" || name == "CBORDeserialize" || name == "ToJson" || name == "ToJsonArray" || name == "ToJsonObject"
-        if forced_native || !module_def_is_user(m, name, args.len()) {
+    if !local_present {
+        let user_def = match def_idx {
+            .Some(i) => i < m.defs.len() && !m.defs[i].stdlib,
+            .None => false,
+        }
+        if user_def {
+            if name == "ToCBOR" || name == "FromCBOR" || name == "CBORSerialize" || name == "CBORDeserialize" || name == "ToJson" || name == "ToJsonArray" || name == "ToJsonObject" {
+                if is_builtin_op_name(name) {
+                    return eval_builtin_op_call(m, name, args, env)?
+                }
+            }
+        } else if is_builtin_op_name(name) {
             return eval_builtin_op_call(m, name, args, env)?
         }
     }
@@ -9763,7 +9870,7 @@ priv fn eval_op_call(m: view Module, name: str, args: view Vec<Expr>, move env: 
         return outs
     }
     if args.len() == 1 && !local_present {
-        match find_with_arity_idx(m, name, 1) {
+        match def_idx {
             .Some(fi) => {
                 if fi < m.defs.len() && m.defs[fi].params.len() == 1 {
                     let has_gd = fi < m.plan_gd.len() && m.plan_gd[fi]
@@ -9821,7 +9928,21 @@ priv fn eval_op_call(m: view Module, name: str, args: view Vec<Expr>, move env: 
             .None => (),
         }
     }
-    eval_op_call_generic(m, name, args, env)?
+    match def_idx {
+        .Some(idx) => {
+            if name == "\\land" || name == "/\\" || name == "\\lor" || name == "\\/" || name == "\\equiv" || name == "<=>" {
+                return eval_op_call_generic(m, name, args, env)?
+            }
+            if args.len() == 0 {
+                match m.cached.lookup(name) {
+                    .Some(v) => return outcome(v, env),
+                    .None => (),
+                }
+            }
+            return eval_op_call_generic_at(m, idx, name, args, env)?
+        },
+        .None => return eval_op_call_generic(m, name, args, env)?,
+    }
 }
 
 priv fn bag_pairs(m: view Module, v: view Value) -> Option<Vec<(Value, Value)>> {
@@ -14469,9 +14590,15 @@ priv fn eval_apply(m: view Module, f: view Expr, args: view Vec<Expr>, move env:
         Expr.OpCall(nm, a) => {
             if nm == "!" && a.len() == 2 {
                 match a[1] {
-                    Expr.Str(field) => match eval_qualified_call(m, a[0].clone(), field.clone(), args.clone(), env.clone())? {
-                        .Some(outs) => return outs,
-                        .None => (),
+                    Expr.Str(field) => {
+                        match op_qual_direct_name(m, a[0], field.clone(), args.len()) {
+                            .Some((qn, di)) => return eval_op_call_direct(m, di, qn, args, move env)?,
+                            .None => (),
+                        }
+                        match eval_qualified_call(m, a[0].clone(), field.clone(), args.clone(), env.clone())? {
+                            .Some(outs) => return outs,
+                            .None => (),
+                        }
                     },
                     _ => (),
                 }
@@ -14495,9 +14622,9 @@ priv fn eval_apply(m: view Module, f: view Expr, args: view Vec<Expr>, move env:
                         match a[0].clone() {
                             Expr.OpCall(an, iargs) => {
                                 let joined = "${an}!${field}"
-                                match m.find(joined.clone()) {
-                                    .Some(d) => {
-                                        if d.params.len() == iargs.len() + args.len() {
+                                match find_def_idx(m, joined.clone()) {
+                                    .Some(di) => {
+                                        if di < m.defs.len() && m.defs[di].params.len() == iargs.len() + args.len() {
                                             let all: Vec<Expr> = []
                                             for ia in iargs.clone() { all.push(ia.clone()) }
                                             for i in 0..args.len() { all.push(args[i].clone()) }
@@ -14512,7 +14639,7 @@ priv fn eval_apply(m: view Module, f: view Expr, args: view Vec<Expr>, move env:
                         let full = Expr.Apply(Expr.OpCall("!".clone(), [a[0].clone(), Expr.Str(field.clone())]), args.to_owned())
                         match flatten_qual_call(full) {
                             .Some((base, all)) => {
-                                if m.find(base.clone()) is .Some(_) {
+                                if find_def_idx(m, base.clone()) is .Some(_) {
                                     return eval_op_call(m, base, all, move env)?
                                 }
                                 let first = one_segment(base.clone());
@@ -15619,7 +15746,7 @@ pub fn eval_value_walk(m: view Module, e: view Expr, mut env: Env) -> Value fail
             apply_func_value(m, fval, key, env)?
         },
         Expr.OpCall(name, args) => {
-            if name == "__TLCCacheConst" && args.len() == 1 {
+            if name.starts_with("__") && name == "__TLCCacheConst" && args.len() == 1 {
                 return eval_value_walk(m, args[0], mut env)?
             }
             if name == "TLCGet" || name == "TLCSet" || name == "TLCGetOrDefault" || name == "TLCGetAndSet" || name == "Print" || name == "PrintT" || name == "Assert" || name == "ToCBOR" || name == "FromCBOR" || name == "CBORSerialize" || name == "CBORDeserialize" || name == "ToJson" || name == "ToJsonArray" || name == "ToJsonObject" {
@@ -22659,7 +22786,7 @@ priv fn expr_is_const(m: view Module, e: view Expr, bound: view Vec<str>, visiti
         },
         Expr.Prime(_) => false,
         Expr.OpCall(name, args) => {
-            if name == "__TLCCacheConst" && args.len() == 1 {
+            if name.starts_with("__") && name == "__TLCCacheConst" && args.len() == 1 {
                 return expr_is_const(m, args[0], bound, visiting)
             }
             if name == "TLCGet" || name == "TLCSet" || name == "Print" || name == "PrintT" {

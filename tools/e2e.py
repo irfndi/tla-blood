@@ -3663,6 +3663,14 @@ def liveness_action_op_subscripts():
     assert r.returncode == 0, (r.returncode, d)
 
 
+@case
+def qualified_call_dispatch_fast_paths():
+    r, d = check_counts(SPEC_DIR / 'QualifiedCallDispatch.tla',
+                        {'status': 'deadlock', 'generated': 7, 'distinct': 5},
+                        ['--cfg', str(SPEC_DIR / 'QualifiedCallDispatch.cfg')])
+    assert r.returncode == 11, (r.returncode, d)
+
+
 if __name__ == '__main__':
     sys.exit(main())
 
