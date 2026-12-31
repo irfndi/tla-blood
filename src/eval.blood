@@ -20403,6 +20403,16 @@ priv fn push_bound_item(m: view Module, mut e: Env, name: str, item: Value) {
     }
 }
 
+priv fn eval_pure_bool_quant(m: view Module, body: view Expr, mut env: Env) -> Option<bool> fails { EvalError } {
+    if expr_uses_apply_def(m, body, 0) {
+        match fast_bool_view(m, env, body) {
+            .Some(b) => return .Some(b),
+            .None => (),
+        }
+    }
+    eval_pure_bool_fast(m, body, mut env)?
+}
+
 priv fn eval_pure_bool_fast(m: view Module, body: view Expr, mut env: Env) -> Option<bool> fails { EvalError } {
     if expr_uses_apply_def(m, body, 0) { return .None }
     let out: Option<bool> = .None
@@ -20644,7 +20654,7 @@ priv fn quant_exists_indep(m: view Module, binders: view Vec<Binder>, rev: bool,
             }
             let pure_done = false
             if pure_body {
-                match eval_pure_bool_fast(m, body, mut c)? {
+                match eval_pure_bool_quant(m, body, mut c)? {
                     .Some(true) => {
                         outs.push(Outcome { value: VRef.Own(Value.Bool(true)), env: c.clone() })
                         pure_done = true
@@ -20738,7 +20748,7 @@ priv fn quant_forall_indep(m: view Module, binders: view Vec<Binder>, rev: bool,
                 }
                 let pure_done = false
                 if pure_body {
-                    match eval_pure_bool_fast(m, body, mut c)? {
+                    match eval_pure_bool_quant(m, body, mut c)? {
                         .Some(true) => { pure_done = true },
                         .Some(false) => { all = false; pure_done = true },
                         .None => (),
@@ -20832,7 +20842,7 @@ priv fn eval_quant_single_pure_fast(m: view Module, kind: QuantKind, bname: str,
                 cur.aliases.truncate(base_aliases)
                 cur.depth = base_depth
                 push_bound_item(m, mut cur, bname.clone(), item)
-                let fast: Option<bool> = try { eval_pure_bool_fast(m, body, mut cur)? } catch { EvalError { .. } => .None }
+                let fast: Option<bool> = try { eval_pure_bool_quant(m, body, mut cur)? } catch { EvalError { .. } => .None }
                 match fast {
                     .Some(true) => { found = true },
                     .Some(false) => (),
@@ -20863,7 +20873,7 @@ priv fn eval_quant_single_pure_fast(m: view Module, kind: QuantKind, bname: str,
             cur.aliases.truncate(base_aliases)
             cur.depth = base_depth
             push_bound_item(m, mut cur, bname.clone(), item)
-            let fast: Option<bool> = try { eval_pure_bool_fast(m, body, mut cur)? } catch { EvalError { .. } => .None }
+            let fast: Option<bool> = try { eval_pure_bool_quant(m, body, mut cur)? } catch { EvalError { .. } => .None }
             match fast {
                 .Some(true) => (),
                 .Some(false) => { all = false },
@@ -21411,7 +21421,7 @@ priv fn eval_quant_raw_general(m: view Module, kind: QuantKind, binders: view Ve
                             if !found {
                                 cur.locals.truncate(base_locals)
                                 push_bound_item(m, mut cur, bname.clone(), item)
-                                let fast = eval_pure_bool_fast(m, body, mut cur)?
+                                let fast = eval_pure_bool_quant(m, body, mut cur)?
                                 let ok = match fast {
                                     .Some(x) => x,
                                     .None => try {
@@ -21440,7 +21450,7 @@ priv fn eval_quant_raw_general(m: view Module, kind: QuantKind, binders: view Ve
                         if all {
                             cur.locals.truncate(base_locals)
                             push_bound_item(m, mut cur, bname.clone(), item)
-                            let fast = eval_pure_bool_fast(m, body, mut cur)?
+                            let fast = eval_pure_bool_quant(m, body, mut cur)?
                             let v = match fast {
                                 .Some(x) => x,
                                 .None => try {
@@ -21482,7 +21492,7 @@ priv fn eval_quant_raw_general(m: view Module, kind: QuantKind, binders: view Ve
                         push_bound_item(m, mut cur, bname.clone(), item)
                         let pure_done = false
                         if pure_body {
-                            match eval_pure_bool_fast(m, body, mut cur)? {
+                            match eval_pure_bool_quant(m, body, mut cur)? {
                                 .Some(true) => {
                                     outs.push(Outcome { value: VRef.Own(Value.Bool(true)), env: cur.clone() })
                                     outcome_limit(outs.len())?
@@ -21588,7 +21598,7 @@ priv fn eval_quant_raw_general(m: view Module, kind: QuantKind, binders: view Ve
                         push_bound_item(m, mut cur, bname.clone(), item)
                         let pure_done = false
                         if pure_body {
-                            match eval_pure_bool_fast(m, body, mut cur)? {
+                            match eval_pure_bool_quant(m, body, mut cur)? {
                                 .Some(true) => { pure_done = true },
                                 .Some(false) => { all = false; pure_done = true },
                                 .None => (),
@@ -21936,7 +21946,7 @@ priv fn eval_set_filter_single_slow(m: view Module, binders: view Vec<Binder>, b
                         cur.locals.push((bname.clone(), item.clone()))
                     }
                     let ores = if pure {
-                        match eval_pure_bool_fast(m, body, mut cur)? {
+                        match eval_pure_bool_quant(m, body, mut cur)? {
                             .Some(b) => Outcome { value: VRef.Own(Value.Bool(b)), env: cur },
                             .None => try { eval_single(m, body, move cur)? } catch {
                                 EvalError { .. } => {
