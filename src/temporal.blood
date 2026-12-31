@@ -499,7 +499,134 @@ fn value_has_lazy_t(v: view Value) -> bool {
     }
 }
 
-fn make_atom(m: view Module, e: Expr, neg: bool, action: bool, locals: Vec<(str, Value)>, lets: Vec<(str, Vec<str>, Expr)>) -> Atom {
+fn qexpr_refs_name(e: view Expr, name: str, depth: u64) -> bool {
+    if depth > 64 {
+        return true
+    }
+    match e.clone() {
+        Expr.Int(_) => false,
+        Expr.Bool(_) => false,
+        Expr.Str(_) => false,
+        Expr.At => false,
+        Expr.Var(n) => n == name,
+        Expr.Prime(n) => n == name,
+        Expr.Binary(_, l, r) => qexpr_refs_name(l.clone(), name.clone(), depth + 1) || qexpr_refs_name(r.clone(), name, depth + 1),
+        Expr.Unary(_, x) => qexpr_refs_name(x, name, depth + 1),
+        Expr.If(c, a, b) => qexpr_refs_name(c, name.clone(), depth + 1) || qexpr_refs_name(a, name.clone(), depth + 1) || qexpr_refs_name(b, name, depth + 1),
+        Expr.Tuple(items) => {
+            let found = false
+            for x in items {
+                if !found && qexpr_refs_name(x.clone(), name.clone(), depth + 1) {
+                    found = true
+                }
+            }
+            found
+        },
+        Expr.SetEnum(items) => {
+            let found = false
+            for x in items {
+                if !found && qexpr_refs_name(x.clone(), name.clone(), depth + 1) {
+                    found = true
+                }
+            }
+            found
+        },
+        Expr.Lambda(ps, b) => {
+            for p in ps.clone() {
+                if p == name {
+                    return false
+                }
+            }
+            qexpr_refs_name(b, name, depth + 1)
+        },
+        _ => true,
+    }
+}
+
+fn simplify_quant_eq(e: Expr, depth: u64) -> Expr {
+    if depth > 64 {
+        return e.clone()
+    }
+    match e.clone() {
+        Expr.Quant(kind, binders, body) => {
+            let nb: Vec<Binder> = []
+            for b in binders.clone() {
+                nb.push(Binder { name: b.name.clone(), domain: simplify_quant_eq(b.domain.clone(), depth + 1) })
+            }
+            let nbody = simplify_quant_eq(body, depth + 1)
+            if kind is QuantKind.Exists && nb.len() == 1 && !nb[0].name.contains(",") {
+                let nm = nb[0].name.clone()
+                let dom = nb[0].domain.clone()
+                match nbody.clone() {
+                    Expr.Binary(BinOp.Eq, l, r) => {
+                        match l.clone() {
+                            Expr.Var(v) => if v == nm && !qexpr_refs_name(r.clone(), nm.clone(), 0) {
+                                return Expr.Binary(BinOp.In, r.clone(), dom.clone())
+                            },
+                            _ => (),
+                        }
+                        match r.clone() {
+                            Expr.Var(v) => if v == nm && !qexpr_refs_name(l.clone(), nm.clone(), 0) {
+                                return Expr.Binary(BinOp.In, l.clone(), dom.clone())
+                            },
+                            _ => (),
+                        }
+                    },
+                    _ => (),
+                }
+            }
+            Expr.Quant(kind, nb, nbody)
+        },
+        Expr.Binary(op, l, r) => Expr.Binary(op, simplify_quant_eq(l.clone(), depth + 1), simplify_quant_eq(r.clone(), depth + 1)),
+        Expr.Unary(op, x) => Expr.Unary(op, simplify_quant_eq(x.clone(), depth + 1)),
+        Expr.If(c, a, b) => Expr.If(simplify_quant_eq(c.clone(), depth + 1), simplify_quant_eq(a.clone(), depth + 1), simplify_quant_eq(b.clone(), depth + 1)),
+        Expr.OpCall(n, args) => {
+            let na: Vec<Expr> = []
+            for a in args {
+                na.push(simplify_quant_eq(a.clone(), depth + 1))
+            }
+            Expr.OpCall(n, na)
+        },
+        Expr.Apply(f, args) => {
+            let na: Vec<Expr> = []
+            for a in args {
+                na.push(simplify_quant_eq(a.clone(), depth + 1))
+            }
+            Expr.Apply(simplify_quant_eq(f.clone(), depth + 1), na)
+        },
+        Expr.Tuple(items) => {
+            let ni: Vec<Expr> = []
+            for x in items {
+                ni.push(simplify_quant_eq(x.clone(), depth + 1))
+            }
+            Expr.Tuple(ni)
+        },
+        Expr.SetEnum(items) => {
+            let ni: Vec<Expr> = []
+            for x in items {
+                ni.push(simplify_quant_eq(x.clone(), depth + 1))
+            }
+            Expr.SetEnum(ni)
+        },
+        Expr.Field(b, f) => Expr.Field(simplify_quant_eq(b.clone(), depth + 1), f),
+        Expr.Let(defs, b) => {
+            let nd: Vec<(str, Vec<str>, Expr)> = []
+            for d in defs {
+                nd.push((d.0.clone(), d.1.clone(), simplify_quant_eq(d.2.clone(), depth + 1)))
+            }
+            Expr.Let(nd, simplify_quant_eq(b, depth + 1))
+        },
+        Expr.ActionOp(inner, names) => Expr.ActionOp(simplify_quant_eq(inner, depth + 1), names),
+        Expr.Unchanged(x) => Expr.Unchanged(simplify_quant_eq(x, depth + 1)),
+        Expr.Always(x) => Expr.Always(simplify_quant_eq(x, depth + 1)),
+        Expr.Eventually(x) => Expr.Eventually(simplify_quant_eq(x, depth + 1)),
+        Expr.FuncSet(a, b) => Expr.FuncSet(simplify_quant_eq(a, depth + 1), simplify_quant_eq(b, depth + 1)),
+        _ => e.clone(),
+    }
+}
+
+fn make_atom(m: view Module, e_in: Expr, neg: bool, action: bool, locals: Vec<(str, Value)>, lets: Vec<(str, Vec<str>, Expr)>) -> Atom {
+    let e = simplify_quant_eq(e_in, 0)
     let key = "${action}|${neg}|${levels_key(m, locals.clone(), lets.clone())}${expr_key(e.clone())}"
     let can_hoist = locals.len() > 0
     for l in locals.clone() {
