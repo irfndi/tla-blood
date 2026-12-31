@@ -20924,6 +20924,306 @@ priv fn fast_quant_eq_result(m: view Module, env: view Env, bname: str, body: vi
     }
 }
 
+priv enum QAStep {
+    QGuard(Expr)
+    QAssign(str, Expr)
+    QLet(str, Expr)
+}
+
+priv struct QAPlan {
+    steps: Vec<QAStep>
+    hoist_at: Vec<(u64, u64)>
+}
+
+priv enum QAResult {
+    QPassed(Env)
+    QFailed(Env)
+    QUnsupported(Env)
+}
+
+priv fn qa_leaf_pure(m: view Module, e: view Expr) -> bool {
+    if contains_prime(e) { return false }
+    if expr_binds_next(m, e, 0) { return false }
+    true
+}
+
+priv fn qa_compile_leaf(m: view Module, e: view Expr, ordered: view Vec<str>, let_names: view Vec<str>, mut steps: Vec<QAStep>) -> bool {
+    match e {
+        Expr.Binary(BinOp.Eq, l, r) => match l {
+            Expr.Prime(vn) => {
+                for nm in ordered { if nm == vn { return false } }
+                for nm in let_names { if nm == vn { return false } }
+                if var_slot_of(m, vn.clone()) is .None { return false }
+                if !qa_leaf_pure(m, r) { return false }
+                steps.push(QAStep.QAssign(vn.clone(), r.clone()))
+                return true
+            },
+            _ => (),
+        },
+        _ => (),
+    }
+    if !qa_leaf_pure(m, e) { return false }
+    if expr_may_multi_outcome(e, 0) { return false }
+    steps.push(QAStep.QGuard(e.to_owned()))
+    true
+}
+
+priv fn qa_compile_expr(m: view Module, e: view Expr, ordered: view Vec<str>, mut let_names: Vec<str>, mut steps: Vec<QAStep>, depth: u64) -> bool {
+    if depth > 16 { return false }
+    match e {
+        Expr.Binary(BinOp.And, l, r) => {
+            if !qa_compile_expr(m, l, ordered, mut let_names, mut steps, depth + 1) { return false }
+            return qa_compile_expr(m, r, ordered, mut let_names, mut steps, depth + 1)
+        },
+        Expr.OpCall(n, args) => {
+            if n == "__JUNC_AND__" {
+                for a in args {
+                    if !qa_compile_expr(m, a, ordered, mut let_names, mut steps, depth + 1) { return false }
+                }
+                return true
+            }
+            qa_compile_leaf(m, e, ordered, let_names, mut steps)
+        },
+        Expr.Let(defs, inner) => {
+            for d in defs {
+                if d.1.len() > 0 { return false }
+                for nm in ordered { if nm == d.0 { return false } }
+                for nm in let_names { if nm == d.0 { return false } }
+                if !qa_leaf_pure(m, d.2) { return false }
+                steps.push(QAStep.QLet(d.0.clone(), d.2.clone()))
+                let_names.push(d.0.clone())
+            }
+            qa_compile_expr(m, inner, ordered, mut let_names, mut steps, depth + 1)
+        },
+        _ => qa_compile_leaf(m, e, ordered, let_names, mut steps),
+    }
+}
+
+priv fn qa_compile(m: view Module, binders: view Vec<Binder>, rev: bool, body: view Expr) -> Option<QAPlan> {
+    let n = binders.len()
+    if n < 2 { return .None }
+    let ordered: Vec<str> = []
+    for step in 0..n {
+        let bi = if rev { n - 1 - step } else { step }
+        let nm = binders[bi].name.clone()
+        if nm.contains(",") { return .None }
+        for s in ordered { if s == nm { return .None } }
+        ordered.push(nm)
+    }
+    let let_names: Vec<str> = []
+    let steps: Vec<QAStep> = []
+    if !qa_compile_expr(m, body, ordered, mut let_names, mut steps, 0) { return .None }
+    let has_assign = false
+    let first_let: u64 = steps.len()
+    for i in 0..steps.len() {
+        match steps[i] {
+            QAStep.QAssign(_, _) => { has_assign = true },
+            QAStep.QLet(_, _) => { if first_let == steps.len() { first_let = i } },
+            _ => (),
+        }
+    }
+    if !has_assign { return .None }
+    let hoist_at: Vec<(u64, u64)> = []
+    for i in 0..first_let {
+        match steps[i] {
+            QAStep.QGuard(ge) => {
+                let max_slot: Option<u64> = .None
+                for j in 0..ordered.len() {
+                    if expr_uses_name(ge, ordered[j].clone()) { max_slot = .Some(j) }
+                }
+                match max_slot {
+                    .Some(s) => hoist_at.push((i, s)),
+                    .None => (),
+                }
+            },
+            _ => (),
+        }
+    }
+    .Some(QAPlan { steps: move steps, hoist_at: move hoist_at })
+}
+
+priv fn qa_eval_plan(m: view Module, plan: view QAPlan, move env: Env) -> QAResult fails { EvalError } {
+    let c = env
+    let assigns: Vec<(str, Value)> = []
+    for i in 0..plan.steps.len() {
+        let st = plan.steps[i]
+        match st {
+            QAStep.QGuard(ge) => {
+                match fast_bool_view(m, c, ge) {
+                    .Some(true) => (),
+                    .Some(false) => return QAResult.QFailed(c),
+                    .None => {
+                        let o = eval_single(m, ge, move c)?
+                        c = o.env
+                        match vref_view(o.value) {
+                            Value.Bool(true) => (),
+                            Value.Bool(false) => return QAResult.QFailed(c),
+                            _ => return QAResult.QUnsupported(c),
+                        }
+                    },
+                }
+            },
+            QAStep.QLet(name, rhs) => {
+                let o = eval_single(m, rhs, move c)?
+                c = o.env
+                c.locals.push((name.clone(), vref_take(o.value)))
+            },
+            QAStep.QAssign(target, rhs) => {
+                let o = eval_single(m, rhs, move c)?
+                c = o.env
+                assigns.push((target.clone(), vref_take(o.value)))
+            },
+        }
+    }
+    let to_set: Vec<(str, Value)> = []
+    for i in 0..assigns.len() {
+        let an = assigns[i].0.clone()
+        let av = assigns[i].1.clone()
+        match env_next_view(m, c, an.clone()) {
+            .Some(old) => {
+                if value_has_lazy(old) || value_has_lazy(av) {
+                    return QAResult.QUnsupported(c)
+                }
+                if !value_eq(m, old, av) {
+                    return QAResult.QFailed(c)
+                }
+            },
+            .None => {
+                for j in 0..to_set.len() {
+                    if to_set[j].0 == an {
+                        if value_has_lazy(to_set[j].1) || value_has_lazy(av) {
+                            return QAResult.QUnsupported(c)
+                        }
+                        if !value_eq(m, to_set[j].1, av) {
+                            return QAResult.QFailed(c)
+                        }
+                    }
+                }
+                let dup = false
+                for j in 0..to_set.len() {
+                    if to_set[j].0 == an { dup = true }
+                }
+                if !dup { to_set.push((an, av)) }
+            },
+        }
+    }
+    for i in 0..to_set.len() {
+        c = env_set_next(m, c, to_set[i].0.clone(), to_set[i].1.clone())
+    }
+    QAResult.QPassed(c)
+}
+
+priv fn qa_hoist_skip(m: view Module, plan: view QAPlan, slot: u64, env: view Env) -> bool {
+    for hi in 0..plan.hoist_at.len() {
+        if plan.hoist_at[hi].1 == slot {
+            let idx = plan.hoist_at[hi].0
+            match plan.steps[idx] {
+                QAStep.QGuard(ge) => match fast_bool_view(m, env, ge) {
+                    .Some(false) => return true,
+                    _ => (),
+                },
+                _ => (),
+            }
+        }
+    }
+    false
+}
+
+priv fn quant_exists_assigned(m: view Module, binders: view Vec<Binder>, rev: bool, all_items: view Vec<Vec<Value>>, idx: u64, plan: view QAPlan, body: view Expr, move cur: Env, need_vars_save: bool, bind_next: bool, saved_next: view Vec<VarSlot>, saved_next_extra: view Vec<(str, Value)>, saved_vars: view Vec<VarSlot>, mut outs: Vec<Outcome>, mut count: u64) -> Env fails { EvalError } {
+    let n = binders.len()
+    let bi = if rev { n - 1 - idx } else { idx }
+    let bname = binders[bi].name.clone()
+    let base_locals = cur.locals.len()
+    let base_oplocals = cur.oplocals.len()
+    let base_aliases = cur.aliases.len()
+    let base_depth = cur.depth
+    let c = move cur
+    let n_items = all_items[idx].len()
+    if idx + 1 == n {
+        let saved_var_len = env_vars_count(c)
+        let saved_prints_len = c.prints.len()
+        let fallback = c.clone()
+        for k in 0..n_items {
+            c.locals.truncate(base_locals)
+            c.oplocals.truncate(base_oplocals)
+            c.aliases.truncate(base_aliases)
+            c.depth = base_depth
+            if c.prints.len() != saved_prints_len { c.prints.truncate(saved_prints_len) }
+            if need_vars_save && env_vars_count(c) != saved_var_len { c.vars = saved_vars.to_owned() }
+            if bind_next { c.next = saved_next.to_owned() }
+            if bind_next { c.next_extra = saved_next_extra.to_owned() }
+            push_bound_item(m, mut c, bname.clone(), all_items[idx][k])
+            if qa_hoist_skip(m, plan, idx, c) { continue }
+            count += 1
+            if count > MAX_ENUM_SET {
+                fail EvalError { message: "quantifier bindings have too many combinations to enumerate" }
+            }
+            let qa_opt: Option<QAResult> = if outs.len() > 0 {
+                try { .Some(qa_eval_plan(m, plan, c.clone())?) } catch { EvalError { .. } => .None }
+            } else {
+                .Some(qa_eval_plan(m, plan, c.clone())?)
+            }
+            match qa_opt {
+                .Some(res) => match res {
+                    QAResult.QPassed(e2) => {
+                        c = e2
+                        outs.push(Outcome { value: VRef.Own(Value.Bool(true)), env: c.clone() })
+                    },
+                    QAResult.QFailed(e2) => { c = e2 },
+                    QAResult.QUnsupported(e2) => {
+                        c = e2
+                        let body_res = if outs.len() > 0 {
+                            try { eval_expr(m, body, move c)? } catch {
+                                EvalError { .. } => {
+                                    c = fallback.clone()
+                                    let empty: Vec<Outcome> = []
+                                    empty
+                                },
+                            }
+                        } else {
+                            eval_expr(m, body, move c)?
+                        }
+                        let reuse: Option<Env> = .None
+                        for o in move body_res {
+                            match vref_view(o.value) {
+                                Value.Bool(true) => {
+                                    outs.push(Outcome { value: VRef.Own(Value.Bool(true)), env: o.env })
+                                },
+                                Value.Bool(false) => { reuse = .Some(o.env) },
+                                _ => fail EvalError { message: "\\E body must be a boolean" },
+                            }
+                        }
+                        match reuse {
+                            .Some(re) => { c = re },
+                            .None => { c = fallback.clone() },
+                        }
+                    },
+                },
+                .None => { c = fallback.clone() },
+            }
+        }
+        c.locals.truncate(base_locals)
+        c.oplocals.truncate(base_oplocals)
+        c.aliases.truncate(base_aliases)
+        c.depth = base_depth
+        return c
+    }
+    for k in 0..n_items {
+        c.locals.truncate(base_locals)
+        c.oplocals.truncate(base_oplocals)
+        c.aliases.truncate(base_aliases)
+        c.depth = base_depth
+        push_bound_item(m, mut c, bname.clone(), all_items[idx][k])
+        if qa_hoist_skip(m, plan, idx, c) { continue }
+        c = quant_exists_assigned(m, binders, rev, all_items, idx + 1, plan, body, move c, need_vars_save, bind_next, saved_next, saved_next_extra, saved_vars, mut outs, mut count)?
+    }
+    c.locals.truncate(base_locals)
+    c.oplocals.truncate(base_oplocals)
+    c.aliases.truncate(base_aliases)
+    c.depth = base_depth
+    c
+}
+
 priv fn eval_quant_raw_general(m: view Module, kind: QuantKind, binders: view Vec<Binder>, body: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     if binders.len() > 1 {
         for i in 0..binders.len() {
@@ -21290,7 +21590,14 @@ priv fn eval_quant_raw_general(m: view Module, kind: QuantKind, binders: view Ve
             QuantKind.Exists => {
                 let outs: Vec<Outcome> = []
                 let count = 0
-                quant_exists_indep(m, binders, rev, all_items, 0, body, move cur2, need_vars_save, bind_next, saved_next, saved_next_extra, saved_vars, mut outs, mut count)?
+                match qa_compile(m, binders, rev, body) {
+                    .Some(plan) => {
+                        let _ = quant_exists_assigned(m, binders, rev, all_items, 0, plan, body, move cur2, need_vars_save, bind_next, saved_next, saved_next_extra, saved_vars, mut outs, mut count)?
+                    },
+                    .None => {
+                        quant_exists_indep(m, binders, rev, all_items, 0, body, move cur2, need_vars_save, bind_next, saved_next, saved_next_extra, saved_vars, mut outs, mut count)?
+                    },
+                }
                 if outs.len() == 0 {
                     outcome(Value.Bool(false), env)
                 } else {

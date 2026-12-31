@@ -3654,6 +3654,13 @@ def wave64_expr_plan_invariants():
     assert r.returncode == 0, (r.returncode, d)
 
 @case
+def wave70_assign_guard_quantifiers():
+    r, d = check_counts(SPEC_DIR / 'Wave70AssignGuards.tla',
+                        {'status': 'ok', 'generated': 3, 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'Wave70AssignGuards.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+@case
 def liveness_action_op_subscripts():
     spec = SPEC_DIR / 'LivenessActionOp.tla'
     r, d = check_counts(spec, {'status': 'liveness', 'name': 'Live', 'generated': 3, 'distinct': 2},
