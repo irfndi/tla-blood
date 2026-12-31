@@ -2291,20 +2291,421 @@ priv struct SuccRegs {
 }
 
 priv fn successors_with_idx_regs(mut m: Module, next_idx: u64, next_body: view Expr, cur: State, level: u64, trace: Vec<State>) -> SuccRegs fails { EvalError } {
-    successors_with_idx_regs_stats(mut m, next_idx, next_body, cur, level, trace, [])?
+    let empty = ActPlan {}
+    successors_with_idx_regs_stats(mut m, empty, next_idx, next_body, cur, level, trace, [])?
 }
 
-priv fn successors_with_idx_regs_stats(mut m: Module, next_idx: u64, next_body: view Expr, cur: State, level: u64, trace: Vec<State>, stats: Vec<(str, Value)>) -> SuccRegs fails { EvalError } {
-    successors_with_view(mut m, next_idx, next_body, cur, cur.tlc, level, trace, stats)?
+priv fn successors_with_idx_regs_stats(mut m: Module, plan: view ActPlan, next_idx: u64, next_body: view Expr, cur: State, level: u64, trace: Vec<State>, stats: Vec<(str, Value)>) -> SuccRegs fails { EvalError } {
+    successors_with_view(mut m, plan, next_idx, next_body, cur, cur.tlc, level, trace, stats)?
 }
 
-priv fn successors_with_view(mut m: Module, next_idx: u64, next_body: view Expr, cur: view State, cur_tlc: view Vec<(str, Value)>, level: u64, trace: Vec<State>, stats: Vec<(str, Value)>) -> SuccRegs fails { EvalError } {
+priv fn act_expr_safe(m: view Module, e: view Expr, depth: u64) -> bool {
+    if depth > 12 { return false }
+    match e {
+        Expr.Int(_) | Expr.Bool(_) | Expr.Str(_) | Expr.At | Expr.Var(_) => true,
+        Expr.Prime(_) | Expr.PrimeExpr(_) | Expr.Unchanged(_) | Expr.ActionOp(_, _) | Expr.Always(_) | Expr.Eventually(_) => false,
+        Expr.OpCall(n, args) => {
+            if n == "TLCSet" || n == "TLCGet" || n == "TLCGetOrDEFAULT" || n == "TLCGetLevel" || n == "ENABLED" || n == "Trace" || n == "RandomElement" || n == "TLCSetLevel" || n == "Assert" || n == "Print" || n == "PrintT" || n == "IOEnv" || n == "ToString" || n == "Format" || n == "TLCToString" {
+                return false
+            }
+            for a in args { if !act_expr_safe(m, a, depth + 1) { return false } }
+            match m.index.lookup(n.clone()) {
+                .Some(i) => if i < m.defs.len() && m.defs[i].params.len() == args.len() && args.len() == 0 {
+                    if !act_expr_safe(m, m.defs[i].body, depth + 1) { return false }
+                },
+                .None => (),
+            }
+            true
+        },
+        Expr.Apply(f, args) => {
+            if !act_expr_safe(m, f, depth + 1) { return false }
+            for a in args { if !act_expr_safe(m, a, depth + 1) { return false } }
+            true
+        },
+        Expr.Field(b, _) => act_expr_safe(m, b, depth + 1),
+        Expr.Unary(_, x) => act_expr_safe(m, x, depth + 1),
+        Expr.Binary(BinOp.SeqConcat, _, _) => false,
+        Expr.Binary(_, l, r) => act_expr_safe(m, l, depth + 1) && act_expr_safe(m, r, depth + 1),
+        Expr.If(c, a, b) => act_expr_safe(m, c, depth + 1) && act_expr_safe(m, a, depth + 1) && act_expr_safe(m, b, depth + 1),
+        Expr.SetEnum(xs) => {
+            for x in xs { if !act_expr_safe(m, x, depth + 1) { return false } }
+            true
+        },
+        Expr.Tuple(xs) => {
+            for x in xs { if !act_expr_safe(m, x, depth + 1) { return false } }
+            true
+        },
+        Expr.FuncSet(a, b) => act_expr_safe(m, a, depth + 1) && act_expr_safe(m, b, depth + 1),
+        Expr.Lambda(_, b) => act_expr_safe(m, b, depth + 1),
+        Expr.ChooseAny(_, b) => act_expr_safe(m, b, depth + 1),
+        _ => false,
+    }
+}
+
+priv fn own_expr(e: view Expr) -> Expr {
+    e.to_owned()
+}
+
+priv fn act_guard(m: view Module, e: view Expr, mut out: Vec<ActStep>) -> bool {
+    if !act_expr_safe(m, e, 0) { return false }
+    out.push(ActStep.Guard(own_expr(e)))
+    true
+}
+
+priv fn act_unchanged_idxs(m: view Module, e: view Expr, mut out: Vec<u64>, depth: u64) -> bool {
+    if depth > 4 { return false }
+    match e {
+        Expr.Var(n) => {
+            if is_module_var(m, n.clone()) {
+                match var_slot_of(m, n.clone()) {
+                    .Some(i) => { out.push(i); true },
+                    .None => false,
+                }
+            } else {
+                match m.index.lookup(n.clone()) {
+                    .Some(di) => if di < m.defs.len() && m.defs[di].params.len() == 0 && !m.defs[di].stdlib {
+                        act_unchanged_idxs(m, m.defs[di].body, mut out, depth + 1)
+                    } else {
+                        false
+                    },
+                    .None => false,
+                }
+            }
+        },
+        Expr.OpCall(n, args) => if args.len() == 0 {
+            match m.index.lookup(n.clone()) {
+                .Some(di) => if di < m.defs.len() && m.defs[di].params.len() == 0 && !m.defs[di].stdlib {
+                    act_unchanged_idxs(m, m.defs[di].body, mut out, depth + 1)
+                } else {
+                    false
+                },
+                .None => false,
+            }
+        } else {
+            false
+        },
+        Expr.Tuple(items) | Expr.SetEnum(items) => {
+            for x in items {
+                if !act_unchanged_idxs(m, x, mut out, depth + 1) { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
+priv fn compile_act_body(m: view Module, e: view Expr, mut assign_vars: Vec<u64>, mut unchanged_vars: Vec<u64>, mut out: Vec<ActStep>, depth: u64) -> bool {
+    if depth > 8 { return false }
+    match e {
+        Expr.Binary(BinOp.And, l, r) => {
+            if !compile_act_body(m, l, mut assign_vars, mut unchanged_vars, mut out, depth) { return false }
+            compile_act_body(m, r, mut assign_vars, mut unchanged_vars, mut out, depth)
+        },
+        Expr.OpCall(nm, args) => if nm == "__JUNC_AND__" && args.len() >= 1 {
+            for ai in 0..args.len() {
+                if !compile_act_body(m, args[ai], mut assign_vars, mut unchanged_vars, mut out, depth) { return false }
+            }
+            true
+        } else if args.len() == 0 {
+            let do_guard = true
+            match m.index.lookup(nm.clone()) {
+                .Some(di) => {
+                    if di < m.defs.len() && m.defs[di].params.len() == 0 && !m.defs[di].stdlib && !act_expr_safe(m, m.defs[di].body, 0) {
+                        do_guard = false
+                        if !compile_act_body(m, m.defs[di].body, mut assign_vars, mut unchanged_vars, mut out, depth + 1) { return false }
+                    }
+                },
+                .None => (),
+            }
+            if do_guard { act_guard(m, e, mut out) } else { true }
+        } else {
+            act_guard(m, e, mut out)
+        },
+        Expr.Binary(BinOp.Eq, l, r) => match l {
+            Expr.Prime(name) => {
+                if !is_module_var(m, name.clone()) { return false }
+                let idx = match var_slot_of(m, name.clone()) {
+                    .Some(i) => i,
+                    .None => return false,
+                }
+                if !act_expr_safe(m, r, 0) { return false }
+                for v in assign_vars { if v == idx { return false } }
+                assign_vars.push(idx)
+                out.push(ActStep.Assign(idx, own_expr(r)))
+                true
+            },
+            _ => act_guard(m, e, mut out),
+        },
+        Expr.Unchanged(inner) => {
+            let idxs: Vec<u64> = []
+            if !act_unchanged_idxs(m, inner, mut idxs, 0) { return false }
+            for i in idxs.clone() {
+                for v in assign_vars { if v == i { return false } }
+                for v in unchanged_vars { if v == i { return false } }
+                unchanged_vars.push(i)
+            }
+            out.push(ActStep.Unchanged(idxs))
+            true
+        },
+        Expr.Var(n) => {
+            if is_module_var(m, n.clone()) { return act_guard(m, e, mut out) }
+            match find_with_arity_idx(m, n.clone(), 0) {
+                .Some(di) => {
+                    if di < m.defs.len() && m.defs[di].params.len() == 0 && !m.defs[di].stdlib && !act_expr_safe(m, m.defs[di].body, 0) {
+                        compile_act_body(m, m.defs[di].body, mut assign_vars, mut unchanged_vars, mut out, depth + 1)
+                    } else {
+                        act_guard(m, e, mut out)
+                    }
+                },
+                .None => act_guard(m, e, mut out),
+            }
+        },
+        Expr.Let(defs, body) => {
+            let binds: Vec<(str, Expr)> = []
+            for di in 0..defs.len() {
+                if defs[di].1.len() > 0 { return false }
+                if !act_expr_safe(m, defs[di].2, 0) { return false }
+                binds.push((defs[di].0.clone(), defs[di].2.clone()))
+            }
+            out.push(ActStep.Bind(binds))
+            compile_act_body(m, body, mut assign_vars, mut unchanged_vars, mut out, depth + 1)
+        },
+        _ => act_guard(m, e, mut out),
+    }
+}
+
+priv fn flatten_act_disjuncts(e: view Expr, mut out: Vec<Expr>) {
+    match e {
+        Expr.Binary(BinOp.Or, l, r) => {
+            flatten_act_disjuncts(l, mut out)
+            flatten_act_disjuncts(r, mut out)
+        },
+        Expr.OpCall(nm, args) => if nm == "__JUNC_OR__" && args.len() >= 1 {
+            for ai in 0..args.len() { flatten_act_disjuncts(args[ai], mut out) }
+        } else {
+            out.push(own_expr(e))
+        },
+        _ => out.push(own_expr(e)),
+    }
+}
+
+priv fn compile_next_plan(m: view Module, next_idx: u64, body: view Expr) -> Vec<ActArm> {
+    let items: Vec<Expr> = []
+    flatten_act_disjuncts(body, mut items)
+    if items.len() == 0 { return [] }
+    let arms: Vec<ActArm> = []
+    for item in items {
+        match item {
+            Expr.Quant(QuantKind.Exists, binders, inner) => {
+                let domains: Vec<Vec<Value>> = []
+                let bnames: Vec<str> = []
+                let dom_ok = true
+                for b in binders {
+                    bnames.push(b.name.clone())
+                    let e0 = Env.new()
+                    let dv: Option<Value> = try {
+                        .Some(eval_value_scoped(m, b.domain, mut e0)?)
+                    } catch {
+                        EvalError { .. } => .None,
+                        NotPure { .. } => .None,
+                    }
+                    match dv {
+                        .Some(v) => {
+                            let items_opt: Option<Vec<Value>> = try {
+                                enumerable_set(m, v)?
+                            } catch {
+                                EvalError { .. } => .None,
+                            }
+                            match items_opt {
+                                .Some(xs) => domains.push(xs),
+                                .None => { dom_ok = false },
+                            }
+                        },
+                        .None => { dom_ok = false },
+                    }
+                }
+                if !dom_ok || domains.len() != binders.len() { return [] }
+                let call_def: Option<u64> = match inner {
+                    Expr.OpCall(fname, args) => {
+                        let arity_ok = args.len() == binders.len() && args.len() > 0
+                        let args_ok = arity_ok
+                        let ok_args = args_ok
+                        if arity_ok {
+                            for k in 0..args.len() {
+                                match args[k] {
+                                    Expr.Var(vn) => if vn != binders[k].name { return [] },
+                                    _ => return [],
+                                }
+                            }
+                        } else {
+                            return []
+                        }
+                        if !ok_args { return [] }
+                        match find_with_arity_idx(m, fname.clone(), args.len()) {
+                            .Some(di) => if di < m.defs.len() && !m.defs[di].stdlib && m.defs[di].params.len() == args.len() { .Some(di) } else { .None },
+                            .None => .None,
+                        }
+                    },
+                    _ => .None,
+                };
+                match call_def {
+                    .Some(di) => {
+                        let av: Vec<u64> = []
+                        let uv: Vec<u64> = []
+                        let steps: Vec<ActStep> = []
+                        if !compile_act_body(m, m.defs[di].body, mut av, mut uv, mut steps, 0) { return [] }
+                        let rev = binders_reverse_order(binders)
+                        let arm = ActArm { binders: m.defs[di].params.clone(), domains: domains.clone(), rev: rev, body: steps }
+                        arms.push(arm)
+                    },
+                    .None => return [],
+                }
+            },
+            _ => {
+                let av: Vec<u64> = []
+                let uv: Vec<u64> = []
+                let steps: Vec<ActStep> = []
+                if !compile_act_body(m, item, mut av, mut uv, mut steps, 0) { return [] }
+                arms.push(ActArm { binders: [], domains: [], rev: false, body: steps })
+            },
+        }
+    }
+    arms
+}
+
+priv fn act_safe_verify(m: view Module, arms: view Vec<ActArm>) -> bool {
+    if arms.len() == 0 { return false }
+    for arm in arms {
+        if arm.body.len() == 0 { return false }
+        if arm.domains.len() != arm.binders.len() { return false }
+    }
+    true
+}
+
+priv fn run_compiled_arm(mut m: Module, arm: view ActArm, cur: view State, mut env: Env) -> Option<State> fails { EvalError, NotPure } {
+    let base_len = env.locals.len()
+    let n = m.vars.len()
+    let vals: Vec<(u64, Value)> = []
+    let ok = true
+    for step in arm.body {
+        if ok {
+            match step {
+                ActStep.Assign(idx, rhs) => {
+                    let v = eval_value_walk(m, rhs, mut env)?
+                    vals.push((idx, v))
+                },
+                ActStep.Unchanged(_) => (),
+                ActStep.Guard(g) => {
+                    match eval_value_walk(m, g, mut env)? {
+                        Value.Bool(b) => if !b { ok = false },
+                        _ => fail EvalError { message: "Next must be a boolean action" },
+                    }
+                },
+                ActStep.Bind(defs) => {
+                    for d in defs {
+                        let v = eval_value_walk(m, d.1, mut env)?
+                        env.locals.push((d.0.clone(), v))
+                    }
+                },
+            }
+        }
+    }
+    env.locals.truncate(base_len)
+    if !ok { return .None }
+    let ids: Vec<u32> = Vec.with_capacity(n)
+    let acc = hmix(7u64, n)
+    for i in 0..n {
+        let given: u32 = NO_ARENA_REF
+        let has_new = false
+        let newval: Value = Value.Bool(false)
+        for k in 0..vals.len() {
+            if vals[k].0 == i {
+                let cur_val = state_value(m, cur, i)
+                if i < cur.ids.len() && state_value_reuse(m, cur_val, vals[k].1) {
+                    given = cur.ids[i]
+                } else {
+                    newval = vals[k].1.clone()
+                    has_new = true
+                }
+            }
+        }
+        if given == NO_ARENA_REF && !has_new {
+            if i < cur.ids.len() {
+                given = cur.ids[i]
+            } else {
+                newval = state_value(m, cur, i).to_owned()
+                has_new = true
+            }
+        }
+        if given != NO_ARENA_REF {
+            let gu = given.to_u64()
+            let h1 = if gu < m.arena.hashes.len() { m.arena.hashes[gu] } else { 0u64 }
+            acc = hmix(acc, h1)
+            ids.push(given)
+        } else {
+            let (id0, h0) = intern_state_value(mut m, newval)?
+            acc = hmix(acc, h0)
+            ids.push(id0)
+        }
+    }
+    .Some(State { ids, key: "", hash: acc })
+}
+
+priv fn compiled_arm_rec(mut m: Module, arm: view ActArm, cur: view State, mut env: Env, idx: u64, mut out: Vec<State>) fails { EvalError, NotPure } {
+    let nb = arm.binders.len()
+    if idx >= nb {
+        let st = run_compiled_arm(mut m, arm, cur, mut env)?
+        match st {
+            .Some(s) => out.push(s),
+            .None => (),
+        }
+        return
+    }
+    let bi = if arm.rev { nb - 1 - idx } else { idx }
+    let bname = arm.binders[bi].clone()
+    let items = arm.domains[bi].clone()
+    let base_len = env.locals.len()
+    for v in items {
+        env.locals.truncate(base_len)
+        env.locals.push((bname.clone(), v.clone()))
+        compiled_arm_rec(mut m, arm, cur, mut env, idx + 1, mut out)?
+    }
+    env.locals.truncate(base_len)
+}
+
+priv fn build_act_plan(m: view Module, next_idx: u64, body: view Expr) -> ActPlan {
+    let arms = compile_next_plan(m, next_idx, body)
+    let ok = act_safe_verify(m, arms)
+    ActPlan { ok: ok, next_idx: next_idx.to_i64(), arms: arms }
+}
+
+priv fn compiled_next_states(mut m: Module, plan: view ActPlan, cur: view State, mut env: Env) -> Vec<State> fails { EvalError, NotPure } {
+    let out: Vec<State> = []
+    for ai in 0..plan.arms.len() {
+        compiled_arm_rec(mut m, plan.arms[ai], cur, mut env, 0, mut out)?
+    }
+    out
+}
+
+priv fn successors_with_view(mut m: Module, plan: view ActPlan, next_idx: u64, next_body: view Expr, cur: view State, cur_tlc: view Vec<(str, Value)>, level: u64, trace: Vec<State>, stats: Vec<(str, Value)>) -> SuccRegs fails { EvalError } {
     let env = apply_stats(env_from_state_tlc(m, cur, cur_tlc), stats)
     if level > 0 {
         env.locals.push(("__tlc_level", Value.Int(level.to_i64())))
     }
     if trace.len() > 0 {
         env.locals.push(("Trace", states_trace_value(m, trace)))
+    }
+    if plan.ok && plan.next_idx == next_idx.to_i64() && trace.len() == 0 && stats.len() == 0 {
+        let cres: Option<Vec<State>> = try {
+            .Some(compiled_next_states(mut m, plan, cur, mut env.clone())?)
+        } catch {
+            EvalError { .. } => .None,
+            NotPure { .. } => .None,
+        }
+        match cres {
+            .Some(cs) => return SuccRegs { states: cs, regs: [] },
+            .None => (),
+        }
     }
     let raw_outcomes = match eval_expr_try(m, next_body, env)? {
         .Some(o) => o,
@@ -3310,6 +3711,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
         .None => fail EvalError { message: "unknown operator '$next_name' for Next" },
     }
     let inlined_next = inline_zero_arg_op(m, m.defs[next_idx].body, 0)
+    let act_plan = build_act_plan(m, next_idx, inlined_next)
     let no_stats: Vec<(str, Value)> = []
     while head < queue.len() && !limit_hit && !stop_loop {
         let cur_idx = head
@@ -3338,7 +3740,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
         let succ_res: ParSucc = if workers > 1 {
             batch_results[cur_idx - batch_start].clone()
         } else {
-            par_succ_one(mut m, next_idx, inlined_next, state_with_regs(nodes[id].state.clone(), regs), nd, tr, if uses_regs { stats_locals(m, generated, nodes.len(), queue.len() - head, nd) } else { no_stats.clone() })
+            par_succ_one(mut m, act_plan, next_idx, inlined_next, state_with_regs(nodes[id].state.clone(), regs), nd, tr, if uses_regs { stats_locals(m, generated, nodes.len(), queue.len() - head, nd) } else { no_stats.clone() })
         }
         let succ_ok = succ_res.ok
         let succ_msg = succ_res.msg
@@ -3927,6 +4329,7 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
         .None => fail EvalError { message: "unknown operator '$next_name' for Next" },
     }
     let inlined_next = inline_zero_arg_op(m, m.defs[next_idx].body, 0)
+    let gplan = ActPlan {}
     while head < queue.len() && !limit_hit && !stop_exit && violation.len() == 0 {
         let id = queue[head]
         head += 1
@@ -3934,7 +4337,7 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
         let stats: Vec<(str, Value)> = if uses_regs { stats_locals(m, generated, states.len(), queue.len() - head, depths[id]) } else { [] }
         let succs: Vec<State> = if cfg.swallow_next_errors {
             try {
-                let sr = successors_with_idx_regs_stats(mut m, next_idx, inlined_next, states[id], depths[id], trace, stats)?
+                let sr = successors_with_idx_regs_stats(mut m, gplan, next_idx, inlined_next, states[id], depths[id], trace, stats)?
                 regs = merge_tlc_regs(regs, sr.regs)
                 sr.states
             } catch {
@@ -3945,7 +4348,7 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
                 },
             }
         } else {
-            let sr = successors_with_idx_regs_stats(mut m, next_idx, inlined_next, states[id], depths[id], trace, stats)?
+            let sr = successors_with_idx_regs_stats(mut m, gplan, next_idx, inlined_next, states[id], depths[id], trace, stats)?
             regs = merge_tlc_regs(regs, sr.regs)
             sr.states
         }
@@ -4383,9 +4786,9 @@ priv struct ParJob {
     stats: Vec<(str, Value)> = []
 }
 
-priv fn par_succ_one(mut m: Module, next_idx: u64, next_body: view Expr, st: State, depth: u64, tr: Vec<State>, stats: Vec<(str, Value)>) -> ParSucc {
+priv fn par_succ_one(mut m: Module, plan: view ActPlan, next_idx: u64, next_body: view Expr, st: State, depth: u64, tr: Vec<State>, stats: Vec<(str, Value)>) -> ParSucc {
     try {
-        let r = successors_with_idx_regs_stats(mut m, next_idx, next_body, st, depth, tr, stats)?
+        let r = successors_with_idx_regs_stats(mut m, plan, next_idx, next_body, st, depth, tr, stats)?
         ParSucc { ok: true, msg: "", states: r.states, regs: r.regs }
     } catch {
         EvalError { message } => ParSucc { ok: false, msg: message, states: [] },
@@ -4396,9 +4799,10 @@ priv fn par_succ_one(mut m: Module, next_idx: u64, next_body: view Expr, st: Sta
 priv fn eval_jobs_seq(mut m: Module, next_idx: u64, jobs: Vec<ParJob>) -> Vec<ParSucc> {
     let out: Vec<ParSucc> = []
     let nb = inline_zero_arg_op(m, m.defs[next_idx].body, 0)
+    let empty = ActPlan {}
     for j in jobs {
         if j.skip { out.push(ParSucc { ok: true, msg: "", states: [] }) }
-        else { out.push(par_succ_one(mut m, next_idx, nb, j.st.clone(), j.depth, j.trace.clone(), j.stats)) }
+        else { out.push(par_succ_one(mut m, empty, next_idx, nb, j.st.clone(), j.depth, j.trace.clone(), j.stats)) }
     }
     out
 }
