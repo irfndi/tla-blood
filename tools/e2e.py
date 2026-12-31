@@ -3661,6 +3661,13 @@ def wave70_assign_guard_quantifiers():
     assert r.returncode == 0, (r.returncode, d)
 
 @case
+def wave71_inst_op_choose_action_enumeration():
+    r, d = check_counts(SPEC_DIR / 'Wave71InstOpChoose.tla',
+                        {'status': 'invariant', 'name': 'Inv', 'generated': 3, 'distinct': 2},
+                        ['--cfg', str(SPEC_DIR / 'Wave71InstOpChoose.cfg')])
+    assert r.returncode == 12, (r.returncode, d)
+
+@case
 def liveness_action_op_subscripts():
     spec = SPEC_DIR / 'LivenessActionOp.tla'
     r, d = check_counts(spec, {'status': 'liveness', 'name': 'Live', 'generated': 3, 'distinct': 2},
