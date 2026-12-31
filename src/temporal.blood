@@ -3545,6 +3545,40 @@ for v in __pe {
     found
 }
 
+fn fairness_enabled(m: Module, graph: view StateGraph, f: FairnessObligation, su: u64, mut acache: LitCache, mut ecache: Map<u64, Vec<VarSlot>>) -> bool fails { EvalError } {
+    let a = f.enabled
+    let (negated, e0) = strip_nots(a.expr, a.neg)
+    match e0 {
+        Expr.OpCall(nm, args) => if nm == "ENABLED" && args.len() == 1 {
+            let act = args[0]
+            let local_ok: Option<bool> = try {
+                let lenv = state_env_cached(m, graph.states[su], su, a.locals, mut ecache)
+                .Some(eval_truth_lets(m, a.lets, act, lenv)?)
+            } catch {
+                EvalError { .. } => .None,
+            }
+            match local_ok {
+                .Some(true) => if negated { return false } else { return true },
+                _ => (),
+            }
+            let any = false
+            if su < graph.edges.len() {
+                for k in 0..graph.edges[su].len() {
+                    if !any {
+                        let sv = graph.edges[su][k]
+                        if class_action_holds(m, graph, f.action, su, sv, mut acache, mut ecache)? {
+                            any = true
+                        }
+                    }
+                }
+            }
+            if negated { return !any } else { return any }
+        },
+        _ => (),
+    }
+    false
+}
+
 fn fair_scc_ok(m: Module, graph: view StateGraph, f: FairnessObligation, members: Vec<u64>, p_edges: view Vec<Vec<u64>>, p_states: view Vec<u64>, comp: view Vec<i64>, cid: i64, mut scache: LitCache, mut acache: LitCache, mut ecache: Map<u64, Vec<VarSlot>>) -> bool fails { EvalError } {
     for ui in 0..members.len() {
         let u = members[ui]
@@ -3563,7 +3597,7 @@ fn fair_scc_ok(m: Module, graph: view StateGraph, f: FairnessObligation, members
         for ui in 0..members.len() {
             let u = members[ui]
             let su = p_states[u]
-            let en = lit_state_holds(m, f.enabled, graph.states[su], su, graph, mut scache, mut ecache)?
+            let en = fairness_enabled(m, graph, f, su, mut acache, mut ecache)?
             if !en {
                 return true
             }
@@ -3574,7 +3608,7 @@ fn fair_scc_ok(m: Module, graph: view StateGraph, f: FairnessObligation, members
         for ui in 0..members.len() {
             let u = members[ui]
             let su = p_states[u]
-            let en = lit_state_holds(m, f.enabled, graph.states[su], su, graph, mut scache, mut ecache)?
+            let en = fairness_enabled(m, graph, f, su, mut acache, mut ecache)?
             if !en {
                 disabled.insert(u, true)
             }
@@ -3663,7 +3697,7 @@ for v in __pe {
                     for u in members.clone() {
                         if !found {
                             let su = p_states[u]
-                            let en = lit_state_holds(m, f.enabled, graph.states[su], su, graph, mut scache, mut ecache)?
+                            let en = fairness_enabled(m, graph, f, su, mut acache, mut ecache)?
                             if !en {
                                 waypoints = push_unique(waypoints.clone(), u)
                                 found = true
@@ -3673,7 +3707,7 @@ for v in __pe {
                 } else {
                     for u in members.clone() {
                         let su = p_states[u]
-                        let en = lit_state_holds(m, f.enabled, graph.states[su], su, graph, mut scache, mut ecache)?
+                        let en = fairness_enabled(m, graph, f, su, mut acache, mut ecache)?
                         if !en {
                             waypoints = push_unique(waypoints.clone(), u)
                         }
@@ -3938,7 +3972,7 @@ fn strong_fair_cycle(m: Module, graph: view StateGraph, cid: i64, members: Vec<u
         let em = 0u64
         for i in 0..k {
             let f = fairness[i]
-            let en = lit_state_holds(m, f.enabled, graph.states[su], su, graph, mut scache, mut ecache)?
+            let en = fairness_enabled(m, graph, f, su, mut acache, mut ecache)?
             if en { em = em | (1u64 << i) }
         }
         en_list.push(em)
