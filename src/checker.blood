@@ -603,7 +603,7 @@ priv fn eval_cfg_operator(m: Module, name: str, move env: Env) -> Value fails { 
                 fail EvalError { message: "operator '$name' produced no value" }
             }
             let first = outs[0].clone()
-            first.value
+            vref_take(first.value)
         },
     }
 }
@@ -670,7 +670,7 @@ priv fn named_predicate_body(m: Module, name: str, body: view Expr, move env: En
     if outs.len() == 0 {
         fail EvalError { message: "operator '$name' produced no value" }
     }
-    match outs[0].value {
+    match vref_view(outs[0].value) {
         Value.Bool(b) => b,
         _ => fail EvalError { message: "'$name' must be a boolean" },
     }
@@ -1932,18 +1932,23 @@ pub fn initial_states(mut m: Module, init_name: str) -> Vec<State> fails { EvalE
         let none: Vec<State> = []
         return none
     }
-    let outcomes = eval_expr(m, d.body, Env.new())?
+    let raw = eval_expr(m, d.body, Env.new())?
+    let outcomes: Vec<Outcome> = []
+    for o in move raw {
+        outcomes.push(Outcome { value: VRef.Own(vref_take(o.value)), env: o.env })
+    }
     let states: Vec<State> = []
-    for o in outcomes {
-        match o.value {
-            Value.Bool(true) => {
-                let tl = extract_tlc_locals(o.env.clone())
-                let st = state_from_vars(mut m, o.env)?
-                let st2 = State { ids: st.ids.clone(), key: st.key.clone(), tlc: tl, hash: st.hash, vhash: st.vhash.clone(), vtok: st.vtok.clone() }
-                states.push(st2)
-            },
-            Value.Bool(false) => (),
-            _ => fail EvalError { message: "Init must be a boolean predicate" },
+    for o in move outcomes {
+        let is_true = match vref_bool(o.value) {
+            .Some(true) => true,
+            .Some(false) => false,
+            .None => fail EvalError { message: "Init must be a boolean predicate" },
+        }
+        if is_true {
+            let tl = extract_tlc_locals(o.env.clone())
+            let st = state_from_vars(mut m, o.env)?
+            let st2 = State { ids: st.ids.clone(), key: st.key.clone(), tlc: tl, hash: st.hash, vhash: st.vhash.clone(), vtok: st.vtok.clone() }
+            states.push(st2)
         }
     }
     states
@@ -1980,10 +1985,10 @@ fn eval_expr_try_msg(m: Module, e: view Expr, move env: Env) -> (Option<Vec<Outc
     (r, err)
 }
 
-fn append_outcomes(a: Vec<Outcome>, b: Vec<Outcome>) -> Vec<Outcome> {
+fn append_outcomes(move a: Vec<Outcome>, move b: Vec<Outcome>) -> Vec<Outcome> {
     let out: Vec<Outcome> = []
-    for x in a { out.push(x.clone()) }
-    for x in b { out.push(x.clone()) }
+    for x in move a { out.push(Outcome { value: VRef.Own(vref_take(x.value)), env: x.env }) }
+    for x in move b { out.push(Outcome { value: VRef.Own(vref_take(x.value)), env: x.env }) }
     out
 }
 
@@ -1999,11 +2004,11 @@ fn lazy_binder_combos(m: Module, binders: Vec<Binder>, idx: u64, base: Env, acc:
     let outs = eval_expr(m, b.domain.clone(), env2)?
     let vals: Vec<Value> = []
     for o in outs {
-        match o.value {
+        match vref_view(o.value) {
             Value.Set(items) => { for it in items { vals.push(it.clone()) } },
             Value.Seq(items) => { for it in items { vals.push(it.clone()) } },
             Value.Tuple(items) => { for it in items { vals.push(it.clone()) } },
-            other => { vals.push(other.clone()) },
+            other => { vals.push(other.to_owned()) },
         }
     }
     let results: Vec<Vec<(str, Value)>> = []
@@ -2017,69 +2022,94 @@ fn lazy_binder_combos(m: Module, binders: Vec<Binder>, idx: u64, base: Env, acc:
     results
 }
 
-fn lazy_next_outcomes(m: Module, e: view Expr, env: Env) -> Vec<Outcome> fails { EvalError } {
-    match e.clone() {
-        Expr.Binary(BinOp.Or, l, r) => {
-            let (a, ea) = eval_expr_try_msg(m, l, env.clone())?
-            let (b, eb) = eval_expr_try_msg(m, r, env.clone())?
-            match (a, b) {
-                (Option.Some(x), Option.Some(y)) => append_outcomes(x, y),
-                (Option.Some(x), Option.None) => x,
-                (Option.None, Option.Some(y)) => y,
-                (Option.None, Option.None) => {
-                    if ea.len() > 0 { fail EvalError { message: ea } }
-                    if eb.len() > 0 { fail EvalError { message: eb } }
-                    fail EvalError { message: "undefined expression in disjunction" }
-                },
-            }
-        },
-        Expr.Quant(kind, binders, body) => {
-            match kind {
-                QuantKind.Exists => {
-                    let combos = lazy_binder_combos(m, binders.clone(), 0, env.clone(), [])?
-                    let out: Vec<Outcome> = []
-                    let any_ok = false
-                    let first_err = ""
-                    for combo in combos {
-                        let env2 = env.clone()
-                        for c in combo { env2.locals.push(c.clone()) }
-                        match eval_expr_try_msg(m, body, env2)? {
-                            (Option.Some(os), _) => {
-                                any_ok = true
-                                for o in os { out.push(o.clone()) }
-                            },
-                            (Option.None, em) => {
-                                if first_err.len() == 0 { first_err = em }
-                            },
-                        }
-                    }
-                    if !any_ok {
-                        if first_err.len() > 0 { fail EvalError { message: first_err } }
-                        fail EvalError { message: "undefined expression in quantifier" }
-                    }
-                    out
-                },
-                QuantKind.Forall => eval_expr(m, e, env.clone())?,
-            }
-        },
-        Expr.If(c, a, b) => {
-            let co = eval_expr(m, c, env.clone())?
-            let out: Vec<Outcome> = []
-            for o in co {
-                match o.value {
-                    Value.Bool(true) => {
-                        for x in lazy_next_outcomes(m, a, o.env.clone())? { out.push(x.clone()) }
+fn lazy_next_outcomes(m: view Module, e: view Expr, env: Env) -> Vec<Outcome> fails { EvalError } {
+    let out: Vec<Outcome> = []
+    let pending: Vec<(Expr, Env)> = []
+    pending.push((e.to_owned(), env.clone()))
+    while pending.len() > 0 {
+        let task = pending.pop() ?? (Expr.Int(0), Env.new())
+        let ce = task.0
+        let cenv = task.1
+        match ce.clone() {
+            Expr.Binary(BinOp.Or, l, r) => {
+                let (a, ea) = eval_expr_try_msg(m, l, cenv.clone())?
+                let (b, eb) = eval_expr_try_msg(m, r, cenv.clone())?
+                match (a, b) {
+                    (Option.Some(x), Option.Some(y)) => {
+                        let both = append_outcomes(x, y)
+                        for o in move both { out.push(o) }
                     },
-                    Value.Bool(false) => {
-                        for x in lazy_next_outcomes(m, b, o.env.clone())? { out.push(x.clone()) }
+                    (Option.Some(x), Option.None) => {
+                        for o in move x { out.push(o) }
                     },
-                    _ => fail EvalError { message: "IF condition must be boolean" },
+                    (Option.None, Option.Some(y)) => {
+                        for o in move y { out.push(o) }
+                    },
+                    (Option.None, Option.None) => {
+                        if ea.len() > 0 { fail EvalError { message: ea } }
+                        if eb.len() > 0 { fail EvalError { message: eb } }
+                        fail EvalError { message: "undefined expression in disjunction" }
+                    },
                 }
-            }
-            out
-        },
-        _ => eval_expr(m, e, env.clone())?,
+            },
+            Expr.Quant(kind, binders, body) => {
+                match kind {
+                    QuantKind.Exists => {
+                        let combos = lazy_binder_combos(m, binders.clone(), 0, cenv.clone(), [])?
+                        let any_ok = false
+                        let first_err = ""
+                        for combo in combos {
+                            let env2 = cenv.clone()
+                            for c in combo { env2.locals.push(c.clone()) }
+                            match eval_expr_try_msg(m, body, env2)? {
+                                (Option.Some(os), _) => {
+                                    any_ok = true
+                                    for o in move os {
+                                        out.push(Outcome { value: VRef.Own(vref_take(o.value)), env: o.env })
+                                    }
+                                },
+                                (Option.None, em) => {
+                                    if first_err.len() == 0 { first_err = em }
+                                },
+                            }
+                        }
+                        if !any_ok {
+                            if first_err.len() > 0 { fail EvalError { message: first_err } }
+                            fail EvalError { message: "undefined expression in quantifier" }
+                        }
+                    },
+                    QuantKind.Forall => {
+                        let xs = eval_expr(m, ce, cenv.clone())?
+                        for o in move xs {
+                            out.push(Outcome { value: VRef.Own(vref_take(o.value)), env: o.env })
+                        }
+                    },
+                }
+            },
+            Expr.If(c, a, b) => {
+                let co = eval_expr(m, c, cenv.clone())?
+                for o in move co {
+                    let is_true = match vref_bool(o.value) {
+                        .Some(true) => true,
+                        .Some(false) => false,
+                        .None => fail EvalError { message: "IF condition must be boolean" },
+                    }
+                    if is_true {
+                        pending.push((a.clone(), o.env))
+                    } else {
+                        pending.push((b.clone(), o.env))
+                    }
+                }
+            },
+            _ => {
+                let xs = eval_expr(m, ce, cenv.clone())?
+                for o in move xs {
+                    out.push(Outcome { value: VRef.Own(vref_take(o.value)), env: o.env })
+                }
+            },
+        }
     }
+    out
 }
 
 pub fn initial_states_owned(m: Module, init_name: str) -> Vec<State> fails { EvalError } {
@@ -2229,7 +2259,7 @@ priv fn successors_with_view(mut m: Module, next_idx: u64, next_body: view Expr,
     if trace.len() > 0 {
         env.locals.push(("Trace", states_trace_value(m, trace)))
     }
-    let outcomes = match eval_expr_try(m, next_body, env)? {
+    let raw_outcomes = match eval_expr_try(m, next_body, env)? {
         .Some(o) => o,
         .None => {
             let env2 = apply_stats(env_from_state(m, cur), stats)
@@ -2242,6 +2272,10 @@ priv fn successors_with_view(mut m: Module, next_idx: u64, next_body: view Expr,
             lazy_next_outcomes(m, next_body, env2)?
         },
     }
+    let outcomes: Vec<Outcome> = []
+    for o in move raw_outcomes {
+        outcomes.push(Outcome { value: VRef.Own(vref_take(o.value)), env: o.env })
+    }
     let states: Vec<State> = []
     let regs: Vec<(str, Value)> = []
     for o in move outcomes {
@@ -2249,8 +2283,12 @@ priv fn successors_with_view(mut m: Module, next_idx: u64, next_body: view Expr,
         if tl.len() > 0 {
             regs = merge_tlc_regs(regs, tl)
         }
-        match o.value {
-            Value.Bool(true) => {
+        let is_true = match vref_bool(o.value) {
+            .Some(true) => true,
+            .Some(false) => false,
+            .None => fail EvalError { message: "Next must be a boolean action" },
+        }
+        if is_true {
                 let values: Vec<Value> = Vec.with_capacity(m.vars.len())
                 let next_slots = env_next_values(m, move o.env)
                 let given: Vec<u32> = Vec.with_capacity(m.vars.len())
@@ -2284,9 +2322,6 @@ priv fn successors_with_view(mut m: Module, next_idx: u64, next_body: view Expr,
                 let st0 = make_state_cached(mut m, values, given)?
                 st0.tlc = tl
                 states.push(st0)
-            },
-            Value.Bool(false) => (),
-            _ => fail EvalError { message: "Next must be a boolean action" },
         }
     }
     SuccRegs { states, regs }
@@ -2322,7 +2357,7 @@ pub fn invariant_holds_env(m: Module, inv_name: str, move env: Env) -> bool fail
     let outcomes = eval_expr(m, m.defs[idx].body, move env)?
     let holds = false
     for o in outcomes {
-        match o.value {
+        match vref_view(o.value) {
             Value.Bool(true) => {
                 holds = true
             },
@@ -2578,7 +2613,7 @@ priv fn invariant_eval_body_known(m: view Module, body: view Expr, body_uses_reg
     let holds = false
     let out_regs = regs.clone()
     for o in outcomes {
-        match o.value {
+        match vref_view(o.value) {
             Value.Bool(true) => {
                 holds = true
                 out_regs = merge_regs(out_regs, o.env.clone())
@@ -4274,7 +4309,7 @@ priv fn successors_owned_par(m: view Module, next_idx: u64, next_body: view Expr
         if tl.len() > 0 {
             regs = merge_tlc_regs(regs, tl)
         }
-        match o.value {
+        match vref_view(o.value) {
             Value.Bool(true) => {
                 let values: Vec<Value> = Vec.with_capacity(m.vars.len())
                 let reuse: Vec<bool> = Vec.with_capacity(m.vars.len())
