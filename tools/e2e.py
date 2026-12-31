@@ -3716,6 +3716,14 @@ def liveness_nested_temporal_simplification():
 
 
 @case
+def liveness_complement_absorption():
+    r, d = check_counts(SPEC_DIR / 'LivenessComplement.tla',
+                        {'status': 'liveness', 'name': 'Bad', 'generated': 5, 'distinct': 4},
+                        ['--cfg', str(SPEC_DIR / 'LivenessComplement.cfg')])
+    assert r.returncode == 13, (r.returncode, d)
+
+
+@case
 def qualified_call_dispatch_fast_paths():
     r, d = check_counts(SPEC_DIR / 'QualifiedCallDispatch.tla',
                         {'status': 'deadlock', 'generated': 7, 'distinct': 5},
