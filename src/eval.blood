@@ -3716,6 +3716,10 @@ priv fn bsearch_pairs(m: view Module, pairs: view Vec<(Value, Value)>, key: view
                 Value.Int(_) => .Less,
                 _ => .Greater,
             },
+            Value.Str(k) => match pk {
+                Value.Str(x) => if x == k { .Equal } else if x < k { .Less } else { .Greater },
+                _ => value_cmp(m, pk, key),
+            },
             _ => value_cmp(m, pk, key),
         }
         match ord {
@@ -4438,10 +4442,17 @@ priv fn eval_choose_any(m: view Module, name: str, body: view Expr, move env: En
     fail EvalError { message: "CHOOSE found no satisfying value" }
 }
 
-priv fn apply_local_lambda(m: view Module, ps: Vec<str>, body: view Expr, vals: Vec<Value>, move env: Env) -> Vec<Outcome> fails { EvalError } {
+priv fn apply_local_lambda(m: view Module, ps: Vec<str>, body: view Expr, move vals: Vec<Value>, move env: Env) -> Vec<Outcome> fails { EvalError } {
     let base_locals = env.locals.len()
     let saved_depth = env.depth
-    let e2 = bind_local_values(env, ps, vals)
+    let e2 = env
+    let bi = 0
+    for v in move vals {
+        if bi < ps.len() {
+            e2.locals.push((ps[bi].clone(), v))
+        }
+        bi = bi + 1
+    }
     let e3 = bump_depth(m, e2)?
     let outs = eval_expr(m, body, e3)?
     let restored: Vec<Outcome> = []
