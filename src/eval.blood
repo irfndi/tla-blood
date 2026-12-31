@@ -4976,25 +4976,72 @@ priv fn sort_values(m: view Module, xs: Vec<Value>) -> Vec<Value> {
     out
 }
 
+priv fn eval_set_expr_symbolic(m: view Module, e: view Expr, env: view Env, depth: u64) -> Option<Value> fails { EvalError } {
+    if depth > 4 { return .None }
+    match e {
+        Expr.FuncSet(d, c) => {
+            let do_ = eval_single(m, d.clone(), env.to_owned())?
+            let dom = vref_take(do_.value)
+            let co = eval_single(m, c.clone(), do_.env)?
+            let cod = vref_take(co.value)
+            match dom {
+                Value.Set(_) => match cod {
+                    Value.Set(_) | Value.NatSet | Value.IntSet | Value.StrSet | Value.Powerset(_) | Value.SeqSet(_) => .Some(Value.FuncSet(dom, cod)),
+                    _ => .None,
+                },
+                _ => .None,
+            }
+        },
+        Expr.OpCall(nm, args) => {
+            if nm == "UNION" && args.len() == 1 && !op_local_has(env, nm) && !module_def_is_user(m, nm.clone(), 1) {
+                match args[0] {
+                    Expr.SetEnum(xs) => if xs.len() == 1 {
+                        eval_set_expr_symbolic(m, xs[0], env, depth + 1)?
+                    } else { .None },
+                    _ => .None,
+                }
+            } else { .None }
+        },
+        _ => .None,
+    }
+}
+
 priv fn eval_record_set(m: view Module, fields: Vec<(str, Expr)>, move env: Env) -> Vec<Outcome> fails { EvalError } {
     let field_vals: Vec<(str, Value)> = []
     let cur_env = env.clone()
     let all_finite = true
     for f in fields.clone() {
-        let o = eval_single(m, f.1.clone(), cur_env)?
-        cur_env = o.env
-        match vref_view(o.value.clone()) {
-            Value.Set(_) => (),
-            _ => all_finite = false,
+        let sym: Option<Value> = try {
+            eval_set_expr_symbolic(m, f.1.clone(), cur_env, 0)?
+        } catch {
+            EvalError { .. } => .None,
         }
-        field_vals.push((f.0.clone(), vref_take(o.value)))
+        match sym {
+            .Some(v) => field_vals.push((f.0.clone(), v)),
+            .None => {
+                let o = eval_single(m, f.1.clone(), cur_env)?
+                cur_env = o.env
+                match vref_view(o.value.clone()) {
+                    Value.Set(_) => (),
+                    _ => all_finite = false,
+                }
+                field_vals.push((f.0.clone(), vref_take(o.value)))
+            },
+        }
     }
     if !all_finite {
         return outcome(Value.RecordSet(field_vals), cur_env)
     }
     let total: u64 = 1
     for f in field_vals.clone() {
-        let n = match f.1 { Value.Set(xs) => xs.len(), _ => 0u64 }
+        let n = match f.1 {
+            Value.Set(xs) => xs.len(),
+            Value.FuncSet(_, _) | Value.RecordSet(_) | Value.Powerset(_) | Value.SeqSet(_) | Value.Product(_, _) | Value.UnionSet(_, _) | Value.DiffSet(_, _) | Value.NatSet | Value.IntSet | Value.StrSet => match value_card_opt(m, f.1.clone())? {
+                .Some(n) => if n > 0 { n.to_u64() } else { 0u64 },
+                .None => 0u64,
+            },
+            _ => 0u64,
+        }
         if n > 0 && total > MAX_ENUM_SET / n {
             return outcome(Value.RecordSet(field_vals.clone()), cur_env)
         }
@@ -5003,10 +5050,20 @@ priv fn eval_record_set(m: view Module, fields: Vec<(str, Expr)>, move env: Env)
     if total > MAX_ENUM_RECORD {
         return outcome(Value.RecordSet(field_vals), cur_env)
     }
+    let concrete_fields: Vec<(str, Value)> = []
+    for f in field_vals.clone() {
+        match f.1.clone() {
+            Value.Set(xs) => concrete_fields.push((f.0.clone(), Value.Set(xs))),
+            other => match enumerable_set(m, other)? {
+                .Some(xs) => concrete_fields.push((f.0.clone(), Value.Set(xs))),
+                .None => return outcome(Value.RecordSet(field_vals.clone()), cur_env),
+            },
+        }
+    }
     let partials: Vec<Vec<(str, Value)>> = []
     partials.push([])
-    for f in field_vals {
-        let items = match f.1.clone() {
+    for f in concrete_fields {
+        let items = match f.1 {
             Value.Set(xs) => xs,
             _ => fail EvalError { message: "record set field '${f.0}' must be a set" },
         }
