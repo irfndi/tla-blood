@@ -2601,6 +2601,28 @@ priv fn flatten_act_disjuncts(e: view Expr, mut out: Vec<Expr>) {
     }
 }
 
+priv fn compile_act_step_plans(m: view Module, binders: view Vec<str>, steps: view Vec<ActStep>) -> Vec<ActPlanStep> {
+    let named: Vec<str> = []
+    for b in binders { named.push(b.clone()) }
+    let out: Vec<ActPlanStep> = []
+    for step in steps {
+        let plans: Vec<Option<EPlan>> = []
+        match step {
+            ActStep.Assign(_, rhs) => plans.push(compile_expr_plan_named(m, rhs, named)),
+            ActStep.Guard(g) => plans.push(compile_expr_plan_named(m, g, named)),
+            ActStep.Unchanged(_) => (),
+            ActStep.Bind(defs) => {
+                for d in defs {
+                    plans.push(compile_expr_plan_named(m, d.1, named))
+                    named.push(d.0.clone())
+                }
+            },
+        }
+        out.push(ActPlanStep { plans: plans })
+    }
+    out
+}
+
 priv fn compile_next_plan(m: view Module, next_idx: u64, body: view Expr) -> Vec<ActArm> {
     let items: Vec<Expr> = []
     flatten_act_disjuncts(body, mut items)
@@ -2667,7 +2689,9 @@ priv fn compile_next_plan(m: view Module, next_idx: u64, body: view Expr) -> Vec
                         let steps: Vec<ActStep> = []
                         if !compile_act_body(m, m.defs[di].body, mut av, mut uv, mut steps, 0) { return [] }
                         let rev = binders_reverse_order(binders)
-                        let arm = ActArm { binders: m.defs[di].params.clone(), domains: domains.clone(), rev: rev, body: steps }
+                        let bparams = m.defs[di].params.clone()
+                        let splans = compile_act_step_plans(m, bparams, steps)
+                        let arm = ActArm { binders: bparams, domains: domains.clone(), rev: rev, body: steps, step_plans: splans }
                         arms.push(arm)
                     },
                     .None => return [],
@@ -2678,7 +2702,9 @@ priv fn compile_next_plan(m: view Module, next_idx: u64, body: view Expr) -> Vec
                 let uv: Vec<u64> = []
                 let steps: Vec<ActStep> = []
                 if !compile_act_body(m, item, mut av, mut uv, mut steps, 0) { return [] }
-                arms.push(ActArm { binders: [], domains: [], rev: false, body: steps })
+                let empty_b: Vec<str> = []
+                let splans = compile_act_step_plans(m, empty_b, steps)
+                arms.push(ActArm { binders: [], domains: [], rev: false, body: steps, step_plans: splans })
             },
         }
     }
@@ -2699,24 +2725,63 @@ priv fn run_compiled_arm(mut m: Module, arm: view ActArm, cur: view State, mut e
     let n = m.vars.len()
     let vals: Vec<(u64, Value)> = []
     let ok = true
-    for step in arm.body {
+    for si in 0..arm.body.len() {
         if ok {
+            let step = arm.body[si]
             match step {
                 ActStep.Assign(idx, rhs) => {
-                    let v = eval_value_walk(m, rhs, mut env)?
+                    let pv: Option<Value> = .None
+                    if si < arm.step_plans.len() && arm.step_plans[si].plans.len() > 0 {
+                        match arm.step_plans[si].plans[0] {
+                            .Some(ep) => pv = eval_compiled_plan(m, ep, env),
+                            .None => (),
+                        }
+                    }
+                    let v = match pv {
+                        .Some(v0) => v0,
+                        .None => eval_value_walk(m, rhs, mut env)?,
+                    }
                     vals.push((idx, v))
                 },
                 ActStep.Unchanged(_) => (),
                 ActStep.Guard(g) => {
-                    match eval_value_walk(m, g, mut env)? {
-                        Value.Bool(b) => if !b { ok = false },
-                        _ => fail EvalError { message: "Next must be a boolean action" },
+                    let pv: Option<Value> = .None
+                    if si < arm.step_plans.len() && arm.step_plans[si].plans.len() > 0 {
+                        match arm.step_plans[si].plans[0] {
+                            .Some(ep) => pv = eval_compiled_plan(m, ep, env),
+                            .None => (),
+                        }
+                    }
+                    let gb: Option<bool> = match pv {
+                        .Some(Value.Bool(b)) => .Some(b),
+                        .Some(_) => fail EvalError { message: "Next must be a boolean action" },
+                        .None => match eval_value_walk(m, g, mut env)? {
+                            Value.Bool(b) => .Some(b),
+                            _ => fail EvalError { message: "Next must be a boolean action" },
+                        },
+                    }
+                    match gb {
+                        .Some(b) => if !b { ok = false },
+                        .None => (),
                     }
                 },
                 ActStep.Bind(defs) => {
-                    for d in defs {
-                        let v = eval_value_walk(m, d.1, mut env)?
+                    let di = 0
+                    while di < defs.len() {
+                        let d = defs[di]
+                        let pv: Option<Value> = .None
+                        if si < arm.step_plans.len() && di < arm.step_plans[si].plans.len() {
+                            match arm.step_plans[si].plans[di] {
+                                .Some(ep) => pv = eval_compiled_plan(m, ep, env),
+                                .None => (),
+                            }
+                        }
+                        let v = match pv {
+                            .Some(v0) => v0,
+                            .None => eval_value_walk(m, d.1, mut env)?,
+                        }
                         env.locals.push((d.0.clone(), v))
+                        di += 1
                     }
                 },
             }
