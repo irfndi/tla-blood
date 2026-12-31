@@ -7203,26 +7203,27 @@ priv fn is_builtin_op_arg(name: str) -> bool {
 }
 
 priv fn flatten_qual_call(e: view Expr) -> Option<(str, Vec<Expr>)> {
-    match e.clone() {
+    match e {
         Expr.Var(n) => .Some((n.clone(), [])),
         Expr.OpCall(n, a) => {
             if n == "!" && a.len() == 2 {
-                match a[1].clone() {
-                    Expr.Str(f) => match flatten_qual_call(a[0].clone()) {
+                match a[1] {
+                    Expr.Str(f) => match flatten_qual_call(a[0]) {
                         .Some((base, bargs)) => .Some(("${base}!${f}", bargs)),
                         .None => .None,
                     },
                     _ => .None,
                 }
             } else {
-                .Some((n.clone(), a.clone()))
+                let args: Vec<Expr> = []
+                for x in a { args.push(x.clone()) }
+                .Some((n.clone(), args))
             }
         },
-        Expr.Apply(f, a) => match flatten_qual_call(f.clone()) {
+        Expr.Apply(f, a) => match flatten_qual_call(f) {
             .Some((name, fargs)) => {
-                let all: Vec<Expr> = []
-                for x in fargs.clone() { all.push(x.clone()) }
-                for x in a.clone() { all.push(x.clone()) }
+                let all: Vec<Expr> = fargs
+                for x in a { all.push(x.clone()) }
                 .Some((name, all))
             },
             .None => .None,
@@ -9594,6 +9595,16 @@ priv fn eval_op_call(m: view Module, name: str, args: view Vec<Expr>, move env: 
         return eval_binary(m, BinOp.Or, args[0], args[1], move env)?
     }
     if name == "!" && args.len() == 2 {
+        match args[1] {
+            Expr.Str(field) => {
+                let noargs: Vec<Expr> = []
+                match eval_qualified_call(m, args[0].clone(), field.clone(), noargs, env.clone())? {
+                    .Some(outs) => return outs,
+                    .None => (),
+                }
+            },
+            _ => (),
+        }
         match resolve_selector_expr(m, Expr.OpCall(name.clone(), owned_exprs(args)), 0) {
             .Some(resolved) => return eval_expr(m, resolved, move env)?,
             .None => (),
@@ -14449,6 +14460,20 @@ priv fn eval_arg_keys(m: view Module, args: view Vec<Expr>, move env: Env) -> (V
 }
 
 priv fn eval_apply(m: view Module, f: view Expr, args: view Vec<Expr>, move env: Env) -> Vec<Outcome> fails { EvalError } {
+    match f {
+        Expr.OpCall(nm, a) => {
+            if nm == "!" && a.len() == 2 {
+                match a[1] {
+                    Expr.Str(field) => match eval_qualified_call(m, a[0].clone(), field.clone(), args.clone(), env.clone())? {
+                        .Some(outs) => return outs,
+                        .None => (),
+                    },
+                    _ => (),
+                }
+            }
+        },
+        _ => (),
+    }
     match resolve_selector_expr(m, Expr.Apply(f.to_owned(), owned_exprs(args)), 0) {
         .Some(resolved) => return eval_expr(m, resolved, move env)?,
         .None => (),
