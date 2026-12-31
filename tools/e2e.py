@@ -3576,11 +3576,16 @@ def wave48_enumeration_paths():
 
 @case
 def wave49_on_the_fly_liveness():
-    r, d = check_counts(SPEC_DIR / 'OnTheFlyLiveness.tla',
-                        {'status': 'liveness', 'name': 'Violated',
-                         'distinct': 513, 'generated': 513},
-                        ['--cfg', str(SPEC_DIR / 'OnTheFlyLivenessFail.cfg')])
+    # The partial liveness pass runs on a wall-clock gate, so how many states were
+    # explored before it fires is machine-dependent: assert the verdict, the
+    # violation name and that it stopped early rather than an exact state count.
+    r, d = json_case(SPEC_DIR / 'OnTheFlyLiveness.tla',
+                     ['--cfg', str(SPEC_DIR / 'OnTheFlyLivenessFail.cfg')])
     assert r.returncode == 13, (r.returncode, d)
+    assert d['status'] == 'liveness', d
+    assert d['name'] == 'Violated', d
+    assert 2 <= d['distinct'] < 1001, d
+    assert d['generated'] >= d['distinct'], d
     assert d['depth'] < 1001, d
     r, d = check_counts(SPEC_DIR / 'OnTheFlyLiveness.tla',
                         {'status': 'ok', 'distinct': 1001, 'generated': 1002},
