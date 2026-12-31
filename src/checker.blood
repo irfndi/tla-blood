@@ -685,6 +685,94 @@ priv fn prop_state_violation(m: Module, props: view Vec<(str, Expr)>, mut env: E
     ""
 }
 
+priv fn act_expr_has_prime(m: view Module, e: view Expr, depth: u64) -> bool {
+    if depth > 40 { return false }
+    match e {
+        Expr.Prime(_) | Expr.PrimeExpr(_) | Expr.Unchanged(_) | Expr.ActionOp(_, _) => true,
+        Expr.OpCall(nm, args) => {
+            if nm == "ENABLED" { return false }
+            for a in args { if act_expr_has_prime(m, a, depth + 1) { return true } }
+            match find_with_arity_idx(m, nm.clone(), args.len()) {
+                .Some(di) => if di < m.defs.len() && !m.defs[di].stdlib {
+                    act_expr_has_prime(m, m.defs[di].body, depth + 1)
+                } else {
+                    false
+                },
+                .None => false,
+            }
+        },
+        Expr.SetEnum(args) | Expr.Tuple(args) => {
+            for a in args { if act_expr_has_prime(m, a, depth + 1) { return true } }
+            false
+        },
+        Expr.Var(n) => match find_with_arity_idx(m, n.clone(), 0) {
+            .Some(di) => if di < m.defs.len() && !m.defs[di].stdlib {
+                act_expr_has_prime(m, m.defs[di].body, depth + 1)
+            } else {
+                false
+            },
+            .None => false,
+        },
+        Expr.Apply(f, args) => {
+            if act_expr_has_prime(m, f, depth + 1) { return true }
+            for a in args { if act_expr_has_prime(m, a, depth + 1) { return true } }
+            false
+        },
+        Expr.Field(b, _) => act_expr_has_prime(m, b, depth + 1),
+        Expr.Unary(_, x) => act_expr_has_prime(m, x, depth + 1),
+        Expr.Binary(_, l, r) => act_expr_has_prime(m, l, depth + 1) || act_expr_has_prime(m, r, depth + 1),
+        Expr.If(c, a, b) => act_expr_has_prime(m, c, depth + 1) || act_expr_has_prime(m, a, depth + 1) || act_expr_has_prime(m, b, depth + 1),
+        Expr.Quant(_, bs, b) => {
+            for x in bs { if act_expr_has_prime(m, x.domain, depth + 1) { return true } }
+            act_expr_has_prime(m, b, depth + 1)
+        },
+        Expr.SetFilter(bs, b) => {
+            for x in bs { if act_expr_has_prime(m, x.domain, depth + 1) { return true } }
+            act_expr_has_prime(m, b, depth + 1)
+        },
+        Expr.SetMap(x, bs) => {
+            for y in bs { if act_expr_has_prime(m, y.domain, depth + 1) { return true } }
+            act_expr_has_prime(m, x, depth + 1)
+        },
+        Expr.FuncCtor(bs, b) => {
+            for x in bs { if act_expr_has_prime(m, x.domain, depth + 1) { return true } }
+            act_expr_has_prime(m, b, depth + 1)
+        },
+        Expr.Let(_, b) => act_expr_has_prime(m, b, depth + 1),
+        Expr.Except(b, ups) => {
+            if act_expr_has_prime(m, b, depth + 1) { return true }
+            for u in ups {
+                if act_expr_has_prime(m, u.value, depth + 1) { return true }
+            }
+            false
+        },
+        Expr.Record(fs) | Expr.RecordSet(fs) => {
+            for f in fs { if act_expr_has_prime(m, f.1, depth + 1) { return true } }
+            false
+        },
+        Expr.Case(cs, d) => {
+            for c in cs {
+                if act_expr_has_prime(m, c.0, depth + 1) { return true }
+                if act_expr_has_prime(m, c.1, depth + 1) { return true }
+            }
+            match d {
+                .Some(x) => act_expr_has_prime(m, x, depth + 1),
+                .None => false,
+            }
+        },
+        Expr.Lambda(_, b) => act_expr_has_prime(m, b, depth + 1),
+        _ => false,
+    }
+}
+
+priv fn act_props_state_only(m: view Module, props: view Vec<(str, Expr)>) -> bool {
+    if props.len() == 0 { return false }
+    for p in props {
+        if act_expr_has_prime(m, p.1, 0) { return false }
+    }
+    true
+}
+
 priv fn prop_action_violation(m: view Module, props: view Vec<(str, Expr)>, cur: view State, nxt: view State, level: u64) -> str fails { EvalError } {
     if props.len() == 0 { return "" }
     let base = state_env_at(m, cur, level)
@@ -4049,14 +4137,28 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
         let pending_av: str = ""
         let pending_av_trace: Vec<State> = []
         let act_base_env: Option<Env> = if action_props.len() > 0 { .Some(state_env_at(m, nodes[id].state, nd)) } else { .None }
+        let act_state_only: bool = act_props_state_only(m, action_props)
+        let act_state_av: str = ""
+        let act_state_av_done = false
         for s0 in succs {
             if s0.tlc.len() > 0 && state_requests_exit(s0) {
                 stop_loop = true
             }
             if action_props.len() > 0 {
-                let av = match act_base_env {
-                    .Some(be) => prop_action_violation_base(m, action_props, be, s0)?,
-                    .None => "",
+                let av = if act_state_only {
+                    if !act_state_av_done {
+                        act_state_av = match act_base_env {
+                            .Some(be) => prop_action_violation_base(m, action_props, be, nodes[id].state)?,
+                            .None => "",
+                        }
+                        act_state_av_done = true
+                    }
+                    act_state_av.clone()
+                } else {
+                    match act_base_env {
+                        .Some(be) => prop_action_violation_base(m, action_props, be, s0)?,
+                        .None => "",
+                    }
                 }
                 if av.len() > 0 {
                     let base: Vec<State> = build_trace(nodes, id)
@@ -4629,11 +4731,23 @@ pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name
             sr.states
         }
         let act_base_env: Option<Env> = if action_props.len() > 0 && violation.len() == 0 { .Some(state_env_at(m, states[id], depths[id])) } else { .None }
+        let act_state_only: bool = act_props_state_only(m, action_props)
+        let act_state_av: str = ""
+        let act_state_av_done = false
         for s0 in succs {
             if state_requests_exit(s0) {
                 stop_exit = true
             }
-            let act_viol = if action_props.len() == 0 || violation.len() > 0 { "" } else {
+            let act_viol = if action_props.len() == 0 || violation.len() > 0 { "" } else if act_state_only {
+                if !act_state_av_done {
+                    act_state_av = match act_base_env {
+                        .Some(be) => prop_action_violation_base(m, action_props, be, states[id])?,
+                        .None => "",
+                    }
+                    act_state_av_done = true
+                }
+                act_state_av.clone()
+            } else {
                 match act_base_env {
                     .Some(be) => prop_action_violation_base(m, action_props, be, s0)?,
                     .None => "",
