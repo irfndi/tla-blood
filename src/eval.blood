@@ -18500,6 +18500,17 @@ priv fn eval_eq(m: view Module, left0: view Expr, right0: view Expr, move env: E
     match left {
         Expr.Prime(pname) => {
             let target = resolved_name(m, env, pname)
+            match right {
+                Expr.Var(rn) => {
+                    if env_next_view(m, env, target.clone()) is .None {
+                        match env_var_ref(m, env, rn.clone()) {
+                            .Some(id) => return outcome(Value.Bool(true), env_set_next_ref(m, move env, target, id)),
+                            .None => (),
+                        }
+                    }
+                },
+                _ => (),
+            }
             let ro = eval_single(m, right, move env)?
             {
                 let bn = bind_next(m, ro.env, target, vref_take(ro.value))?
@@ -18522,6 +18533,17 @@ priv fn eval_eq(m: view Module, left0: view Expr, right0: view Expr, move env: E
     match right {
         Expr.Prime(pname) => {
             let target = resolved_name(m, env, pname)
+            match left {
+                Expr.Var(vn) => {
+                    if env_next_view(m, env, target.clone()) is .None {
+                        match env_var_ref(m, env, vn.clone()) {
+                            .Some(id) => return outcome(Value.Bool(true), env_set_next_ref(m, move env, target, id)),
+                            .None => (),
+                        }
+                    }
+                },
+                _ => (),
+            }
             let lo = eval_single(m, left, move env)?
             {
                 let bn = bind_next(m, lo.env, target, vref_take(lo.value))?
@@ -18586,6 +18608,17 @@ priv fn eval_eq(m: view Module, left0: view Expr, right0: view Expr, move env: E
     match prime_of(right) {
         .Some(pn2) => {
             let target = resolved_name(m, env, pn2)
+            match left {
+                Expr.Var(vn) => {
+                    if env_next_view(m, env, target.clone()) is .None {
+                        match env_var_ref(m, env, vn.clone()) {
+                            .Some(id) => return outcome(Value.Bool(true), env_set_next_ref(m, move env, target, id)),
+                            .None => (),
+                        }
+                    }
+                },
+                _ => (),
+            }
             let lo = eval_single(m, left, move env)?
             {
                 let bn = bind_next(m, lo.env, target, vref_take(lo.value))?
@@ -22634,13 +22667,16 @@ priv fn eval_unchanged(m: view Module, inner: view Expr, move env: Env) -> Vec<O
                 }
                 if conflict_here { conflict = true }
             } else {
-                match env_var_get(m, e2, real) {
-                    .Some(cur) => { e2 = env_set_next(m, e2, real.clone(), cur) },
-                    .None => {
-                        if !is_module_var(m, real.clone()) {
-                            fail EvalError { message: "UNCHANGED applies to a state variable" }
-                        }
-                        fail EvalError { message: "UNCHANGED '${real}' is not bound in the current state" }
+                match env_var_ref(m, e2, real.clone()) {
+                    .Some(id) => { e2 = env_set_next_ref(m, e2, real.clone(), id) },
+                    .None => match env_var_get(m, e2, real) {
+                        .Some(cur) => { e2 = env_set_next(m, e2, real.clone(), cur) },
+                        .None => {
+                            if !is_module_var(m, real.clone()) {
+                                fail EvalError { message: "UNCHANGED applies to a state variable" }
+                            }
+                            fail EvalError { message: "UNCHANGED '${real}' is not bound in the current state" }
+                        },
                     },
                 }
             }
@@ -22660,9 +22696,12 @@ priv fn eval_unchanged(m: view Module, inner: view Expr, move env: Env) -> Vec<O
             fail EvalError { message: "UNCHANGED applies to a state variable" }
         }
         if !env_has_next(m, e2, real) {
-            match env_var_get(m, e2, real) {
-                .Some(cur) => { e2 = env_set_next(m, e2, real, cur) },
-                .None => (),
+            match env_var_ref(m, e2, real.clone()) {
+                .Some(id) => { e2 = env_set_next_ref(m, e2, real.clone(), id) },
+                .None => match env_var_get(m, e2, real) {
+                    .Some(cur) => { e2 = env_set_next(m, e2, real, cur) },
+                    .None => (),
+                },
             }
         }
     }
