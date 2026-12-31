@@ -24195,12 +24195,30 @@ priv fn plan_chain_view(m: view Module, p: view EPlan, env: view Env, locals: vi
                     .Some(kv) => fast_index_view(m, fv, kv),
                     .None => .None,
                 },
+                EPlan.PrimeSlot(slot) => match env_slot_read(m, env.next, slot) {
+                    .Some(kv) => fast_index_view(m, fv, kv),
+                    .None => .None,
+                },
                 EPlan.Local(slot) => {
                     let idx = base + slot
                     if idx < locals.len() {
                         fast_index_view(m, fv, locals[idx])
                     } else {
                         .None
+                    }
+                },
+                EPlan.NamedLocal(name) => {
+                    let n = env.locals.len()
+                    let k = 0
+                    let found: Option<view Value> = .None
+                    while k < n {
+                        let i = n - 1 - k
+                        if env.locals[i].0 == name { found = .Some(env.locals[i].1); break }
+                        k += 1
+                    }
+                    match found {
+                        .Some(kv) => fast_index_view(m, fv, kv),
+                        .None => .None,
                     }
                 },
                 _ => .None,
@@ -24659,8 +24677,8 @@ priv fn plan_eval_node(m: view Module, p: view EPlan, env: view Env, locals: vie
                 _ => return .None,
             }
             let forall = kind is QuantKind.Forall
+            let next_locals = locals.to_owned()
             for item in items {
-                let next_locals = locals.to_owned()
                 if slots.len() == 1 {
                     let idx = base + slots[0]
                     while next_locals.len() <= idx { next_locals.push(Value.Bool(false)) }
