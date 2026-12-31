@@ -2694,9 +2694,8 @@ priv fn act_safe_verify(m: view Module, arms: view Vec<ActArm>) -> bool {
     true
 }
 
-priv fn run_compiled_arm(mut m: Module, arm: view ActArm, cur: view State, mut env: Env) -> Option<State> fails { EvalError, NotPure } {
+priv fn run_compiled_arm_vals(m: view Module, arm: view ActArm, mut env: Env) -> Option<Vec<(u64, Value)>> fails { EvalError, NotPure } {
     let base_len = env.locals.len()
-    let n = m.vars.len()
     let vals: Vec<(u64, Value)> = []
     let ok = true
     for step in arm.body {
@@ -2724,6 +2723,16 @@ priv fn run_compiled_arm(mut m: Module, arm: view ActArm, cur: view State, mut e
     }
     env.locals.truncate(base_len)
     if !ok { return .None }
+    .Some(vals)
+}
+
+priv fn run_compiled_arm(mut m: Module, arm: view ActArm, cur: view State, mut env: Env) -> Option<State> fails { EvalError, NotPure } {
+    let n = m.vars.len()
+    let vals_opt = run_compiled_arm_vals(m, arm, mut env)?
+    let vals: Vec<(u64, Value)> = match vals_opt {
+        .Some(vs) => vs,
+        .None => return .None,
+    }
     let ids: Vec<u32> = Vec.with_capacity(n)
     let acc = hmix(7u64, n)
     for i in 0..n {
@@ -3032,7 +3041,7 @@ priv fn build_act_plan(m: view Module, next_idx: u64, body: view Expr) -> ActPla
     ActPlan { ok: ok, next_idx: next_idx.to_i64(), arms: arms, disp_ok: dok, disp: dgroups }
 }
 
-priv fn disp_outcomes(mut m: Module, plan: view ActPlan, env: view Env) -> Option<Vec<Outcome>> fails { EvalError } {
+priv fn disp_outcomes(m: view Module, plan: view ActPlan, env: view Env) -> Option<Vec<Outcome>> fails { EvalError } {
     let outs: Vec<Outcome> = []
     let e2: Env = env.to_owned()
     let base_locals = e2.locals.len()
@@ -3091,6 +3100,71 @@ priv fn compiled_next_states(mut m: Module, plan: view ActPlan, cur: view State,
     out
 }
 
+priv fn run_compiled_arm_owned(m: view Module, arm: view ActArm, cur: view State, mut env: Env, cur_vhash: view Vec<u64>, cur_vtok: view Vec<bool>) -> Option<OwnedState> fails { EvalError, NotPure } {
+    let n = m.vars.len()
+    let vals_opt = run_compiled_arm_vals(m, arm, mut env)?
+    let vals: Vec<(u64, Value)> = match vals_opt {
+        .Some(vs) => vs,
+        .None => return .None,
+    }
+    let values: Vec<Value> = Vec.with_capacity(n)
+    let reuse: Vec<bool> = Vec.with_capacity(n)
+    for i in 0..n {
+        let found = false
+        let newval: Value = Value.Bool(false)
+        for k in 0..vals.len() {
+            if vals[k].0 == i {
+                found = true
+                newval = vals[k].1.clone()
+            }
+        }
+        if found {
+            if i < cur.ids.len() && state_value_reuse(m, state_value(m, cur, i), newval) {
+                values.push(newval)
+                reuse.push(true)
+            } else {
+                values.push(newval)
+                reuse.push(false)
+            }
+        } else {
+            values.push(state_value(m, cur, i).to_owned())
+            reuse.push(true)
+        }
+    }
+    let st = make_owned_state(m, values, cur_vhash, reuse, cur_vtok)?
+    .Some(st)
+}
+
+priv fn compiled_arm_rec_owned(m: view Module, arm: view ActArm, cur: view State, mut env: Env, idx: u64, cur_vhash: view Vec<u64>, cur_vtok: view Vec<bool>, mut out: Vec<OwnedState>) fails { EvalError, NotPure } {
+    let nb = arm.binders.len()
+    if idx >= nb {
+        let st = run_compiled_arm_owned(m, arm, cur, mut env, cur_vhash, cur_vtok)?
+        match st {
+            .Some(s) => out.push(s),
+            .None => (),
+        }
+        return
+    }
+    let bi = if arm.rev { nb - 1 - idx } else { idx }
+    let bname = arm.binders[bi].clone()
+    let items = arm.domains[bi].clone()
+    let base_len = env.locals.len()
+    for v in items {
+        env.locals.truncate(base_len)
+        env.locals.push((bname.clone(), v.clone()))
+        compiled_arm_rec_owned(m, arm, cur, mut env, idx + 1, cur_vhash, cur_vtok, mut out)?
+    }
+    env.locals.truncate(base_len)
+}
+
+priv fn compiled_next_states_owned(m: view Module, plan: view ActPlan, cur: view State, mut env: Env, cur_vhash: view Vec<u64>, cur_vtok: view Vec<bool>) -> Vec<OwnedState> fails { EvalError, NotPure } {
+    let out: Vec<OwnedState> = []
+    for ai in 0..plan.arms.len() {
+        compiled_arm_rec_owned(m, plan.arms[ai], cur, mut env, 0, cur_vhash, cur_vtok, mut out)?
+    }
+    out
+}
+
 priv fn successors_with_view(mut m: Module, plan: view ActPlan, next_idx: u64, next_body: view Expr, cur: view State, cur_tlc: view Vec<(str, Value)>, level: u64, trace: Vec<State>, stats: Vec<(str, Value)>) -> SuccRegs fails { EvalError } {
     let env = apply_stats(env_from_state_tlc(m, cur, cur_tlc), stats)
     if level > 0 {
@@ -3113,7 +3187,7 @@ priv fn successors_with_view(mut m: Module, plan: view ActPlan, next_idx: u64, n
     }
     let douts: Option<Vec<Outcome>> = if plan.disp_ok && plan.next_idx == next_idx.to_i64() && trace.len() == 0 && stats.len() == 0 {
         try {
-            disp_outcomes(mut m, plan, env)?
+            disp_outcomes(m, plan, env)?
         } catch {
             EvalError { .. } => .None,
         }
@@ -3784,6 +3858,105 @@ priv fn module_uses_registers(m: Module) -> bool {
     false
 }
 
+priv fn expr_parallel_unsafe(e: view Expr) -> bool {
+    match e {
+        Expr.OpCall(name, args) => {
+            if name == "Print" || name == "PrintT" || name == "Assert" || name == "AssertT" || name == "AssertError" || name == "RandomElement" || name == "IOEnv" || name == "IOExec" || name == "Trace" || name == "PickSuccessor" || name == "CSVRead" || name == "CSVWrite" || name.contains("TLC") {
+                return true
+            }
+            for a in args { if expr_parallel_unsafe(a) { return true } }
+            false
+        },
+        Expr.Apply(f, args) => {
+            if expr_parallel_unsafe(f) { return true }
+            for a in args { if expr_parallel_unsafe(a) { return true } }
+            false
+        },
+        Expr.Field(b, _) => expr_parallel_unsafe(b),
+        Expr.Unary(_, inner) => expr_parallel_unsafe(inner),
+        Expr.Binary(_, l, r) => expr_parallel_unsafe(l) || expr_parallel_unsafe(r),
+        Expr.If(c, a, b) => expr_parallel_unsafe(c) || expr_parallel_unsafe(a) || expr_parallel_unsafe(b),
+        Expr.Tuple(items) => {
+            for x in items { if expr_parallel_unsafe(x) { return true } }
+            false
+        },
+        Expr.SetEnum(items) => {
+            for x in items { if expr_parallel_unsafe(x) { return true } }
+            false
+        },
+        Expr.SetFilter(binders, body) => {
+            for b in binders { if expr_parallel_unsafe(b.domain) { return true } }
+            expr_parallel_unsafe(body)
+        },
+        Expr.SetMap(body, binders) => {
+            for b in binders { if expr_parallel_unsafe(b.domain) { return true } }
+            expr_parallel_unsafe(body)
+        },
+        Expr.FuncCtor(binders, body) => {
+            for b in binders { if expr_parallel_unsafe(b.domain) { return true } }
+            expr_parallel_unsafe(body)
+        },
+        Expr.FuncSet(a, b) => expr_parallel_unsafe(a) || expr_parallel_unsafe(b),
+        Expr.Record(fields) => {
+            for f in fields { if expr_parallel_unsafe(f.1) { return true } }
+            false
+        },
+        Expr.RecordSet(fields) => {
+            for f in fields { if expr_parallel_unsafe(f.1) { return true } }
+            false
+        },
+        Expr.Quant(_, binders, body) => {
+            for b in binders { if expr_parallel_unsafe(b.domain) { return true } }
+            expr_parallel_unsafe(body)
+        },
+        Expr.Let(defs, body) => {
+            for d in defs { if expr_parallel_unsafe(d.2) { return true } }
+            expr_parallel_unsafe(body)
+        },
+        Expr.Case(arms, default) => {
+            for a in arms {
+                if expr_parallel_unsafe(a.0) || expr_parallel_unsafe(a.1) { return true }
+            }
+            match default {
+                .Some(d) => expr_parallel_unsafe(d),
+                .None => false,
+            }
+        },
+        Expr.Except(base, updates) => {
+            if expr_parallel_unsafe(base) { return true }
+            for u in updates {
+                if expr_parallel_unsafe(u.value) { return true }
+                for p in u.path {
+                    match p {
+                        ExceptPath.Index(ix) => if expr_parallel_unsafe(ix) { return true },
+                        ExceptPath.Field(_) => (),
+                    }
+                }
+            }
+            false
+        },
+        Expr.Unchanged(inner) => expr_parallel_unsafe(inner),
+        Expr.ActionOp(inner, _) => expr_parallel_unsafe(inner),
+        Expr.PrimeExpr(inner) => expr_parallel_unsafe(inner),
+        Expr.Choose(binders, body) => {
+            for b in binders { if expr_parallel_unsafe(b.domain) { return true } }
+            expr_parallel_unsafe(body)
+        },
+        Expr.ChooseAny(_, body) => expr_parallel_unsafe(body),
+        Expr.Lambda(_, body) => expr_parallel_unsafe(body),
+        Expr.Always(inner) => expr_parallel_unsafe(inner),
+        Expr.Eventually(inner) => expr_parallel_unsafe(inner),
+        _ => false,
+    }
+}
+
+priv fn module_parallel_unsafe(m: Module) -> bool {
+    for d in m.defs {
+        if expr_parallel_unsafe(d.body) { return true }
+    }
+    false
+}
+
 pub fn check(m: Module, invariants: Vec<str>, max_states: Option<u64>, init_name: str, next_name: str) -> CheckResult fails { EvalError } {
     check_with_config(m, invariants, max_states, init_name, next_name, default_check_cfg(false))?
 }
@@ -3797,23 +3970,23 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
         .Some(i) => i,
         .None => fail EvalError { message: "unknown operator '$next_name' for Next" },
     }
-    check_impl(m, invariants, max_states, init_name, next_name, cfg, 1, { mut mm, jobs => eval_jobs_seq(mut mm, next_idx, jobs) })?
+    check_impl(m, invariants, max_states, init_name, next_name, cfg, 1, { mut mm, plan, jobs => eval_jobs_seq(mut mm, next_idx, jobs) })?
 }
 
 pub fn check_with_config_parallel(m: Module, invariants: Vec<str>, max_states: Option<u64>, init_name: str, next_name: str, cfg: CheckCfg) -> CheckResult needs { std.tasks.Tasks } fails { EvalError } {
     let w0 = if cfg.workers == 0 { std.tasks.Tasks.width() } else { cfg.workers }
     let workers = if w0 < 1 { 1 } else { w0 }
-    if workers > 1 && module_uses_registers(m.clone()) {
+    if workers > 1 && (module_uses_registers(m.clone()) || module_parallel_unsafe(m)) {
         workers = 1
     }
     let next_idx = match find_with_arity_idx(m, next_name.clone(), 0) {
         .Some(i) => i,
         .None => fail EvalError { message: "unknown operator '$next_name' for Next" },
     }
-    check_impl(m, invariants, max_states, init_name, next_name, cfg, workers, { mut mm, jobs => eval_jobs_par(mut mm, next_idx, jobs, workers) })?
+    check_impl(m, invariants, max_states, init_name, next_name, cfg, workers, { mut mm, plan, jobs => eval_jobs_par(mut mm, plan, next_idx, jobs, workers) })?
 }
 
-priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, init_name: str, next_name: str, cfg: CheckCfg, workers_in: u64, eval_batch: (mut Module, Vec<ParJob>) -> Vec<ParSucc>) -> CheckResult fails { EvalError } {
+priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, init_name: str, next_name: str, cfg: CheckCfg, workers_in: u64, eval_batch: (mut Module, view ActPlan, Vec<ParJob>) -> Vec<ParSucc>) -> CheckResult fails { EvalError } {
     let view = cfg.view.clone()
     let constraints = cfg.constraints.clone()
     let action_constraints = cfg.action_constraints.clone()
@@ -4151,7 +4324,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                     jobs.push(ParJob { st: state_with_regs(nodes[nid].state.clone(), regs), depth: nodes[nid].depth, trace: jtr, skip: false, stats: if uses_regs { stats_locals(m, generated, nodes.len(), jq, nodes[nid].depth) } else { no_stats.clone() } })
                 }
             }
-            batch_results = eval_batch(mut m, jobs)
+            batch_results = eval_batch(mut m, act_plan, jobs)
         }
         let succ_res: ParSucc = if workers > 1 {
             batch_results[cur_idx - batch_start].clone()
@@ -5250,15 +5423,96 @@ priv fn make_owned_state(m: view Module, move values: Vec<Value>, prev: view Vec
     OwnedState { values: forced, key: "k${acc}", hash: acc, vhash: vh, vtok: vt }
 }
 
+priv fn owned_state_from_env_next(m: view Module, cur: view State, move env: Env, cur_vhash: view Vec<u64>, cur_vtok: view Vec<bool>, move tl: Vec<(str, Value)>) -> OwnedState fails { EvalError } {
+    let values: Vec<Value> = Vec.with_capacity(m.vars.len())
+    let reuse: Vec<bool> = Vec.with_capacity(m.vars.len())
+    let next_slots = env_next_values(m, move env)
+    let i = 0
+    for slot in move next_slots {
+        if i < m.vars.len() {
+            if !slot.bound {
+                values.push(state_value(m, cur, i).to_owned())
+                reuse.push(true)
+            } else if slot.id != NO_ARENA_REF {
+                values.push(arena_value(m, slot.id).to_owned())
+                reuse.push(false)
+            } else {
+                let v = slot.value
+                if i < cur_vhash.len() && i < state_len(cur) && state_value_reuse(m, state_value(m, cur, i), v) {
+                    values.push(v)
+                    reuse.push(true)
+                } else {
+                    values.push(v)
+                    reuse.push(false)
+                }
+            }
+            i += 1
+        }
+    }
+    let st0 = make_owned_state(m, values, cur_vhash, reuse, cur_vtok)?
+    let st1 = st0
+    st1.tlc = tl
+    st1
+}
+
 /// Read-only successor evaluation for parallel workers: returns owned
 /// values that the main thread interns into the arena after joining.
-priv fn successors_owned_par(m: view Module, next_idx: u64, next_body: view Expr, cur: view State, cur_tlc: view Vec<(str, Value)>, level: u64, trace: Vec<State>, stats: Vec<(str, Value)>) -> OwnedParSucc fails { EvalError } {
+priv fn successors_owned_par(m: view Module, plan: view ActPlan, next_idx: u64, next_body: view Expr, cur: view State, cur_tlc: view Vec<(str, Value)>, level: u64, trace: Vec<State>, stats: Vec<(str, Value)>) -> OwnedParSucc fails { EvalError } {
     let env = apply_stats(env_from_state_tlc(m, cur, cur_tlc), stats)
     if level > 0 {
         env.locals.push(("__tlc_level", Value.Int(level.to_i64())))
     }
     if trace.len() > 0 {
         env.locals.push(("Trace", states_trace_value(m, trace)))
+    }
+    let cur_vhash: Vec<u64> = Vec.with_capacity(cur.ids.len())
+    let cur_vtok: Vec<bool> = Vec.with_capacity(cur.ids.len())
+    for id0 in cur.ids {
+        let gu = id0.to_u64()
+        cur_vhash.push(if gu < m.arena.hashes.len() { m.arena.hashes[gu] } else { 0u64 })
+        cur_vtok.push(gu < m.arena.has_toks.len() && m.arena.has_toks[gu])
+    }
+    if plan.ok && plan.next_idx == next_idx.to_i64() && trace.len() == 0 && stats.len() == 0 {
+        let cres: Option<Vec<OwnedState>> = try {
+            .Some(compiled_next_states_owned(m, plan, cur, mut env.clone(), cur_vhash, cur_vtok)?)
+        } catch {
+            EvalError { .. } => .None,
+            NotPure { .. } => .None,
+        }
+        match cres {
+            .Some(cs) => return OwnedParSucc { ok: true, msg: "", states: cs, regs: [] },
+            .None => (),
+        }
+    }
+    let douts: Option<Vec<Outcome>> = if plan.disp_ok && plan.next_idx == next_idx.to_i64() && trace.len() == 0 && stats.len() == 0 {
+        try {
+            disp_outcomes(m, plan, env)?
+        } catch {
+            EvalError { .. } => .None,
+        }
+    } else {
+        .None
+    };
+    let states: Vec<OwnedState> = []
+    let regs: Vec<(str, Value)> = []
+    match douts {
+        .Some(raw) => {
+            for o in move raw {
+                let tl = extract_tlc_locals(o.env)
+                if tl.len() > 0 {
+                    regs = merge_tlc_regs(regs, tl)
+                }
+                match vref_view(o.value) {
+                    Value.Bool(true) => {
+                        states.push(owned_state_from_env_next(m, cur, move o.env, cur_vhash, cur_vtok, tl)?)
+                    },
+                    Value.Bool(false) => (),
+                    _ => fail EvalError { message: "Next must be a boolean action" },
+                }
+            }
+            return OwnedParSucc { ok: true, msg: "", states, regs }
+        },
+        .None => (),
     }
     let outcomes = match eval_expr_try(m, next_body, env)? {
         .Some(o) => o,
@@ -5273,15 +5527,6 @@ priv fn successors_owned_par(m: view Module, next_idx: u64, next_body: view Expr
             lazy_next_outcomes(m, next_body, env2)?
         },
     }
-    let states: Vec<OwnedState> = []
-    let regs: Vec<(str, Value)> = []
-    let cur_vhash: Vec<u64> = Vec.with_capacity(cur.ids.len())
-    let cur_vtok: Vec<bool> = Vec.with_capacity(cur.ids.len())
-    for id0 in cur.ids {
-        let gu = id0.to_u64()
-        cur_vhash.push(if gu < m.arena.hashes.len() { m.arena.hashes[gu] } else { 0u64 })
-        cur_vtok.push(gu < m.arena.has_toks.len() && m.arena.has_toks[gu])
-    }
     for o in move outcomes {
         let tl = extract_tlc_locals(o.env)
         if tl.len() > 0 {
@@ -5289,35 +5534,7 @@ priv fn successors_owned_par(m: view Module, next_idx: u64, next_body: view Expr
         }
         match vref_view(o.value) {
             Value.Bool(true) => {
-                let values: Vec<Value> = Vec.with_capacity(m.vars.len())
-                let reuse: Vec<bool> = Vec.with_capacity(m.vars.len())
-                let next_slots = env_next_values(m, move o.env)
-                let i = 0
-                for slot in move next_slots {
-                    if i < m.vars.len() {
-                        if !slot.bound {
-                            values.push(state_value(m, cur, i).to_owned())
-                            reuse.push(true)
-                        } else if slot.id != NO_ARENA_REF {
-                            values.push(arena_value(m, slot.id).to_owned())
-                            reuse.push(false)
-                        } else {
-                            let v = slot.value
-                            if i < cur_vhash.len() && i < state_len(cur) && state_value_reuse(m, state_value(m, cur, i), v) {
-                                values.push(v)
-                                reuse.push(true)
-                            } else {
-                                values.push(v)
-                                reuse.push(false)
-                            }
-                        }
-                        i += 1
-                    }
-                }
-                let st0 = make_owned_state(m, values, cur_vhash, reuse, cur_vtok)?
-                let st1 = st0
-                st1.tlc = tl
-                states.push(st1)
+                states.push(owned_state_from_env_next(m, cur, move o.env, cur_vhash, cur_vtok, tl)?)
             },
             Value.Bool(false) => (),
             _ => fail EvalError { message: "Next must be a boolean action" },
@@ -5362,15 +5579,15 @@ priv fn eval_jobs_seq(mut m: Module, next_idx: u64, jobs: Vec<ParJob>) -> Vec<Pa
     out
 }
 
-priv fn par_succ_one_owned(m: view Module, next_idx: u64, next_body: view Expr, st: view State, depth: u64, tr: Vec<State>, stats: Vec<(str, Value)>) -> OwnedParSucc {
+priv fn par_succ_one_owned(m: view Module, plan: view ActPlan, next_idx: u64, next_body: view Expr, st: view State, depth: u64, tr: Vec<State>, stats: Vec<(str, Value)>) -> OwnedParSucc {
     try {
-        successors_owned_par(m, next_idx, next_body, st, st.tlc, depth, tr, stats)?
+        successors_owned_par(m, plan, next_idx, next_body, st, st.tlc, depth, tr, stats)?
     } catch {
         EvalError { message } => OwnedParSucc { ok: false, msg: message, states: [] },
     }
 }
 
-priv fn eval_jobs_par(mut m: Module, next_idx: u64, jobs: Vec<ParJob>, workers: u64) -> Vec<ParSucc> needs { std.tasks.Tasks } {
+priv fn eval_jobs_par(mut m: Module, plan: view ActPlan, next_idx: u64, jobs: Vec<ParJob>, workers: u64) -> Vec<ParSucc> needs { std.tasks.Tasks } {
     let n = jobs.len()
     if n == 0 { return [] }
     let w = if workers < n { workers } else { n }
@@ -5383,7 +5600,7 @@ priv fn eval_jobs_par(mut m: Module, next_idx: u64, jobs: Vec<ParJob>, workers: 
         for j in start..end {
             if jobs[j].skip { out.push(OwnedParSucc { ok: true, msg: "", states: [] }) }
             else {
-                out.push(par_succ_one_owned(m, next_idx, nb, jobs[j].st.clone(), jobs[j].depth, jobs[j].trace.clone(), jobs[j].stats))
+                out.push(par_succ_one_owned(m, plan, next_idx, nb, jobs[j].st.clone(), jobs[j].depth, jobs[j].trace.clone(), jobs[j].stats))
             }
         }
         out
