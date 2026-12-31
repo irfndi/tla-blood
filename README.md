@@ -380,7 +380,7 @@ tla-blood check <source> [--lang ts|js|py|go|java|cs|cpp|rust|php|rb] [--bound N
 | `-continue` | Report every invariant violation and keep searching; exits with the violation code (`12`) when any violation was found. |
 | `-tool` | Wrap output in TLC's `@!@!@STARTMSG`/`@!@!@ENDMSG` framing. |
 | `-dump [dot\|projected:VAR] FILE` | Write the explored state graph as DOT or a value-projected JSON graph. |
-| `-workers N\|auto` | Opt-in parallel successor evaluation on the states of a BFS batch; default is 1 (sequential). Specs using TLC registers or side-effecting builtins stay sequential. |
+| `-workers N\|auto` | Parallel successor evaluation on the states of a BFS batch. Default is auto (`min(4, cores)`), falling back to 1 for specs using TLC registers or side-effecting builtins; `-workers 1` forces the sequential path. |
 | `-XmxSIZE`, `-DTLA-Library=DIR`, `-store`, `-lncheck`, `-fp`, `-metadir` | Accepted and ignored (TLC/everystate compatibility). |
 | unknown flags | Print `Error: unknown option '...'` plus the usage summary and exit `2`. |
 
