@@ -20345,7 +20345,15 @@ priv fn expr_uses_name(e: view Expr, name: str) -> bool {
         Expr.Field(b, _) => expr_uses_name(b, name),
         Expr.Except(b, us) => {
             if expr_uses_name(b, name) { return true }
-            for u in us { if expr_uses_name(u.value, name) { return true } }
+            for u in us {
+                for part in u.path.clone() {
+                    match part {
+                        ExceptPath.Index(ix) => if expr_uses_name(ix, name) { return true },
+                        _ => (),
+                    }
+                }
+                if expr_uses_name(u.value, name) { return true }
+            }
             false
         },
         Expr.Unchanged(x) => expr_uses_name(x, name),
@@ -21293,6 +21301,52 @@ priv fn qa_flatten_exists(m: view Module, binders: view Vec<Binder>, body: view 
 }
 
 priv fn eval_quant_raw_general(m: view Module, kind: QuantKind, binders: view Vec<Binder>, body: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+    if binders.len() > 1 {
+        let kept: Vec<Binder> = []
+        let dropped = false
+        let cur_env = env.clone()
+        for bi in 0..binders.len() {
+            let b = binders[bi]
+            let simple = !b.name.contains(",")
+            let used_later = expr_uses_name(body, b.name.clone())
+            if !used_later {
+                for j in 0..binders.len() {
+                    if j != bi && expr_uses_name(binders[j].domain, b.name.clone()) {
+                        used_later = true
+                    }
+                }
+            }
+            if simple && !used_later {
+                let dom = eval_single(m, b.domain, cur_env.clone())?
+                match enumerable_set(m, vref_take(dom.value))? {
+                    .Some(items) => {
+                        if items.len() == 0 {
+                            return outcome(Value.Bool(kind is .Forall), env)
+                        }
+                        dropped = true
+                        cur_env = dom.env
+                    },
+                    .None => kept.push(b.clone()),
+                }
+            } else {
+                kept.push(b.clone())
+            }
+        }
+        if dropped {
+            if kept.len() == 0 {
+                if !contains_prime(body) && !expr_binds_next(m, body, 0) {
+                    let bo = eval_single(m, body, cur_env)?
+                    match vref_view(bo.value) {
+                        Value.Bool(x) => return outcome(Value.Bool(x), env),
+                        _ => fail EvalError { message: "quantifier body must be a boolean" },
+                    }
+                } else {
+                    return eval_quant_raw_general(m, kind, binders, body, env)?
+                }
+            }
+            return eval_quant_raw_general(m, kind, kept, body, env)?
+        }
+    }
     if binders.len() > 1 {
         for i in 0..binders.len() {
             let dv: Option<Value> = match fast_operand_value(m, env, binders[i].domain) {
