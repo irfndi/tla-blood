@@ -1337,8 +1337,8 @@ def assumption_violation_and_stateless_library_modules():
 
     spec = SPEC_DIR / 'AssumeEvalError.tla'
     r, d = json_case(spec)
-    assert r.returncode == 75, r.returncode
-    assert d['status'] == 'error' and 'could not be evaluated' in d['message'], d
+    assert r.returncode == 10, r.returncode
+    assert d['status'] == 'assumption' and 'could not be evaluated' in d['message'], d
 
     spec = SPEC_DIR / 'LibraryOnly.tla'
     r, d = check_counts(spec, {'status': 'ok', 'generated': 0, 'distinct': 0, 'depth': 0})
@@ -1830,7 +1830,7 @@ def bench_runner_safety_regressions():
         silent.chmod(0o755)
         script = str(ROOT / 'tools' / 'bench' / 'run_bench.py')
         common = [sys.executable, script, '--corpus', str(t / 'corpus'), '--no-everystate',
-                  '--no-lock', '--timeout', '5', '--max-states', '100']
+                  '--no-lock', '--timeout', '5', '--max-states', '100', '--max-load', '0']
 
         # F-S2-5: dotted --out names must not collide via Path.with_suffix.
         for out in ('out.v1', 'out.v2'):
@@ -3109,8 +3109,8 @@ def reg163_wf_tuple_subscript_errors_like_oracle():
 def reg163_possible_unwitnessed_errors_like_oracle():
     r, d = json_case(SPEC_DIR / 'Reg163PossibleUnwitnessed.tla',
                      ['--cfg', str(SPEC_DIR / 'Reg163PossibleUnwitnessed.cfg')])
-    assert d.get('status') == 'error' and 'never witnessed' in d.get('message', ''), d
-    assert r.returncode == 75, (r.returncode, d)
+    assert d.get('status') == 'assumption' and 'never witnessed' in d.get('message', ''), d
+    assert r.returncode == 10, (r.returncode, d)
 
 
 @case
@@ -3125,8 +3125,8 @@ def wave17_possible_named_registers_and_postcondition():
     assert r.returncode == 0, (r.returncode, d)
     r, d = json_case(SPEC_DIR / 'Wave17PossibleUnwitnessed.tla',
                      ['--cfg', str(SPEC_DIR / 'Wave17PossibleUnwitnessed.cfg')])
-    assert d.get('status') == 'error' and 'never witnessed' in d.get('message', ''), d
-    assert r.returncode == 75, (r.returncode, d)
+    assert d.get('status') == 'assumption' and 'never witnessed' in d.get('message', ''), d
+    assert r.returncode == 10, (r.returncode, d)
 
 
 @case
@@ -3285,14 +3285,14 @@ def wave21_if_branch_precedence_and_init_param_assumptions():
     assert r.returncode == 0, (r.returncode, d)
     r, d = json_case(SPEC_DIR / 'Wave21AssumeError.tla',
                      ['--cfg', str(SPEC_DIR / 'Wave21AssumeError.cfg')])
-    assert d.get('status') == 'error' and 'could not be evaluated' in d.get('message', ''), d
+    assert d.get('status') == 'assumption' and 'could not be evaluated' in d.get('message', ''), d
     assert 'CHOOSE' in d.get('message', ''), d
-    assert r.returncode == 75, (r.returncode, d)
+    assert r.returncode == 10, (r.returncode, d)
     r, d = json_case(SPEC_DIR / 'Wave21AssumeLetError.tla',
                      ['--cfg', str(SPEC_DIR / 'Wave21AssumeLetError.cfg')])
-    assert d.get('status') == 'error' and 'could not be evaluated' in d.get('message', ''), d
+    assert d.get('status') == 'assumption' and 'could not be evaluated' in d.get('message', ''), d
     assert "no field 'missing'" in d.get('message', ''), d
-    assert r.returncode == 75, (r.returncode, d)
+    assert r.returncode == 10, (r.returncode, d)
 
 
 @case
@@ -3481,9 +3481,11 @@ def wave36_instance_overrides_and_op_arg_formals():
 def wave37_overridden_value_comparison_semantics():
     for name in ('Wave37UnionOrder', 'Wave37IncomparableEq', 'Wave37IncomparableIn',
                  'Wave37NatArgumentSet', 'Wave37IntValue', 'Wave37NatMember',
-                 'Wave37NatMemberLookupSet', 'Wave37RealCompare'):
+                 'Wave37NatMemberLookupSet'):
         r, d = json_case(SPEC_DIR / f'{name}.tla', ['--cfg', str(SPEC_DIR / f'{name}.cfg')])
         assert d.get('status') == 'error' and 'overridden value' in d.get('message', ''), (name, r.returncode, d)
+    r, d = json_case(SPEC_DIR / 'Wave37RealCompare.tla', ['--cfg', str(SPEC_DIR / 'Wave37RealCompare.cfg')])
+    assert d.get('status') == 'assumption' and 'overridden value' in d.get('message', ''), (r.returncode, d)
     for name in ('Wave37NatArgumentNat', 'Wave37NatMemberLookupNat', 'Wave37CfgSeqOverride', 'Wave37OverrideModel'):
         r, d = check_counts(SPEC_DIR / f'{name}.tla',
                             {'status': 'ok', 'generated': 2, 'distinct': 1},
@@ -3659,6 +3661,20 @@ def multi_property_violation_name():
                               'distinct': 2, 'generated': 3},
                         ['--cfg', str(SPEC_DIR / 'MultiPropertyNoView.cfg')])
     assert r.returncode == 13, (r.returncode, d)
+
+
+@case
+def property_alias_names_the_violated_operator():
+    spec = SPEC_DIR / 'PropAliasName.tla'
+    r, d = check_counts(spec, {'status': 'invariant', 'name': 'Q',
+                              'distinct': 3, 'generated': 3},
+                        ['--cfg', str(SPEC_DIR / 'PropAliasName.cfg')])
+    assert r.returncode == 12, (r.returncode, d)
+    r, d = check_counts(spec, {'status': 'invariant',
+                              'name': 'line 10, col 9 to line 10, col 17 of module PropAliasName',
+                              'distinct': 3, 'generated': 3},
+                        ['--cfg', str(SPEC_DIR / 'PropAliasNameSplit.cfg')])
+    assert r.returncode == 12, (r.returncode, d)
 
 
 @case
@@ -3871,6 +3887,13 @@ def wave128_let_shadowing_across_recursive_calls():
                         {'status': 'ok', 'generated': 2, 'distinct': 1},
                         ['--cfg', str(SPEC_DIR / 'Wave128LetShadow.cfg')])
     assert r.returncode == 0, (r.returncode, d)
+
+@case
+def wave129_eval_error_preserves_state_counts():
+    r, d = check_counts(SPEC_DIR / 'Wave129ErrorCounts.tla',
+                        {'status': 'error', 'generated': 1, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'Wave129ErrorCounts.cfg')])
+    assert r.returncode == 75, (r.returncode, d)
 
 
 @case

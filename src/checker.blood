@@ -4060,10 +4060,7 @@ priv fn flush_deferred_inv(m: view Module, inv_batch: (view Module, view Vec<Inv
                 }))
             } else if kind == 2 {
                 let message = res[i].2.clone()
-                if is_assert_failure(message.clone()) {
-                    return .Some(eval_error_at(m, message, gens[i], nlens[i], qlens[i], depths[i], trace))
-                }
-                fail EvalError { message: message }
+                return .Some(eval_error_at(m, message, gens[i], nlens[i], qlens[i], depths[i], trace))
             }
         }
     }
@@ -5054,8 +5051,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
 
     let inits = try { initial_states(mut m, init_name.clone())? } catch {
         EvalError { message } => {
-            if is_assert_failure(message.clone()) { return eval_error_at(m, message, 0, 0, 0, 0, []) }
-            fail EvalError { message: message }
+            return eval_error_at(m, message, 0, 0, 0, 0, [])
         },
     }
     for st0 in inits {
@@ -5064,8 +5060,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
         regs = merge_tlc_regs(regs, stt.tlc)
         let cok = try { if constraint_uses_trace { constraint_holds_trace(m, constraints.clone(), stt, 1u64, [stt.clone()])? } else { constraint_holds(m, constraints.clone(), stt, 1u64)? } } catch {
             EvalError { message } => {
-                if is_assert_failure(message.clone()) { return eval_error_at(m, message, generated, nodes.len(), queue.len() - head, 1, [stt.clone()]) }
-                fail EvalError { message: message }
+                return eval_error_at(m, message, generated, nodes.len(), queue.len() - head, 1, [stt.clone()])
             },
         }
         if cok && possible_state.len() > 0 {
@@ -5133,11 +5128,8 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                     let inv = invariants[inv_i].clone()
                     let (inv_ok, regs2) = try { invariant_eval_plan(m, inv_plans[inv_i], mut inv_env, regs)? } catch {
                         EvalError { message } => {
-                            if is_assert_failure(message.clone()) {
-                                let trace: Vec<State> = if nodes.len() > id { build_trace(nodes, id) } else { let one: Vec<State> = []; one.push(st.clone()); one }
-                                return eval_error_at(m, message, generated, nodes.len(), queue.len() - head, 1, trace)
-                            }
-                            fail EvalError { message: message }
+                            let trace: Vec<State> = if nodes.len() > id { build_trace(nodes, id) } else { let one: Vec<State> = []; one.push(st.clone()); one }
+                            return eval_error_at(m, message, generated, nodes.len(), queue.len() - head, 1, trace)
                         },
                     }
                     regs = regs2
@@ -5214,8 +5206,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                     let inv = invariants[inv_i].clone()
                 let (inv_ok, regs2) = try { invariant_eval_plan(m, inv_plans[inv_i], mut inv_env, regs)? } catch {
                     EvalError { message } => {
-                        if is_assert_failure(message.clone()) { return eval_error_at(m, message, generated, nodes.len(), queue.len() - head, 1, [st.clone()]) }
-                        fail EvalError { message: message }
+                        return eval_error_at(m, message, generated, nodes.len(), queue.len() - head, 1, [st.clone()])
                     },
                 }
                 regs = regs2
@@ -5330,12 +5321,11 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                 p_depth = []
                 p_parents = []
             }
-            if is_assert_failure(message.clone()) { return eval_error_at(m, message, generated, nodes.len(), queue.len() - head, nd, build_trace(nodes, id)) }
-            if cfg.swallow_next_errors {
+            if cfg.swallow_next_errors && !is_assert_failure(message.clone()) {
                 let none: Vec<State> = []
                 none
             } else {
-                fail EvalError { message: message }
+                return eval_error_at(m, message, generated, nodes.len(), queue.len() - head, nd, build_trace(nodes, id))
             }
         } else {
             succ_res.states
@@ -5415,13 +5405,10 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
             }
             let cok = if constraints.len() == 0 { true } else { try { if constraint_uses_trace { constraint_holds_trace(m, constraints, s0, nd + 1, ctr.clone())? } else { constraint_holds(m, constraints, s0, nd + 1)? } } catch {
                 EvalError { message } => {
-                    if is_assert_failure(message.clone()) {
-                        let base: Vec<State> = build_trace(nodes, id)
-                        let trace: Vec<State> = base.clone()
-                        trace.push(s0.clone())
-                        return eval_error_at(m, message, generated + 1, nodes.len(), queue.len() - head, nd + 1, trace)
-                    }
-                    fail EvalError { message: message }
+                    let base: Vec<State> = build_trace(nodes, id)
+                    let trace: Vec<State> = base.clone()
+                    trace.push(s0.clone())
+                    return eval_error_at(m, message, generated + 1, nodes.len(), queue.len() - head, nd + 1, trace)
                 },
             } }
             let aok = if action_constraints.len() == 0 { true } else { action_constraint_holds(m, action_constraints.clone(), nodes[id].state, s0, nd)? }
@@ -5443,13 +5430,10 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                     let inv = invariants[inv_i].clone()
                     let (inv_ok, regs2) = try { invariant_eval_plan(m, inv_plans[inv_i], mut env0, regs)? } catch {
                         EvalError { message } => {
-                            if is_assert_failure(message.clone()) {
-                                let base: Vec<State> = build_trace(nodes, id)
-                                let trace: Vec<State> = base.clone()
-                                trace.push(s0.clone())
-                                return eval_error_at(m, message, generated, nodes.len(), queue.len() - head, nd + 1, trace)
-                            }
-                            fail EvalError { message: message }
+                            let base: Vec<State> = build_trace(nodes, id)
+                            let trace: Vec<State> = base.clone()
+                            trace.push(s0.clone())
+                            return eval_error_at(m, message, generated, nodes.len(), queue.len() - head, nd + 1, trace)
                         },
                     }
                     regs = regs2
@@ -5570,10 +5554,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                         } else if cur_inv_kind == 2 {
                             let message = cur_inv_msg.clone()
                             let trace = if nodes.len() > new_id { build_trace(nodes, new_id) } else { build_trace(nodes, id) }
-                            if is_assert_failure(message.clone()) {
-                                return eval_error_at(m, message, generated, nodes.len(), queue.len() - head, nd + 1, trace)
-                            }
-                            fail EvalError { message: message }
+                            return eval_error_at(m, message, generated, nodes.len(), queue.len() - head, nd + 1, trace)
                         }
                     } else {
                     if inv_deferred {
@@ -5595,11 +5576,8 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                         let conj_skip = if inv_inc_on { inv_skip_conj_mask(m, inv_plans[inv_i], nodes, id, s) } else { 0u64 }
                         let (inv_ok, regs2) = try { invariant_eval_plan_skip(m, inv_plans[inv_i], mut env0, regs, conj_skip)? } catch {
                             EvalError { message } => {
-                                if is_assert_failure(message.clone()) {
-                                    let trace = if nodes.len() > new_id { build_trace(nodes, new_id) } else { build_trace(nodes, id) }
-                                    return eval_error_at(m, message, generated, nodes.len(), queue.len() - head, nd + 1, trace)
-                                }
-                                fail EvalError { message: message }
+                                let trace = if nodes.len() > new_id { build_trace(nodes, new_id) } else { build_trace(nodes, id) }
+                                return eval_error_at(m, message, generated, nodes.len(), queue.len() - head, nd + 1, trace)
                             },
                         }
                         regs = regs2
@@ -5656,13 +5634,10 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                     let inv = invariants[inv_i].clone()
                     let (inv_ok, regs2) = try { invariant_eval_plan(m, inv_plans[inv_i], mut env0, regs)? } catch {
                         EvalError { message } => {
-                            if is_assert_failure(message.clone()) {
-                                let base: Vec<State> = build_trace(nodes, id)
-                                let trace: Vec<State> = base.clone()
-                                trace.push(s0.clone())
-                                return eval_error_at(m, message, generated, nodes.len(), queue.len() - head, nd + 1, trace)
-                            }
-                            fail EvalError { message: message }
+                            let base: Vec<State> = build_trace(nodes, id)
+                            let trace: Vec<State> = base.clone()
+                            trace.push(s0.clone())
+                            return eval_error_at(m, message, generated, nodes.len(), queue.len() - head, nd + 1, trace)
                         },
                     }
                     regs = regs2
@@ -5766,7 +5741,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
         }
         if witnessed == 0 {
             return materialize_result(m, CheckResult {
-                status: Status.Error,
+                status: Status.Assumption,
                 invariant: p.clone(),
                 message: "The _POSSIBLE predicate ${p} was never witnessed",
                 generated,
@@ -5805,8 +5780,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
     }
     let failed_post = try { check_postconditions(m, posts.clone(), generated, nodes.len(), queue.len() - head, max_depth_of(nodes), post_tlc0)? } catch {
         EvalError { message } => {
-            if is_assert_failure(message.clone()) { return eval_error_at(m, message, generated, nodes.len(), queue.len() - head, max_depth_of(nodes), []) }
-            fail EvalError { message: message }
+            return eval_error_at(m, message, generated, nodes.len(), queue.len() - head, max_depth_of(nodes), [])
         },
     }
     if failed_post.len() > 0 {
