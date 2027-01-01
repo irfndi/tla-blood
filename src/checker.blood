@@ -111,12 +111,13 @@ priv fn set_state_stat(move st: State, name: str, v: Value) -> State {
     out
 }
 
-pub fn extract_tlc_locals(env: Env) -> Vec<(str, Value)> {
+pub fn extract_tlc_locals(env: view Env) -> Vec<(str, Value)> {
     let out: Vec<(str, Value)> = []
     if env.locals.len() == 0 { return out }
-    for l in env.locals {
+    for i in 0..env.locals.len() {
+        let l = env.locals[i]
         if l.0.starts_with("__tlc_") && l.0 != "__tlc_level" && l.0 != "__tlc_stats" && l.0 != "__tlc_generated" && l.0 != "__tlc_distinct" && l.0 != "__tlc_queue" && l.0 != "__tlc_diameter" {
-            out.push(l.clone())
+            out.push((l.0.clone(), l.1.clone()))
         }
     }
     out
@@ -1417,13 +1418,25 @@ priv fn check_postconditions(m: Module, posts: Vec<str>, generated: u64, distinc
     ""
 }
 
-priv fn state_from_vars(mut m: Module, env: Env) -> State fails { EvalError } {
-    let values: Vec<Value> = []
-    for v in m.vars {
-        match env_var_get(m, env, v) {
-            .Some(val) => values.push(val),
-            .None => fail EvalError { message: "variable '$v' is not assigned" },
+priv fn state_from_vars(mut m: Module, move env: Env) -> State fails { EvalError } {
+    let values: Vec<Value> = Vec.with_capacity(m.vars.len())
+    let i: u64 = 0
+    for slot in move env.vars {
+        if i < m.vars.len() {
+            if slot.bound {
+                if slot.aref != NO_ARENA_REF {
+                    values.push(arena_value(m, slot.aref).to_owned())
+                } else {
+                    values.push(slot.value)
+                }
+            } else {
+                fail EvalError { message: "variable '${m.vars[i]}' is not assigned" }
+            }
         }
+        i += 1
+    }
+    if i < m.vars.len() {
+        fail EvalError { message: "variable '${m.vars[i]}' is not assigned" }
     }
     make_state(mut m, values)?
 }
@@ -2311,14 +2324,14 @@ priv fn init_recover_walk(mut m: Module, body: view Expr, conjs: view Vec<Expr>,
         for t in truthy {
             if t {
                 let st = try {
-                    state_from_vars(mut m, env.clone())?
+                    state_from_vars(mut m, move env.clone())?
                 } catch {
                     EvalError { message } => {
                         rec.err = message
                         return
                     },
                 }
-                let st2 = State { ids: st.ids.clone(), key: st.key.clone(), tlc: extract_tlc_locals(env.clone()), hash: st.hash }
+                let st2 = State { ids: st.ids.clone(), key: st.key.clone(), tlc: extract_tlc_locals(env), hash: st.hash }
                 rec.states.push(st2)
             }
         }
@@ -2432,9 +2445,9 @@ pub fn initial_states(mut m: Module, init_name: str) -> Vec<State> fails { EvalE
             .None => fail EvalError { message: "Init must be a boolean predicate" },
         }
         if is_true {
-            let tl = extract_tlc_locals(o.env.clone())
-            let st = state_from_vars(mut m, o.env)?
-            let st2 = State { ids: st.ids.clone(), key: st.key.clone(), tlc: tl, hash: st.hash }
+            let tl = extract_tlc_locals(o.env)
+            let st = state_from_vars(mut m, move o.env)?
+            let st2 = State { ids: move st.ids, key: move st.key, tlc: tl, hash: st.hash }
             states.push(st2)
         }
     }
