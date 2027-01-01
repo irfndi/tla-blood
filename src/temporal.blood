@@ -2658,6 +2658,27 @@ fn const_guard_bool(m: Module, e: Expr, ctx: Ctx) -> Option<bool> {
     res
 }
 
+fn prop_if_initial(m: Module, move e: Expr, env: Env) -> Expr {
+    match e.clone() {
+        Expr.If(c, a, b) => {
+            if expr_is_temporal(m.clone(), c.clone(), 0) || prop_has_action_exp(m.clone(), c.clone(), 0, []) {
+                return e.clone()
+            }
+            let cond: Option<bool> = try {
+                .Some(eval_truth(m.clone(), c.clone(), env.clone())?)
+            } catch {
+                EvalError { .. } => .None
+            }
+            match cond {
+                .Some(true) => prop_if_initial(m, a.clone(), env),
+                .Some(false) => prop_if_initial(m, b.clone(), env),
+                .None => e.clone(),
+            }
+        },
+        _ => e.clone(),
+    }
+}
+
 fn to_ltl(m: Module, move e: Expr, neg: bool, ctx: Ctx, depth: u64) -> LFormula fails { EvalError } {
     if depth > 40 {
         fail EvalError { message: "temporal formula nesting is too deep" }
@@ -5318,6 +5339,7 @@ pub fn prepare_live_monitor(m: Module, first_state: State, req: LiveReq) -> Live
             }
         }
         for conj in temporal_conjs {
+            let conj = prop_if_initial(m.clone(), conj.clone(), rep_env.clone())
             let ctx = Ctx { locals: [], lets: [], env: rep_env.clone() }
             let acc = to_ltl(m, conj.clone(), true, ctx.clone(), 0)?
             let acc2 = acc
@@ -5427,7 +5449,8 @@ priv fn check_property_on_graph(m: Module, graph: view StateGraph, pname: str, p
     } else {
         conjs
     }
-    for conj in active_conjs {
+    for conj0 in active_conjs {
+        let conj = prop_if_initial(m.clone(), conj0.clone(), rep_env.clone())
         let ctx = Ctx { locals: [], lets: [], env: rep_env.clone() }
         let acc = to_ltl(m, conj.clone(), true, ctx.clone(), 0)?
         for ex in extras.clone() {

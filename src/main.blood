@@ -2316,6 +2316,29 @@ priv fn graph_real_targets(g: view StateGraph, i: u64) -> Vec<u64> {
     }
 }
 
+priv fn prop_selector_or_if(e: Expr) -> bool {
+    match e {
+        Expr.OpCall(n, _) => n == "!" || n.contains("!") || n.starts_with("__inst") && n.contains("!"),
+        Expr.Var(n) => n.contains("!"),
+        Expr.If(_, _, _) => true,
+        _ => false,
+    }
+}
+
+priv fn split_prop_prefers_liveness(m: Module, props: view Vec<(str, Expr)>, name: str) -> bool {
+    let i: u64 = 0
+    let found = false
+    let res = false
+    while i < props.len() && !found {
+        if props[i].0 == name {
+            found = true
+            res = prop_expr_is_safety_for_deadlock(m.clone(), props[i].1.clone(), 0) || prop_selector_or_if(props[i].1.clone())
+        }
+        i += 1
+    }
+    if found { res } else { false }
+}
+
 priv fn split_prop_is_safety(m: Module, props: view Vec<(str, Expr)>, name: str) -> bool {
     let i: u64 = 0
     let found = false
@@ -5742,7 +5765,8 @@ priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs
                             match live_res {
                                 .Some(lr) => lr,
                                 .None => {
-                                    if base.status is .Ok || (base.status is .Deadlock && split_any_safety_prop(module.clone(), split.temporal)) {
+                                    let competing = (base.status is .Invariant || base.status is .Deadlock) && split.temporal.len() > 0 && graph.states.len() <= 1000u64
+                                    if base.status is .Ok || (base.status is .Deadlock && split_any_safety_prop(module.clone(), split.temporal)) || competing {
                                         let props: Vec<(str, Expr)> = split.temporal.clone()
                                         let fairness = extract_fairness(module.clone(), cfg.spec.clone(), graph)?
                                         let plimit = match opts.max_states {
@@ -5752,7 +5776,7 @@ priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs
                                         let lr_opt: Option<CheckResult> = try {
                                             .Some(check_temporal_properties(module.clone(), graph.clone(), props.clone(), fairness.clone(), plimit, opts.workers)?)
                                         } catch {
-                                            EvalError { message } => if base.status is .Deadlock { .None } else {
+                                            EvalError { message } => if base.status is .Deadlock || base.status is .Invariant { .None } else {
                                                 let k = property_error_prefix_count(module.clone(), graph, props.clone(), fairness.clone(), plimit, opts.workers, message.clone())
                                                 let r = with_counts(message.clone(), base.clone())
                                                 if k > 0 { r.generated = k; r.distinct = k }
@@ -5764,7 +5788,9 @@ priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs
                                                 if lr.status is .Ok {
                                                     base
                                                 } else if base.status is .Deadlock {
-                                                    if lr.status is .Liveness && liveness_precedes_deadlock(graph, lr) && split_prop_is_safety(module.clone(), split.temporal, lr.invariant.clone()) { lr } else { base }
+                                                    if lr.status is .Liveness && lr.depth < base.depth && split_prop_prefers_liveness(module.clone(), split.temporal, lr.invariant.clone()) { lr } else { base }
+                                                } else if base.status is .Invariant {
+                                                    if lr.status is .Liveness && lr.depth < base.depth && split_prop_is_safety(module.clone(), split.temporal, lr.invariant.clone()) { lr } else { base }
                                                 } else {
                                                     lr
                                                 }

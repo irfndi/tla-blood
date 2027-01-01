@@ -3717,6 +3717,14 @@ def property_alias_names_the_violated_operator():
                          'distinct': 3, 'generated': 3},
                         ['--cfg', str(SPEC_DIR / 'LetPropLocation.cfg')])
     assert r.returncode == 12, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'IncrementalLiveness.tla',
+                        {'status': 'liveness', 'name': 'Prop'},
+                        ['--cfg', str(SPEC_DIR / 'IncrementalLiveness.cfg')])
+    assert r.returncode == 13, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'IfPropOrdering.tla',
+                        {'status': 'liveness', 'name': 'Prop'},
+                        ['--cfg', str(SPEC_DIR / 'IfPropOrdering.cfg')])
+    assert r.returncode == 13, (r.returncode, d)
 
 
 @case
