@@ -671,6 +671,13 @@ def stdlib_drop_in_modules_cover_real_operator_families():
 
 
 @case
+def stdlib_graphs_reachability_includes_cycle_nodes():
+    r, d = check_counts(SPEC_DIR / 'GraphsCycleReach.tla', {'status': 'ok', 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'GraphsCycleReach.cfg')])
+    assert r.returncode == 0
+
+
+@case
 def assume_semantics_match_tlc_and_short_circuit():
     spec = SPEC_DIR / 'AssumeSemantics.tla'
     r, d = check_counts(spec, {'status': 'ok', 'distinct': 1}, ['--cfg', str(SPEC_DIR / 'AssumeSemantics.cfg')])
