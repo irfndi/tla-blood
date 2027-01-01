@@ -9747,20 +9747,32 @@ priv fn eval_op_call(m: view Module, name: str, args: view Vec<Expr>, move env: 
             return eval_expr(m, body, move env)?
         }
         if name == "__JUNC_AND__" && args.len() >= 1 {
-            if args.len() == 1 {
-                return eval_expr(m, args[0], move env)?
-            }
-            let acc = args[0].clone()
+            let lefts = eval_expr(m, args[0], move env)?
             let i = 1
             while i < args.len() {
-                acc = Expr.Binary(BinOp.And, acc, args[i].clone())
+                lefts = eval_and_multi(m, args[i], move lefts)?
                 i += 1
             }
-            return eval_expr(m, acc, move env)?
+            return lefts
         }
         if name == "__JUNC_OR__" && args.len() >= 1 {
             if args.len() == 1 {
                 return eval_expr(m, args[0], move env)?
+            }
+            if m.vars.len() > 0 && env_vars_count(env) >= m.vars.len() {
+                let has_next = env_any_next(env)
+                let saved_next: Vec<VarSlot> = if has_next { env.next.clone() } else { [] }
+                let saved_next_extra: Vec<(str, Value)> = if has_next { env.next_extra.clone() } else { [] }
+                let sl = env.locals.len()
+                let so = env.oplocals.len()
+                let sa = env.aliases.len()
+                let lefts = eval_expr(m, args[0], move env)?
+                let i = 1
+                while i < args.len() {
+                    lefts = eval_or_fast_multi(m, args[i], move lefts, saved_next.clone(), saved_next_extra.clone(), has_next, sl, so, sa)?
+                    i += 1
+                }
+                return lefts
             }
             let acc = args[0].clone()
             let i = 1
