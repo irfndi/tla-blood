@@ -3922,6 +3922,18 @@ def wave130_operand_error_counts():
 
 
 @case
+def wave131_init_error_counts():
+    r, d = check_counts(SPEC_DIR / 'Wave131InitErrorCounts.tla',
+                        {'status': 'error', 'generated': 1, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'Wave131InitErrorCounts.cfg')])
+    assert r.returncode == 75, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Wave131InvariantBeforeInitError.tla',
+                        {'status': 'invariant', 'name': 'Inv', 'generated': 1, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'Wave131InvariantBeforeInitError.cfg')])
+    assert r.returncode == 12, (r.returncode, d)
+
+
+@case
 def wave126_stdlib_semantics_correctness():
     for name, counts in [
         ('Wave126AssumeSelectors', {'status': 'ok', 'generated': 2, 'distinct': 1}),
