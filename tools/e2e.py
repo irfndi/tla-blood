@@ -3863,6 +3863,13 @@ def wave125_deep_recursion_errors_cleanly():
     assert r.returncode == 75, (r.returncode, d)
     assert d['message'] == 'evaluation recursion limit exceeded', d
 
+@case
+def wave128_let_shadowing_across_recursive_calls():
+    r, d = check_counts(SPEC_DIR / 'Wave128LetShadow.tla',
+                        {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'Wave128LetShadow.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
 
 @case
 def wave126_stdlib_semantics_correctness():
