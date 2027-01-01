@@ -3988,6 +3988,18 @@ def wave131_init_error_counts():
 
 
 @case
+def wave134_operand_shortcuts():
+    r, d = check_counts(SPEC_DIR / 'Wave134AngleFalseSubscript.tla',
+                        {'status': 'ok', 'generated': 4, 'distinct': 2},
+                        ['--cfg', str(SPEC_DIR / 'Wave134AngleFalseSubscript.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Wave135MinimalSetNextStates.tla',
+                        {'status': 'ok', 'generated': 57, 'distinct': 7},
+                        ['--cfg', str(SPEC_DIR / 'Wave135MinimalSetNextStates.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
+@case
 def wave133_spec_disjunction_init():
     r, d = check_counts(SPEC_DIR / 'Wave133SpecDisjunctionInit.tla',
                         {'status': 'ok', 'generated': 4, 'distinct': 2},

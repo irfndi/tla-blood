@@ -9934,6 +9934,7 @@ priv fn eval_op_call(m: view Module, name: str, args: view Vec<Expr>, move env: 
                 return eval_expr(m, args[0], move env)?
             }
             if m.vars.len() > 0 && env_vars_count(env) >= m.vars.len() {
+                let all_assigned = env_next_count(env) >= m.vars.len()
                 let has_next = env_any_next(env)
                 let saved_next: Vec<VarSlot> = if has_next { env.next.clone() } else { [] }
                 let saved_next_extra: Vec<(str, Value)> = if has_next { env.next_extra.clone() } else { [] }
@@ -9943,7 +9944,7 @@ priv fn eval_op_call(m: view Module, name: str, args: view Vec<Expr>, move env: 
                 let lefts = eval_expr(m, args[0], move env)?
                 let i = 1
                 while i < args.len() {
-                    lefts = eval_or_fast_multi(m, args[i], move lefts, saved_next.clone(), saved_next_extra.clone(), has_next, sl, so, sa)?
+                    lefts = eval_or_fast_multi(m, args[i], move lefts, saved_next.clone(), saved_next_extra.clone(), has_next, sl, so, sa, all_assigned)?
                     i += 1
                 }
                 return lefts
@@ -18848,6 +18849,7 @@ priv fn eval_or_general(m: view Module, left: view Expr, right: view Expr, move 
 }
 
 priv fn eval_or_fast(m: view Module, left: view Expr, right: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+    let all_assigned = m.vars.len() > 0 && env_next_count(env) >= m.vars.len()
     let has_next = env_any_next(env)
     let saved_next: Vec<VarSlot> = if has_next { env.next.clone() } else { [] }
     let saved_next_extra: Vec<(str, Value)> = if has_next { env.next_extra.clone() } else { [] }
@@ -18874,6 +18876,11 @@ priv fn eval_or_fast(m: view Module, left: view Expr, right: view Expr, move env
         }
         if !(vref_view(lo.value) is Value.Bool(true)) {
             fail EvalError { message: "\\/ requires booleans" }
+        }
+        if all_assigned {
+            let outs: Vec<Outcome> = []
+            outs.push(lo)
+            return outs
         }
         let base = lo.env.clone()
         if has_next {
@@ -18909,10 +18916,10 @@ priv fn eval_or_fast(m: view Module, left: view Expr, right: view Expr, move env
         }
         return outs
     }
-    eval_or_fast_multi(m, right, move lefts, move saved_next, move saved_next_extra, has_next, sl, so, sa)?
+    eval_or_fast_multi(m, right, move lefts, move saved_next, move saved_next_extra, has_next, sl, so, sa, all_assigned)?
 }
 
-priv fn eval_or_fast_multi(m: view Module, right: view Expr, move lefts: Vec<Outcome>, move saved_next: Vec<VarSlot>, move saved_next_extra: Vec<(str, Value)>, has_next: bool, sl: u64, so: u64, sa: u64) -> Vec<Outcome> fails { EvalError } {
+priv fn eval_or_fast_multi(m: view Module, right: view Expr, move lefts: Vec<Outcome>, move saved_next: Vec<VarSlot>, move saved_next_extra: Vec<(str, Value)>, has_next: bool, sl: u64, so: u64, sa: u64, all_assigned: bool) -> Vec<Outcome> fails { EvalError } {
     let outs: Vec<Outcome> = []
     let fallback: Option<Env> = .None
     for lo in move lefts {
@@ -18944,6 +18951,9 @@ priv fn eval_or_fast_multi(m: view Module, right: view Expr, move lefts: Vec<Out
     base.aliases.truncate(sa)
     fallback = .None
     let left_true = outs.len() > 0
+    if all_assigned && left_true {
+        return outs
+    }
     let rights: Vec<Outcome> = if left_true {
         try {
             eval_expr(m, right, base)?
@@ -23783,6 +23793,9 @@ fn eval_action_op(m: view Module, inner: view Expr, subscript: view Vec<str>, mo
     }
     let same = subscript_explicitly_unchanged(m, env, real_sub.clone())
     if same {
+        return outcome(Value.Bool(!angle), move env)
+    }
+    if subscript.len() == 1 && subscript[0] == "FALSE" {
         return outcome(Value.Bool(!angle), move env)
     }
     if angle && subscript_unchanged_known(m, env.clone(), real_sub.clone()) {
