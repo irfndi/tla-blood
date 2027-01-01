@@ -3692,6 +3692,13 @@ def wave101_unchanged_alias_tuple():
     assert r.returncode == 0, (r.returncode, d)
 
 @case
+def wave118_action_exists_under_and():
+    r, d = check_counts(SPEC_DIR / 'Wave118ActionExistsUnderAnd.tla',
+                        {'status': 'ok', 'generated': 6, 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'Wave118ActionExistsUnderAnd.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+@case
 def wave102_expr_plan_len_domain_invariants():
     r, d = check_counts(SPEC_DIR / 'Wave102ExprPlanLenDomain.tla',
                         {'status': 'ok', 'generated': 2, 'distinct': 1},
