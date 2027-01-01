@@ -14645,6 +14645,43 @@ priv fn eval_arg_keys(m: view Module, args: view Vec<Expr>, move env: Env) -> (V
     (keys, cur)
 }
 
+priv fn rec_memo_apply(m: view Module, name: str, ps: view Vec<str>, body: view Expr, vals: view Vec<Value>, env: Env) -> Option<Value> fails { EvalError } {
+    if ps.len() != 1 || vals.len() != 1 { return .None }
+    let k = match vals[0] {
+        Value.Int(n) => if n >= 0 { n.to_u64() } else { return .None },
+        _ => return .None,
+    }
+    if k > 10000 || contains_prime(body) { return .None }
+    if !expr_uses_name_local(body, [name.clone()]) { return .None }
+    let memo_name = "$$rec_memo:${name}"
+    let pname = ps[0].clone()
+    let fake_body = Expr.Apply(Expr.Var(memo_name.clone()), [Expr.Var(pname.clone())])
+    let fake = Expr.Lambda([pname.clone()], fake_body)
+    let pairs: Vec<(Value, Value)> = []
+    let result: Value = Value.Bool(false)
+    let ok = true
+    for j in 0..k + 1 {
+        let e = env.clone()
+        e.locals.push((memo_name.clone(), Value.Func(pairs.clone())))
+        e.locals.push((pname.clone(), Value.Int(j.to_i64())))
+        e.oplocals.push((name.clone(), fake.clone()))
+        let step: Option<Value> = try {
+            let o = eval_single(m, body, e)?
+            .Some(force_value(m, vref_take(o.value))?)
+        } catch {
+            EvalError { .. } => .None,
+        }
+        match step {
+            .Some(v) => {
+                pairs.push((Value.Int(j.to_i64()), v.clone()))
+                result = v
+            },
+            .None => { ok = false; break },
+        }
+    }
+    if ok { .Some(result) } else { .None }
+}
+
 priv fn eval_apply(m: view Module, f: view Expr, args: view Vec<Expr>, move env: Env) -> Vec<Outcome> fails { EvalError } {
     match f {
         Expr.OpCall(nm, a) => {
@@ -14735,7 +14772,7 @@ priv fn eval_apply(m: view Module, f: view Expr, args: view Vec<Expr>, move env:
                 }
                 if opval {
                     match op {
-                        Expr.Lambda(ps, _) => if ps.len() == args.len() {
+                        Expr.Lambda(ps, body) => if ps.len() == args.len() {
                             let vals: Vec<Value> = []
                             let cur = env.clone()
                             for i in 0..args.len() {
@@ -14743,6 +14780,11 @@ priv fn eval_apply(m: view Module, f: view Expr, args: view Vec<Expr>, move env:
                                 let o = eval_single(m, a, move cur)?
                                 vals.push(vref_take(o.value))
                                 cur = o.env
+                            }
+                            let memo = try { rec_memo_apply(m, name.clone(), ps.clone(), body, vals.clone(), cur.clone())? } catch { EvalError { .. } => .None }
+                            match memo {
+                                .Some(v) => return outcome(v, cur),
+                                .None => (),
                             }
                             let v = apply_operator(m, op, vals, cur)?
                             return outcome(v, cur)
@@ -14762,6 +14804,18 @@ priv fn eval_apply(m: view Module, f: view Expr, args: view Vec<Expr>, move env:
                             return outcome(v, cur)
                         },
                     }
+                }
+                match op.clone() {
+                    Expr.FuncCtor(bs, fb) => if bs.len() == 1 {
+                        let (mkeys, mcur) = eval_arg_keys(m, args, env.clone())?
+                        let ps1: Vec<str> = [bs[0].name.clone()]
+                        let memo = try { rec_memo_apply(m, name.clone(), ps1, fb, mkeys.clone(), mcur.clone())? } catch { EvalError { .. } => .None }
+                        match memo {
+                            .Some(v) => return outcome(v, mcur),
+                            .None => (),
+                        }
+                    },
+                    _ => (),
                 }
                 let fo = eval_single(m, op, env)?
                 let (keys, cur) = eval_arg_keys(m, args, fo.env)?
