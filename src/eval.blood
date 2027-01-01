@@ -17951,20 +17951,6 @@ priv fn eval_and_slow(m: view Module, left: view Expr, right: view Expr, already
             .None => (),
         }
     }
-    if !already_checked && expr_single_outcome(m, env, left, 0) && expr_single_outcome(m, env, right, 0) {
-        let lo = eval_single(m, left, move env)?
-        match vref_view(lo.value) {
-            Value.Bool(false) => return outcome(Value.Bool(false), lo.env),
-            Value.Bool(true) => {
-                let ro = eval_single(m, right, lo.env)?
-                match vref_view(ro.value) {
-                    Value.Bool(_) => return outcome(vref_take(ro.value), ro.env),
-                    _ => fail EvalError { message: "/\\ requires booleans" },
-                }
-            },
-            _ => fail EvalError { message: "/\\ requires booleans" },
-        }
-    }
     let lefts = eval_expr(m, left, move env)?
     if lefts.len() == 1 {
         let lo = take_single_outcome(move lefts)?
@@ -18196,20 +18182,6 @@ priv fn eval_or_fast_multi(m: view Module, right: view Expr, move lefts: Vec<Out
 }
 
 priv fn eval_implies_slow(m: view Module, left: view Expr, right: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
-    if expr_single_outcome(m, env, left, 0) && expr_single_outcome(m, env, right, 0) {
-        let lo = eval_single(m, left, move env)?
-        match vref_view(lo.value) {
-            Value.Bool(false) => return outcome(Value.Bool(true), lo.env),
-            Value.Bool(true) => {
-                let ro = eval_single(m, right, lo.env)?
-                match vref_view(ro.value) {
-                    Value.Bool(_) => return outcome(vref_take(ro.value), ro.env),
-                    _ => fail EvalError { message: "=> requires booleans" },
-                }
-            },
-            _ => fail EvalError { message: "=> requires booleans" },
-        }
-    }
     let outs: Vec<Outcome> = []
     let fallback: Option<Env> = .None
     let lefts = eval_expr(m, left, move env)?
@@ -23120,33 +23092,63 @@ priv fn unchanged_alias_body(m: view Module, env: view Env, inner: view Expr) ->
     }
 }
 
+priv fn k_unchanged_var_real(m: view Module, env: view Env, n: str) -> Option<str> {
+    if op_local_view(env, n.clone()) is .Some(_) { return .None }
+    let real = canonical_name(env, n.clone())
+    if real != n {
+        if has_local(env, real.clone()) { return .None }
+        if is_module_var(m, real.clone()) { return .Some(real) }
+        return .None
+    }
+    if has_local(env, n.clone()) { return .None }
+    if is_module_var(m, n.clone()) { return .Some(n.clone()) }
+    .None
+}
+
+priv fn k_unchanged_collect(m: view Module, env: view Env, e: view Expr, mut out: Vec<str>, depth: u64) -> bool {
+    if depth > 8 { return false }
+    match e {
+        Expr.Var(n) => match k_unchanged_var_real(m, env, n) {
+            .Some(real) => { out.push(real); true },
+            .None => {
+                if has_local(env, n) { return false }
+                if op_local_view(env, n) is .Some(_) { return false }
+                if is_module_var(m, n.clone()) { return false }
+                match m.find(n.clone()) {
+                    .Some(d) => if d.params.len() == 0 && d.op_params.len() == 0 && !d.stdlib {
+                        k_unchanged_collect(m, env, d.body, mut out, depth + 1)
+                    } else {
+                        false
+                    },
+                    .None => false,
+                }
+            },
+        },
+        Expr.Tuple(items) => {
+            for x in items {
+                if !k_unchanged_collect(m, env, x, mut out, depth + 1) { return false }
+            }
+            true
+        },
+        _ => false,
+    }
+}
+
 priv fn eval_unchanged(m: view Module, inner: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     match unchanged_alias_body(m, env, inner) {
         .Some(body) => return eval_unchanged(m, body, move env)?,
         .None => (),
     }
-    if unchanged_fast_ok(m, env, inner) {
+    let k_names: Vec<str> = []
+    let k_ok = k_unchanged_collect(m, env, inner, mut k_names, 0)
+    if k_ok && k_names.len() > 0 {
         let e2 = env
         let conflict = false
-        match inner {
-            Expr.Var(n) => {
-                let (ne, nc) = set_unchanged_slot(m, e2, n, mut conflict)?
-                e2 = ne
-                conflict = nc
-            },
-            Expr.Tuple(items) => {
-                for x in items {
-                    match x {
-                        Expr.Var(n) => {
-                            let (ne, nc) = set_unchanged_slot(m, e2, n, mut conflict)?
-                            e2 = ne
-                            conflict = nc
-                        },
-                        _ => (),
-                    }
-                }
-            },
-            _ => (),
+        for ki in 0..k_names.len() {
+            let nm = k_names[ki]
+            let (ne, nc) = set_unchanged_slot(m, e2, nm.clone(), mut conflict)?
+            e2 = ne
+            conflict = nc
         }
         if conflict {
             return outcome(Value.Bool(false), e2)
