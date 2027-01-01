@@ -3974,6 +3974,14 @@ def wave129_set_function_fingerprint_semantics():
     assert r.returncode == 0, (r.returncode, d)
 
 
+@case
+def wave130_json_native_io():
+    r, d = check_counts(SPEC_DIR / 'Wave130JsonNative.tla',
+                        {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'Wave130JsonNative.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
 if __name__ == '__main__':
     sys.exit(main())
 
