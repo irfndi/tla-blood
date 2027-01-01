@@ -443,6 +443,13 @@ def symmetry_view_record_field_order_counts():
 
 
 @case
+def symmetry_mixed_value_type_rank():
+    spec = SPEC_DIR / 'Wave132SymValueRank.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'generated': 3, 'distinct': 1, 'depth': 1})
+    assert r.returncode == 0
+
+
+@case
 def constraint_sees_trace_path():
     spec = SPEC_DIR / 'TraceConstraint.tla'
     r, d = check_counts(spec, {'status': 'ok', 'generated': 31, 'distinct': 22, 'depth': 5})
