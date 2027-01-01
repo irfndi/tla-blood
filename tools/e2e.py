@@ -3805,6 +3805,19 @@ def wave120_simple_independent_init():
     assert r.returncode == 0, (r.returncode, d)
 
 
+
+@case
+def wave121_regression_fixes():
+    r, d = check_counts(SPEC_DIR / 'Wave121HigherOrderInv.tla',
+                        {'status': 'ok', 'generated': 3, 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'Wave121HigherOrderInv.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Wave121ParamInitQuant.tla',
+                        {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'Wave121ParamInitQuant.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
 if __name__ == '__main__':
     sys.exit(main())
 
