@@ -13713,7 +13713,8 @@ priv fn eval_single_field(m: view Module, base: view Expr, name: str, e: view Ex
         _ => (),
     }
     let bo = eval_single(m, base, move env)?
-    let v = match vref_view(bo.value) {
+    let bv = if vref_view(bo.value) is Value.Thunk(_) { force_value(m, vref_take(bo.value))? } else { vref_take(bo.value) }
+    let v = match bv {
         Value.Rec(fields) => match rec_lookup(m, fields, name) {
             .Some(v) => v,
             .None => fail EvalError { message: "record has no field '$name'" },
@@ -13721,6 +13722,9 @@ priv fn eval_single_field(m: view Module, base: view Expr, name: str, e: view Ex
         Value.Func(pairs) => match func_lookup(m, pairs, mk_str_val(m, name.clone())) {
             .Some(v) => v,
             .None => fail EvalError { message: "function has no key \"$name\"" },
+        },
+        Value.LazyFunc(_, _, _, _, _, _) | Value.ConstFunc(_, _) => {
+            apply_func_value(m, bv, mk_str_val(m, name.clone()), bo.env)?
         },
         _ => fail EvalError { message: "field access requires a record" },
     }
@@ -14891,7 +14895,8 @@ priv fn eval_field(m: view Module, base: view Expr, name: str, move env: Env) ->
         _ => (),
     }
     let bo = eval_single(m, base, env)?
-    match vref_view(bo.value) {
+    let bv = if vref_view(bo.value) is Value.Thunk(_) { force_value(m, vref_take(bo.value))? } else { vref_take(bo.value) }
+    match bv {
         Value.Rec(fields) => match rec_lookup(m, fields, name) {
             .Some(v) => outcome(v, bo.env),
             .None => fail EvalError { message: "record has no field '$name'" },
@@ -14899,6 +14904,10 @@ priv fn eval_field(m: view Module, base: view Expr, name: str, move env: Env) ->
         Value.Func(pairs) => match func_lookup(m, pairs, mk_str_val(m, name.clone())) {
             .Some(v) => outcome(v, bo.env),
             .None => fail EvalError { message: "function has no key \"$name\"" },
+        },
+        Value.LazyFunc(_, _, _, _, _, _) | Value.ConstFunc(_, _) => {
+            let v = apply_func_value(m, bv, mk_str_val(m, name.clone()), bo.env)?
+            outcome(v, bo.env)
         },
         _ => fail EvalError { message: "field access requires a record" },
     }
@@ -15281,6 +15290,13 @@ priv fn eval_value_ro(m: view Module, e: view Expr, env: view Env, depth: u64) -
                                 if is_str_value(p.0) && str_val_text(m, p.0) == name { return .Some(VRef.Own(p.1.clone())) }
                             }
                             .None
+                        },
+                        Value.LazyFunc(_, _, _, _, _, _) | Value.ConstFunc(_, _) => {
+                            let got: Option<Value> = try { .Some(apply_func_value(m, ov, mk_str_val(m, name.clone()), env)?) } catch { EvalError { .. } => .None }
+                            match got {
+                                .Some(v) => .Some(VRef.Own(v)),
+                                .None => .None,
+                            }
                         },
                         _ => .None,
                     },
@@ -15707,7 +15723,9 @@ pub fn eval_value_walk(m: view Module, e: view Expr, mut env: Env) -> Value fail
                 },
                 _ => (),
             }
-            match eval_value_walk(m, base, mut env)? {
+            let bvv = eval_value_walk(m, base, mut env)?
+            let bvv = if bvv is Value.Thunk(_) { force_value(m, bvv)? } else { bvv }
+            match bvv {
                 Value.Rec(fields) => match rec_lookup(m, fields, name) {
                     .Some(v) => v,
                     .None => fail EvalError { message: "record has no field '$name'" },
@@ -15715,6 +15733,10 @@ pub fn eval_value_walk(m: view Module, e: view Expr, mut env: Env) -> Value fail
                 Value.Func(pairs) => match func_lookup(m, pairs, mk_str_val(m, name.clone())) {
                     .Some(v) => v,
                     .None => fail EvalError { message: "function has no key" },
+                },
+                Value.LazyFunc(_, _, _, _, _, _) | Value.ConstFunc(_, _) => {
+                    let bv = eval_value_walk(m, base, mut env)?
+                    apply_func_value(m, bv, mk_str_val(m, name.clone()), env)?
                 },
                 _ => fail EvalError { message: "field access requires a record" },
             }
@@ -24137,9 +24159,17 @@ priv fn plan_compile_node(m: view Module, e: view Expr, locals: view Vec<(str, u
                     if d.params.len() == 0 && d.op_params.len() == 0 && !d.stdlib {
                         return plan_compile_call(m, idx, [], depth + 1, mut ctx, stack)
                     }
+                    if name == "BOOLEAN" || name == "Int" || name == "Nat" || name == "STRING" {
+                        return .Some(EPlan.Builtin(name.clone()))
+                    }
                     .None
                 },
-                .None => .None,
+                .None => {
+                    if name == "BOOLEAN" || name == "Int" || name == "Nat" || name == "STRING" {
+                        return .Some(EPlan.Builtin(name.clone()))
+                    }
+                    .None
+                },
             }
         },
         Expr.Unary(op, inner) => {
@@ -24235,6 +24265,18 @@ priv fn plan_compile_node(m: view Module, e: view Expr, locals: view Vec<(str, u
             plan_compile_quant(m, kind, binders, 0, body, locals, depth, mut ctx, stack)
         },
         Expr.OpCall(name, args) => {
+            if name == "Len" && args.len() == 1 {
+                match plan_compile_node(m, args[0], locals, depth + 1, mut ctx, stack) {
+                    .Some(p) => return .Some(EPlan.Len(p)),
+                    .None => return .None,
+                }
+            }
+            if name == "DOMAIN" && args.len() == 1 {
+                match plan_compile_node(m, args[0], locals, depth + 1, mut ctx, stack) {
+                    .Some(p) => return .Some(EPlan.Domain(p)),
+                    .None => return .None,
+                }
+            }
             if name == "__JUNC_AND__" || name == "__JUNC_OR__" {
                 if args.len() == 0 { return .None }
                 let is_and = name == "__JUNC_AND__"
@@ -24260,7 +24302,8 @@ priv fn plan_compile_node(m: view Module, e: view Expr, locals: view Vec<(str, u
             match find_with_arity_idx(m, name, args.len()) {
                 .Some(idx) => {
                     let d = m.defs[idx]
-                    if d.stdlib || d.params.len() != args.len() || d.op_params.len() > 0 { return .None }
+                    if d.stdlib { return .None }
+                    if d.params.len() != args.len() || d.op_params.len() > 0 { return .None }
                     let aps: Vec<EPlan> = []
                     for a in args {
                         match plan_compile_node(m, a, locals, depth + 1, mut ctx, stack) {
@@ -24300,6 +24343,29 @@ priv fn plan_compile_quant(m: view Module, kind: QuantKind, binders: view Vec<Bi
         .Some(bp) => .Some(EPlan.Quant(kind, slots, domp, bp)),
         .None => .None,
     }
+}
+
+pub fn with_io_env(move m: Module, vars: Vec<(str, str)>) -> Module {
+    let keys: Vec<Expr> = []
+    for p in vars.clone() { keys.push(Expr.Str(p.0.clone())) }
+    let body = Expr.Str("".clone())
+    let vi = vars.len()
+    let idx: i64 = vi.to_i64() - 1
+    while idx >= 0 {
+        let p = vars[idx.to_u64()]
+        let cond = Expr.Binary(BinOp.Eq, Expr.Var("s".clone()), Expr.Str(p.0.clone()))
+        body = Expr.If(cond, Expr.Str(p.1.clone()), body)
+        idx = idx - 1
+    }
+    let binders: Vec<Binder> = [Binder { name: "s".clone(), domain: Expr.SetEnum(keys) }]
+    let f = Expr.FuncCtor(binders, body)
+    for i in 0..m.defs.len() {
+        if m.defs[i].name == "IOEnv" && m.defs[i].params.len() == 0 {
+            m.defs[i].body = f.clone()
+            return m
+        }
+    }
+    m
 }
 
 pub fn compile_expr_plan_named(m: view Module, e: view Expr, named: view Vec<str>) -> Option<EPlan> {
@@ -24528,6 +24594,59 @@ priv fn plan_eval_node(m: view Module, p: view EPlan, env: view Env, locals: vie
                 k += 1
             }
             .None
+        },
+        EPlan.Len(inner) => match plan_eval_node(m, inner, env, locals, base) {
+            .Some(v) => match vref_view(v) {
+                Value.Seq(items) | Value.Tuple(items) => .Some(VRef.Own(Value.Int(items.len().to_i64()))),
+                _ => {
+                    let raw: Option<Value> = try { .Some(un_lazy(m, vref_take(v))?) } catch { EvalError { .. } => .None }
+                    match raw {
+                        .Some(rv) => match seq_items(m, rv) {
+                            .Some(items) => .Some(VRef.Own(Value.Int(items.len().to_i64()))),
+                            .None => .None,
+                        },
+                        .None => .None,
+                    }
+                },
+            },
+            .None => .None,
+        },
+        EPlan.Builtin(name) => {
+            if name == "BOOLEAN" {
+                let items: Vec<Value> = []
+                items.push(Value.Bool(true))
+                items.push(Value.Bool(false))
+                .Some(VRef.Own(make_set(m, items)))
+            } else if name == "Int" {
+                .Some(VRef.Own(Value.IntSet))
+            } else if name == "Nat" {
+                .Some(VRef.Own(Value.NatSet))
+            } else {
+                .Some(VRef.Own(Value.StrSet))
+            }
+        },
+        EPlan.Domain(inner) => match plan_eval_node(m, inner, env, locals, base) {
+            .Some(v) => match vref_take(v) {
+                Value.Func(pairs) => {
+                    let keys: Vec<Value> = []
+                    for p in pairs { keys.push(p.0.clone()) }
+                    .Some(VRef.Own(make_set(m, keys)))
+                },
+                Value.Rec(fields) => {
+                    let keys: Vec<Value> = []
+                    for f in fields { keys.push(mk_str_val(m, rec_name_text(m, f.0))) }
+                    .Some(VRef.Own(make_set(m, keys)))
+                },
+                Value.Seq(items) | Value.Tuple(items) => {
+                    let keys: Vec<Value> = []
+                    for i in 0..items.len() { keys.push(Value.Int((i + 1).to_i64())) }
+                    .Some(VRef.Own(make_set(m, keys)))
+                },
+                Value.LazyFunc(dom, _, _, _, _, _) => .Some(VRef.Own(dom)),
+                Value.ConstFunc(dom, _) => .Some(VRef.Own(dom)),
+                _ => .None,
+            },
+            .None => .None,
         },
         EPlan.Unary(op, inner) => match plan_eval_node(m, inner, env, locals, base) {
             .Some(iv) => match vref_view(iv) {

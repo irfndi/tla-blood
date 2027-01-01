@@ -3692,11 +3692,32 @@ def wave101_unchanged_alias_tuple():
     assert r.returncode == 0, (r.returncode, d)
 
 @case
+def wave102_expr_plan_len_domain_invariants():
+    r, d = check_counts(SPEC_DIR / 'Wave102ExprPlanLenDomain.tla',
+                        {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'Wave102ExprPlanLenDomain.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+@case
 def wave64_expr_plan_invariants():
     r, d = check_counts(SPEC_DIR / 'Wave64ExprPlan.tla',
                         {'status': 'ok', 'generated': 13, 'distinct': 8},
                         ['--cfg', str(SPEC_DIR / 'Wave64ExprPlan.cfg')])
     assert r.returncode == 0, (r.returncode, d)
+
+@case
+def eval_lazy_function_field_and_ioenv():
+    r, d = check_counts(SPEC_DIR / 'EvalLazyIoEnv.tla',
+                        {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'EvalLazyIoEnv.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+@case
+def eval_early_liveness_precedes_invariant_error():
+    r, d = check_counts(SPEC_DIR / 'EvalEarlyLiveness.tla',
+                        {'status': 'liveness', 'name': 'Prop', 'generated': 2, 'distinct': 2},
+                        ['--cfg', str(SPEC_DIR / 'EvalEarlyLiveness.cfg')])
+    assert r.returncode == 13, (r.returncode, d)
 
 @case
 def wave70_assign_guard_quantifiers():
