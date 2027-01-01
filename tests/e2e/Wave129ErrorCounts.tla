@@ -1,0 +1,6 @@
+---- MODULE Wave129ErrorCounts ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = <<1, 2>>[x]
+====
