@@ -3699,6 +3699,20 @@ def wave64_expr_plan_invariants():
     assert r.returncode == 0, (r.returncode, d)
 
 @case
+def eval_lazy_function_field_and_ioenv():
+    r, d = check_counts(SPEC_DIR / 'EvalLazyIoEnv.tla',
+                        {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'EvalLazyIoEnv.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+@case
+def eval_early_liveness_precedes_invariant_error():
+    r, d = check_counts(SPEC_DIR / 'EvalEarlyLiveness.tla',
+                        {'status': 'liveness', 'name': 'Prop', 'generated': 2, 'distinct': 2},
+                        ['--cfg', str(SPEC_DIR / 'EvalEarlyLiveness.cfg')])
+    assert r.returncode == 13, (r.returncode, d)
+
+@case
 def wave70_assign_guard_quantifiers():
     r, d = check_counts(SPEC_DIR / 'Wave70AssignGuards.tla',
                         {'status': 'ok', 'generated': 3, 'distinct': 3},
