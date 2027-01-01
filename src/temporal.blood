@@ -6535,8 +6535,43 @@ priv fn prop_selector_action_location(m: Module, pexpr: Expr) -> str {
     }
 }
 
-pub fn split_config_properties(m: Module, spec_text: str, properties: Vec<(str, Expr)>) -> SplitParts fails { EvalError } {
+priv fn prop_expr_eventually_always(m: Module, e: Expr, depth: u64, vis: Vec<str>) -> bool {
+    if depth > 16 { return false }
+    match e.clone() {
+        Expr.Eventually(inner) => match inner {
+            Expr.Always(_) => true,
+            _ => false,
+        },
+        Expr.Var(n) => {
+            if vis.contains(n.clone()) { return false }
+            match find_def_exact(m, n.clone(), 0) {
+                .Some(d) => {
+                    let v2: Vec<str> = []
+                    for x in vis.clone() { v2.push(x.clone()) }
+                    v2.push(n.clone())
+                    prop_expr_eventually_always(m, d.body, depth + 1, v2)
+                },
+                .None => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+priv fn prop_pair_name(m: Module, names: view Vec<str>, pname: str, pexpr: Expr, base: str, symmetric: bool) -> str {
+    if symmetric && pname.starts_with("prop_") && prop_expr_eventually_always(m, pexpr, 0, []) {
+        let neg = "neg_${pname.clone()}"
+        for n in names {
+            if n == neg { return neg.clone() }
+        }
+    }
+    base.clone()
+}
+
+pub fn split_config_properties(m: Module, spec_text: str, properties: Vec<(str, Expr)>, symmetric: bool) -> SplitParts fails { EvalError } {
     let parts = SplitParts { state: [], action: [], temporal: [], local_liveness: [] }
+    let prop_names: Vec<str> = []
+    for pair in properties.clone() { prop_names.push(pair.0.clone()) }
     for pair in properties {
         let pname = pair.0.clone()
         let pexpr = pair.1.clone()
@@ -6550,7 +6585,8 @@ pub fn split_config_properties(m: Module, spec_text: str, properties: Vec<(str, 
         }
         for leaf in leaves.clone() {
             let name = if leaf.kind == "temporal" {
-                if leaf.def_name.len() > 0 { leaf.def_name.clone() } else { pname.clone() }
+                let base = if leaf.def_name.len() > 0 && leaf.def_name.starts_with("line ") { leaf.def_name.clone() } else { pname.clone() }
+                prop_pair_name(m.clone(), prop_names.clone(), pname.clone(), pexpr.clone(), base, symmetric)
             } else if leaf.kind == "state" && leaf.inner_op.len() > 0 {
                 leaf.inner_op.clone()
             } else if leaf.def_name.len() > 0 && leaf.whole {

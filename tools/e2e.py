@@ -3701,6 +3701,19 @@ def let_bound_property_name_is_the_reference():
 
 
 @case
+def wave134_temporal_property_names_follow_config():
+    spec = SPEC_DIR / 'Wave134PropNames.tla'
+    r, d = check_counts(spec, {'status': 'liveness', 'name': 'AliasProp',
+                              'distinct': 2, 'generated': 6},
+                        ['--cfg', str(SPEC_DIR / 'Wave134PropNames.cfg')])
+    assert r.returncode == 13, (r.returncode, d)
+    r, d = check_counts(spec, {'status': 'liveness', 'name': 'neg_prop_1',
+                              'distinct': 1, 'generated': 4},
+                        ['--cfg', str(SPEC_DIR / 'Wave134PropNamesPair.cfg')])
+    assert r.returncode == 13, (r.returncode, d)
+
+
+@case
 def property_alias_names_the_violated_operator():
     spec = SPEC_DIR / 'PropAliasName.tla'
     r, d = check_counts(spec, {'status': 'invariant', 'name': 'Q',
@@ -3985,6 +3998,18 @@ def wave131_init_error_counts():
                         {'status': 'invariant', 'name': 'Inv', 'generated': 1, 'distinct': 1},
                         ['--cfg', str(SPEC_DIR / 'Wave131InvariantBeforeInitError.cfg')])
     assert r.returncode == 12, (r.returncode, d)
+
+
+@case
+def wave134_operand_shortcuts():
+    r, d = check_counts(SPEC_DIR / 'Wave134AngleFalseSubscript.tla',
+                        {'status': 'ok', 'generated': 4, 'distinct': 2},
+                        ['--cfg', str(SPEC_DIR / 'Wave134AngleFalseSubscript.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Wave135MinimalSetNextStates.tla',
+                        {'status': 'ok', 'generated': 57, 'distinct': 7},
+                        ['--cfg', str(SPEC_DIR / 'Wave135MinimalSetNextStates.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
 
 
 @case
