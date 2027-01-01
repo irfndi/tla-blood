@@ -3553,8 +3553,6 @@ pub struct LitCache {
     pub next: u64 = 1
     pub fast: Map<u64, bool> = Map.new()
     pub slow: Map<str, bool> = Map.new()
-    pub any_edge: Map<u64, bool> = Map.new()
-    pub any_ready: bool = false
 }
 
 fn lit_id(mut cache: LitCache, move key: str) -> u64 {
@@ -3962,15 +3960,7 @@ fn fairness_enabled_eval(m: Module, graph: view StateGraph, f: FairnessObligatio
         Expr.OpCall(nm, args) => if nm == "ENABLED" && args.len() == 1 {
             let act = args[0]
             let any = false
-            if acache.any_ready {
-                let aid = if f.action.id > 0 { f.action.id } else { lit_id(mut acache, f.action.key.clone()) }
-                match acache.any_edge.lookup(aid * LIT_KEY_STRIDE + su) {
-                    .Some(v) => {
-                        any = v
-                    },
-                    .None => (),
-                }
-            } else if su < graph.edges.len() {
+            if su < graph.edges.len() {
                 for k in 0..graph.edges[su].len() {
                     if !any {
                         let sv = graph.edges[su][k]
@@ -4680,189 +4670,6 @@ fn collect_ltl_atoms(f: view LFormula, mut out: Vec<Atom>) {
     }
 }
 
-struct AtomTask {
-    kind: u64
-    ai: u64
-    lo: u64
-    hi: u64
-}
-
-struct PreRow {
-    kind: u64
-    key: u64
-    value: bool
-}
-
-struct PrePart {
-    ok: bool
-    rows: Vec<PreRow>
-}
-
-fn precompute_atom_tables(m: Module, graph: view StateGraph, phi: view LFormula, gfs: view Vec<LFormula>, fair: view Vec<FairnessObligation>, workers: u64, mut s_cache: LitCache, mut a_cache: LitCache, ecache: Map<u64, Vec<VarSlot>>) -> bool needs { std.tasks.Tasks } {
-    a_cache.any_ready = false
-    if workers <= 1 || graph.view_merged || graph.sym_used {
-        return false
-    }
-    let nstates = graph.states.len()
-    if nstates < 1024u64 || nstates >= 4000000u64 {
-        return false
-    }
-    if !module_parallel_ok(m.clone()) {
-        return false
-    }
-    let all_atoms: Vec<Atom> = []
-    collect_ltl_atoms(phi, mut all_atoms)
-    for i in 0..gfs.len() {
-        collect_ltl_atoms(gfs[i], mut all_atoms)
-    }
-    for i in 0..fair.len() {
-        all_atoms.push(fair[i].enabled.clone())
-        all_atoms.push(fair[i].action.clone())
-    }
-    let seen: Map<str, bool> = Map.new()
-    let state_atoms: Vec<Atom> = []
-    let action_atoms: Vec<Atom> = []
-    for i in 0..all_atoms.len() {
-        let a = all_atoms[i].clone()
-        if !seen.contains(a.key.clone()) {
-            if a.id == 0 {
-                return false
-            }
-            seen.insert(a.key.clone(), true)
-            if a.action {
-                action_atoms.push(a.clone())
-            } else {
-                state_atoms.push(a.clone())
-            }
-        }
-    }
-    let pairs: Vec<(u64, u64)> = []
-    for su in 0..graph.edges.len() {
-        let sseen: Map<u64, bool> = Map.new()
-        for k in 0..graph.edges[su].len() {
-            let t = graph.edges[su][k]
-            if !sseen.contains(t) {
-                sseen.insert(t, true)
-                pairs.push((su, t))
-            }
-        }
-    }
-    let total_work = state_atoms.len() * nstates + action_atoms.len() * pairs.len()
-    if total_work < 50000u64 || total_work > 600000u64 {
-        return false
-    }
-    let cs0 = nstates / (workers * 2)
-    let cs = if cs0 < 128u64 { 128u64 } else { cs0 }
-    let cp0 = if pairs.len() == 0 { 1u64 } else { pairs.len() / (workers * 2) }
-    let cp = if cp0 < 128u64 { 128u64 } else { cp0 }
-    let tasks: Vec<AtomTask> = []
-    for ai in 0..state_atoms.len() {
-        let lo = 0u64
-        while lo < nstates {
-            let hi = if lo + cs < nstates { lo + cs } else { nstates }
-            tasks.push(AtomTask { kind: 0, ai: ai, lo: lo, hi: hi })
-            lo = hi
-        }
-    }
-    for ai in 0..action_atoms.len() {
-        let lo = 0u64
-        while lo < pairs.len() {
-            let hi = if lo + cp < pairs.len() { lo + cp } else { pairs.len() }
-            tasks.push(AtomTask { kind: 1, ai: ai, lo: lo, hi: hi })
-            lo = hi
-        }
-    }
-    let ws = if workers < tasks.len() { workers } else { tasks.len() }
-    if ws <= 1 {
-        return false
-    }
-    let per = (tasks.len() + ws - 1) / ws
-    let parts = std.tasks.for_n_bounded(ws, ws, { k =>
-        let out: Vec<PrePart> = []
-        let start = k * per
-        let end = if start + per < tasks.len() { start + per } else { tasks.len() }
-        let ec = ecache.clone()
-        let ac: LitCache = LitCache {}
-        for ti in start..end {
-            let t = tasks[ti].clone()
-            let rows: Vec<PreRow> = []
-            let ok = true
-            if t.kind == 0 {
-                let atom = state_atoms[t.ai]
-                let aid = atom.id
-                for i in t.lo..t.hi {
-                    if ok {
-                        let r: Option<bool> = try {
-                            .Some(atom_holds(m, atom, graph.states[i], graph.states[i], graph, i, .Some(i), mut ec)?)
-                        } catch {
-                            EvalError { .. } => .None,
-                        }
-                        match r {
-                            .Some(v) => rows.push(PreRow { kind: 0, key: aid * LIT_KEY_STRIDE + i, value: v }),
-                            .None => { ok = false },
-                        }
-                    }
-                }
-            } else {
-                let atom = action_atoms[t.ai]
-                let aid = atom.id
-                for i in t.lo..t.hi {
-                    if ok {
-                        let pr = pairs[i]
-                        let su = pr.0
-                        let sv = pr.1
-                        let r: Option<bool> = try {
-                            .Some(class_action_holds(m, graph, atom, su, sv, mut ac, mut ec)?)
-                        } catch {
-                            EvalError { .. } => .None,
-                        }
-                        match r {
-                            .Some(v) => rows.push(PreRow { kind: 1, key: (aid * LIT_KEY_STRIDE + su) * LIT_KEY_STRIDE + sv, value: v }),
-                            .None => { ok = false },
-                        }
-                    }
-                }
-            }
-            out.push(PrePart { ok: ok, rows: rows })
-        }
-        out
-    })
-    let ok_all = true
-    let merged: Vec<PreRow> = []
-    for p in move parts {
-        for rr in move p {
-            if !rr.ok {
-                ok_all = false
-            } else {
-                for row in move rr.rows {
-                    merged.push(row)
-                }
-            }
-        }
-    }
-    if !ok_all {
-        return false
-    }
-    let any_edge: Map<u64, bool> = Map.new()
-    let stride2 = LIT_KEY_STRIDE * LIT_KEY_STRIDE
-    for i in 0..merged.len() {
-        let row = merged[i].clone()
-        if row.kind == 0 {
-            s_cache.fast.insert(row.key, row.value)
-        } else {
-            a_cache.fast.insert(row.key, row.value)
-            if row.value {
-                let aid = row.key / stride2
-                let su = (row.key / LIT_KEY_STRIDE) % LIT_KEY_STRIDE
-                any_edge.insert(aid * LIT_KEY_STRIDE + su, true)
-            }
-        }
-    }
-    a_cache.any_edge = any_edge
-    a_cache.any_ready = true
-    true
-}
-
 fn check_ltl(m: Module, graph: view StateGraph, phi: LFormula, until_keys: Vec<str>, fairness: Vec<FairnessObligation>, gf: Vec<LFormula>, product_limit: u64, rep_state: bool, mut s_cache: LitCache, mut a_cache: LitCache, mut ecache: Map<u64, Vec<VarSlot>>, live_cutoff: u64) -> PropertyResult fails { EvalError } {
     let phi = assign_formula_ids(phi, mut s_cache)
     let gfs: Vec<LFormula> = []
@@ -5452,9 +5259,6 @@ priv fn check_property_on_graph(m: Module, graph: view StateGraph, pname: str, p
         let fair2: Vec<FairnessObligation> = []
         for fi in 0..fair.len() {
             fair2.push(assign_obligation_ids(fair[fi], mut prop_scache))
-        }
-        if workers > 1 {
-            let _pre = precompute_atom_tables(m, graph, phi2, gfs2, fair2, workers, mut prop_scache, mut prop_acache, prop_ecache)
         }
         let res = check_ltl(m, graph, phi2, untils, fair2, gfs2, product_limit, rep_state, mut prop_scache, mut prop_acache, mut prop_ecache, 0u64)?
         if res.incomplete {
