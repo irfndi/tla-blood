@@ -5568,6 +5568,70 @@ pub fn build_graph_live(m: Module, max_states: Option<u64>, init_name: str, next
     return build_graph_impl(m, max_states, init_name, next_name, cfg, .Some(live_req.clone()))?
 }
 
+priv fn expr_has_oob_tuple_literal(e: view Expr, depth: u64) -> bool {
+    if depth > 12 { return false }
+    match e {
+        Expr.Apply(f, args) => {
+            if args.len() == 1 {
+                match f {
+                    Expr.Tuple(items) => match args[0] {
+                        Expr.Int(k) => if k < 1 || k > items.len().to_i64() { return true },
+                        _ => (),
+                    },
+                    _ => (),
+                }
+            }
+            if expr_has_oob_tuple_literal(f, depth + 1) { return true }
+            for a in args { if expr_has_oob_tuple_literal(a, depth + 1) { return true } }
+            false
+        },
+        Expr.Binary(_, l, r) => expr_has_oob_tuple_literal(l, depth + 1) || expr_has_oob_tuple_literal(r, depth + 1),
+        Expr.Unary(_, x) => expr_has_oob_tuple_literal(x, depth + 1),
+        Expr.If(c, t, f) => expr_has_oob_tuple_literal(c, depth + 1) || expr_has_oob_tuple_literal(t, depth + 1) || expr_has_oob_tuple_literal(f, depth + 1),
+        Expr.Field(b, _) => expr_has_oob_tuple_literal(b, depth + 1),
+        Expr.OpCall(_, args) => {
+            for a in args { if expr_has_oob_tuple_literal(a, depth + 1) { return true } }
+            false
+        },
+        Expr.Tuple(items) | Expr.SetEnum(items) => {
+            for it in items { if expr_has_oob_tuple_literal(it, depth + 1) { return true } }
+            false
+        },
+        Expr.Record(fs) => {
+            for f in fs { if expr_has_oob_tuple_literal(f.1, depth + 1) { return true } }
+            false
+        },
+        Expr.Quant(_, bs, body) => {
+            for b in bs { if expr_has_oob_tuple_literal(b.domain, depth + 1) { return true } }
+            expr_has_oob_tuple_literal(body, depth + 1)
+        },
+        Expr.Case(arms, default) => {
+            for a in arms {
+                if expr_has_oob_tuple_literal(a.0, depth + 1) || expr_has_oob_tuple_literal(a.1, depth + 1) { return true }
+            }
+            match default {
+                .Some(d) => expr_has_oob_tuple_literal(d, depth + 1),
+                .None => false,
+            }
+        },
+        Expr.Let(defs, body) => {
+            for d in defs { if expr_has_oob_tuple_literal(d.2, depth + 1) { return true } }
+            expr_has_oob_tuple_literal(body, depth + 1)
+        },
+        _ => false,
+    }
+}
+
+priv fn invariants_have_oob_tuple(m: view Module, names: view Vec<str>) -> bool {
+    for n in names {
+        match find_with_arity_idx(m, n.clone(), 0) {
+            .Some(i) => if i < m.defs.len() && expr_has_oob_tuple_literal(m.defs[i].body, 0) { return true },
+            .None => (),
+        }
+    }
+    false
+}
+
 priv fn build_graph_impl(m: Module, max_states: Option<u64>, init_name: str, next_name: str, cfg: CheckCfg, live_req: Option<LiveReq>) -> StateGraph needs { std.sys.Clock } fails { EvalError } {
     let gr: Vec<str> = [init_name.clone(), next_name.clone()]
     for c in cfg.constraints.clone() { gr.push(c.clone()) }
@@ -5604,6 +5668,7 @@ priv fn build_graph_impl(m: Module, max_states: Option<u64>, init_name: str, nex
     let constraints = cfg.constraints.clone()
     let action_constraints = cfg.action_constraints.clone()
     let invs = cfg.invariants.clone()
+    let oob_inv = invariants_have_oob_tuple(m, invs)
     let state_props = cfg.prop_state.clone()
     let action_props = cfg.prop_action.clone()
     let regs: Vec<(str, Value)> = []
@@ -5741,7 +5806,7 @@ priv fn build_graph_impl(m: Module, max_states: Option<u64>, init_name: str, nex
         head += 1
         let trace: Vec<State> = if graph_trace { graph_path(states, parents, id) } else { [] }
         let stats: Vec<(str, Value)> = if uses_regs { stats_locals(m, generated, states.len(), queue.len() - head, depths[id]) } else { [] }
-        if live_mon.active && live_hit is .None && head > 1 && states.len() <= 64 && violation.len() == 0 && !limit_hit && !stop_exit {
+        if live_mon.active && live_hit is .None && oob_inv && head > 1 && states.len() <= 64 && violation.len() == 0 && !limit_hit && !stop_exit {
             let total = states.len()
             let in_set: Vec<bool> = []
             for i in 0..total { in_set.push(i < head) }
