@@ -8678,7 +8678,7 @@ priv fn is_builtin_op_name(name: str) -> bool {
         return name == "ndJsonDeserialize" || name == "FoldFunctionOnSet" || name == "ReplaceAllSubSeqs"
     }
     if n == 18 {
-        return name == "SelectLastInSubSeq"
+        return name == "SelectLastInSubSeq" || name == "RandomSetOfSubsets"
     }
     if n == 19 {
         return name == "IsStronglyConnected" || name == "ConnectedComponents"
@@ -10970,7 +10970,10 @@ priv fn random_call_seed(m: view Module, env: view Env, extra: str) -> u64 {
 
 priv fn prop_random_subset_values(m: view Module, k: i64, sv: Value, seed: u64) -> Vec<Value> fails { EvalError } {
     let out: Vec<Value> = []
-    if k <= 0 || set_known_empty(sv) {
+    if k < 0 {
+        fail EvalError { message: "RandomSubset requires a nonnegative integer" }
+    }
+    if k == 0 || set_known_empty(sv) {
         return out
     }
     let n = match prop_card_i64(m, sv)? {
@@ -11174,7 +11177,7 @@ priv fn eval_builtin_op_call(m: view Module, name: str, args: view Vec<Expr>, mo
         let seed = random_call_seed(m, so.env, extra)
         let vals = prop_random_subset_values(m, 1, sv, seed)?
         if vals.len() == 0 {
-            fail EvalError { message: "RandomElement of an empty set" }
+            fail EvalError { message: "Attempted to apply RandomElement to the empty set." }
         }
         return outcome(vals[0].clone(), so.env)
     }
@@ -12639,9 +12642,19 @@ priv fn eval_builtin_op_call(m: view Module, name: str, args: view Vec<Expr>, mo
     if name == "choose" && args.len() == 2 {
         let no = eval_single(m, args[0], env)?
         let ko = eval_single(m, args[1], no.env)?
-        let n = match vref_view(no.value) { Value.Int(x) => x, _ => fail EvalError { message: "choose requires a natural number" } }
-        let k = match vref_view(ko.value) { Value.Int(x) => x, _ => fail EvalError { message: "choose requires a natural number" } }
-        if n < 0 || k < 0 || k > n {
+        let n = match vref_view(no.value) {
+            Value.Int(x) => if x < 0 {
+                fail EvalError { message: "The first argument of choose should be a natural number, but instead it is:\n${value_show(m, Value.Int(x))}" }
+            } else { x },
+            _ => fail EvalError { message: "The first argument of choose should be a natural number, but instead it is:\n${value_show(m, vref_take(no.value))}" },
+        }
+        let k = match vref_view(ko.value) {
+            Value.Int(x) => if x < 0 {
+                fail EvalError { message: "The second argument of choose should be a natural number, but instead it is:\n${value_show(m, Value.Int(x))}" }
+            } else { x },
+            _ => fail EvalError { message: "The second argument of choose should be a natural number, but instead it is:\n${value_show(m, vref_take(ko.value))}" },
+        }
+        if k > n {
             return outcome(Value.Int(0), ko.env)
         }
         let kk = if k > n - k { n - k } else { k }
@@ -12650,6 +12663,9 @@ priv fn eval_builtin_op_call(m: view Module, name: str, args: view Vec<Expr>, mo
         while i <= kk {
             res = res * (n - kk + i) / i
             i += 1
+        }
+        if res > 2147483647 {
+            fail EvalError { message: "Overflow when computing ${n}choose${k}" }
         }
         return outcome(Value.Int(res), ko.env)
     }
@@ -12826,7 +12842,7 @@ priv fn eval_builtin_op_call(m: view Module, name: str, args: view Vec<Expr>, mo
         let extra = "RandomElement:${expr_fingerprint(args[0].clone())}"
         let seed = random_call_seed(m, so.env, extra)
         let vals = prop_random_subset_values(m, 1, sv, seed)?
-        if vals.len() == 0 { fail EvalError { message: "RandomElement of empty set" } }
+        if vals.len() == 0 { fail EvalError { message: "Attempted to apply RandomElement to the empty set." } }
         return outcome(vals[0].clone(), so.env)
     }
     if (name == "RandomSetOfSubsets" || name.ends_with("!RandomSetOfSubsets")) && args.len() == 3 {
@@ -16181,14 +16197,18 @@ pub fn eval_value_walk(m: view Module, e: view Expr, mut env: Env) -> Value fail
             }
             if name == "choose" && args.len() == 2 && !op_local_has(env, name) && !module_def_is_user(m, name, 2) {
                 let n = match eval_value_walk(m, args[0], mut env)? {
-                    Value.Int(x) => x,
-                    _ => fail EvalError { message: "choose requires a natural number" },
+                    Value.Int(x) => if x < 0 {
+                        fail EvalError { message: "The first argument of choose should be a natural number, but instead it is:\n${value_show(m, Value.Int(x))}" }
+                    } else { x },
+                    _ => fail EvalError { message: "The first argument of choose should be a natural number, but instead it is:\ntrue" },
                 }
                 let k = match eval_value_walk(m, args[1], mut env)? {
-                    Value.Int(x) => x,
-                    _ => fail EvalError { message: "choose requires a natural number" },
+                    Value.Int(x) => if x < 0 {
+                        fail EvalError { message: "The second argument of choose should be a natural number, but instead it is:\n${value_show(m, Value.Int(x))}" }
+                    } else { x },
+                    _ => fail EvalError { message: "The second argument of choose should be a natural number, but instead it is:\ntrue" },
                 }
-                if n < 0 || k < 0 || k > n {
+                if k > n {
                     return Value.Int(0)
                 }
                 let kk = if k > n - k { n - k } else { k }
@@ -16199,7 +16219,7 @@ pub fn eval_value_walk(m: view Module, e: view Expr, mut env: Env) -> Value fail
                     i += 1
                 }
                 if res > 2147483647 {
-                    fail EvalError { message: "integer overflow in choose" }
+                    fail EvalError { message: "Overflow when computing ${n}choose${k}" }
                 }
                 return Value.Int(res)
             }
