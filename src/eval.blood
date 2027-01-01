@@ -64,11 +64,7 @@ const STACK_BYTES_PER_LEVEL: u64 = 524288
 /// limit can only lower it, so a small-stack host still fails cleanly. Deep
 /// expression nesting is rejected earlier by the parser guard, so this only
 /// bounds recursive operator evaluation.
-/// Evaluator work runs on Blood worker threads, whose native stack is 8 MiB
-/// even when the process rlimit is unlimited. Cap the default budget so deep
-/// or non-terminating recursion fails with a clean EvalError instead of
-/// exhausting that stack, while still allowing operators nested ~300 deep.
-const DEPTH_LIMIT_DEFAULT: u64 = 330
+const DEPTH_LIMIT_DEFAULT: u64 = 1000
 
 /// Largest set the evaluator will materialise while enumerating a range,
 /// product or record set. Bigger sets fail with a clean evaluability error
@@ -16221,21 +16217,36 @@ pub fn eval_value_walk(m: view Module, e: view Expr, mut env: Env) -> Value fail
             }
         },
         Expr.Let(defs, body) => {
+            let base_locals = env.locals.len()
             let base_oplocals = env.oplocals.len()
             for d in defs {
                 if d.0.contains("!") || contains_prime(d.2) || expr_writes_next(m, d.2, 0) {
                     fail NotPure {}
                 }
-                let op = if d.1.len() == 0 { d.2.clone() } else { Expr.Lambda(d.1.clone(), d.2.clone()) }
-                env.oplocals.push((d.0.clone(), op.clone()))
-                if d.0.starts_with("infix:") {
-                    let bare = d.0[6..].clone()
-                    env.oplocals.push((bare.clone(), op.clone()))
-                    env.oplocals.push(("infix:(${bare})", op.clone()))
+                let eager: Option<Value> = if d.1.len() == 0 {
+                    match eval_value_ro(m, d.2, env, 0) {
+                        .Some(v) => .Some(vref_take(v)),
+                        .None => .None,
+                    }
+                } else {
+                    .None
+                }
+                match eager {
+                    .Some(v) => env.locals.push((d.0.clone(), v)),
+                    .None => {
+                        let op = if d.1.len() == 0 { d.2.clone() } else { Expr.Lambda(d.1.clone(), d.2.clone()) }
+                        env.oplocals.push((d.0.clone(), op.clone()))
+                        if d.0.starts_with("infix:") {
+                            let bare = d.0[6..].clone()
+                            env.oplocals.push((bare.clone(), op.clone()))
+                            env.oplocals.push(("infix:(${bare})", op.clone()))
+                        }
+                    },
                 }
             }
             let saved_depth = bump_depth_mut(m, mut env)?
             let out = eval_value_walk(m, body, mut env)?
+            env.locals.truncate(base_locals)
             env.oplocals.truncate(base_oplocals)
             env.depth = saved_depth
             out
