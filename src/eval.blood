@@ -21647,6 +21647,29 @@ priv fn quant_forall_indep(m: view Module, binders: view Vec<Binder>, rev: bool,
 }
 
 priv fn eval_quant(m: view Module, kind: QuantKind, binders: view Vec<Binder>, body: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+    let shadowed = false
+    for b in binders {
+        let one_name = b.name.clone()
+        if !one_name.contains(",") && local_lookup(env, one_name.clone()) is .Some(_) {
+            shadowed = true
+        }
+    }
+    if shadowed {
+        let fresh_binders: Vec<Binder> = []
+        let subs: Vec<(str, Expr)> = []
+        for b in binders {
+            let bname = b.name.clone()
+            if bname.contains(",") {
+                fresh_binders.push(b.clone())
+            } else {
+                let fresh = "__tl_b_${env.depth}_${bname}"
+                fresh_binders.push(Binder { name: fresh.clone(), domain: subst_expr(b.domain.clone(), subs.clone(), []) })
+                subs.push((bname, Expr.Var(fresh.clone())))
+            }
+        }
+        let body2 = subst_expr(body.clone(), subs, [])
+        return eval_quant_raw(m, kind, fresh_binders, body2, env)?
+    }
     eval_quant_raw(m, kind, binders, body, env)?
 }
 
@@ -24016,7 +24039,27 @@ priv fn k_unchanged_collect(m: view Module, env: view Env, e: view Expr, mut out
     }
 }
 
+priv fn eval_unchanged_tuple(m: view Module, items: Vec<Expr>, env: Env) -> Vec<Outcome> fails { EvalError } {
+    if items.len() == 0 { return outcome(Value.Bool(true), env.clone()) }
+    let cur = env.clone()
+    let all_ok = true
+    for it in items {
+        let outs = eval_unchanged(m, it.clone(), cur.clone())?
+        let next = cur.clone()
+        let one = false
+        for o in outs {
+            if vref_view(o.value) is Value.Bool(true) { one = true; next = o.env.clone() }
+        }
+        if !one { all_ok = false } else { cur = next.clone() }
+    }
+    if all_ok { outcome(Value.Bool(true), cur) } else { outcome(Value.Bool(false), env.clone()) }
+}
+
 priv fn eval_unchanged(m: view Module, inner: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
+    match inner.clone() {
+        Expr.Tuple(items) => return eval_unchanged_tuple(m, items, env)?,
+        _ => (),
+    }
     match unchanged_alias_body(m, env, inner) {
         .Some(body) => return eval_unchanged(m, body, move env)?,
         .None => (),
