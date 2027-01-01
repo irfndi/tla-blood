@@ -11,7 +11,7 @@ Inv == /\ ToSet(<<1, 2, 2>>) = {1, 2}
        /\ FoldLeft(LAMBDA a, b : a - b, 10, <<1, 2, 3>>) = 4
        /\ FoldRight(LAMBDA a, b : <<a, b>>, <<1, 2>>, 0) = <<1, <<2, 0>> >>
        /\ BoundedSeq({0, 1}, 1) = {<<>>, <<0>>, <<1>>}
-       /\ RandomElement({1, 2}) = 1
+       /\ RandomElement({1, 2}) \in {1, 2}
        /\ VariantTag(Variant("T", 5)) = "T"
        /\ VariantGetOrElse("T", Variant("T", 5), 0) = 5
        /\ kSubset(2, {1, 2, 3}) = {{1, 2}, {1, 3}, {2, 3}}

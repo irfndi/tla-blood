@@ -436,6 +436,13 @@ def symmetry_view_least_state_counts():
 
 
 @case
+def symmetry_view_record_field_order_counts():
+    spec = SPEC_DIR / 'SymViewRecordFieldOrder.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'generated': 4, 'distinct': 2, 'depth': 1})
+    assert r.returncode == 0
+
+
+@case
 def constraint_sees_trace_path():
     spec = SPEC_DIR / 'TraceConstraint.tla'
     r, d = check_counts(spec, {'status': 'ok', 'generated': 31, 'distinct': 22, 'depth': 5})
@@ -3872,6 +3879,7 @@ def wave126_stdlib_semantics_correctness():
         ('Wave126SortSeqComparator', {'status': 'ok', 'generated': 2, 'distinct': 1}),
         ('Wave126ShiftR', {'status': 'ok', 'generated': 2, 'distinct': 1}),
         ('Wave126ChooseOrder', {'status': 'ok', 'generated': 2, 'distinct': 1}),
+        ('Wave127Randomization', {'status': 'ok', 'generated': 2, 'distinct': 1}),
     ]:
         r, d = check_counts(SPEC_DIR / f'{name}.tla', counts,
                             ['--cfg', str(SPEC_DIR / f'{name}.cfg')])
