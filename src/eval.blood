@@ -15332,6 +15332,13 @@ priv fn eval_value_ro(m: view Module, e: view Expr, env: view Env, depth: u64) -
                     .Some(b) => .Some(VRef.Own(Value.Bool(b))),
                     .None => .None,
                 }
+            } else if args.len() == 0 {
+                match find_with_arity_idx(m, name, 0) {
+                    .Some(idx) => if idx < m.defs.len() && m.defs[idx].params.len() == 0 && !m.defs[idx].stdlib {
+                        eval_value_ro(m, m.defs[idx].body, env, depth + 1)
+                    } else { .None },
+                    .None => .None,
+                }
             } else {
                 .None
             }
@@ -24215,26 +24222,7 @@ priv fn plan_compile_node(m: view Module, e: view Expr, locals: view Vec<(str, u
             .Some(EPlan.Record(ps))
         },
         Expr.Quant(kind, binders, body) => {
-            if binders.len() != 1 { return .None }
-            let b = binders[0]
-            let names = plan_split_binder_names(b.name)
-            if names.len() == 0 { return .None }
-            let domp = match plan_compile_node(m, b.domain, locals, depth + 1, mut ctx, stack) {
-                .Some(p) => p,
-                .None => return .None,
-            }
-            let inner = locals.to_owned()
-            let slots: Vec<u64> = []
-            for nm in names {
-                let s = ctx.next_slot
-                ctx.next_slot += 1
-                slots.push(s)
-                inner.push((nm.clone(), s))
-            }
-            match plan_compile_node(m, body, inner, depth + 1, mut ctx, stack) {
-                .Some(bp) => .Some(EPlan.Quant(kind, slots, domp, bp)),
-                .None => .None,
-            }
+            plan_compile_quant(m, kind, binders, 0, body, locals, depth, mut ctx, stack)
         },
         Expr.OpCall(name, args) => {
             if name == "__JUNC_AND__" || name == "__JUNC_OR__" {
@@ -24276,6 +24264,31 @@ priv fn plan_compile_node(m: view Module, e: view Expr, locals: view Vec<(str, u
             }
         },
         _ => .None,
+    }
+}
+
+priv fn plan_compile_quant(m: view Module, kind: QuantKind, binders: view Vec<Binder>, bi: u64, body: view Expr, locals: view Vec<(str, u64)>, depth: u64, mut ctx: PlanCompileCtx, stack: view Vec<u64>) -> Option<EPlan> {
+    if bi >= binders.len() {
+        return plan_compile_node(m, body, locals, depth + 1, mut ctx, stack)
+    }
+    let b = binders[bi]
+    let names = plan_split_binder_names(b.name)
+    if names.len() == 0 { return .None }
+    let domp = match plan_compile_node(m, b.domain, locals, depth + 1, mut ctx, stack) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let inner = locals.to_owned()
+    let slots: Vec<u64> = []
+    for nm in names {
+        let s = ctx.next_slot
+        ctx.next_slot += 1
+        slots.push(s)
+        inner.push((nm.clone(), s))
+    }
+    match plan_compile_quant(m, kind, binders, bi + 1, body, inner, depth + 1, mut ctx, stack) {
+        .Some(bp) => .Some(EPlan.Quant(kind, slots, domp, bp)),
+        .None => .None,
     }
 }
 
