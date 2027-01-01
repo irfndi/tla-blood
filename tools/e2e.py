@@ -3701,6 +3701,19 @@ def let_bound_property_name_is_the_reference():
 
 
 @case
+def wave134_temporal_property_names_follow_config():
+    spec = SPEC_DIR / 'Wave134PropNames.tla'
+    r, d = check_counts(spec, {'status': 'liveness', 'name': 'AliasProp',
+                              'distinct': 2, 'generated': 6},
+                        ['--cfg', str(SPEC_DIR / 'Wave134PropNames.cfg')])
+    assert r.returncode == 13, (r.returncode, d)
+    r, d = check_counts(spec, {'status': 'liveness', 'name': 'neg_prop_1',
+                              'distinct': 1, 'generated': 4},
+                        ['--cfg', str(SPEC_DIR / 'Wave134PropNamesPair.cfg')])
+    assert r.returncode == 13, (r.returncode, d)
+
+
+@case
 def property_alias_names_the_violated_operator():
     spec = SPEC_DIR / 'PropAliasName.tla'
     r, d = check_counts(spec, {'status': 'invariant', 'name': 'Q',
