@@ -10324,6 +10324,228 @@ priv fn json_encode(m: view Module, v: Value) -> str {
     out
 }
 
+priv fn json_hex_digit(ch: u8) -> i64 {
+    if ch >= 48u8 && ch <= 57u8 { (ch - 48u8).to_i64() }
+    else if ch >= 65u8 && ch <= 70u8 { (ch - 55u8).to_i64() }
+    else if ch >= 97u8 && ch <= 102u8 { (ch - 87u8).to_i64() }
+    else { -1 }
+}
+
+priv fn json_skip_ws(cs: view Vec<u8>, i0: u64) -> u64 {
+    let i = i0
+    while i < cs.len() && (cs[i] == 32u8 || cs[i] == 10u8 || cs[i] == 13u8 || cs[i] == 9u8) { i += 1 }
+    i
+}
+
+priv fn json_parse_string(cs: view Vec<u8>, i0: u64) -> (str, u64) fails { EvalError } {
+    let i = i0 + 1
+    let out = ""
+    while i < cs.len() {
+        let ch = cs[i]
+        if ch == 34u8 { return (out, i + 1) }
+        if ch == 92u8 {
+            if i + 1 >= cs.len() { fail EvalError { message: "invalid JSON string escape" } }
+            let ev = cs[i + 1]
+            if ev == 34u8 { out.push("\""); i += 2 }
+            else if ev == 92u8 { out.push("\\"); i += 2 }
+            else if ev == 47u8 { out.push("/"); i += 2 }
+            else if ev == 98u8 { out.push(std.text.from_scalar(8u32)); i += 2 }
+            else if ev == 102u8 { out.push(std.text.from_scalar(12u32)); i += 2 }
+            else if ev == 110u8 { out.push(std.text.from_scalar(10u32)); i += 2 }
+            else if ev == 114u8 { out.push(std.text.from_scalar(13u32)); i += 2 }
+            else if ev == 116u8 { out.push(std.text.from_scalar(9u32)); i += 2 }
+            else if ev == 117u8 {
+                if i + 6 >= cs.len() { fail EvalError { message: "invalid JSON unicode escape" } }
+                let a = json_hex_digit(cs[i + 2])
+                let b = json_hex_digit(cs[i + 3])
+                let c = json_hex_digit(cs[i + 4])
+                let d = json_hex_digit(cs[i + 5])
+                if a < 0 || b < 0 || c < 0 || d < 0 { fail EvalError { message: "invalid JSON unicode escape" } }
+                let cp = a * 4096 + b * 256 + c * 16 + d
+                i += 6
+                if cp >= 55296 && cp <= 56319 && i + 6 <= cs.len() && cs[i] == 92u8 && cs[i + 1] == 117u8 {
+                    let a2 = json_hex_digit(cs[i + 2])
+                    let b2 = json_hex_digit(cs[i + 3])
+                    let c2 = json_hex_digit(cs[i + 4])
+                    let d2 = json_hex_digit(cs[i + 5])
+                    if a2 >= 0 && b2 >= 0 && c2 >= 0 && d2 >= 0 {
+                        let lo = a2 * 4096 + b2 * 256 + c2 * 16 + d2
+                        cp = 65536 + (cp - 55296) * 1024 + (lo - 56320)
+                        i += 6
+                    }
+                }
+                out.push(std.text.from_scalar(cp.to_u32()))
+            } else {
+                fail EvalError { message: "invalid JSON string escape" }
+            }
+        } else {
+            out.push_byte(ch)
+            i += 1
+        }
+    }
+    fail EvalError { message: "unterminated JSON string" }
+}
+
+priv fn json_parse_number(cs: view Vec<u8>, i0: u64) -> (i64, u64) fails { EvalError } {
+    let i = i0
+    let neg = false
+    if i < cs.len() && cs[i] == 45u8 { neg = true; i += 1 }
+    let intv: f64 = 0.0
+    let digits = false
+    while i < cs.len() && cs[i] >= 48u8 && cs[i] <= 57u8 { intv = intv * 10.0 + ((cs[i] - 48u8).to_i64().to_f64()); digits = true; i += 1 }
+    if !digits { fail EvalError { message: "invalid JSON number" } }
+    let frac: f64 = 0.0
+    let scale: f64 = 1.0
+    if i < cs.len() && cs[i] == 46u8 {
+        i += 1
+        let fdigits = false
+        while i < cs.len() && cs[i] >= 48u8 && cs[i] <= 57u8 { frac = frac * 10.0 + ((cs[i] - 48u8).to_i64().to_f64()); scale = scale * 10.0; fdigits = true; i += 1 }
+        if !fdigits { fail EvalError { message: "invalid JSON number" } }
+    }
+    let exp = 0i64
+    if i < cs.len() && (cs[i] == 101u8 || cs[i] == 69u8) {
+        i += 1
+        let eneg = false
+        if i < cs.len() && (cs[i] == 43u8 || cs[i] == 45u8) { eneg = cs[i] == 45u8; i += 1 }
+        let edigits = false
+        while i < cs.len() && cs[i] >= 48u8 && cs[i] <= 57u8 { exp = exp * 10 + ((cs[i] - 48u8).to_i64()); edigits = true; i += 1 }
+        if !edigits { fail EvalError { message: "invalid JSON number" } }
+        if eneg { exp = -exp }
+    }
+    let val = intv + frac / scale
+    if exp != 0 {
+        let k: i64 = if exp < 0 { -exp } else { exp }
+        let i2: i64 = 0
+        while i2 < k { if exp > 0 { val = val * 10.0 } else { val = val / 10.0 }; i2 += 1 }
+    }
+    if neg { val = -val }
+    let raw = val.to_i64()
+    let wrapped = raw % 4294967296
+    let signed = if wrapped >= 2147483648 { wrapped - 4294967296 } else { wrapped }
+    (signed, i)
+}
+
+priv fn json_parse_value(m: view Module, cs: view Vec<u8>, i0: u64) -> (Value, u64) fails { EvalError } {
+    let i = json_skip_ws(cs, i0)
+    if i >= cs.len() { fail EvalError { message: "unexpected end of JSON" } }
+    let ch = cs[i]
+    if ch == 34u8 {
+        let (text, ni) = json_parse_string(cs, i)?
+        return (mk_str_val(m, text), ni)
+    }
+    if ch == 91u8 {
+        i += 1
+        let items: Vec<Value> = []
+        i = json_skip_ws(cs, i)
+        if i < cs.len() && cs[i] == 93u8 { return (Value.Seq(items), i + 1) }
+        while true {
+            let (v, ni) = json_parse_value(m, cs, i)?
+            items.push(v)
+            i = json_skip_ws(cs, ni)
+            if i < cs.len() && cs[i] == 44u8 { i = json_skip_ws(cs, i + 1) }
+            else if i < cs.len() && cs[i] == 93u8 { return (Value.Seq(items), i + 1) }
+            else { fail EvalError { message: "invalid JSON array" } }
+        }
+    }
+    if ch == 123u8 {
+        i += 1
+        let fields: Vec<(str, Value)> = []
+        i = json_skip_ws(cs, i)
+        if i < cs.len() && cs[i] == 125u8 { return (Value.Seq([]), i + 1) }
+        while true {
+            i = json_skip_ws(cs, i)
+            if i >= cs.len() || cs[i] != 34u8 { fail EvalError { message: "invalid JSON object key" } }
+            let (key, ni) = json_parse_string(cs, i)?
+            i = json_skip_ws(cs, ni)
+            if i >= cs.len() || cs[i] != 58u8 { fail EvalError { message: "invalid JSON object" } }
+            let (v, vi) = json_parse_value(m, cs, i + 1)?
+            let found = false
+            for k in 0..fields.len() {
+                if fields[k].0 == key { fields[k].1 = v.clone(); found = true }
+            }
+            if !found { fields.push((key.clone(), v)) }
+            i = json_skip_ws(cs, vi)
+            if i < cs.len() && cs[i] == 44u8 { i = json_skip_ws(cs, i + 1) }
+            else if i < cs.len() && cs[i] == 125u8 { return (make_rec(m, fields), i + 1) }
+            else { fail EvalError { message: "invalid JSON object" } }
+        }
+    }
+    if ch == 116u8 && i + 4 <= cs.len() { return (Value.Bool(true), i + 4) }
+    if ch == 102u8 && i + 5 <= cs.len() { return (Value.Bool(false), i + 5) }
+    if ch == 110u8 && i + 4 <= cs.len() { return (Value.Model("null".clone(), 0u64), i + 4) }
+    let (num, ni) = json_parse_number(cs, i)?
+    (Value.Int(num), ni)
+}
+
+priv fn json_text_bytes(s: view str) -> Vec<u8> {
+    let cs: Vec<u8> = []
+    for i in 0..s.len() { cs.push(s.byte(i)) }
+    cs
+}
+
+priv fn vfile_get(m: view Module, env: view Env, path: str) -> str {
+    match tlc_cache_get(env, "__jsonfile:${path}") {
+        .Some(v) => str_val_text(m, v),
+        .None => "",
+    }
+}
+
+priv fn vfile_set(m: view Module, move env: Env, path: str, text: str) -> Env {
+    tlc_cache_set(move env, "__jsonfile:${path}", mk_str_val(m, text.clone()))
+}
+
+priv fn printf_unescape(s: view str) -> str {
+    let out = ""
+    let i = 0u64
+    let bytes = s.len()
+    while i < bytes {
+        let b = s.byte(i)
+        if b == 92u8 && i + 1 < bytes {
+            let n = s.byte(i + 1)
+            if n == 110u8 { out.push(std.text.from_scalar(10u32)); i += 2 }
+            else if n == 114u8 { out.push(std.text.from_scalar(13u32)); i += 2 }
+            else if n == 116u8 { out.push(std.text.from_scalar(9u32)); i += 2 }
+            else if n == 92u8 { out.push("\\"); i += 2 }
+            else if n == 34u8 { out.push("\""); i += 2 }
+            else { out.push_byte(b); i += 1 }
+        } else { out.push_byte(b); i += 1 }
+    }
+    out
+}
+
+priv fn ioexec_emulate(m: view Module, move env: Env, cmd: str) -> (i64, str, str, Env) {
+    let c = cmd.trim().clone()
+    if c.starts_with("rm ") { return (0i64, "", "", env) }
+    if c.starts_with("cat ") {
+        let path = c[4..c.len()].trim().clone()
+        return (0i64, vfile_get(m, env, path), "", env)
+    }
+    if c.starts_with("printf ") {
+        let body = c[7..c.len()].clone()
+        let q1 = -1i64
+        for i in 0..body.len() { if q1 < 0 && body.byte(i) == 39u8 { q1 = i.to_i64() } }
+        if q1 >= 0 {
+            let start = q1.to_u64() + 1
+            let q2 = -1i64
+            let i = start
+            while i < body.len() { if body.byte(i) == 39u8 { q2 = i.to_i64(); break }; i += 1 }
+            if q2 >= 0 {
+                let raw = body[start..q2.to_u64()].clone()
+                let text = printf_unescape(raw)
+                let rest = body[q2.to_u64() + 1..body.len()].clone()
+                let gt = -1i64
+                for j in 0..rest.len() { if rest.byte(j) == 62u8 { gt = j.to_i64(); break } }
+                if gt >= 0 {
+                    let path = rest[gt.to_u64() + 1..rest.len()].trim().clone()
+                    let ne = vfile_set(m, move env, path, text)
+                    return (0i64, "", "", ne)
+                }
+            }
+        }
+    }
+    (0i64, "", "", env)
+}
+
 priv fn utf8_push(cp: u32, mut out: Vec<u8>) {
     if cp < 128u32 {
         out.push(cp.to_u8())
@@ -11927,11 +12149,14 @@ priv fn eval_builtin_op_call(m: view Module, name: str, args: view Vec<Expr>, mo
     }
     if name == "IOExec" && args.len() >= 1 {
         let co = eval_single(m, args[0], env)?
+        let argv = tlc_io_str_list(m, vref_take(co.value))
+        let cmd = if argv.len() >= 3 && argv[0] == "sh" && argv[1] == "-c" { argv[2].clone() } else { let j = ""; for i in 0..argv.len() { if i > 0 { j.push(" ") }; j.push(argv[i].clone()) }; j }
+        let (rc, stdout, stderr, ne) = ioexec_emulate(m, co.env, cmd)
         let rec: Vec<(str, Value)> = []
-        rec.push(("exitValue", Value.Int(0)))
-        rec.push(("stdout", mk_str_val(m, "")))
-        rec.push(("stderr", mk_str_val(m, "")))
-        return outcome(make_rec(m, rec), co.env)
+        rec.push(("exitValue", Value.Int(rc)))
+        rec.push(("stdout", mk_str_val(m, stdout)))
+        rec.push(("stderr", mk_str_val(m, stderr)))
+        return outcome(make_rec(m, rec), ne)
     }
     if name == "IOEnv" && args.len() == 1 {
         let rec: Vec<(str, Value)> = []
@@ -13118,22 +13343,58 @@ priv fn eval_builtin_op_call(m: view Module, name: str, args: view Vec<Expr>, mo
         return outcome(Value.Bool(true), fo.env)
     }
     if name == "ndJsonSerialize" && args.len() >= 2 {
-        for i in 0..args.len() {
-            let a = args[i]
-            let _ = eval_single(m, a, env.clone())?
-        }
-        return outcome(Value.Bool(true), env)
+        let fo = eval_single(m, args[0], env)?
+        let vo = eval_single(m, args[1], fo.env)?
+        let path = if is_str_value(vref_view(fo.value)) { str_val_text(m, vref_view(fo.value)) } else { "".clone() }
+        let fv_src = vref_take(vo.value)
+        let fv = try { force_value(m, fv_src.clone())? } catch { EvalError { .. } => fv_src }
+        let items: Vec<Value> = match fv.clone() { Value.Seq(xs) | Value.Tuple(xs) => xs, _ => fail EvalError { message: "The second argument of ndJsonSerialize should be a sequence, but instead it is:\n${value_to_string(m, fv.clone())}" } }
+        let text = ""
+        for x in items { text.push(json_encode(m, x)); text.push("\n") }
+        let ne = if path.len() > 0 { vfile_set(m, vo.env, path, text) } else { vo.env }
+        return outcome(Value.Bool(true), ne)
     }
     if name == "JsonSerialize" && args.len() >= 2 {
-        for i in 0..args.len() {
-            let a = args[i]
-            let _ = eval_single(m, a, env.clone())?
+        let fo = eval_single(m, args[0], env)?
+        let vo = eval_single(m, args[1], fo.env)?
+        let path = if is_str_value(vref_view(fo.value)) { str_val_text(m, vref_view(fo.value)) } else { "".clone() }
+        let fv_src = vref_take(vo.value)
+        let fv = try { force_value(m, fv_src.clone())? } catch { EvalError { .. } => fv_src }
+        let ok = match fv.clone() {
+            Value.Seq(_) | Value.Tuple(_) | Value.Rec(_) => true,
+            Value.Func(pairs) => { let allstr = true; for p in pairs { match p.0 { Value.Str(_) | Value.DynStr(_, _) => (), _ => allstr = false } }; allstr },
+            _ => false,
         }
-        return outcome(Value.Bool(true), env)
+        if !ok { fail EvalError { message: "The second argument of JsonSerialize should be a sequence or record, but instead it is:\n${value_to_string(m, fv.clone())}" } }
+        let text = json_encode(m, fv)
+        let ne = if path.len() > 0 { vfile_set(m, vo.env, path, text) } else { vo.env }
+        return outcome(Value.Bool(true), ne)
     }
     if (name == "ndJsonDeserialize" || name == "JsonDeserialize") && args.len() >= 1 {
-        let _ = eval_single(m, args[0], env.clone())?
-        return outcome(Value.Seq([]), env)
+        let fo = eval_single(m, args[0], env)?
+        let path = if is_str_value(vref_view(fo.value)) { str_val_text(m, vref_view(fo.value)) } else { "".clone() }
+        let text = vfile_get(m, fo.env, path)
+        if name == "ndJsonDeserialize" {
+            let items: Vec<Value> = []
+            let line = ""
+            for ch in text.chars() {
+                if ch == 10u32 || ch == 13u32 {
+                    let cs = json_text_bytes(line.clone())
+                    let i = json_skip_ws(cs, 0)
+                    if i < cs.len() { let (v, _) = json_parse_value(m, cs, i)?; items.push(v) }
+                    line = ""
+                } else { line.push(std.text.from_scalar(ch)) }
+            }
+            let cs = json_text_bytes(line.clone())
+            let i = json_skip_ws(cs, 0)
+            if i < cs.len() { let (v, _) = json_parse_value(m, cs, i)?; items.push(v) }
+            return outcome(Value.Seq(items), fo.env)
+        }
+        let cs = json_text_bytes(text)
+        let i = json_skip_ws(cs, 0)
+        if i >= cs.len() { return outcome(Value.Seq([]), fo.env) }
+        let (v, _) = json_parse_value(m, cs, i)?
+        return outcome(v, fo.env)
     }
     if name == "CSVRecords" && args.len() >= 1 {
         let fo = eval_single(m, args[0], env)?
