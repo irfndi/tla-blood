@@ -63,8 +63,13 @@ export PATH="$HOME/.blood/bin:$PATH"
 
 git clone https://github.com/irfndi/tla-blood.git
 cd tla-blood
-blood build tla_blood.main -o ./tla-blood
+BLOOD_CC="$PWD/scripts/blood-cc.sh" blood build tla_blood.main -o ./tla-blood
 ```
+
+`scripts/blood-cc.sh` guards the build against the known Clang 23.1.0–23.1.7 loop-vectorization
+miscompile at `-O2`/`-O3` (which `blood build` uses by default): for those drivers it compiles
+with `-fno-vectorize -fno-slp-vectorize`, and passes every other Clang (16+, including 23.1.8+)
+through unchanged. CI and the release workflow build through it.
 
 Every `v*` tag runs the release workflow, which verifies the tag against `package.blood`, runs
 the test suite and smoke-checks both examples before attaching a Linux binary
@@ -608,7 +613,7 @@ into one native binary.
 ```sh
 blood check                         # type/ownership check
 blood test                          # unit + end-to-end tests (38 passing)
-blood build tla_blood.main -o ./tla-blood
+BLOOD_CC="$PWD/scripts/blood-cc.sh" blood build tla_blood.main -o ./tla-blood
 python3 scripts/render-assets.py --bin ./tla-blood   # refresh docs/assets
 tools/verify.sh                     # check + test + e2e suite + optional everystate fuzz
 ```
