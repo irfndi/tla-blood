@@ -13713,7 +13713,8 @@ priv fn eval_single_field(m: view Module, base: view Expr, name: str, e: view Ex
         _ => (),
     }
     let bo = eval_single(m, base, move env)?
-    let v = match vref_view(bo.value) {
+    let bv = if vref_view(bo.value) is Value.Thunk(_) { force_value(m, vref_take(bo.value))? } else { vref_take(bo.value) }
+    let v = match bv {
         Value.Rec(fields) => match rec_lookup(m, fields, name) {
             .Some(v) => v,
             .None => fail EvalError { message: "record has no field '$name'" },
@@ -13721,6 +13722,9 @@ priv fn eval_single_field(m: view Module, base: view Expr, name: str, e: view Ex
         Value.Func(pairs) => match func_lookup(m, pairs, mk_str_val(m, name.clone())) {
             .Some(v) => v,
             .None => fail EvalError { message: "function has no key \"$name\"" },
+        },
+        Value.LazyFunc(_, _, _, _, _, _) | Value.ConstFunc(_, _) => {
+            apply_func_value(m, bv, mk_str_val(m, name.clone()), bo.env)?
         },
         _ => fail EvalError { message: "field access requires a record" },
     }
@@ -14891,7 +14895,8 @@ priv fn eval_field(m: view Module, base: view Expr, name: str, move env: Env) ->
         _ => (),
     }
     let bo = eval_single(m, base, env)?
-    match vref_view(bo.value) {
+    let bv = if vref_view(bo.value) is Value.Thunk(_) { force_value(m, vref_take(bo.value))? } else { vref_take(bo.value) }
+    match bv {
         Value.Rec(fields) => match rec_lookup(m, fields, name) {
             .Some(v) => outcome(v, bo.env),
             .None => fail EvalError { message: "record has no field '$name'" },
@@ -14899,6 +14904,10 @@ priv fn eval_field(m: view Module, base: view Expr, name: str, move env: Env) ->
         Value.Func(pairs) => match func_lookup(m, pairs, mk_str_val(m, name.clone())) {
             .Some(v) => outcome(v, bo.env),
             .None => fail EvalError { message: "function has no key \"$name\"" },
+        },
+        Value.LazyFunc(_, _, _, _, _, _) | Value.ConstFunc(_, _) => {
+            let v = apply_func_value(m, bv, mk_str_val(m, name.clone()), bo.env)?
+            outcome(v, bo.env)
         },
         _ => fail EvalError { message: "field access requires a record" },
     }
@@ -15281,6 +15290,13 @@ priv fn eval_value_ro(m: view Module, e: view Expr, env: view Env, depth: u64) -
                                 if is_str_value(p.0) && str_val_text(m, p.0) == name { return .Some(VRef.Own(p.1.clone())) }
                             }
                             .None
+                        },
+                        Value.LazyFunc(_, _, _, _, _, _) | Value.ConstFunc(_, _) => {
+                            let got: Option<Value> = try { .Some(apply_func_value(m, ov, mk_str_val(m, name.clone()), env)?) } catch { EvalError { .. } => .None }
+                            match got {
+                                .Some(v) => .Some(VRef.Own(v)),
+                                .None => .None,
+                            }
                         },
                         _ => .None,
                     },
@@ -15707,7 +15723,9 @@ pub fn eval_value_walk(m: view Module, e: view Expr, mut env: Env) -> Value fail
                 },
                 _ => (),
             }
-            match eval_value_walk(m, base, mut env)? {
+            let bvv = eval_value_walk(m, base, mut env)?
+            let bvv = if bvv is Value.Thunk(_) { force_value(m, bvv)? } else { bvv }
+            match bvv {
                 Value.Rec(fields) => match rec_lookup(m, fields, name) {
                     .Some(v) => v,
                     .None => fail EvalError { message: "record has no field '$name'" },
@@ -15715,6 +15733,10 @@ pub fn eval_value_walk(m: view Module, e: view Expr, mut env: Env) -> Value fail
                 Value.Func(pairs) => match func_lookup(m, pairs, mk_str_val(m, name.clone())) {
                     .Some(v) => v,
                     .None => fail EvalError { message: "function has no key" },
+                },
+                Value.LazyFunc(_, _, _, _, _, _) | Value.ConstFunc(_, _) => {
+                    let bv = eval_value_walk(m, base, mut env)?
+                    apply_func_value(m, bv, mk_str_val(m, name.clone()), env)?
                 },
                 _ => fail EvalError { message: "field access requires a record" },
             }
@@ -24290,6 +24312,29 @@ priv fn plan_compile_quant(m: view Module, kind: QuantKind, binders: view Vec<Bi
         .Some(bp) => .Some(EPlan.Quant(kind, slots, domp, bp)),
         .None => .None,
     }
+}
+
+pub fn with_io_env(move m: Module, vars: Vec<(str, str)>) -> Module {
+    let keys: Vec<Expr> = []
+    for p in vars.clone() { keys.push(Expr.Str(p.0.clone())) }
+    let body = Expr.Str("".clone())
+    let vi = vars.len()
+    let idx: i64 = vi.to_i64() - 1
+    while idx >= 0 {
+        let p = vars[idx.to_u64()]
+        let cond = Expr.Binary(BinOp.Eq, Expr.Var("s".clone()), Expr.Str(p.0.clone()))
+        body = Expr.If(cond, Expr.Str(p.1.clone()), body)
+        idx = idx - 1
+    }
+    let binders: Vec<Binder> = [Binder { name: "s".clone(), domain: Expr.SetEnum(keys) }]
+    let f = Expr.FuncCtor(binders, body)
+    for i in 0..m.defs.len() {
+        if m.defs[i].name == "IOEnv" && m.defs[i].params.len() == 0 {
+            m.defs[i].body = f.clone()
+            return m
+        }
+    }
+    m
 }
 
 pub fn compile_expr_plan_named(m: view Module, e: view Expr, named: view Vec<str>) -> Option<EPlan> {
