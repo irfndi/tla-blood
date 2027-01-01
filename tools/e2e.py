@@ -4068,6 +4068,14 @@ def instance_property_shadow_and_tuple_unchanged():
     assert r.returncode == 0, (r.returncode, d)
 
 
+@case
+def nested_leads_to_deadlock_fast():
+    r, d = check_counts(SPEC_DIR / 'NestedLeadsTo.tla',
+                        {'status': 'deadlock', 'generated': 4, 'distinct': 4, 'depth': 4},
+                        ['--cfg', str(SPEC_DIR / 'NestedLeadsTo.cfg')])
+    assert r.returncode == 11, (r.returncode, d)
+
+
 if __name__ == '__main__':
     sys.exit(main())
 
