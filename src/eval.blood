@@ -1838,6 +1838,9 @@ priv fn prime_subst_depth(m: view Module, bound: Vec<str>, e: view Expr, depth: 
         Expr.Prime(n) => Expr.Prime(n.clone()),
         Expr.OpCall(n, args) => {
             if n == "ENABLED" {
+                if args.len() == 1 && !expr_writes_next_flag(m, args[0]) {
+                    return prime_subst_depth(m, bound.clone(), args[0].clone(), depth + 1)
+                }
                 return Expr.OpCall(n.clone(), args.clone())
             }
             let a2: Vec<Expr> = []
@@ -5610,6 +5613,58 @@ priv fn set_expr_value_fast(m: view Module, env: view Env, e: view Expr, depth: 
     }
 }
 
+priv fn k_member_funcset_expr(m: view Module, needle: view Value, dom_e: view Expr, cod_e: view Expr, env: view Env, depth: u64) -> Option<Value> fails { EvalError } {
+    if depth > 8 { return .None }
+    let dom = match set_expr_value_fast(m, env, dom_e, depth + 1)? {
+        .Some((Value.Set(xs), _)) => xs,
+        _ => return .None,
+    }
+    match needle {
+        Value.Func(pairs) => {
+            let keys: Vec<Value> = []
+            for p in pairs.clone() { keys.push(p.0.clone()) }
+            let _ = override_cmp_guard(make_set(m, keys.clone()), make_set(m, dom.clone()))?
+            let same_dom = value_eq(m, make_set(m, keys), make_set(m, dom))
+            let ok = true
+            for p in pairs {
+                match member_in_expr_depth(m, p.1, cod_e, env, depth + 1)? {
+                    .Some(Value.Bool(v)) => if !v { ok = false },
+                    .Some(_) => return .None,
+                    .None => return .None,
+                }
+                if !ok { break }
+            }
+            .Some(Value.Bool(same_dom && ok))
+        },
+        Value.Seq(items) | Value.Tuple(items) => {
+            let keys: Vec<Value> = []
+            for i in 0..items.len() { keys.push(Value.Int((i + 1).to_i64())) }
+            let _ = override_cmp_guard(make_set(m, keys.clone()), make_set(m, dom.clone()))?
+            let same_dom = value_eq(m, make_set(m, keys), make_set(m, dom))
+            let ok = same_dom
+            for x in items {
+                match member_in_expr_depth(m, x, cod_e, env, depth + 1)? {
+                    .Some(Value.Bool(v)) => if !v { ok = false },
+                    .Some(_) => return .None,
+                    .None => return .None,
+                }
+                if !ok { break }
+            }
+            .Some(Value.Bool(ok))
+        },
+        Value.ConstFunc(d, v) => {
+            let ok = value_eq(m, d, make_set(m, dom))
+            if !ok { return .Some(Value.Bool(false)) }
+            match member_in_expr_depth(m, v, cod_e, env, depth + 1)? {
+                .Some(Value.Bool(b)) => .Some(Value.Bool(b)),
+                _ => .None,
+            }
+        },
+        Value.LazyFunc(_, _, _, _, _, _) | Value.Thunk(_) => .None,
+        _ => .Some(Value.Bool(false)),
+    }
+}
+
 priv fn member_in_expr_depth(m: view Module, needle: view Value, right: view Expr, env: view Env, depth: u64) -> Option<Value> fails { EvalError } {
     if depth > 8 {
         return .None
@@ -5657,9 +5712,12 @@ priv fn member_in_expr_depth(m: view Module, needle: view Value, right: view Exp
             }
         },
         Expr.FuncSet(dom_e, cod_e) => {
-            match set_expr_value_fast(m, env, right, depth)? {
-                .Some((fv, _)) => .Some(Value.Bool(set_member(m, needle, fv)?)),
-                .None => .None,
+            match k_member_funcset_expr(m, needle, dom_e, cod_e, env, depth + 1)? {
+                .Some(v) => .Some(v),
+                .None => match set_expr_value_fast(m, env, right, depth)? {
+                    .Some((fv, _)) => .Some(Value.Bool(set_member(m, needle, fv)?)),
+                    .None => .None,
+                },
             }
         },
         Expr.SetFilter(binders, body) => {
@@ -5792,8 +5850,79 @@ priv fn member_in_expr_depth(m: view Module, needle: view Value, right: view Exp
                     },
                     _ => .Some(Value.Bool(false)),
                 }
+            } else if nm == "Seq" && args.len() == 1 {
+                match needle {
+                    Value.Seq(items) | Value.Tuple(items) => {
+                        let ok = true
+                        for x in items {
+                            match member_in_expr_depth(m, x, args[0], env, depth + 1)? {
+                                .Some(Value.Bool(inside)) => if !inside { ok = false },
+                                .Some(_) => return .None,
+                                .None => return .None,
+                            }
+                            if !ok { break }
+                        }
+                        .Some(Value.Bool(ok))
+                    },
+                    Value.Func(pairs) => match func_seq_values(pairs) {
+                        .Some(items) => {
+                            let ok = true
+                            for x in items {
+                                match member_in_expr_depth(m, x, args[0], env, depth + 1)? {
+                                    .Some(Value.Bool(inside)) => if !inside { ok = false },
+                                    .Some(_) => return .None,
+                                    .None => return .None,
+                                }
+                                if !ok { break }
+                            }
+                            .Some(Value.Bool(ok))
+                        },
+                        .None => .Some(Value.Bool(false)),
+                    },
+                    Value.ConstFunc(d, v) => match d {
+                        Value.Set(keys) => {
+                            let is_prefix = true
+                            for i in 0..keys.len() {
+                                match keys[i] {
+                                    Value.Int(k) => if k != (i + 1).to_i64() { is_prefix = false },
+                                    _ => { is_prefix = false },
+                                }
+                            }
+                            if !is_prefix {
+                                .Some(Value.Bool(false))
+                            } else if keys.len() == 0 {
+                                .Some(Value.Bool(true))
+                            } else {
+                                match member_in_expr_depth(m, v, args[0], env, depth + 1)? {
+                                    .Some(Value.Bool(inside)) => .Some(Value.Bool(inside)),
+                                    _ => .None,
+                                }
+                            }
+                        },
+                        _ => .Some(Value.Bool(false)),
+                    },
+                    Value.LazyFunc(_, _, _, _, _, _) | Value.Thunk(_) => .None,
+                    _ => .Some(Value.Bool(false)),
+                }
             } else {
                 .None
+            }
+        },
+        Expr.If(c, t, f) => {
+            let cond: Option<bool> = match fast_bool_view(m, env, c) {
+                .Some(b) => .Some(b),
+                .None => try {
+                    let o = eval_single(m, c, env.to_owned())?
+                    match vref_view(o.value) {
+                        Value.Bool(b) => .Some(b),
+                        _ => .None,
+                    }
+                } catch { EvalError { .. } => .None },
+            }
+            match cond {
+                .Some(true) => member_in_expr_depth(m, needle, t, env, depth + 1)?,
+                .Some(false) => member_in_expr_depth(m, needle, f, env, depth + 1)?,
+                .None => .None,
             }
         },
         Expr.Binary(BinOp.Union, l, r) => {
@@ -9747,20 +9876,32 @@ priv fn eval_op_call(m: view Module, name: str, args: view Vec<Expr>, move env: 
             return eval_expr(m, body, move env)?
         }
         if name == "__JUNC_AND__" && args.len() >= 1 {
-            if args.len() == 1 {
-                return eval_expr(m, args[0], move env)?
-            }
-            let acc = args[0].clone()
+            let lefts = eval_expr(m, args[0], move env)?
             let i = 1
             while i < args.len() {
-                acc = Expr.Binary(BinOp.And, acc, args[i].clone())
+                lefts = eval_and_multi(m, args[i], move lefts)?
                 i += 1
             }
-            return eval_expr(m, acc, move env)?
+            return lefts
         }
         if name == "__JUNC_OR__" && args.len() >= 1 {
             if args.len() == 1 {
                 return eval_expr(m, args[0], move env)?
+            }
+            if m.vars.len() > 0 && env_vars_count(env) >= m.vars.len() {
+                let has_next = env_any_next(env)
+                let saved_next: Vec<VarSlot> = if has_next { env.next.clone() } else { [] }
+                let saved_next_extra: Vec<(str, Value)> = if has_next { env.next_extra.clone() } else { [] }
+                let sl = env.locals.len()
+                let so = env.oplocals.len()
+                let sa = env.aliases.len()
+                let lefts = eval_expr(m, args[0], move env)?
+                let i = 1
+                while i < args.len() {
+                    lefts = eval_or_fast_multi(m, args[i], move lefts, saved_next.clone(), saved_next_extra.clone(), has_next, sl, so, sa)?
+                    i += 1
+                }
+                return lefts
             }
             let acc = args[0].clone()
             let i = 1

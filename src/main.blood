@@ -2233,6 +2233,67 @@ priv fn with_counts(message: str, base: CheckResult) -> CheckResult {
     }
 }
 
+priv fn prefix_graph_for_error(g: view StateGraph, k: u64) -> StateGraph {
+    let n = if k < g.states.len() { k } else { g.states.len() }
+    let states: Vec<State> = []
+    for i in 0..n { states.push(g.states[i].clone()) }
+    let edges: Vec<Vec<u64>> = []
+    let edge_states: Vec<Vec<State>> = []
+    for i in 0..n {
+        let row: Vec<u64> = []
+        let esrow: Vec<State> = []
+        if i < g.edges.len() {
+            let has_es = i < g.edge_states.len() && g.edge_states[i].len() == g.edges[i].len()
+            for j in 0..g.edges[i].len() {
+                let t = g.edges[i][j]
+                if t < n {
+                    row.push(t)
+                    if has_es { esrow.push(g.edge_states[i][j].clone()) }
+                }
+            }
+        }
+        edges.push(row)
+        edge_states.push(esrow)
+    }
+    let inits: Vec<u64> = []
+    for i in g.inits.clone() { if i < n { inits.push(i) } }
+    let reps: Vec<State> = []
+    for i in 0..g.reps.len() { if i < n { reps.push(g.reps[i].clone()) } }
+    let real_self: Vec<bool> = []
+    for i in 0..g.real_self.len() { if i < n { real_self.push(g.real_self[i]) } }
+    StateGraph {
+        states,
+        edges,
+        inits,
+        limit_hit: false,
+        generated: n,
+        edge_states,
+        reps,
+        real_self,
+        view_merged: g.view_merged,
+        sym_used: g.sym_used,
+    }
+}
+
+priv fn property_error_prefix_count(m: Module, g: view StateGraph, props: Vec<(str, Expr)>, fairness: Vec<FairnessObligation>, plimit: u64, workers: u64, want: str) -> u64 needs { std.tasks.Tasks } {
+    let n = g.states.len()
+    if n <= 1 || n > 256 { return 0 }
+    let lo: u64 = if g.inits.len() > 1 { g.inits.len() } else { 1 }
+    let hi: u64 = n
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let pg = prefix_graph_for_error(g, mid)
+        let errored = false
+        try {
+            let _r = check_temporal_properties(m.clone(), pg, props.clone(), fairness.clone(), plimit, workers)?
+        } catch {
+            EvalError { message } => if message == want { errored = true },
+        }
+        if errored { hi = mid } else { lo = mid + 1 }
+    }
+    lo
+}
+
 priv fn spec_uses_tlc_registers(spec_text: str) -> bool {
     spec_text.contains("TLCGet") || spec_text.contains("TLCSet")
 }
@@ -5683,9 +5744,14 @@ priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs
                                             .None => 200000u64,
                                         }
                                         let lr_opt: Option<CheckResult> = try {
-                                            .Some(check_temporal_properties(module.clone(), graph, props, fairness, plimit, opts.workers)?)
+                                            .Some(check_temporal_properties(module.clone(), graph.clone(), props.clone(), fairness.clone(), plimit, opts.workers)?)
                                         } catch {
-                                            EvalError { message } => if base.status is .Deadlock { .None } else { .Some(with_counts(message.clone(), base.clone())) },
+                                            EvalError { message } => if base.status is .Deadlock { .None } else {
+                                                let k = property_error_prefix_count(module.clone(), graph, props.clone(), fairness.clone(), plimit, opts.workers, message.clone())
+                                                let r = with_counts(message.clone(), base.clone())
+                                                if k > 0 { r.generated = k; r.distinct = k }
+                                                .Some(r)
+                                            },
                                         }
                                         match lr_opt {
                                             .Some(lr) => {
@@ -5750,9 +5816,14 @@ priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs
                                             .None => 200000u64,
                                         }
                                         let lr_opt: Option<CheckResult> = try {
-                                            .Some(check_temporal_properties(module.clone(), graph, props, fairness, plimit, opts.workers)?)
+                                            .Some(check_temporal_properties(module.clone(), graph.clone(), props.clone(), fairness.clone(), plimit, opts.workers)?)
                                         } catch {
-                                            EvalError { message } => if base.status is .Deadlock { .None } else { .Some(with_counts(message.clone(), base.clone())) },
+                                            EvalError { message } => if base.status is .Deadlock { .None } else {
+                                                let k = property_error_prefix_count(module.clone(), graph, props.clone(), fairness.clone(), plimit, opts.workers, message.clone())
+                                                let r = with_counts(message.clone(), base.clone())
+                                                if k > 0 { r.generated = k; r.distinct = k }
+                                                .Some(r)
+                                            },
                                         }
                                         match lr_opt {
                                             .Some(lr) => {
