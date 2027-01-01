@@ -3147,6 +3147,14 @@ def wave78_unused_multi_binder_quantifier_hoist():
 
 
 @case
+def wave79_value_quantifier_unused_binder_hoist():
+    r, d = check_counts(SPEC_DIR / 'Wave79ValueQuantHoist.tla',
+                        {'status': 'deadlock', 'generated': 3, 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'Wave79ValueQuantHoist.cfg')])
+    assert r.returncode == 11, (r.returncode, d)
+
+
+@case
 def wave19_binding_and_operator_resolution():
     r, d = check_counts(SPEC_DIR / 'Wave19WfFalse.tla',
                         {'status': 'ok', 'generated': 3, 'distinct': 2},

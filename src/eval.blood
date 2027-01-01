@@ -16763,6 +16763,52 @@ priv fn eval_value_quant_rec(m: view Module, kind: QuantKind, binders: view Vec<
 
 priv fn eval_value_quant(m: view Module, kind: QuantKind, binders: view Vec<Binder>, idx: u64, body: view Expr, mut cur: Env) -> Value fails { EvalError, NotPure } {
     let entry_locals = cur.locals.len()
+    if idx == 0 && binders.len() > 1 {
+        let kept: Vec<Binder> = []
+        let dropped = false
+        let cur2 = cur.clone()
+        for bi in 0..binders.len() {
+            let b = binders[bi]
+            let simple = !b.name.contains(",")
+            let used = expr_uses_name(body, b.name.clone())
+            if !used {
+                for j in 0..binders.len() {
+                    if j != bi && expr_uses_name(binders[j].domain, b.name.clone()) {
+                        used = true
+                    }
+                }
+            }
+            if simple && !used {
+                let domv = eval_value_walk(m, b.domain, mut cur2)?
+                match enumerable_set(m, domv)? {
+                    .Some(xs) => {
+                        if xs.len() == 0 {
+                            cur.locals.truncate(entry_locals)
+                            return Value.Bool(kind is .Forall)
+                        }
+                        dropped = true
+                    },
+                    .None => kept.push(b.clone()),
+                }
+            } else {
+                kept.push(b.clone())
+            }
+        }
+        if dropped {
+            cur.locals.truncate(entry_locals)
+            if kept.len() == 0 {
+                let out = match fast_bool_view(m, cur, body) {
+                    .Some(b) => Value.Bool(b),
+                    .None => eval_value_walk(m, body, mut cur)?,
+                }
+                cur.locals.truncate(entry_locals)
+                return out
+            }
+            let out = eval_value_quant(m, kind, kept, idx, body, mut cur)?
+            cur.locals.truncate(entry_locals)
+            return out
+        }
+    }
     let out = if idx == 0 && quant_binders_independent(binders) {
         let all_items: Vec<Vec<Value>> = []
         for bi in 0..binders.len() {
