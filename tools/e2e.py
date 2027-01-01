@@ -3840,3 +3840,11 @@ def wave37_compiled_action_plans():
                         {'status': 'ok', 'generated': 11, 'distinct': 6},
                         ['--cfg', str(SPEC_DIR / 'Wave37CompiledAction.cfg')])
     assert r.returncode == 0, (r.returncode, d)
+
+
+@case
+def case_arms_end_at_the_enclosing_conjunction():
+    r, d = check_counts(SPEC_DIR / 'CaseConjunction.tla',
+                        {'status': 'ok', 'generated': 4, 'distinct': 4, 'depth': 4},
+                        ['--cfg', str(SPEC_DIR / 'CaseConjunction.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
