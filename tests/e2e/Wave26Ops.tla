@@ -5,7 +5,7 @@ T == [i \in 1..3 |-> i]
 Init == x = 0
 Next == x' = (x + 1) % 3
 Spec == Init /\ [][Next]_x
-Inv == /\ ~(CASE FALSE -> TRUE)
+Inv == /\ ~(CASE FALSE -> TRUE [] OTHER -> FALSE)
        /\ Restrict(<<1>>, {}) = <<>>
        /\ ~AssertError("anything", 1 + 1)
        /\ LET p == T IN p[x + 1] = x + 1

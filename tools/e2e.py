@@ -3971,6 +3971,14 @@ def wave131_init_error_counts():
 
 
 @case
+def wave132_case_no_match():
+    r, d = json_case(SPEC_DIR / 'Wave132CaseNoMatch.tla',
+                     ['--cfg', str(SPEC_DIR / 'Wave132CaseNoMatch.cfg')])
+    assert r.returncode == 75, (r.returncode, d)
+    assert 'CASE expression' in d.get('message', ''), d
+
+
+@case
 def wave126_stdlib_semantics_correctness():
     for name, counts in [
         ('Wave126AssumeSelectors', {'status': 'ok', 'generated': 2, 'distinct': 1}),

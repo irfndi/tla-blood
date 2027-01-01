@@ -6002,7 +6002,7 @@ priv fn eval_case(m: view Module, arms: view Vec<(Expr, Expr)>, default: view Op
     }
     match default {
         .Some(e) => eval_expr(m, e, cur)?,
-        .None => outcome(Value.Bool(false), cur),
+        .None => fail EvalError { message: "Attempted to evaluate a CASE expression in which none of the conditions were true." },
     }
 }
 
@@ -23669,6 +23669,21 @@ fn eval_action_sub(m: view Module, inner: view Expr, sub_expr: view Expr, move e
     }
 }
 
+priv fn subscript_unchanged_known(m: view Module, env: Env, subscript: Vec<str>) -> bool {
+    if subscript.len() == 0 { return false }
+    for n in subscript {
+        let real = canonical_name(env, n.clone())
+        match env_var_get(m, env, real.clone()) {
+            .Some(cv) => match env_next_get(m, env.clone(), real) {
+                .Some(nv) => if !value_eq(m, nv, cv) { return false },
+                .None => return false,
+            },
+            .None => return false,
+        }
+    }
+    true
+}
+
 fn eval_action_op(m: view Module, inner: view Expr, subscript: view Vec<str>, move env: Env) -> Vec<Outcome> fails { EvalError } {
     let act: Expr = match inner {
         Expr.Tuple(items) => {
@@ -23701,6 +23716,9 @@ fn eval_action_op(m: view Module, inner: view Expr, subscript: view Vec<str>, mo
     let same = subscript_explicitly_unchanged(m, env, real_sub.clone())
     if same {
         return outcome(Value.Bool(!angle), move env)
+    }
+    if angle && subscript_unchanged_known(m, env.clone(), real_sub.clone()) {
+        return outcome(Value.Bool(false), move env)
     }
     let outs = eval_expr(m, act, env.clone())?
     let result: Vec<Outcome> = []
