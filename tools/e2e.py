@@ -1552,6 +1552,8 @@ def temporal_soundness_regressions():
     assert r.returncode == 0, d
     r, d = check_counts(SPEC_DIR / 'InstanceSelfPrimeMapping.tla', {'status': 'ok', 'generated': 3, 'distinct': 3})
     assert r.returncode == 0, d
+    r, d = check_counts(SPEC_DIR / 'NestedInstancePrime.tla', {'status': 'ok', 'generated': 2, 'distinct': 2})
+    assert r.returncode == 0, d
     r, d = check_counts(SPEC_DIR / 'TemporalQuantifier.tla', {'status': 'liveness', 'name': 'Prop', 'generated': 3, 'distinct': 2})
     assert r.returncode == 13, (r.returncode, d)
     r, d = check_counts(SPEC_DIR / 'TemporalSpecConjunct.tla', {'status': 'ok', 'generated': 3, 'distinct': 2})
