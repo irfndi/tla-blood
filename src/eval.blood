@@ -5651,6 +5651,8 @@ priv fn member_funcset_values(m: view Module, needle: view Value, dom: view Vec<
                     if !found { same_dom = false; break }
                 }
             }
+            if !same_dom { return .None }
+            if pairs.len() == 0 && atom.len() == 0 { return .None }
             let ok = true
             if atom.len() > 0 {
                 for p in pairs {
@@ -5666,7 +5668,7 @@ priv fn member_funcset_values(m: view Module, needle: view Value, dom: view Vec<
                     if !ok { break }
                 }
             }
-            .Some(Value.Bool(same_dom && ok))
+            .Some(Value.Bool(ok))
         },
         Value.Seq(items) | Value.Tuple(items) => {
             let same_dom = items.len() == dom.len()
@@ -5680,7 +5682,9 @@ priv fn member_funcset_values(m: view Module, needle: view Value, dom: view Vec<
                     if !found { same_dom = false; break }
                 }
             }
-            let ok = same_dom
+            if !same_dom { return .None }
+            if items.len() == 0 && atom.len() == 0 { return .None }
+            let ok = true
             if atom.len() > 0 {
                 for x in items {
                     if !atom_member_of(m, x, atom) { ok = false; break }
@@ -5699,14 +5703,14 @@ priv fn member_funcset_values(m: view Module, needle: view Value, dom: view Vec<
         },
         Value.ConstFunc(d, v) => {
             let ok = value_eq(m, d, make_set(m, dom.to_owned()))
-            if !ok { return .Some(Value.Bool(false)) }
+            if !ok { return .None }
             match member_in_expr_depth(m, v, cod_e, env, depth + 1)? {
                 .Some(Value.Bool(b)) => .Some(Value.Bool(b)),
                 _ => .None,
             }
         },
         Value.LazyFunc(_, _, _, _, _, _) | Value.Thunk(_) => .None,
-        _ => .Some(Value.Bool(false)),
+        _ => .None,
     }
 }
 
@@ -5781,29 +5785,7 @@ priv fn member_in_expr_depth(m: view Module, needle: view Value, right: view Exp
                 },
             }
         },
-        Expr.SetFilter(binders, body) => {
-            if binders.len() != 1 || binders[0].name.contains(",") {
-                return .None
-            }
-            let b = binders[0]
-            let dom_v = match member_in_expr_depth(m, needle, b.domain, env, depth + 1)? {
-                .Some(v) => v,
-                .None => return .None,
-            }
-            match dom_v {
-                Value.Bool(false) => .Some(Value.Bool(false)),
-                Value.Bool(true) => {
-                    let e2 = env.to_owned()
-                    e2.locals.push((b.name.clone(), needle.to_owned()))
-                    let o = eval_single(m, body, e2)?
-                    match vref_view(o.value) {
-                        Value.Bool(inside) => .Some(Value.Bool(inside)),
-                        _ => fail EvalError { message: "set filter body must be a boolean" },
-                    }
-                },
-                _ => .None,
-            }
-        },
+        Expr.SetFilter(_, _) => .None,
         Expr.SetEnum(items) => {
             if !value_has_lazy(needle) && !is_set_like_v(needle) {
                 let hit = false
@@ -5873,13 +5855,13 @@ priv fn member_in_expr_depth(m: view Module, needle: view Value, right: view Exp
         Expr.RecordSet(fields) => match needle {
             Value.Rec(fs) => {
                 if fs.len() != fields.len() {
-                    return .Some(Value.Bool(false))
+                    return .None
                 }
                 let ok = true
                 for f in fields {
                     let fv = match rec_lookup_view(m, fs, f.0) {
                         .Some(v) => v,
-                        .None => return .Some(Value.Bool(false)),
+                        .None => return .None,
                     }
                     let sub = match fv {
                         Value.LazyFunc(_, _, _, _, _, _) | Value.Thunk(_) => {
@@ -5895,25 +5877,27 @@ priv fn member_in_expr_depth(m: view Module, needle: view Value, right: view Exp
                 }
                 .Some(Value.Bool(ok))
             },
-            _ => .Some(Value.Bool(false)),
+            _ => .None,
         },
         Expr.OpCall(nm, args) => {
             if nm == "SUBSET" && args.len() == 1 {
                 match needle {
                     Value.Set(items) => {
+                        if items.len() == 0 { return .None }
                         for x in items {
                             match member_in_expr_depth(m, x, args[0], env, depth + 1)? {
-                                .Some(Value.Bool(inside)) => if !inside { return .Some(Value.Bool(false)) },
+                                .Some(Value.Bool(inside)) => if !inside { return .None },
                                 _ => return .None,
                             }
                         }
                         .Some(Value.Bool(true))
                     },
-                    _ => .Some(Value.Bool(false)),
+                    _ => .None,
                 }
             } else if nm == "Seq" && args.len() == 1 {
                 match needle {
                     Value.Seq(items) | Value.Tuple(items) => {
+                        if items.len() == 0 { return .None }
                         let ok = true
                         for x in items {
                             match member_in_expr_depth(m, x, args[0], env, depth + 1)? {
