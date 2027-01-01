@@ -17,6 +17,10 @@ extern service Rlimit {
     fn setrlimit(resource: i32, mut rl: RLimit) -> i32 = "setrlimit";
 }
 
+extern service Malloc {
+    fn mallopt(param: i32, value: i32) -> i32 = "mallopt";
+}
+
 fn raise_stack_limit() needs { Rlimit } {
     let rl = RLimit { cur: 0, max: 0 }
     if Rlimit.getrlimit(3, mut rl) == 0 {
@@ -37,6 +41,15 @@ fn address_space_limited() -> bool needs { Rlimit } {
         if rl.cur != 18446744073709551615u64 && rl.cur < 1610612736u64 { return true }
     }
     false
+}
+
+/// Under a tight RLIMIT_AS, keep glibc from reserving a 64 MiB malloc arena
+/// per worker thread: each arena counts against the address-space cap and
+/// pushes 4-worker runs over 700 MB.
+fn cap_malloc_arenas() needs { Rlimit, Malloc } {
+    if address_space_limited() {
+        let _ = Malloc.mallopt(-8, 1)
+    }
 }
 
 const TOOL_VERSION: str = "0.3.0"
@@ -4920,15 +4933,18 @@ priv fn write_sim_files(m: Module, traces: Vec<Vec<State>>, prefix: str, aril: u
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
     provide { Rlimit } {
         raise_stack_limit()
-        provide { SysCall } {
-            provide { std.mem.Arena, std.tasks.PoolTasks } {
-                run_cli()
+        provide { Malloc } {
+            provide { SysCall } {
+                provide { std.mem.Arena, std.tasks.PoolTasks } {
+                    run_cli()
+                }
             }
         }
     }
 }
 
-priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, SysCall, std.mem.Arena, std.tasks.Tasks, Rlimit } {
+priv fn run_cli() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, std.sys.Clock, SysCall, Malloc, std.mem.Arena, std.tasks.Tasks, Rlimit } {
+    cap_malloc_arenas()
     run_cli_args(std.os.args())
 }
 
