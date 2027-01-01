@@ -310,10 +310,10 @@ priv fn parse_unary_inner(mut p: Parser) -> Expr fails { SyntaxError } {
             // Leading bullet in a multi-line conjunction/disjunction: `== /\ a /\ b`.
             p.advance()
             let is_and = t.text == "/\\"
+            let junc_name = if is_and { "__JUNC_AND__".clone() } else { "__JUNC_OR__".clone() }
             let first_item = parse_bullet_item(mut p, t.col, if is_and { 40 } else { 30 })?
-            let mut_first: Vec<Expr> = []
-            mut_first.push(first_item)
-            let result = Expr.OpCall(if is_and { "__JUNC_AND__".clone() } else { "__JUNC_OR__".clone() }, mut_first)
+            let items: Vec<Expr> = []
+            items.push(first_item)
             loop {
                 let nt = p.peek()
                 let same_junc = nt.kind is .Symbol && (nt.text == "/\\" || nt.text == "\\/") && is_line_bullet(p, nt.clone()) && (nt.col == t.col || (nt.col < t.col && !bullet_stops(p, nt.clone())))
@@ -321,13 +321,9 @@ priv fn parse_unary_inner(mut p: Parser) -> Expr fails { SyntaxError } {
                     p.advance()
                     let nand = nt.text == "/\\"
                     let item = parse_bullet_item(mut p, nt.col, if nand { 40 } else { 30 })?
-                    if nand {
-                        result = Expr.OpCall("__JUNC_AND__", [result, item])
-                    } else {
-                        result = Expr.OpCall("__JUNC_OR__", [result, item])
-                    }
+                    items.push(item)
                 } else {
-                    break result
+                    break Expr.OpCall(junc_name.clone(), items.clone())
                 }
             }
         }
@@ -2035,21 +2031,12 @@ priv fn junc_to_binary(e: view Expr) -> Expr {
     match e {
         Expr.OpCall(n, a) => {
             if n == "__JUNC_AND__" || n == "__JUNC_OR__" {
-                let is_and = n == "__JUNC_AND__"
-                let items: Vec<Expr> = []
-                for x in a { items.push(junc_to_binary(x.clone())) }
-                if items.len() == 0 { Expr.Bool(is_and) }
-                else if items.len() == 1 { Expr.OpCall(n.clone(), items) }
-                else {
-                    let acc = items[0].clone()
-                    let k = 1
-                    while k < items.len() {
-                        if is_and { acc = Expr.Binary(BinOp.And, acc, items[k].clone()) }
-                        else { acc = Expr.Binary(BinOp.Or, acc, items[k].clone()) }
-                        k += 1
-                    }
-                    acc
+                if a.len() == 0 {
+                    return Expr.Bool(n == "__JUNC_AND__")
                 }
+                let out: Vec<Expr> = []
+                for x in a { out.push(junc_to_binary(x.clone())) }
+                Expr.OpCall(n.clone(), out)
             } else {
                 let out: Vec<Expr> = []
                 for x in a { out.push(junc_to_binary(x.clone())) }
