@@ -34,8 +34,10 @@ def build():
             blood = str(candidate)
     if blood is None:
         raise SystemExit('blood toolchain not found on PATH; install from https://blood-lang.org')
+    env = dict(os.environ)
+    env.setdefault('BLOOD_CC', str(ROOT / 'scripts' / 'blood-cc.sh'))
     r = subprocess.run([blood, 'build', 'tla_blood.main', '-o', str(BINARY)], cwd=ROOT,
-                       capture_output=True, text=True)
+                       capture_output=True, text=True, env=env)
     if r.returncode != 0:
         print(r.stdout)
         print(r.stderr)
