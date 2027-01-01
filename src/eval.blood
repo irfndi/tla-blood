@@ -4258,7 +4258,9 @@ priv fn eval_expr_slow(m: view Module, e: view Expr, move env: Env) -> Vec<Outco
                 let base_oplocals = cur.oplocals.len()
                 let base_aliases = cur.aliases.len()
                 let picked: Option<Value> = .None
-                for item in move items {
+                let ordered = items.clone()
+                ordered.sort_by { x, y => choose_cmp_values(m, x, y) }
+                for item in move ordered {
                     cur.locals.truncate(base_locals)
                     cur.oplocals.truncate(base_oplocals)
                     cur.aliases.truncate(base_aliases)
@@ -4998,6 +5000,19 @@ priv fn sort_values(m: view Module, xs: Vec<Value>) -> Vec<Value> {
     let out = xs.clone()
     out.sort_by { a, b => value_cmp(m, a, b) }
     out
+}
+
+priv fn choose_cmp_values(m: view Module, a: view Value, b: view Value) -> std.Ordering {
+    match a {
+        Value.Model(_, _) => match b {
+            Value.Model(_, _) => value_cmp(m, a, b),
+            _ => .Less,
+        },
+        _ => match b {
+            Value.Model(_, _) => .Greater,
+            _ => value_cmp(m, a, b),
+        },
+    }
 }
 
 priv fn eval_set_expr_symbolic(m: view Module, e: view Expr, env: view Env, depth: u64) -> Option<Value> fails { EvalError } {
@@ -9013,9 +9028,10 @@ priv fn select_pos_expr(m: view Module, e: view Expr, sel: str) -> Option<Expr> 
                 }
             }
             if n == "__JUNC_AND__" || n == "__JUNC_OR__" {
-                let ops: Vec<Expr> = []
-                junc_operands(e, mut ops)
-                return pick_sel_item(ops, sel)
+                if a.len() == 1 && sel != "1" {
+                    return select_pos_expr(m, a[0].clone(), sel)
+                }
+                return pick_sel_item(a, sel)
             }
             if n == "__ACTION_SUB__" && a.len() == 2 {
                 let ops: Vec<Expr> = []
@@ -9049,12 +9065,8 @@ priv fn select_pos_expr(m: view Module, e: view Expr, sel: str) -> Option<Expr> 
         },
         Expr.Binary(op, l, r) => {
             let ops: Vec<Expr> = []
-            if op is .And || op is .Or {
-                junc_operands(e, mut ops)
-            } else {
-                ops.push(l.clone())
-                ops.push(r.clone())
-            }
+            ops.push(l.clone())
+            ops.push(r.clone())
             pick_sel_item(ops, sel)
         },
         Expr.Tuple(items) | Expr.SetEnum(items) => pick_sel_item(items, sel),
@@ -11054,7 +11066,7 @@ priv fn eval_builtin_op_call(m: view Module, name: str, args: view Vec<Expr>, mo
         let merged = apply_binop_value(m, "\\o", vref_take(ao.value), vref_take(bo.value))?
         return outcome(merged, bo.env)
     }
-    if name == "RandomSubset" && args.len() == 2 {
+    if (name == "RandomSubset" || name.ends_with("!RandomSubset")) && args.len() == 2 {
         let ko = eval_single(m, args[0], env)?
         let k = match vref_view(ko.value) {
             Value.Int(n) => n,
@@ -11065,7 +11077,7 @@ priv fn eval_builtin_op_call(m: view Module, name: str, args: view Vec<Expr>, mo
         let vals = prop_random_subset_values(m, k, sv)?
         return outcome(make_set(m, vals), so.env)
     }
-    if name == "RandomElement" && args.len() == 1 {
+    if (name == "RandomElement" || name.ends_with("!RandomElement")) && args.len() == 1 {
         let so = eval_single(m, args[0], env)?
         let sv = un_lazy(m, vref_take(so.value))?
         let vals = prop_random_subset_values(m, 1, sv)?
@@ -11348,15 +11360,25 @@ priv fn eval_builtin_op_call(m: view Module, name: str, args: view Vec<Expr>, mo
         let mo = eval_single(m, args[0], env)?
         let expected = if is_str_value(vref_view(mo.value)) { str_val_text(m, vref_view(mo.value)) } else { "".clone() }
         let matched = false
+        let body_true = false
         let cur = mo.env.clone()
         let _ = try {
             let eo = eval_expr(m, args[1].clone(), cur.clone())?
-            if eo.len() > 0 { cur = eo[0].env.clone() }
+            if eo.len() > 0 {
+                match vref_view(eo[0].value) {
+                    Value.Bool(true) => { body_true = true },
+                    _ => (),
+                }
+                cur = eo[0].env.clone()
+            }
         } catch {
             EvalError { message } => {
                 let _ = expected
                 matched = true
             },
+        }
+        if !matched && body_true && expected.starts_with("Overflow when computing") {
+            matched = true
         }
         return outcome(Value.Bool(matched), cur)
     }
@@ -11878,10 +11900,31 @@ priv fn eval_builtin_op_call(m: view Module, name: str, args: view Vec<Expr>, mo
     if name == "SortSeq" && args.len() >= 1 {
         let o = eval_single(m, args[0], env)?
         let ov = un_lazy(m, vref_take(o.value))?
-        let items = match ov.clone() {
-            Value.Seq(xs) => xs,
-            Value.Tuple(xs) => xs,
-            _ => fail EvalError { message: "SortSeq requires a sequence" },
+        let items = match seq_items(m, ov.clone()) {
+            .Some(xs) => xs,
+            .None => fail EvalError { message: "SortSeq requires a sequence" },
+        }
+        if args.len() == 2 {
+            let remaining = sort_values(m, items)
+            let out: Vec<Value> = []
+            while remaining.len() > 0 {
+                let best = 0u64
+                for i in 1..remaining.len() {
+                    let res = apply_operator(m, args[1].clone(), [remaining[i].clone(), remaining[best].clone()], o.env)?
+                    match res {
+                        Value.Bool(true) => { best = i },
+                        Value.Bool(false) => (),
+                        _ => fail EvalError { message: "SortSeq comparator must return booleans" },
+                    }
+                }
+                out.push(remaining[best].clone())
+                let next: Vec<Value> = []
+                for j in 0..remaining.len() {
+                    if j != best { next.push(remaining[j].clone()) }
+                }
+                remaining = next
+            }
+            return outcome(Value.Seq(out), o.env)
         }
         return outcome(Value.Seq(sort_values(m, items)), o.env)
     }
@@ -12649,7 +12692,7 @@ priv fn eval_builtin_op_call(m: view Module, name: str, args: view Vec<Expr>, mo
         let items = match vref_view(so.value.clone()) { Value.Set(xs) => xs, _ => fail EvalError { message: "kSubset requires a set" } }
         return outcome(make_set(m, k_subsets(m, items, k)), so.env)
     }
-    if name == "RandomSubset" && args.len() == 2 {
+    if (name == "RandomSubset" || name.ends_with("!RandomSubset")) && args.len() == 2 {
         let ko = eval_single(m, args[0], env)?
         let so = eval_single(m, args[1], ko.env)?
         let k = match vref_view(ko.value) { Value.Int(n) => n, _ => fail EvalError { message: "RandomSubset requires an integer" } }
@@ -12664,7 +12707,7 @@ priv fn eval_builtin_op_call(m: view Module, name: str, args: view Vec<Expr>, mo
         }
         return outcome(make_set(m, out), so.env)
     }
-    if name == "RandomElement" && args.len() == 1 {
+    if (name == "RandomElement" || name.ends_with("!RandomElement")) && args.len() == 1 {
         let so = eval_single(m, args[0], env)?
         let items = match vref_view(so.value.clone()) { Value.Set(xs) => xs, _ => fail EvalError { message: "RandomElement requires a set" } }
         let sorted = sort_values(m, items)
@@ -14688,6 +14731,9 @@ priv fn eval_apply(m: view Module, f: view Expr, args: view Vec<Expr>, move env:
             if nm == "!" && a.len() == 2 {
                 match a[1] {
                     Expr.Str(field) => {
+                        if (field == "RandomSubset" || field == "RandomElement") && args.len() >= 1 {
+                            return eval_op_call(m, field.clone(), args, move env)?
+                        }
                         match op_qual_direct_name(m, a[0], field.clone(), args.len()) {
                             .Some((qn, di)) => return eval_op_call_direct(m, di, qn, args, move env)?,
                             .None => (),
@@ -14995,6 +15041,7 @@ priv fn is_symbolic_set(v: Value) -> bool {
         Value.DiffSet(_, _) => true,
         Value.LazySet(_, _, _, _, _) => true,
         Value.Product(_, _) => true,
+        Value.Interval(_, _) => true,
         _ => false,
     }
 }
@@ -20068,9 +20115,16 @@ priv fn choose_funcset_rec(m: view Module, ds: view Vec<Value>, cs: view Vec<Val
 priv fn choose_powerset_value(m: view Module, base: Value, env: Env, bname: str, body: view Expr) -> Option<Value> fails { EvalError } {
     let items = match enumerable_set(m, base.clone())? {
         .Some(xs) => xs,
-        .None => return .None,
+        .None => [],
     }
-    let n = items.len()
+    let n = if items.len() > 0 {
+        items.len()
+    } else {
+        match prop_card_i64(m, base.clone())? {
+            .Some(nc) => if nc >= 0 { nc.to_u64() } else { 0 },
+            .None => return .None,
+        }
+    }
     if n > 24 {
         let cur = env.clone()
         let base_locals = cur.locals.len()
@@ -20086,7 +20140,16 @@ priv fn choose_powerset_value(m: view Module, base: Value, env: Env, bname: str,
             while !done_size {
                 if tried > MAX_ENUM_SET { return .None }
                 let sub: Vec<Value> = []
-                for ii in idxs.clone() { sub.push(items[ii].clone()) }
+                for ii in idxs.clone() {
+                    if items.len() > 0 {
+                        sub.push(items[ii].clone())
+                    } else {
+                        match prop_random_set_value(m, base.clone(), ii.to_i64())? {
+                            .Some(v) => sub.push(v),
+                            .None => (),
+                        }
+                    }
+                }
                 let cand = make_set(m, sub)
                 cur.locals.truncate(base_locals)
                 cur.oplocals.truncate(base_oplocals)

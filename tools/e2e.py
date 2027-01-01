@@ -3829,6 +3829,20 @@ def wave124_recursive_let_memo():
     assert r.returncode == 0, (r.returncode, d)
 
 
+@case
+def wave126_stdlib_semantics_correctness():
+    for name, counts in [
+        ('Wave126AssumeSelectors', {'status': 'ok', 'generated': 2, 'distinct': 1}),
+        ('Wave126RandomSubsetAssume', {'status': 'ok', 'generated': 2, 'distinct': 1}),
+        ('Wave126SortSeqComparator', {'status': 'ok', 'generated': 2, 'distinct': 1}),
+        ('Wave126ShiftR', {'status': 'ok', 'generated': 2, 'distinct': 1}),
+        ('Wave126ChooseOrder', {'status': 'ok', 'generated': 2, 'distinct': 1}),
+    ]:
+        r, d = check_counts(SPEC_DIR / f'{name}.tla', counts,
+                            ['--cfg', str(SPEC_DIR / f'{name}.cfg')])
+        assert r.returncode == 0, (name, r.returncode, d)
+
+
 if __name__ == '__main__':
     sys.exit(main())
 
