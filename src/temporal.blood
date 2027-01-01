@@ -2661,7 +2661,7 @@ fn const_guard_bool(m: Module, e: Expr, ctx: Ctx) -> Option<bool> {
 fn prop_if_initial(m: Module, move e: Expr, env: Env) -> Expr {
     match e.clone() {
         Expr.If(c, a, b) => {
-            if expr_is_temporal(m.clone(), c.clone(), 0) || prop_has_action_exp(m.clone(), c.clone(), 0, []) {
+            if expr_is_temporal(m.clone(), c.clone(), 0) || prop_has_action_exp(m.clone(), c.clone(), 0, []) || expr_mentions_mod_var(m.clone(), c.clone(), 0) {
                 return e.clone()
             }
             let cond: Option<bool> = try {
@@ -2822,10 +2822,12 @@ fn to_ltl(m: Module, move e: Expr, neg: bool, ctx: Ctx, depth: u64) -> LFormula 
             }
         },
         Expr.If(c, a, b) => {
-            match const_guard_bool(m, c.clone(), ctx.clone()) {
-                .Some(true) => return to_ltl(m, a.clone(), neg, ctx, depth + 1)?,
-                .Some(false) => return to_ltl(m, b.clone(), neg, ctx, depth + 1)?,
-                .None => (),
+            if !expr_mentions_mod_var(m.clone(), c.clone(), 0) {
+                match const_guard_bool(m, c.clone(), ctx.clone()) {
+                    .Some(true) => return to_ltl(m, a.clone(), neg, ctx, depth + 1)?,
+                    .Some(false) => return to_ltl(m, b.clone(), neg, ctx, depth + 1)?,
+                    .None => (),
+                }
             }
             let cond_pos = mark_lax_formula(to_ltl(m, c.clone(), false, ctx.clone(), depth + 1)?)
             let cond_neg = mark_lax_formula(to_ltl(m, c.clone(), true, ctx.clone(), depth + 1)?)
@@ -5141,7 +5143,7 @@ pub fn prepare_live_monitor(m: Module, first_state: State, req: LiveReq) -> Live
     let tasks: Vec<LiveTask> = []
     for pair in req.properties.clone() {
         let pname = pair.0.clone()
-        let pexpr = pair.1.clone()
+        let pexpr = prop_simplify_bool(pair.1.clone(), 0)
         let conjs = split_conjuncts(m, pexpr, [], 0)
         let temporal_conjs: Vec<Expr> = []
         for c in conjs.clone() {
@@ -6558,6 +6560,59 @@ priv fn prop_expr_eventually_always(m: Module, e: Expr, depth: u64, vis: Vec<str
     }
 }
 
+priv fn prop_conj_has_liveness(e: Expr, depth: u64) -> bool {
+    if depth > 20 { return false }
+    match e {
+        Expr.Eventually(_) => true,
+        Expr.Binary(BinOp.LeadsTo, _, _) => true,
+        Expr.Always(x) => prop_conj_has_liveness(x, depth + 1),
+        Expr.Binary(_, l, r) => prop_conj_has_liveness(l, depth + 1) || prop_conj_has_liveness(r, depth + 1),
+        Expr.Unary(_, x) => prop_conj_has_liveness(x, depth + 1),
+        Expr.ActionOp(x, _) => prop_conj_has_liveness(x, depth + 1),
+        Expr.OpCall(n, args) => {
+            if n.starts_with("WF_") || n.starts_with("SF_") || n == "__WF_SUB__" || n == "__SF_SUB__" { return true }
+            for a in args { if prop_conj_has_liveness(a.clone(), depth + 1) { return true } }
+            false
+        },
+        Expr.Apply(_, args) => {
+            for a in args { if prop_conj_has_liveness(a.clone(), depth + 1) { return true } }
+            false
+        },
+        Expr.Quant(_, _, body) | Expr.Let(_, body) => prop_conj_has_liveness(body, depth + 1),
+        Expr.If(c, a, b) => prop_conj_has_liveness(c, depth + 1) || prop_conj_has_liveness(a, depth + 1) || prop_conj_has_liveness(b, depth + 1),
+        _ => false,
+    }
+}
+
+priv fn prop_simplify_bool(e: Expr, depth: u64) -> Expr {
+    if depth > 40 { return e.clone() }
+    match e.clone() {
+        Expr.Binary(BinOp.Or, l, r) => {
+            let l2 = prop_simplify_bool(l.clone(), depth + 1)
+            let r2 = prop_simplify_bool(r.clone(), depth + 1)
+            match (l2, r2) {
+                (Expr.Bool(true), _) => Expr.Bool(true),
+                (_, Expr.Bool(true)) => Expr.Bool(true),
+                (Expr.Bool(false), x) => x.clone(),
+                (x, Expr.Bool(false)) => x.clone(),
+                (x, y) => Expr.Binary(BinOp.Or, x.clone(), y.clone()),
+            }
+        },
+        Expr.Binary(BinOp.And, l, r) => {
+            let l2 = prop_simplify_bool(l.clone(), depth + 1)
+            let r2 = prop_simplify_bool(r.clone(), depth + 1)
+            match (l2, r2) {
+                (Expr.Bool(false), _) => Expr.Bool(false),
+                (_, Expr.Bool(false)) => Expr.Bool(false),
+                (Expr.Bool(true), x) => x.clone(),
+                (x, Expr.Bool(true)) => x.clone(),
+                (x, y) => Expr.Binary(BinOp.And, x.clone(), y.clone()),
+            }
+        },
+        _ => e.clone(),
+    }
+}
+
 priv fn prop_pair_name(m: Module, names: view Vec<str>, pname: str, pexpr: Expr, base: str, symmetric: bool) -> str {
     if symmetric && pname.starts_with("prop_") && prop_expr_eventually_always(m, pexpr, 0, []) {
         let neg = "neg_${pname.clone()}"
@@ -6569,17 +6624,28 @@ priv fn prop_pair_name(m: Module, names: view Vec<str>, pname: str, pexpr: Expr,
 }
 
 pub fn split_config_properties(m: Module, spec_text: str, properties: Vec<(str, Expr)>, symmetric: bool) -> SplitParts fails { EvalError } {
+
     let parts = SplitParts { state: [], action: [], temporal: [], local_liveness: [] }
     let prop_names: Vec<str> = []
     for pair in properties.clone() { prop_names.push(pair.0.clone()) }
     for pair in properties {
         let pname = pair.0.clone()
-        let pexpr = pair.1.clone()
+        let pexpr = prop_simplify_bool(pair.1.clone(), 0)
         let selector_loc = if prop_expr_has_selector(pexpr.clone()) { prop_selector_action_location(m.clone(), pexpr.clone()) } else { "" }
         let leaves = if prop_expr_has_selector(pexpr.clone()) {
-            let one: Vec<PropLeaf> = []
-            one.push(PropLeaf { kind: "temporal", expr: pexpr.clone(), src: pexpr.clone(), split: false, inner_op: "", def_name: selector_loc.clone(), whole: false })
-            one
+            let conjs = split_conjuncts(m.clone(), pexpr.clone(), [], 0)
+            if conjs.len() > 1 {
+                let ls: Vec<PropLeaf> = []
+                for c in conjs {
+                    let nm = if prop_conj_has_liveness(c.clone(), 0) { pname.clone() } else { selector_loc.clone() }
+                    ls.push(PropLeaf { kind: "temporal", expr: c.clone(), src: pexpr.clone(), split: false, inner_op: "", def_name: nm, whole: false })
+                }
+                ls
+            } else {
+                let one: Vec<PropLeaf> = []
+                one.push(PropLeaf { kind: "temporal", expr: pexpr.clone(), src: pexpr.clone(), split: false, inner_op: "", def_name: selector_loc.clone(), whole: false })
+                one
+            }
         } else {
             prop_expand_leaf(m.clone(), pexpr.clone(), pexpr.clone(), false, 0, [], "", true)
         }
