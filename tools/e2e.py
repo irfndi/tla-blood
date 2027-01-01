@@ -3837,6 +3837,7 @@ def wave126_stdlib_semantics_correctness():
         ('Wave126SortSeqComparator', {'status': 'ok', 'generated': 2, 'distinct': 1}),
         ('Wave126ShiftR', {'status': 'ok', 'generated': 2, 'distinct': 1}),
         ('Wave126ChooseOrder', {'status': 'ok', 'generated': 2, 'distinct': 1}),
+        ('Wave127Randomization', {'status': 'ok', 'generated': 2, 'distinct': 1}),
     ]:
         r, d = check_counts(SPEC_DIR / f'{name}.tla', counts,
                             ['--cfg', str(SPEC_DIR / f'{name}.cfg')])
