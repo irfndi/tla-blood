@@ -3226,7 +3226,7 @@ priv fn run_compiled_arm_owned(m: view Module, arm: view ActArm, cur: view State
         .Some(vs) => vs,
         .None => return .None,
     }
-    let values: Vec<Value> = Vec.with_capacity(n)
+    let values: Vec<OwnedVal> = Vec.with_capacity(n)
     let reuse: Vec<bool> = Vec.with_capacity(n)
     for i in 0..n {
         let found = false
@@ -3239,14 +3239,17 @@ priv fn run_compiled_arm_owned(m: view Module, arm: view ActArm, cur: view State
         }
         if found {
             if i < cur.ids.len() && state_value_reuse(m, state_value(m, cur, i), newval) {
-                values.push(newval)
+                values.push(OwnedVal.Arena(cur.ids[i]))
                 reuse.push(true)
             } else {
-                values.push(newval)
+                values.push(OwnedVal.Val(newval))
                 reuse.push(false)
             }
+        } else if i < cur.ids.len() {
+            values.push(OwnedVal.Arena(cur.ids[i]))
+            reuse.push(true)
         } else {
-            values.push(state_value(m, cur, i).to_owned())
+            values.push(OwnedVal.Val(state_value(m, cur, i).to_owned()))
             reuse.push(true)
         }
     }
@@ -5686,8 +5689,13 @@ pub fn simulate(m: Module, invariants: Vec<str>, init_name: str, next_name: str,
     })
 }
 
+priv enum OwnedVal {
+    Val(Value)
+    Arena(u32)
+}
+
 priv struct OwnedState {
-    pub values: Vec<Value>
+    pub values: Vec<OwnedVal>
     pub key: str
     pub hash: u64 = 0
     pub vhash: Vec<u64> = []
@@ -5702,54 +5710,67 @@ priv struct OwnedParSucc {
     regs: Vec<(str, Value)> = []
 }
 
-priv fn make_owned_state(m: view Module, move values: Vec<Value>, prev: view Vec<u64>, reuse: view Vec<bool>, prev_tok: view Vec<bool>) -> OwnedState fails { EvalError } {
-    let forced: Vec<Value> = Vec.with_capacity(values.len())
+priv fn make_owned_state(m: view Module, move values: Vec<OwnedVal>, prev: view Vec<u64>, reuse: view Vec<bool>, prev_tok: view Vec<bool>) -> OwnedState fails { EvalError } {
+    let forced: Vec<OwnedVal> = Vec.with_capacity(values.len())
     let vh: Vec<u64> = Vec.with_capacity(values.len())
     let vt: Vec<bool> = Vec.with_capacity(values.len())
     let acc = hmix(7u64, values.len())
     let idx: u64 = 0
-    for v in move values {
+    for ov in move values {
         if idx < prev.len() && idx < reuse.len() && reuse[idx] {
             let h1 = prev[idx]
             acc = hmix(acc, h1)
-            forced.push(v)
+            forced.push(ov)
             vh.push(h1)
             vt.push(idx < prev_tok.len() && prev_tok[idx])
             idx += 1
             continue
         }
-        let top_lazy = match v {
-            Value.LazyFunc(_, _, _, _, _, _) | Value.Thunk(_) => true,
-            _ => false,
-        }
-        if top_lazy {
-            let fvv = force_value(m, move v)?
-            let sc2 = StateScan {}
-            let h2 = scan_state_value(m, fvv, true, mut sc2)
-            if sc2.err.len() > 0 { fail EvalError { message: sc2.err } }
-            acc = hmix(acc, h2)
-            forced.push(fvv)
-            vh.push(h2)
-            vt.push(sc2.has_tok)
-        } else {
-            let sc = StateScan {}
-            let h0 = scan_state_value(m, v, true, mut sc)
-            if sc.has_lazy {
-                let fvv = force_value(m, move v)?
-                let sc2 = StateScan {}
-                let h2 = scan_state_value(m, fvv, true, mut sc2)
-                if sc2.err.len() > 0 { fail EvalError { message: sc2.err } }
-                acc = hmix(acc, h2)
-                forced.push(fvv)
-                vh.push(h2)
-                vt.push(sc2.has_tok)
-            } else {
-                if sc.err.len() > 0 { fail EvalError { message: sc.err } }
-                acc = hmix(acc, h0)
-                forced.push(v)
-                vh.push(h0)
-                vt.push(sc.has_tok)
-            }
+        match ov {
+            OwnedVal.Arena(id) => {
+                let gu = id.to_u64()
+                let h1 = if gu < m.arena.hashes.len() { m.arena.hashes[gu] } else { 0u64 }
+                let tok = gu < m.arena.has_toks.len() && m.arena.has_toks[gu]
+                acc = hmix(acc, h1)
+                forced.push(OwnedVal.Arena(id))
+                vh.push(h1)
+                vt.push(tok)
+            },
+            OwnedVal.Val(v) => {
+                let top_lazy = match v {
+                    Value.LazyFunc(_, _, _, _, _, _) | Value.Thunk(_) => true,
+                    _ => false,
+                }
+                if top_lazy {
+                    let fvv = force_value(m, move v)?
+                    let sc2 = StateScan {}
+                    let h2 = scan_state_value(m, fvv, true, mut sc2)
+                    if sc2.err.len() > 0 { fail EvalError { message: sc2.err } }
+                    acc = hmix(acc, h2)
+                    forced.push(OwnedVal.Val(fvv))
+                    vh.push(h2)
+                    vt.push(sc2.has_tok)
+                } else {
+                    let sc = StateScan {}
+                    let h0 = scan_state_value(m, v, true, mut sc)
+                    if sc.has_lazy {
+                        let fvv = force_value(m, move v)?
+                        let sc2 = StateScan {}
+                        let h2 = scan_state_value(m, fvv, true, mut sc2)
+                        if sc2.err.len() > 0 { fail EvalError { message: sc2.err } }
+                        acc = hmix(acc, h2)
+                        forced.push(OwnedVal.Val(fvv))
+                        vh.push(h2)
+                        vt.push(sc2.has_tok)
+                    } else {
+                        if sc.err.len() > 0 { fail EvalError { message: sc.err } }
+                        acc = hmix(acc, h0)
+                        forced.push(OwnedVal.Val(v))
+                        vh.push(h0)
+                        vt.push(sc.has_tok)
+                    }
+                }
+            },
         }
         idx += 1
     }
@@ -5757,25 +5778,29 @@ priv fn make_owned_state(m: view Module, move values: Vec<Value>, prev: view Vec
 }
 
 priv fn owned_state_from_env_next(m: view Module, cur: view State, move env: Env, cur_vhash: view Vec<u64>, cur_vtok: view Vec<bool>, move tl: Vec<(str, Value)>) -> OwnedState fails { EvalError } {
-    let values: Vec<Value> = Vec.with_capacity(m.vars.len())
+    let values: Vec<OwnedVal> = Vec.with_capacity(m.vars.len())
     let reuse: Vec<bool> = Vec.with_capacity(m.vars.len())
     let next_slots = env_next_values(m, move env)
     let i = 0
     for slot in move next_slots {
         if i < m.vars.len() {
             if !slot.bound {
-                values.push(state_value(m, cur, i).to_owned())
+                if i < cur.ids.len() {
+                    values.push(OwnedVal.Arena(cur.ids[i]))
+                } else {
+                    values.push(OwnedVal.Val(state_value(m, cur, i).to_owned()))
+                }
                 reuse.push(true)
             } else if slot.id != NO_ARENA_REF {
-                values.push(arena_value(m, slot.id).to_owned())
+                values.push(OwnedVal.Arena(slot.id))
                 reuse.push(false)
             } else {
                 let v = slot.value
-                if i < cur_vhash.len() && i < state_len(cur) && state_value_reuse(m, state_value(m, cur, i), v) {
-                    values.push(v)
+                if i < cur_vhash.len() && i < state_len(cur) && i < cur.ids.len() && state_value_reuse(m, state_value(m, cur, i), v) {
+                    values.push(OwnedVal.Arena(cur.ids[i]))
                     reuse.push(true)
                 } else {
-                    values.push(v)
+                    values.push(OwnedVal.Val(v))
                     reuse.push(false)
                 }
             }
@@ -5921,10 +5946,15 @@ priv fn intern_owned_state(mut m: Module, move o: OwnedState) -> State {
     let vh = o.vhash.clone()
     let vtok = o.vtok.clone()
     let i = 0
-    for v in move o.values {
-        let h = if i < vh.len() { vh[i] } else { 0u64 }
-        let tok = i < vtok.len() && vtok[i]
-        ids.push(arena_intern(mut m, v, h, tok))
+    for ov in move o.values {
+        match ov {
+            OwnedVal.Arena(id) => ids.push(id),
+            OwnedVal.Val(v) => {
+                let h = if i < vh.len() { vh[i] } else { 0u64 }
+                let tok = i < vtok.len() && vtok[i]
+                ids.push(arena_intern(mut m, v, h, tok))
+            },
+        }
         i += 1
     }
     State { ids, key: o.key.clone(), tlc: o.tlc.clone(), hash: o.hash }
