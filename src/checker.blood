@@ -3542,6 +3542,114 @@ priv fn invariant_eval_body_regs(m: view Module, body: view Expr, env: view Env,
     invariant_eval_body_known(m, body, inv_body_uses_regs(m, body), mut cur, regs)?
 }
 
+
+priv fn flush_deferred_inv(m: view Module, inv_batch: (view Module, view Vec<InvPlan>, Vec<State>, Vec<State>, bool) -> Vec<(i64, u64, str)>, inv_plans: view Vec<InvPlan>, invariants: Vec<str>, nodes: view Vec<Node>, ids: Vec<u64>, gens: Vec<u64>, nlens: Vec<u64>, qlens: Vec<u64>, depths: Vec<u64>, parents: Vec<State>, inc_ok: bool) -> Option<CheckResult> fails { EvalError } {
+    if ids.len() == 0 { return .None }
+    let states: Vec<State> = []
+    for pid in ids.clone() { states.push(nodes[pid].state.clone()) }
+    let res = inv_batch(m, inv_plans, states, parents, inc_ok)
+    for i in 0..res.len() {
+        let kind = res[i].0
+        if kind != 0 {
+            let pid = ids[i]
+            let trace = build_trace(nodes, pid)
+            if kind == 1 {
+                let inv = invariants[res[i].1].clone()
+                return .Some(materialize_result(m, CheckResult {
+                    status: Status.Invariant,
+                    invariant: inv.clone(),
+                    message: "Invariant violation",
+                    generated: gens[i],
+                    distinct: nlens[i],
+                    queue: qlens[i],
+                    depth: depths[i],
+                    trace,
+                }))
+            } else if kind == 2 {
+                let message = res[i].2.clone()
+                if is_assert_failure(message.clone()) {
+                    return .Some(eval_error_at(m, message, gens[i], nlens[i], qlens[i], depths[i], trace))
+                }
+                fail EvalError { message: message }
+            }
+        }
+    }
+    .None
+}
+
+priv fn inv_vars_unchanged_state(m: view Module, mask: u64, parent: view State, s: view State) -> bool {
+    if mask == 0 { return false }
+    let n = m.vars.len()
+    if n == 0 || s.ids.len() < n || parent.ids.len() < n { return false }
+    let i: u64 = 0
+    while i < n {
+        if (mask & (1u64 << i)) != 0 && s.ids[i] != parent.ids[i] { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn inv_state_check(m: view Module, inv_plans: view Vec<InvPlan>, st: view State, parent: view State, inc_ok: bool) -> (i64, u64, str) {
+    if inv_plans.len() == 0 { return (0, 0, "") }
+    let env = env_from_state(m, st)
+    let no_regs: Vec<(str, Value)> = []
+    let kind: i64 = 0
+    let idx: u64 = 0
+    let msg: str = ""
+    let i: u64 = 0
+    while i < inv_plans.len() {
+        let done = false
+        let skip_all = inc_ok && inv_plans[i].vars_mask != 0 && inv_vars_unchanged_state(m, inv_plans[i].vars_mask, parent, st)
+        if !skip_all {
+            let cskip: u64 = if inc_ok {
+                let out: u64 = 0
+                let n = inv_plans[i].conj_masks.len()
+                let ci: u64 = 0
+                while ci < n && ci < 63 {
+                    let cm = inv_plans[i].conj_masks[ci]
+                    if cm != 0 && inv_vars_unchanged_state(m, cm, parent, st) { out = out | (1u64 << ci) }
+                    ci += 1
+                }
+                out
+            } else { 0u64 }
+            try {
+                let (ok, _r) = invariant_eval_plan_skip(m, inv_plans[i], mut env, no_regs.clone(), cskip)?
+                if !ok { kind = 1; idx = i; done = true }
+            } catch {
+                EvalError { message } => { kind = 2; idx = i; msg = message; done = true },
+            }
+        }
+        if done { i = inv_plans.len() } else { i += 1 }
+    }
+    (kind, idx, msg)
+}
+
+priv fn inv_eval_states_seq(m: view Module, inv_plans: view Vec<InvPlan>, states: Vec<State>, parents: Vec<State>, inc_ok: bool) -> Vec<(i64, u64, str)> {
+    let out: Vec<(i64, u64, str)> = []
+    for i in 0..states.len() {
+        out.push(inv_state_check(m, inv_plans, states[i], parents[i], inc_ok))
+    }
+    out
+}
+
+priv fn inv_eval_states_par(m: view Module, inv_plans: view Vec<InvPlan>, states: Vec<State>, parents: Vec<State>, workers: u64, inc_ok: bool) -> Vec<(i64, u64, str)> needs { std.tasks.Tasks } {
+    let n = states.len()
+    if n == 0 { return [] }
+    let w = if workers < n { workers } else { n }
+    if w <= 1 { return inv_eval_states_seq(m, inv_plans, states, parents, inc_ok) }
+    let chunk = (n + w - 1) / w
+    let parts = std.tasks.for_n_bounded(w, w, { k =>
+        let out: Vec<(i64, u64, str)> = []
+        let start = k * chunk
+        let end = if start + chunk < n { start + chunk } else { n }
+        for i in start..end { out.push(inv_state_check(m, inv_plans, states[i], parents[i], inc_ok)) }
+        out
+    })
+    let out: Vec<(i64, u64, str)> = []
+    for p in move parts { for r in move p { out.push(r) } }
+    out
+}
+
 priv struct InvPlan {
     body: Expr
     conjuncts: Vec<Expr>
@@ -4327,7 +4435,7 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
         .Some(i) => i,
         .None => fail EvalError { message: "unknown operator '$next_name' for Next" },
     }
-    check_impl(m, invariants, max_states, init_name, next_name, cfg, 1, { mut mm, plan, jobs, ips, ipar, inc => eval_jobs_seq(mut mm, next_idx, jobs) })?
+    check_impl(m, invariants, max_states, init_name, next_name, cfg, 1, { mut mm, plan, jobs, ips, ipar, inc => eval_jobs_seq(mut mm, next_idx, jobs) }, { mm, ips, sts, ps, inc => inv_eval_states_seq(mm, ips, sts, ps, inc) })?
 }
 
 pub fn check_with_config_parallel(m: Module, invariants: Vec<str>, max_states: Option<u64>, init_name: str, next_name: str, cfg: CheckCfg) -> CheckResult needs { std.tasks.Tasks } fails { EvalError } {
@@ -4345,10 +4453,10 @@ pub fn check_with_config_parallel(m: Module, invariants: Vec<str>, max_states: O
         .Some(i) => i,
         .None => fail EvalError { message: "unknown operator '$next_name' for Next" },
     }
-    check_impl(m, invariants, max_states, init_name, next_name, cfg, workers, { mut mm, plan, jobs, ips, ipar, inc => eval_jobs_par(mut mm, plan, next_idx, jobs, workers, ips, ipar, inc) })?
+    check_impl(m, invariants, max_states, init_name, next_name, cfg, workers, { mut mm, plan, jobs, ips, ipar, inc => eval_jobs_par(mut mm, plan, next_idx, jobs, workers, ips, ipar, inc) }, { mm, ips, sts, ps, inc => inv_eval_states_par(mm, ips, sts, ps, workers, inc) })?
 }
 
-priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, init_name: str, next_name: str, cfg: CheckCfg, workers_in: u64, eval_batch: (mut Module, view ActPlan, Vec<ParJob>, view Vec<InvPlan>, bool, bool) -> Vec<ParSucc>) -> CheckResult fails { EvalError } {
+priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, init_name: str, next_name: str, cfg: CheckCfg, workers_in: u64, eval_batch: (mut Module, view ActPlan, Vec<ParJob>, view Vec<InvPlan>, bool, bool) -> Vec<ParSucc>, inv_batch: (view Module, view Vec<InvPlan>, Vec<State>, Vec<State>, bool) -> Vec<(i64, u64, str)>) -> CheckResult fails { EvalError } {
     let view = cfg.view.clone()
     let constraints = cfg.constraints.clone()
     let action_constraints = cfg.action_constraints.clone()
@@ -4425,7 +4533,9 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
     let sym = symmetry_cfg(m, cfg.symmetry.clone())?
     let var_order: Vec<u64> = if sym.perms.len() > 0 { tlc_var_order(m) } else { [] }
     let need_trace = invariants.len() > 0 && any_invariant_uses_trace(m, invariants.clone())
-    let inv_parallel = workers_in > 1 && invariants.len() > 0 && !uses_regs && !need_trace && cfg.initial_regs.len() == 0
+    let inv_worker_ok = workers_in > 1 && invariants.len() > 0 && !uses_regs && !need_trace && cfg.initial_regs.len() == 0
+    let inv_deferred = inv_worker_ok && !cfg.continue_on_violation && constraints.len() == 0 && action_constraints.len() == 0 && state_props.len() == 0 && action_props.len() == 0 && possible_state.len() == 0 && possible_action.len() == 0 && cfg.view.len() == 0 && sym.perms.len() == 0
+    let inv_parallel = inv_worker_ok && !inv_deferred
     let next_trace = module_uses_trace(m)
     let max_depth = cfg.max_depth
     let cont = cfg.continue_on_violation
@@ -4666,6 +4776,12 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
     let inlined_next = inline_zero_arg_op(m, m.defs[next_idx].body, 0)
     let act_plan = build_act_plan(m, next_idx, inlined_next)
     let no_stats: Vec<(str, Value)> = []
+    let p_ids: Vec<u64> = []
+    let p_gen: Vec<u64> = []
+    let p_nodes: Vec<u64> = []
+    let p_queue: Vec<u64> = []
+    let p_depth: Vec<u64> = []
+    let p_parents: Vec<State> = []
     while head < queue.len() && !limit_hit && !stop_loop {
         let cur_idx = head
         let id = queue[head]
@@ -4703,6 +4819,19 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
         let succ_inv_msgs = succ_res.inv_msgs.clone()
         let succs: Vec<State> = if !succ_ok {
             let message = succ_msg
+            if inv_deferred {
+                let bad = flush_deferred_inv(m, inv_batch, inv_plans, invariants.clone(), nodes, p_ids.clone(), p_gen.clone(), p_nodes.clone(), p_queue.clone(), p_depth.clone(), p_parents.clone(), inv_inc_on)?
+                match bad {
+                    .Some(r) => return r,
+                    .None => (),
+                }
+                p_ids = []
+                p_gen = []
+                p_nodes = []
+                p_queue = []
+                p_depth = []
+                p_parents = []
+            }
             if is_assert_failure(message.clone()) { return eval_error_at(m, message, generated, nodes.len(), queue.len() - head, nd, build_trace(nodes, id)) }
             if cfg.swallow_next_errors {
                 let none: Vec<State> = []
@@ -4715,6 +4844,19 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
         }
         regs = merge_tlc_regs(regs, succ_regs)
         if succs.len() == 0 && cfg.check_deadlock {
+            if inv_deferred {
+                let bad = flush_deferred_inv(m, inv_batch, inv_plans, invariants.clone(), nodes, p_ids.clone(), p_gen.clone(), p_nodes.clone(), p_queue.clone(), p_depth.clone(), p_parents.clone(), inv_inc_on)?
+                match bad {
+                    .Some(r) => return r,
+                    .None => (),
+                }
+                p_ids = []
+                p_gen = []
+                p_nodes = []
+                p_queue = []
+                p_depth = []
+                p_parents = []
+            }
             return materialize_result(m, CheckResult {
                 status: Status.Deadlock,
                 invariant: "",
@@ -4902,7 +5044,14 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                     if invariants.len() > 0 && need_trace && nodes.len() > new_id {
                         env0.locals.push(("Trace", trace_value(m, nodes, new_id)))
                     }
-                    if cur_inv_kind >= 0 {
+                    if inv_deferred && nodes.len() > new_id {
+                        p_ids.push(new_id)
+                        p_gen.push(generated)
+                        p_nodes.push(nodes.len())
+                        p_queue.push(queue.len() - head)
+                        p_depth.push(nd + 1)
+                        p_parents.push(nodes[id].state.clone())
+                    } else if cur_inv_kind >= 0 {
                         if cur_inv_kind == 1 {
                             let inv = invariants[cur_inv_idx].clone()
                             let trace = if nodes.len() > new_id { build_trace(nodes, new_id) } else { build_trace(nodes, id) }
@@ -4929,6 +5078,19 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                             fail EvalError { message: message }
                         }
                     } else {
+                    if inv_deferred {
+                        let bad = flush_deferred_inv(m, inv_batch, inv_plans, invariants.clone(), nodes, p_ids.clone(), p_gen.clone(), p_nodes.clone(), p_queue.clone(), p_depth.clone(), p_parents.clone(), inv_inc_on)?
+                        match bad {
+                            .Some(r) => return r,
+                            .None => (),
+                        }
+                        p_ids = []
+                        p_gen = []
+                        p_nodes = []
+                        p_queue = []
+                        p_depth = []
+                        p_parents = []
+                    }
                     for inv_i in 0..invariants.len() {
                     let inv = invariants[inv_i].clone()
                         if inv_inc_on && inv_skip_unchanged(m, inv_plans[inv_i].vars_mask, nodes, id, s) { continue }
@@ -5068,9 +5230,35 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
             }
             succ_i += 1
         }
+        if inv_deferred && cur_idx + 1 >= batch_end {
+            let bad = flush_deferred_inv(m, inv_batch, inv_plans, invariants.clone(), nodes, p_ids.clone(), p_gen.clone(), p_nodes.clone(), p_queue.clone(), p_depth.clone(), p_parents.clone(), inv_inc_on)?
+            match bad {
+                .Some(r) => return r,
+                .None => (),
+            }
+            p_ids = []
+            p_gen = []
+            p_nodes = []
+            p_queue = []
+            p_depth = []
+            p_parents = []
+        }
         }
     }
 
+    if inv_deferred {
+        let bad = flush_deferred_inv(m, inv_batch, inv_plans, invariants.clone(), nodes, p_ids.clone(), p_gen.clone(), p_nodes.clone(), p_queue.clone(), p_depth.clone(), p_parents.clone(), inv_inc_on)?
+        match bad {
+            .Some(r) => return r,
+            .None => (),
+        }
+        p_ids = []
+        p_gen = []
+        p_nodes = []
+        p_queue = []
+        p_depth = []
+        p_parents = []
+    }
     let status = if limit_hit { Status.Incomplete } else { Status.Ok }
     let message = if limit_hit { "Reached max-states limit" } else { "" }
     for p in possible_active.clone() {
