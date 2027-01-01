@@ -3817,6 +3817,13 @@ def wave121_regression_fixes():
                         ['--cfg', str(SPEC_DIR / 'Wave121ParamInitQuant.cfg')])
     assert r.returncode == 0, (r.returncode, d)
 
+@case
+def wave124_recursive_let_memo():
+    r, d = check_counts(SPEC_DIR / 'Wave124RecursiveLetMemo.tla',
+                        {'status': 'ok', 'generated': 14, 'distinct': 8},
+                        ['--cfg', str(SPEC_DIR / 'Wave124RecursiveLetMemo.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
 
 if __name__ == '__main__':
     sys.exit(main())
