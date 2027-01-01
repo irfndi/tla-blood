@@ -3677,6 +3677,15 @@ def not_binds_looser_than_comparison():
 
 
 @case
+def let_bound_property_name_is_the_reference():
+    spec = SPEC_DIR / 'LetPropName.tla'
+    r, d = check_counts(spec, {'status': 'invariant',
+                              'name': 'line 7, col 31 to line 7, col 31 of module LetPropName',
+                              'distinct': 3, 'generated': 3})
+    assert r.returncode == 12, (r.returncode, d)
+
+
+@case
 def property_alias_names_the_violated_operator():
     spec = SPEC_DIR / 'PropAliasName.tla'
     r, d = check_counts(spec, {'status': 'invariant', 'name': 'Q',
