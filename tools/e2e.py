@@ -3579,6 +3579,10 @@ def wave45_arena_state_values():
                         {'status': 'invariant', 'name': 'Bounded', 'generated': 4, 'distinct': 4},
                         ['--cfg', str(SPEC_DIR / 'Wave45ArenaStatesFail.cfg')])
     assert r.returncode == 12, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Wave45ArenaStates.tla',
+                        {'status': 'invariant', 'name': 'Bounded', 'generated': 4, 'distinct': 4},
+                        ['--cfg', str(SPEC_DIR / 'Wave45ArenaStatesFail.cfg'), '--workers', '2'])
+    assert r.returncode == 12, (r.returncode, d)
     st = d['trace'][3]['state']
     assert st['x'] == '3' and st['z'] == '<<10, 20, 30>>', st
     assert st['hist'] == '<<1, 2, 3>>' and st['m'] == '<<3, 2>>', st
