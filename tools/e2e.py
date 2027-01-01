@@ -4092,6 +4092,18 @@ def instance_liveness_uses_property_name():
     assert r.returncode == 13, (r.returncode, d)
 
 
+@case
+def deadlock_property_name_precedence():
+    r, d = check_counts(SPEC_DIR / 'DeadlockConstantIf.tla',
+                        {'status': 'deadlock', 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'DeadlockConstantIf.cfg')])
+    assert r.returncode == 11, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'DeadlockSafetyBox.tla',
+                        {'status': 'liveness', 'name': 'Prop'},
+                        ['--cfg', str(SPEC_DIR / 'DeadlockSafetyBox.cfg')])
+    assert r.returncode == 13, (r.returncode, d)
+
+
 if __name__ == '__main__':
     sys.exit(main())
 
