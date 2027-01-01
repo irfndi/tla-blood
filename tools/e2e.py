@@ -436,6 +436,13 @@ def symmetry_view_least_state_counts():
 
 
 @case
+def symmetry_view_record_field_order_counts():
+    spec = SPEC_DIR / 'SymViewRecordFieldOrder.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'generated': 4, 'distinct': 2, 'depth': 1})
+    assert r.returncode == 0
+
+
+@case
 def constraint_sees_trace_path():
     spec = SPEC_DIR / 'TraceConstraint.tla'
     r, d = check_counts(spec, {'status': 'ok', 'generated': 31, 'distinct': 22, 'depth': 5})
@@ -3832,4 +3839,12 @@ def wave37_compiled_action_plans():
     r, d = check_counts(SPEC_DIR / 'Wave37CompiledAction.tla',
                         {'status': 'ok', 'generated': 11, 'distinct': 6},
                         ['--cfg', str(SPEC_DIR / 'Wave37CompiledAction.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
+@case
+def case_arms_end_at_the_enclosing_conjunction():
+    r, d = check_counts(SPEC_DIR / 'CaseConjunction.tla',
+                        {'status': 'ok', 'generated': 4, 'distinct': 4, 'depth': 4},
+                        ['--cfg', str(SPEC_DIR / 'CaseConjunction.cfg')])
     assert r.returncode == 0, (r.returncode, d)
