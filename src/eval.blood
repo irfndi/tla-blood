@@ -11377,7 +11377,7 @@ priv fn random_call_seed(m: view Module, env: view Env, extra: str) -> u64 {
     for j in 0..extra.len() {
         h = (h ^ extra.byte(j).to_u64()) * 1099511628211u64
     }
-    rng_mix(h)
+    rng_mix(h ^ 6u64)
 }
 
 priv fn prop_random_subset_values(m: view Module, k: i64, sv: Value, seed: u64) -> Vec<Value> fails { EvalError } {
@@ -11410,6 +11410,7 @@ priv fn prop_random_subset_values(m: view Module, k: i64, sv: Value, seed: u64) 
     out
 }
 
+@overflow(wrap)
 priv fn prop_random_set_of_subsets_values(m: view Module, k: i64, n_elem: i64, sv: Value, seed: u64) -> Vec<Value> fails { EvalError } {
     let out: Vec<Value> = []
     let card = match prop_card_i64(m, sv.clone())? {
@@ -18309,6 +18310,25 @@ priv fn eval_binary_neq(m: view Module, left: view Expr, right: view Expr, move 
 
 priv fn eval_binary_subseteq(m: view Module, left: view Expr, right: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     let left_dl = normalize_prime_expr(m, deref_def_expr(m, reduce_let_alias(left.to_owned()), 0))
+    match left_dl.clone() {
+        Expr.OpCall(name, call_args) => {
+            if name == "RandomSubset" && call_args.len() == 2 && expr_fingerprint(call_args[1].clone()) == expr_fingerprint(right) {
+                let ko = eval_single(m, call_args[0].clone(), env)?
+                let k = match vref_view(ko.value) {
+                    Value.Int(n) => n,
+                    _ => fail EvalError { message: "RandomSubset requires an integer" },
+                }
+                if k < 0 { fail EvalError { message: "RandomSubset requires a nonnegative integer" } }
+                let so = eval_single(m, right, ko.env)?
+                let sv = un_lazy(m, vref_take(so.value))?
+                match prop_card_i64(m, sv)? {
+                    .Some(_) => return outcome(Value.Bool(true), so.env),
+                    .None => fail EvalError { message: "RandomSubset requires a finite set" },
+                }
+            }
+        },
+        _ => (),
+    }
     let bind_kind = match left_dl.clone() {
         Expr.Var(name) => if is_unbound_var(m, env, name.clone()) { 1u64 } else { 0u64 },
         Expr.Prime(name) => {
