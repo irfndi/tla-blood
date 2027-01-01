@@ -5571,6 +5571,8 @@ struct PropLeaf {
     src: Expr
     split: bool
     inner_op: str
+    def_name: str
+    whole: bool
 }
 
 priv fn prop_has_action_exp(m: Module, e: Expr, depth: u64, vis: Vec<str>) -> bool {
@@ -5674,19 +5676,19 @@ priv fn prop_clean_action(m: Module, e: Expr) -> Expr {
     prop_normalize_lets(clean, 0)
 }
 
-priv fn make_prop_leaf(m: Module, e: Expr, src: Expr, split: bool) -> PropLeaf {
+priv fn make_prop_leaf(m: Module, e: Expr, src: Expr, split: bool, def_name: str, whole: bool) -> PropLeaf {
     match e.clone() {
         Expr.Always(inner) => match inner.clone() {
             Expr.ActionOp(act, sub) => {
                 let step = prop_action_step(act.clone(), sub)
-                PropLeaf { kind: "action", expr: prop_clean_action(m.clone(), step), src: src.clone(), split, inner_op: "" }
+                PropLeaf { kind: "action", expr: prop_clean_action(m.clone(), step), src: src.clone(), split, inner_op: "", def_name: def_name.clone(), whole }
             },
             _ => {
                 if expr_is_temporal(m, inner.clone(), 0) {
-                    PropLeaf { kind: "temporal", expr: e.clone(), src: src.clone(), split, inner_op: "" }
+                    PropLeaf { kind: "temporal", expr: e.clone(), src: src.clone(), split, inner_op: "", def_name: def_name.clone(), whole }
                 } else if prop_has_action_exp(m, inner.clone(), 0, []) {
                     let an = prop_clean_action(m.clone(), inner.clone())
-                    PropLeaf { kind: "action", expr: an, src: src.clone(), split, inner_op: "" }
+                    PropLeaf { kind: "action", expr: an, src: src.clone(), split, inner_op: "", def_name: def_name.clone(), whole }
                 } else {
                     let opname = match inner.clone() {
                         Expr.Var(v) => match find_def_exact(m, v.clone(), 0) {
@@ -5695,12 +5697,18 @@ priv fn make_prop_leaf(m: Module, e: Expr, src: Expr, split: bool) -> PropLeaf {
                         },
                         _ => "".clone(),
                     }
-                    PropLeaf { kind: "state", expr: inner.clone(), src: src.clone(), split, inner_op: opname }
+                    PropLeaf { kind: "state", expr: inner.clone(), src: src.clone(), split, inner_op: opname, def_name: def_name.clone(), whole }
                 }
             },
         },
-        _ => PropLeaf { kind: "temporal", expr: e.clone(), src: src.clone(), split, inner_op: "" },
+        _ => PropLeaf { kind: "temporal", expr: e.clone(), src: src.clone(), split, inner_op: "", def_name: def_name.clone(), whole },
     }
+}
+
+priv fn leaf_one(m: Module, e: Expr, src: Expr, split: bool, def_name: str, whole: bool) -> Vec<PropLeaf> {
+    let one: Vec<PropLeaf> = []
+    one.push(make_prop_leaf(m, e, src, split, def_name, whole))
+    one
 }
 
 priv fn prop_all_temporal(leaves: Vec<PropLeaf>) -> bool {
@@ -5818,20 +5826,18 @@ priv fn value_prop_literal(m: view Module, v: Value) -> Option<Expr> {
     }
 }
 
-priv fn prop_expand_leaf(m: Module, e: Expr, src: Expr, split: bool, depth: u64, vis: Vec<str>) -> Vec<PropLeaf> {
+priv fn prop_expand_leaf(m: Module, e: Expr, src: Expr, split: bool, depth: u64, vis: Vec<str>, def_name: str, whole: bool) -> Vec<PropLeaf> {
     if depth > 16 {
-        let one: Vec<PropLeaf> = []
-        one.push(make_prop_leaf(m, e, src, split))
-        return one
+        return leaf_one(m, e, src, split, def_name, whole)
     }
     match e.clone() {
         Expr.Binary(BinOp.And, l, r) => {
             let (sl, sr) = match src.clone() {
                 Expr.Binary(BinOp.And, a, b) => (a.clone(), b.clone()),
-                other => (other.clone(), other.clone()),
+                _ => (l.clone(), r.clone()),
             }
-            let p1 = prop_expand_leaf(m, l, sl, true, depth + 1, vis.clone())
-            let p2 = prop_expand_leaf(m, r, sr, true, depth + 1, vis)
+            let p1 = prop_expand_leaf(m, l, sl, true, depth + 1, vis.clone(), def_name.clone(), false)
+            let p2 = prop_expand_leaf(m, r, sr, true, depth + 1, vis, def_name.clone(), false)
             prop_leaf_append(p1, p2)
         },
         Expr.Quant(QuantKind.Forall, binders, body) => {
@@ -5851,7 +5857,7 @@ priv fn prop_expand_leaf(m: Module, e: Expr, src: Expr, split: bool, depth: u64,
                                 match value_prop_literal(m, item) {
                                     .Some(lit) => {
                                         let inst = subst_prop_var(body.clone(), binders[0].name.clone(), lit)
-                                        let sub = prop_expand_leaf(m, inst, body.clone(), true, depth + 1, vis.clone())
+                                        let sub = prop_expand_leaf(m, inst, body.clone(), true, depth + 1, vis.clone(), def_name.clone(), false)
                                         for x in sub { out.push(x.clone()) }
                                     },
                                     .None => {
@@ -5865,20 +5871,10 @@ priv fn prop_expand_leaf(m: Module, e: Expr, src: Expr, split: bool, depth: u64,
                     _ => (),
                 }
             }
-            let one: Vec<PropLeaf> = []
-            one.push(make_prop_leaf(m, e, src, split))
-            one
+            leaf_one(m, e, src, split, def_name, whole)
         },
-        Expr.Always(_) | Expr.Eventually(_) => {
-            let one: Vec<PropLeaf> = []
-            one.push(make_prop_leaf(m, e, src, split))
-            one
-        },
-        Expr.Binary(BinOp.LeadsTo, _, _) => {
-            let one: Vec<PropLeaf> = []
-            one.push(make_prop_leaf(m, e, src, split))
-            one
-        },
+        Expr.Always(_) | Expr.Eventually(_) => leaf_one(m, e, src, split, def_name, whole),
+        Expr.Binary(BinOp.LeadsTo, _, _) => leaf_one(m, e, src, split, def_name, whole),
         Expr.Var(name) => {
             let is_var = m.vars.contains(name.clone())
             let has_def = find_def_exact(m, name.clone(), 0) is .Some(_)
@@ -5888,27 +5884,21 @@ priv fn prop_expand_leaf(m: Module, e: Expr, src: Expr, split: bool, depth: u64,
                         let v2: Vec<str> = []
                         for x in vis.clone() { v2.push(x.clone()) }
                         v2.push(name.clone())
-                        let sub = prop_expand_leaf(m, d.body, src.clone(), split, depth + 1, v2)
+                        let sub = prop_expand_leaf(m, d.body, src.clone(), split, depth + 1, v2, name.clone(), true)
                         if prop_all_temporal(sub.clone()) {
-                            let one: Vec<PropLeaf> = []
-                            one.push(make_prop_leaf(m, e.clone(), src.clone(), split))
-                            return one
+                            return leaf_one(m, e.clone(), src.clone(), split, name.clone(), true)
                         }
                         return sub
                     },
                     .None => (),
                 }
             }
-            let one: Vec<PropLeaf> = []
-            one.push(make_prop_leaf(m, e, src, split))
-            one
+            leaf_one(m, e, src, split, def_name, whole)
         },
         Expr.OpCall(name, args) => {
             let is_special = name == "WF_" || name.starts_with("WF_") || name.starts_with("SF_") || name == "~>" || name == "__WF_SUB__" || name == "__SF_SUB__" || name == "!" || name.contains("!")
             if is_special {
-                let one: Vec<PropLeaf> = []
-                one.push(make_prop_leaf(m, e, src, split))
-                return one
+                return leaf_one(m, e, src, split, def_name, whole)
             }
             match resolve_expr_call(m, e.clone()) {
                 .Some((d, cargs)) => {
@@ -5917,32 +5907,24 @@ priv fn prop_expand_leaf(m: Module, e: Expr, src: Expr, split: bool, depth: u64,
                         if pn.contains("(") || pn.contains("_") { ho = true }
                     }
                     if ho {
-                        let one: Vec<PropLeaf> = []
-                        one.push(make_prop_leaf(m, e.clone(), src.clone(), split))
-                        return one
+                        return leaf_one(m, e.clone(), src.clone(), split, def_name, whole)
                     }
                     if d.params.len() == cargs.len() && !vis.contains(name.clone()) {
                         let body = apply_call_def(m, d, cargs)
                         let v2: Vec<str> = []
                         for x in vis.clone() { v2.push(x.clone()) }
                         v2.push(name.clone())
-                        let sub = prop_expand_leaf(m, body, src.clone(), split, depth + 1, v2)
+                        let lbl = if cargs.len() == 0 { name.clone() } else { def_name.clone() }
+                        let whl = if cargs.len() == 0 { true } else { whole }
+                        let sub = prop_expand_leaf(m, body, src.clone(), split, depth + 1, v2, lbl.clone(), whl)
                         if prop_all_temporal(sub.clone()) {
-                            let one: Vec<PropLeaf> = []
-                            one.push(make_prop_leaf(m, e.clone(), src.clone(), split))
-                            return one
+                            return leaf_one(m, e.clone(), src.clone(), split, lbl.clone(), whl)
                         }
                         return sub
                     }
-                    let one: Vec<PropLeaf> = []
-                    one.push(make_prop_leaf(m, e, src, split))
-                    one
+                    leaf_one(m, e, src, split, def_name, whole)
                 },
-                .None => {
-                    let one: Vec<PropLeaf> = []
-                    one.push(make_prop_leaf(m, e, src, split))
-                    one
-                },
+                .None => leaf_one(m, e, src, split, def_name, whole),
             }
         },
         Expr.Apply(_, _) => match resolve_expr_call(m, e.clone()) {
@@ -5952,32 +5934,24 @@ priv fn prop_expand_leaf(m: Module, e: Expr, src: Expr, split: bool, depth: u64,
                     if pn.contains("(") || pn.contains("_") { ho = true }
                 }
                 if ho {
-                    let one: Vec<PropLeaf> = []
-                    one.push(make_prop_leaf(m, e.clone(), src.clone(), split))
-                    return one
+                    return leaf_one(m, e.clone(), src.clone(), split, def_name, whole)
                 }
                 if d.params.len() == cargs.len() && !vis.contains(d.name.clone()) {
                     let body = apply_call_def(m, d, cargs)
                     let v2: Vec<str> = []
                     for x in vis.clone() { v2.push(x.clone()) }
                     v2.push(d.name.clone())
-                    let sub = prop_expand_leaf(m, body, src.clone(), split, depth + 1, v2)
+                    let lbl = if cargs.len() == 0 { d.name.clone() } else { def_name.clone() }
+                    let whl = if cargs.len() == 0 { true } else { whole }
+                    let sub = prop_expand_leaf(m, body, src.clone(), split, depth + 1, v2, lbl.clone(), whl)
                     if prop_all_temporal(sub.clone()) {
-                        let one: Vec<PropLeaf> = []
-                        one.push(make_prop_leaf(m, e.clone(), src.clone(), split))
-                        return one
+                        return leaf_one(m, e.clone(), src.clone(), split, lbl.clone(), whl)
                     }
                     return sub
                 }
-                let one: Vec<PropLeaf> = []
-                one.push(make_prop_leaf(m, e, src, split))
-                one
+                leaf_one(m, e, src, split, def_name, whole)
             },
-            .None => {
-                let one: Vec<PropLeaf> = []
-                one.push(make_prop_leaf(m, e, src, split))
-                one
-            },
+            .None => leaf_one(m, e, src, split, def_name, whole),
         },
         Expr.Let(defs, body) => {
             // Reduce simple one-argument LET operator applications in the body.
@@ -5987,32 +5961,20 @@ priv fn prop_expand_leaf(m: Module, e: Expr, src: Expr, split: bool, depth: u64,
             let still_defs = prop_uses_def_name(reduced.clone(), dnames)
             if !still_defs && expr_key(reduced.clone()) != expr_key(e.clone()) && depth < 16 {
                 match reduced.clone() {
-                    Expr.Let(_, _) => {
-                        let one: Vec<PropLeaf> = []
-                        one.push(make_prop_leaf(m, e, src, split))
-                        one
-                    },
+                    Expr.Let(_, _) => leaf_one(m, e, src, split, def_name, whole),
                     _ => {
-                        let sub = prop_expand_leaf(m, reduced, src.clone(), split, depth + 1, vis)
+                        let sub = prop_expand_leaf(m, reduced, body.clone(), split, depth + 1, vis, def_name.clone(), whole)
                         if prop_all_temporal(sub.clone()) {
-                            let one: Vec<PropLeaf> = []
-                            one.push(make_prop_leaf(m, e.clone(), src.clone(), split))
-                            return one
+                            return leaf_one(m, e.clone(), src.clone(), split, def_name, whole)
                         }
                         sub
                     },
                 }
             } else {
-                let one: Vec<PropLeaf> = []
-                one.push(make_prop_leaf(m, e, src, split))
-                one
+                leaf_one(m, e, src, split, def_name, whole)
             }
         },
-        _ => {
-            let one: Vec<PropLeaf> = []
-            one.push(make_prop_leaf(m, e, src, split))
-            one
-        },
+        _ => leaf_one(m, e, src, split, def_name, whole),
     }
 }
 
@@ -6636,16 +6598,21 @@ pub fn split_config_properties(m: Module, spec_text: str, properties: Vec<(str, 
         let pexpr = pair.1.clone()
         let leaves = if prop_expr_has_selector(pexpr.clone()) {
             let one: Vec<PropLeaf> = []
-            one.push(PropLeaf { kind: "temporal", expr: pexpr.clone(), src: pexpr.clone(), split: false, inner_op: "" })
+            one.push(PropLeaf { kind: "temporal", expr: pexpr.clone(), src: pexpr.clone(), split: false, inner_op: "", def_name: "", whole: false })
             one
         } else {
-            prop_expand_leaf(m.clone(), pexpr.clone(), pexpr.clone(), false, 0, [])
+            prop_expand_leaf(m.clone(), pexpr.clone(), pexpr.clone(), false, 0, [], "", true)
         }
         for leaf in leaves.clone() {
             let name = if leaf.kind == "temporal" {
                 pname.clone()
             } else if leaf.kind == "state" && leaf.inner_op.len() > 0 {
                 leaf.inner_op.clone()
+            } else if leaf.def_name.len() > 0 && leaf.whole {
+                leaf.def_name.clone()
+            } else if leaf.def_name.len() > 0 {
+                let loc = prop_location_name(spec_text.clone(), m.name.clone(), leaf.def_name.clone(), leaf.src.clone())
+                if loc.len() > 0 { loc } else { leaf.def_name.clone() }
             } else if leaves.len() == 1 && !leaf.split {
                 pname.clone()
             } else {
