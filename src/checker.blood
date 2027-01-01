@@ -44,6 +44,14 @@ pub fn materialize_trace(m: view Module, trace: Vec<State>) -> Vec<State> {
     out
 }
 
+/// Hand the state arena to the caller instead of deep-copying every state
+/// value: `states` keep their arena ids and resolve against `graph.arena`.
+pub fn seal_graph(move m: Module, move g: StateGraph) -> StateGraph {
+    let out = g
+    out.arena = m.arena
+    out
+}
+
 pub fn materialize_graph(m: view Module, g: StateGraph) -> StateGraph {
     let out = g.clone()
     let states: Vec<State> = []
@@ -1956,7 +1964,7 @@ priv fn spec_actions_expr_inner(m: Module, e: Expr, depth: u64, lets: Vec<(str, 
             SpecActions { init, next }
         },
         Expr.OpCall(nm, args) => {
-            if (nm == "__JUNC_AND__" || nm == "__JUNC_OR__") && args.len() >= 1 {
+            if nm == "__JUNC_AND__" && args.len() >= 1 {
                 let mut_init: Option<Expr> = .None
                 let mut_next: Option<Expr> = .None
                 for a in args.clone() {
@@ -5992,6 +6000,8 @@ pub struct StateGraph {
     pub violation: str = ""
     pub violation_trace: Vec<State> = []
     pub live_result: Option<CheckResult> = .None
+    /// Arena holding the interned values referenced by `states[*].ids`.
+    pub arena: ValueArena = ValueArena {}
 }
 
 fn graph_path(states: Vec<State>, parents: Vec<Option<u64>>, id: u64) -> Vec<State> {
@@ -6020,11 +6030,11 @@ fn graph_path(states: Vec<State>, parents: Vec<Option<u64>>, id: u64) -> Vec<Sta
 /// Explore the reachable state graph and record its edges (every state gets a
 /// stuttering self-loop for temporal evaluation).  Invariants are checked separately.
 pub fn build_graph(m: Module, max_states: Option<u64>, init_name: str, next_name: str, cfg: CheckCfg) -> StateGraph needs { std.sys.Clock } fails { EvalError } {
-    return build_graph_impl(m, max_states, init_name, next_name, cfg, .None)?
+    return build_graph_impl(m, max_states, init_name, next_name, cfg, .None, false)?
 }
 
 pub fn build_graph_live(m: Module, max_states: Option<u64>, init_name: str, next_name: str, cfg: CheckCfg, live_req: LiveReq) -> StateGraph needs { std.sys.Clock } fails { EvalError } {
-    return build_graph_impl(m, max_states, init_name, next_name, cfg, .Some(live_req.clone()))?
+    return build_graph_impl(m, max_states, init_name, next_name, cfg, .Some(live_req.clone()), true)?
 }
 
 priv fn expr_has_oob_tuple_literal(e: view Expr, depth: u64) -> bool {
@@ -6091,7 +6101,7 @@ priv fn invariants_have_oob_tuple(m: view Module, names: view Vec<str>) -> bool 
     false
 }
 
-priv fn build_graph_impl(m: Module, max_states: Option<u64>, init_name: str, next_name: str, cfg: CheckCfg, live_req: Option<LiveReq>) -> StateGraph needs { std.sys.Clock } fails { EvalError } {
+priv fn build_graph_impl(m: Module, max_states: Option<u64>, init_name: str, next_name: str, cfg: CheckCfg, live_req: Option<LiveReq>, seal: bool) -> StateGraph needs { std.sys.Clock } fails { EvalError } {
     let gr: Vec<str> = [init_name.clone(), next_name.clone()]
     for c in cfg.constraints.clone() { gr.push(c.clone()) }
     for c in cfg.action_constraints.clone() { gr.push(c.clone()) }
@@ -6592,7 +6602,8 @@ priv fn build_graph_impl(m: Module, max_states: Option<u64>, init_name: str, nex
     while edge_states.len() < edges.len() {
         edge_states.push([])
     }
-    let out_graph = materialize_graph(m, StateGraph { states, edges, inits, limit_hit, generated, edge_states, reps, real_self, view_merged: view.len() > 0, sym_used: sym.perms.len() > 0, violation, violation_trace })
+    let sealed = StateGraph { states, edges, inits, limit_hit, generated, edge_states, reps, real_self, view_merged: view.len() > 0, sym_used: sym.perms.len() > 0, violation, violation_trace }
+    let out_graph = if seal && fast_id { seal_graph(m, sealed) } else { materialize_graph(m, sealed) }
     match live_hit {
         .Some(h) => {
             let trace: Vec<State> = []

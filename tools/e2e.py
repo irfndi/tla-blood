@@ -443,6 +443,13 @@ def symmetry_view_record_field_order_counts():
 
 
 @case
+def symmetry_mixed_value_type_rank():
+    spec = SPEC_DIR / 'Wave132SymValueRank.tla'
+    r, d = check_counts(spec, {'status': 'ok', 'generated': 3, 'distinct': 1, 'depth': 1})
+    assert r.returncode == 0
+
+
+@case
 def constraint_sees_trace_path():
     spec = SPEC_DIR / 'TraceConstraint.tla'
     r, d = check_counts(spec, {'status': 'ok', 'generated': 31, 'distinct': 22, 'depth': 5})
@@ -3978,6 +3985,14 @@ def wave131_init_error_counts():
                         {'status': 'invariant', 'name': 'Inv', 'generated': 1, 'distinct': 1},
                         ['--cfg', str(SPEC_DIR / 'Wave131InvariantBeforeInitError.cfg')])
     assert r.returncode == 12, (r.returncode, d)
+
+
+@case
+def wave133_spec_disjunction_init():
+    r, d = check_counts(SPEC_DIR / 'Wave133SpecDisjunctionInit.tla',
+                        {'status': 'ok', 'generated': 4, 'distinct': 2},
+                        ['--cfg', str(SPEC_DIR / 'Wave133SpecDisjunctionInit.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
 
 
 @case
