@@ -3544,6 +3544,165 @@ priv struct InvPlan {
     conjuncts: Vec<Expr>
     plans: Vec<Option<EPlan>>
     uses_regs: bool
+    vars_mask: u64 = 0
+}
+
+priv fn inv_op_impure(name: str) -> bool {
+    if name == "Print" || name == "PrintT" || name == "Assert" || name == "IOEnv" || name == "RandomElement" || name == "ENABLED" || name == "Chosen" || name == "Trace" { return true }
+    if name.contains("TLC") { return true }
+    false
+}
+
+priv fn inv_mask_var(m: view Module, name: str, mut mask: u64, mut seen: Vec<u64>, depth: u64) -> bool {
+    match var_slot_of(m, name.clone()) {
+        .Some(slot) => {
+            if slot >= 63 { return false }
+            mask = mask | (1u64 << slot)
+            true
+        },
+        .None => {
+            if inv_op_impure(name.clone()) { return false }
+            match find_with_arity_idx(m, name, 0) {
+                .Some(di) => {
+                    if di >= m.defs.len() { return true }
+                    let d = m.defs[di]
+                    if d.stdlib || d.params.len() > 0 || d.op_params.len() > 0 { return true }
+                    if seen.contains(di) { return true }
+                    seen.push(di)
+                    let ok = inv_mask_expr(m, d.body, mut mask, mut seen, depth + 1)
+                    seen.truncate(seen.len() - 1)
+                    ok
+                },
+                .None => true,
+            }
+        },
+    }
+}
+
+priv fn inv_mask_expr(m: view Module, e: view Expr, mut mask: u64, mut seen: Vec<u64>, depth: u64) -> bool {
+    if depth > 24 { return false }
+    match e {
+        Expr.Int(_) | Expr.Bool(_) | Expr.Str(_) | Expr.At => true,
+        Expr.Var(n) => inv_mask_var(m, n, mut mask, mut seen, depth),
+        Expr.OpCall(n, args) => {
+            if inv_op_impure(n.clone()) { return false }
+            for a in args { if !inv_mask_expr(m, a, mut mask, mut seen, depth + 1) { return false } }
+            match find_with_arity_idx(m, n, args.len()) {
+                .Some(di) => {
+                    if di < m.defs.len() {
+                        let d = m.defs[di]
+                        if !d.stdlib && d.params.len() == args.len() && d.op_params.len() == 0 {
+                            if !seen.contains(di) {
+                                seen.push(di)
+                                let ok = inv_mask_expr(m, d.body, mut mask, mut seen, depth + 1)
+                                seen.truncate(seen.len() - 1)
+                                if !ok { return false }
+                            }
+                        }
+                    }
+                },
+                .None => (),
+            }
+            true
+        },
+        Expr.Apply(f, args) => {
+            if !inv_mask_expr(m, f, mut mask, mut seen, depth + 1) { return false }
+            for a in args { if !inv_mask_expr(m, a, mut mask, mut seen, depth + 1) { return false } }
+            true
+        },
+        Expr.Field(b, _) => inv_mask_expr(m, b, mut mask, mut seen, depth + 1),
+        Expr.Unary(_, x) => inv_mask_expr(m, x, mut mask, mut seen, depth + 1),
+        Expr.Binary(_, l, r) => {
+            if !inv_mask_expr(m, l, mut mask, mut seen, depth + 1) { return false }
+            inv_mask_expr(m, r, mut mask, mut seen, depth + 1)
+        },
+        Expr.If(c, t, f) => {
+            if !inv_mask_expr(m, c, mut mask, mut seen, depth + 1) { return false }
+            if !inv_mask_expr(m, t, mut mask, mut seen, depth + 1) { return false }
+            inv_mask_expr(m, f, mut mask, mut seen, depth + 1)
+        },
+        Expr.SetEnum(items) | Expr.Tuple(items) => {
+            for x in items { if !inv_mask_expr(m, x, mut mask, mut seen, depth + 1) { return false } }
+            true
+        },
+        Expr.Record(fs) | Expr.RecordSet(fs) => {
+            for f in fs { if !inv_mask_expr(m, f.1, mut mask, mut seen, depth + 1) { return false } }
+            true
+        },
+        Expr.SetFilter(binders, body) | Expr.FuncCtor(binders, body) => {
+            for b in binders { if !inv_mask_expr(m, b.domain, mut mask, mut seen, depth + 1) { return false } }
+            inv_mask_expr(m, body, mut mask, mut seen, depth + 1)
+        },
+        Expr.SetMap(body, binders) => {
+            for b in binders { if !inv_mask_expr(m, b.domain, mut mask, mut seen, depth + 1) { return false } }
+            inv_mask_expr(m, body, mut mask, mut seen, depth + 1)
+        },
+        Expr.Quant(_, binders, body) | Expr.Choose(binders, body) => {
+            for b in binders { if !inv_mask_expr(m, b.domain, mut mask, mut seen, depth + 1) { return false } }
+            inv_mask_expr(m, body, mut mask, mut seen, depth + 1)
+        },
+        Expr.ChooseAny(_, body) | Expr.Lambda(_, body) => inv_mask_expr(m, body, mut mask, mut seen, depth + 1),
+        Expr.Except(b, us) => {
+            if !inv_mask_expr(m, b, mut mask, mut seen, depth + 1) { return false }
+            for u in us {
+                for pp in u.path {
+                    match pp {
+                        ExceptPath.Index(ke) => if !inv_mask_expr(m, ke, mut mask, mut seen, depth + 1) { return false },
+                        ExceptPath.Field(_) => (),
+                    }
+                }
+                if !inv_mask_expr(m, u.value, mut mask, mut seen, depth + 1) { return false }
+            }
+            true
+        },
+        Expr.Let(defs, body) => {
+            for d in defs {
+                for p in d.1 { if inv_op_impure(p.clone()) { return false } }
+                if !inv_mask_expr(m, d.2, mut mask, mut seen, depth + 1) { return false }
+            }
+            inv_mask_expr(m, body, mut mask, mut seen, depth + 1)
+        },
+        Expr.Case(arms, d) => {
+            for a in arms {
+                if !inv_mask_expr(m, a.0, mut mask, mut seen, depth + 1) { return false }
+                if !inv_mask_expr(m, a.1, mut mask, mut seen, depth + 1) { return false }
+            }
+            match d {
+                .Some(x) => inv_mask_expr(m, x, mut mask, mut seen, depth + 1),
+                .None => true,
+            }
+        },
+        Expr.FuncSet(a, b) => {
+            if !inv_mask_expr(m, a, mut mask, mut seen, depth + 1) { return false }
+            inv_mask_expr(m, b, mut mask, mut seen, depth + 1)
+        },
+        _ => false,
+    }
+}
+
+/// Variables an invariant reads, as a bitmask over module variable slots.
+/// 0 disables the incremental skip for that invariant.
+priv fn inv_vars_mask(m: view Module, e: view Expr) -> u64 {
+    let mask: u64 = 0
+    let seen: Vec<u64> = []
+    if inv_mask_expr(m, e, mut mask, mut seen, 0) { mask } else { 0u64 }
+}
+
+/// An added state whose variables cover every variable the invariant reads
+/// (identical arena ids as its parent) has the same invariant value as its
+/// parent, which already passed.
+priv fn inv_skip_unchanged(m: view Module, mask: u64, nodes: view Vec<Node>, parent: u64, s: view State) -> bool {
+    if mask == 0 { return false }
+    if parent >= nodes.len() { return false }
+    let n = m.vars.len()
+    if n == 0 || s.ids.len() < n || nodes[parent].state.ids.len() < n { return false }
+    let ps = nodes[parent].state.ids
+    let i: u64 = 0
+    while i < n {
+        if (mask & (1u64 << i)) != 0 && s.ids[i] != ps[i] { return false }
+        i += 1
+    }
+    true
 }
 
 priv fn flatten_inv_conjuncts(e: view Expr, mut out: Vec<Expr>) {
@@ -3566,9 +3725,10 @@ priv fn flatten_inv_conjuncts(e: view Expr, mut out: Vec<Expr>) {
 priv fn build_inv_plan(m: view Module, move body: Expr, uses_regs: bool) -> InvPlan {
     let flat: Vec<Expr> = []
     flatten_inv_conjuncts(body, mut flat)
+    let vmask = if uses_regs { 0u64 } else { inv_vars_mask(m, body) }
     if uses_regs {
         let no_plans: Vec<Option<EPlan>> = []
-        return InvPlan { body, conjuncts: flat, plans: no_plans, uses_regs: true }
+        return InvPlan { body, conjuncts: flat, plans: no_plans, uses_regs: true, vars_mask: 0 }
     }
     let kept: Vec<Expr> = []
     for c in move flat {
@@ -3591,7 +3751,7 @@ priv fn build_inv_plan(m: view Module, move body: Expr, uses_regs: bool) -> InvP
     }
     let plans: Vec<Option<EPlan>> = []
     for c in kept { plans.push(compile_expr_plan(m, c)) }
-    InvPlan { body, conjuncts: kept, plans, uses_regs: false }
+    InvPlan { body, conjuncts: kept, plans, uses_regs: false, vars_mask: vmask }
 }
 
 priv fn invariant_eval_plan(m: view Module, plan: view InvPlan, mut env: Env, regs: Vec<(str, Value)>) -> (bool, Vec<(str, Value)>) fails { EvalError } {
@@ -4237,6 +4397,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
     let next_trace = module_uses_trace(m)
     let max_depth = cfg.max_depth
     let cont = cfg.continue_on_violation
+    let inv_inc_on = !uses_regs && !need_trace && invariants.len() > 0 && invariants.len() <= 64 && !cont
     let violations: Vec<Violation> = []
     let init_regs: Vec<(str, Value)> = cfg.initial_regs.clone()
     let regs: Vec<(str, Value)> = cfg.initial_regs.clone()
@@ -4704,6 +4865,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                     }
                     for inv_i in 0..invariants.len() {
                     let inv = invariants[inv_i].clone()
+                        if inv_inc_on && inv_skip_unchanged(m, inv_plans[inv_i].vars_mask, nodes, id, s) { continue }
                         let (inv_ok, regs2) = try { invariant_eval_plan(m, inv_plans[inv_i], mut env0, regs)? } catch {
                             EvalError { message } => {
                                 if is_assert_failure(message.clone()) {
