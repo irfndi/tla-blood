@@ -3692,6 +3692,13 @@ def wave101_unchanged_alias_tuple():
     assert r.returncode == 0, (r.returncode, d)
 
 @case
+def wave102_expr_plan_len_domain_invariants():
+    r, d = check_counts(SPEC_DIR / 'Wave102ExprPlanLenDomain.tla',
+                        {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'Wave102ExprPlanLenDomain.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+@case
 def wave64_expr_plan_invariants():
     r, d = check_counts(SPEC_DIR / 'Wave64ExprPlan.tla',
                         {'status': 'ok', 'generated': 13, 'distinct': 8},
