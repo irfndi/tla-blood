@@ -3981,6 +3981,14 @@ def wave131_init_error_counts():
 
 
 @case
+def wave133_spec_disjunction_init():
+    r, d = check_counts(SPEC_DIR / 'Wave133SpecDisjunctionInit.tla',
+                        {'status': 'ok', 'generated': 4, 'distinct': 2},
+                        ['--cfg', str(SPEC_DIR / 'Wave133SpecDisjunctionInit.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
+@case
 def wave132_case_no_match():
     r, d = json_case(SPEC_DIR / 'Wave132CaseNoMatch.tla',
                      ['--cfg', str(SPEC_DIR / 'Wave132CaseNoMatch.cfg')])
