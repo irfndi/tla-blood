@@ -1828,7 +1828,7 @@ def bench_runner_safety_regressions():
         silent.chmod(0o755)
         script = str(ROOT / 'tools' / 'bench' / 'run_bench.py')
         common = [sys.executable, script, '--corpus', str(t / 'corpus'), '--no-everystate',
-                  '--no-lock', '--timeout', '5', '--max-states', '100']
+                  '--no-lock', '--timeout', '5', '--max-states', '100', '--max-load', '0']
 
         # F-S2-5: dotted --out names must not collide via Path.with_suffix.
         for out in ('out.v1', 'out.v2'):
@@ -3657,6 +3657,20 @@ def multi_property_violation_name():
                               'distinct': 2, 'generated': 3},
                         ['--cfg', str(SPEC_DIR / 'MultiPropertyNoView.cfg')])
     assert r.returncode == 13, (r.returncode, d)
+
+
+@case
+def property_alias_names_the_violated_operator():
+    spec = SPEC_DIR / 'PropAliasName.tla'
+    r, d = check_counts(spec, {'status': 'invariant', 'name': 'Q',
+                              'distinct': 3, 'generated': 3},
+                        ['--cfg', str(SPEC_DIR / 'PropAliasName.cfg')])
+    assert r.returncode == 12, (r.returncode, d)
+    r, d = check_counts(spec, {'status': 'invariant',
+                              'name': 'line 10, col 9 to line 10, col 17 of module PropAliasName',
+                              'distinct': 3, 'generated': 3},
+                        ['--cfg', str(SPEC_DIR / 'PropAliasNameSplit.cfg')])
+    assert r.returncode == 12, (r.returncode, d)
 
 
 @case
