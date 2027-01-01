@@ -3754,6 +3754,14 @@ def qualified_call_dispatch_fast_paths():
     assert r.returncode == 11, (r.returncode, d)
 
 
+@case
+def union_over_interval_sets():
+    r, d = check_counts(SPEC_DIR / 'UnionInterval.tla',
+                        {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'UnionInterval.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
 if __name__ == '__main__':
     sys.exit(main())
 
