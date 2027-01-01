@@ -2258,6 +2258,151 @@ priv fn build_simple_init_states(mut m: Module, domains: view Vec<Vec<Value>>) -
     states
 }
 
+struct InitRecover {
+    states: Vec<State> = []
+    err: str = ""
+}
+
+priv fn init_split_conjuncts(e: view Expr, mut out: Vec<Expr>, depth: u64) {
+    if depth > 16 {
+        out.push(e.to_owned())
+        return
+    }
+    match e {
+        Expr.Binary(BinOp.And, l, r) => {
+            init_split_conjuncts(l, mut out, depth + 1)
+            init_split_conjuncts(r, mut out, depth + 1)
+        },
+        Expr.OpCall(nm, args) => if nm == "__JUNC_AND__" && args.len() >= 1 {
+            for i in 0..args.len() {
+                init_split_conjuncts(args[i], mut out, depth + 1)
+            }
+        } else {
+            out.push(e.to_owned())
+        },
+        _ => out.push(e.to_owned()),
+    }
+}
+
+priv fn init_recover_walk(mut m: Module, body: view Expr, conjs: view Vec<Expr>, idx: u64, env: Env, mut rec: InitRecover, depth: u64) {
+    if rec.err.len() > 0 || depth > 16 { return }
+    if idx >= conjs.len() {
+        for v in m.vars.clone() {
+            if env_var_get(m, env, v) is .None { return }
+        }
+        let outs = try {
+            eval_expr(m, body, env.clone())?
+        } catch {
+            EvalError { message } => {
+                rec.err = message
+                return
+            },
+        }
+        let truthy: Vec<bool> = []
+        for o in outs {
+            match vref_bool(o.value) {
+                .Some(b) => truthy.push(b),
+                .None => {
+                    rec.err = "Init must be a boolean predicate"
+                    return
+                },
+            }
+        }
+        for t in truthy {
+            if t {
+                let st = try {
+                    state_from_vars(mut m, env.clone())?
+                } catch {
+                    EvalError { message } => {
+                        rec.err = message
+                        return
+                    },
+                }
+                let st2 = State { ids: st.ids.clone(), key: st.key.clone(), tlc: extract_tlc_locals(env.clone()), hash: st.hash }
+                rec.states.push(st2)
+            }
+        }
+        return
+    }
+    let c = conjs[idx].clone()
+    match c {
+        Expr.Binary(BinOp.In, l, r) => match l {
+            Expr.Var(name) => if var_slot_of(m, name.clone()) is .Some(_) && env_var_get(m, env, name.clone()) is .None {
+                let dom_outs = try {
+                    eval_expr(m, r, env.clone())?
+                } catch {
+                    EvalError { message } => {
+                        rec.err = message
+                        return
+                    },
+                }
+                let dom_vals: Vec<Value> = []
+                let dom_ok = false
+                for o in dom_outs {
+                    match vref_view(o.value) {
+                        Value.Set(items) => {
+                            dom_ok = true
+                            for it in items.clone() {
+                                dom_vals.push(it.clone())
+                            }
+                        },
+                        _ => (),
+                    }
+                }
+                if dom_ok {
+                    for it in dom_vals {
+                        if rec.err.len() > 0 { return }
+                        let en = env_set_var(m, env.clone(), name.clone(), it.clone())
+                        init_recover_walk(mut m, body, conjs, idx + 1, en, mut rec, depth + 1)
+                    }
+                }
+                return
+            },
+            _ => (),
+        },
+        Expr.Binary(BinOp.Eq, l, r) => match l {
+            Expr.Var(name) => if var_slot_of(m, name.clone()) is .Some(_) && env_var_get(m, env, name.clone()) is .None {
+                let rhs_outs = try {
+                    eval_expr(m, r, env.clone())?
+                } catch {
+                    EvalError { message } => {
+                        rec.err = message
+                        return
+                    },
+                }
+                let rhs_vals: Vec<Value> = []
+                for o in rhs_outs {
+                    rhs_vals.push(vref_take(o.value.clone()))
+                }
+                for v in rhs_vals {
+                    if rec.err.len() > 0 { return }
+                    let en = env_set_var(m, env.clone(), name.clone(), v.clone())
+                    init_recover_walk(mut m, body, conjs, idx + 1, en, mut rec, depth + 1)
+                }
+                return
+            },
+            _ => (),
+        },
+        _ => (),
+    }
+    init_recover_walk(mut m, body, conjs, idx + 1, env, mut rec, depth + 1)
+}
+
+priv fn recover_initial_states(mut m: Module, init_name: str, fallback_err: str) -> InitRecover {
+    let rec0 = InitRecover { states: [], err: fallback_err.clone() }
+    let d = match m.find(init_name) {
+        .Some(d) => d,
+        .None => return rec0,
+    }
+    let body = d.body.clone()
+    let conjs: Vec<Expr> = []
+    init_split_conjuncts(body.clone(), mut conjs, 0)
+    let rec1 = InitRecover { states: [], err: "" }
+    init_recover_walk(mut m, body, conjs, 0, Env.new(), mut rec1, 0)
+    let out = InitRecover { states: rec1.states.clone(), err: if rec1.err.len() > 0 { rec1.err.clone() } else { fallback_err.clone() } }
+    out
+}
+
 pub fn initial_states(mut m: Module, init_name: str) -> Vec<State> fails { EvalError } {
     let d = match m.find(init_name) {
         .Some(d) => d,
@@ -5049,9 +5194,12 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
     let limit_hit = false
     let stop_loop = false
 
+    let init_err = ""
     let inits = try { initial_states(mut m, init_name.clone())? } catch {
         EvalError { message } => {
-            return eval_error_at(m, message, 0, 0, 0, 0, [])
+            let recovered = recover_initial_states(mut m, init_name.clone(), message.clone())
+            init_err = recovered.err.clone()
+            recovered.states.clone()
         },
     }
     for st0 in inits {
@@ -5254,6 +5402,10 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                 }
             }
         }
+    }
+
+    if init_err.len() > 0 {
+        return eval_error_at(m, init_err.clone(), generated, nodes.len(), queue.len() - head, max_depth_of(nodes), [])
     }
 
     let workers = if workers_in < 1 { 1 } else { workers_in }
