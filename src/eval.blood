@@ -3482,9 +3482,12 @@ priv fn expr_single_outcome(m: view Module, env: view Env, e: view Expr, depth: 
                     Expr.Lambda(ps, _) => if ps.len() == 0 { expr_single_outcome(m, env, op, depth + 1) } else { false },
                     _ => expr_single_outcome(m, env, op, depth + 1),
                 },
-                .None => match find_with_arity_idx(m, n, 0) {
-                    .Some(i) => i < m.def_single.len() && m.def_single[i],
-                    .None => true,
+                .None => {
+                    if is_module_var(m, n.clone()) { return true }
+                    match find_with_arity_idx(m, n, 0) {
+                        .Some(i) => i < m.def_single.len() && m.def_single[i],
+                        .None => true,
+                    }
                 },
             }
         },
@@ -16763,7 +16766,7 @@ priv fn eval_value_quant_rec(m: view Module, kind: QuantKind, binders: view Vec<
 
 priv fn eval_value_quant(m: view Module, kind: QuantKind, binders: view Vec<Binder>, idx: u64, body: view Expr, mut cur: Env) -> Value fails { EvalError, NotPure } {
     let entry_locals = cur.locals.len()
-    if idx == 0 && binders.len() > 1 {
+    if idx == 0 {
         let kept: Vec<Binder> = []
         let dropped = false
         let cur2 = cur.clone()
@@ -17415,31 +17418,22 @@ priv fn eval_binary(m: view Module, op: BinOp, left: view Expr, right: view Expr
     }
     let and_like = op is .And || op is .Implies
     let left_single = and_like && expr_single_outcome(m, env, left, 0)
-    let single_lr = left_single && expr_single_outcome(m, env, right, 0)
-    if single_lr {
+    let single_lr = false
+    if left_single {
         let lo = eval_single(m, left, move env)?
-        match op {
-            BinOp.And => match vref_view(lo.value) {
-                Value.Bool(false) => return outcome(Value.Bool(false), lo.env),
-                Value.Bool(true) => {
-                    let ro = eval_single(m, right, lo.env)?
-                    match vref_view(ro.value) {
-                        Value.Bool(_) => return outcome(vref_take(ro.value), ro.env),
-                        _ => fail EvalError { message: "/\\ requires booleans" },
-                    }
-                },
-                _ => fail EvalError { message: "/\\ requires booleans" },
+        match vref_view(lo.value) {
+            Value.Bool(false) => {
+                if op is BinOp.And { return outcome(Value.Bool(false), lo.env) }
+                return outcome(Value.Bool(true), lo.env)
             },
-            _ => match vref_view(lo.value) {
-                Value.Bool(false) => return outcome(Value.Bool(true), lo.env),
-                Value.Bool(true) => {
-                    let ro = eval_single(m, right, lo.env)?
-                    match vref_view(ro.value) {
-                        Value.Bool(_) => return outcome(vref_take(ro.value), ro.env),
-                        _ => fail EvalError { message: "=> requires booleans" },
-                    }
-                },
-                _ => fail EvalError { message: "=> requires booleans" },
+            Value.Bool(true) => {
+                if op is BinOp.And { return eval_bool_rhs(m, right, lo.env, "/\\ requires booleans")? }
+                return eval_bool_rhs(m, right, lo.env, "=> requires booleans")?
+            },
+            _ => if op is BinOp.And {
+                fail EvalError { message: "/\\ requires booleans" }
+            } else {
+                fail EvalError { message: "=> requires booleans" }
             },
         }
     }
