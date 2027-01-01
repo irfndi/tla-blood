@@ -3662,6 +3662,19 @@ def multi_property_violation_name():
 
 
 @case
+def not_binds_looser_than_comparison():
+    spec = SPEC_DIR / 'NotPrecedence.tla'
+    r, d = check_counts(spec, {'status': 'invariant', 'name': 'NotEq',
+                              'distinct': 3, 'generated': 3})
+    assert r.returncode == 12, (r.returncode, d)
+    for inv, cfg in (('NotAnd', 'NotPrecedenceAnd.cfg'), ('NotIn', 'NotPrecedenceIn.cfg')):
+        r, d = check_counts(spec, {'status': 'invariant', 'name': inv,
+                                  'distinct': 3, 'generated': 3},
+                            ['--cfg', str(SPEC_DIR / cfg)])
+        assert r.returncode == 12, (inv, r.returncode, d)
+
+
+@case
 def property_alias_names_the_violated_operator():
     spec = SPEC_DIR / 'PropAliasName.tla'
     r, d = check_counts(spec, {'status': 'invariant', 'name': 'Q',
