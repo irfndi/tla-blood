@@ -4139,7 +4139,7 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
         .Some(i) => i,
         .None => fail EvalError { message: "unknown operator '$next_name' for Next" },
     }
-    check_impl(m, invariants, max_states, init_name, next_name, cfg, 1, { mut mm, plan, jobs => eval_jobs_seq(mut mm, next_idx, jobs) })?
+    check_impl(m, invariants, max_states, init_name, next_name, cfg, 1, { mut mm, plan, jobs, ips, ipar => eval_jobs_seq(mut mm, next_idx, jobs) })?
 }
 
 pub fn check_with_config_parallel(m: Module, invariants: Vec<str>, max_states: Option<u64>, init_name: str, next_name: str, cfg: CheckCfg) -> CheckResult needs { std.tasks.Tasks } fails { EvalError } {
@@ -4157,10 +4157,10 @@ pub fn check_with_config_parallel(m: Module, invariants: Vec<str>, max_states: O
         .Some(i) => i,
         .None => fail EvalError { message: "unknown operator '$next_name' for Next" },
     }
-    check_impl(m, invariants, max_states, init_name, next_name, cfg, workers, { mut mm, plan, jobs => eval_jobs_par(mut mm, plan, next_idx, jobs, workers) })?
+    check_impl(m, invariants, max_states, init_name, next_name, cfg, workers, { mut mm, plan, jobs, ips, ipar => eval_jobs_par(mut mm, plan, next_idx, jobs, workers, ips, ipar) })?
 }
 
-priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, init_name: str, next_name: str, cfg: CheckCfg, workers_in: u64, eval_batch: (mut Module, view ActPlan, Vec<ParJob>) -> Vec<ParSucc>) -> CheckResult fails { EvalError } {
+priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, init_name: str, next_name: str, cfg: CheckCfg, workers_in: u64, eval_batch: (mut Module, view ActPlan, Vec<ParJob>, view Vec<InvPlan>, bool) -> Vec<ParSucc>) -> CheckResult fails { EvalError } {
     let view = cfg.view.clone()
     let constraints = cfg.constraints.clone()
     let action_constraints = cfg.action_constraints.clone()
@@ -4237,6 +4237,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
     let sym = symmetry_cfg(m, cfg.symmetry.clone())?
     let var_order: Vec<u64> = if sym.perms.len() > 0 { tlc_var_order(m) } else { [] }
     let need_trace = invariants.len() > 0 && any_invariant_uses_trace(m, invariants.clone())
+    let inv_parallel = workers_in > 1 && invariants.len() > 0 && !uses_regs && !need_trace && cfg.initial_regs.len() == 0
     let next_trace = module_uses_trace(m)
     let max_depth = cfg.max_depth
     let cont = cfg.continue_on_violation
@@ -4498,7 +4499,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                     jobs.push(ParJob { st: state_with_regs(nodes[nid].state.clone(), regs), depth: nodes[nid].depth, trace: jtr, skip: false, stats: if uses_regs { stats_locals(m, generated, nodes.len(), jq, nodes[nid].depth) } else { no_stats.clone() } })
                 }
             }
-            batch_results = eval_batch(mut m, act_plan, jobs)
+            batch_results = eval_batch(mut m, act_plan, jobs, inv_plans, inv_parallel)
         }
         let succ_res: ParSucc = if workers > 1 {
             batch_results[cur_idx - batch_start].clone()
@@ -4508,6 +4509,9 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
         let succ_ok = succ_res.ok
         let succ_msg = succ_res.msg
         let succ_regs = succ_res.regs
+        let succ_inv_kinds = succ_res.inv_kinds.clone()
+        let succ_inv_idxs = succ_res.inv_idxs.clone()
+        let succ_inv_msgs = succ_res.inv_msgs.clone()
         let succs: Vec<State> = if !succ_ok {
             let message = succ_msg
             if is_assert_failure(message.clone()) { return eval_error_at(m, message, generated, nodes.len(), queue.len() - head, nd, build_trace(nodes, id)) }
@@ -4539,7 +4543,11 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
         let act_state_only: bool = act_props_state_only(m, action_props)
         let act_state_av: str = ""
         let act_state_av_done = false
+        let succ_i: u64 = 0
         for s0 in succs {
+            let cur_inv_kind: i64 = if succ_i < succ_inv_kinds.len() { succ_inv_kinds[succ_i] } else { -1 }
+            let cur_inv_idx: u64 = if succ_i < succ_inv_idxs.len() { succ_inv_idxs[succ_i] } else { 0 }
+            let cur_inv_msg: str = if succ_i < succ_inv_msgs.len() { succ_inv_msgs[succ_i].clone() } else { "" }
             if s0.tlc.len() > 0 && state_requests_exit(s0) {
                 stop_loop = true
             }
@@ -4705,6 +4713,33 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                     if invariants.len() > 0 && need_trace && nodes.len() > new_id {
                         env0.locals.push(("Trace", trace_value(m, nodes, new_id)))
                     }
+                    if cur_inv_kind >= 0 {
+                        if cur_inv_kind == 1 {
+                            let inv = invariants[cur_inv_idx].clone()
+                            let trace = if nodes.len() > new_id { build_trace(nodes, new_id) } else { build_trace(nodes, id) }
+                            if cont {
+                                violations.push(Violation { kind: "invariant", name: inv.clone(), message: "Invariant violation", trace: trace.clone() })
+                            } else {
+                                return materialize_result(m, CheckResult {
+                                    status: Status.Invariant,
+                                    invariant: inv.clone(),
+                                    message: "Invariant violation",
+                                    generated,
+                                    distinct: nodes.len(),
+                                    queue: queue.len() - head,
+                                    depth: nd + 1,
+                                    trace,
+                                })
+                            }
+                        } else if cur_inv_kind == 2 {
+                            let message = cur_inv_msg.clone()
+                            let trace = if nodes.len() > new_id { build_trace(nodes, new_id) } else { build_trace(nodes, id) }
+                            if is_assert_failure(message.clone()) {
+                                return eval_error_at(m, message, generated, nodes.len(), queue.len() - head, nd + 1, trace)
+                            }
+                            fail EvalError { message: message }
+                        }
+                    } else {
                     for inv_i in 0..invariants.len() {
                     let inv = invariants[inv_i].clone()
                         let (inv_ok, regs2) = try { invariant_eval_plan(m, inv_plans[inv_i], mut env0, regs)? } catch {
@@ -4735,6 +4770,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                                 })
                             }
                         }
+                    }
                     }
                     if env0.locals.len() > env_base_locals { env0.locals.truncate(env_base_locals) }
                     if state_props.len() > 0 {
@@ -4839,6 +4875,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                     trace,
                 })
             }
+            succ_i += 1
         }
         }
     }
@@ -5552,6 +5589,9 @@ priv struct OwnedState {
     pub vhash: Vec<u64> = []
     pub vtok: Vec<bool> = []
     pub tlc: Vec<(str, Value)> = []
+    pub inv_kind: i64 = -1
+    pub inv_idx: u64 = 0
+    pub inv_msg: str = ""
 }
 
 priv struct OwnedParSucc {
@@ -5559,6 +5599,48 @@ priv struct OwnedParSucc {
     msg: str
     states: Vec<OwnedState>
     regs: Vec<(str, Value)> = []
+}
+
+priv fn owned_state_inv_check(m: view Module, inv_plans: view Vec<InvPlan>, move st: OwnedState) -> OwnedState {
+    if inv_plans.len() == 0 { return st }
+    let env = Env.new()
+    let n = if st.values.len() < m.vars.len() { st.values.len() } else { m.vars.len() }
+    for i in 0..n {
+        match st.values[i] {
+            OwnedVal.Arena(id) => { env = env_set_var_ref_idx(env, i, id) },
+            OwnedVal.Val(v) => { env = env_set_var_idx(env, i, v.clone()) },
+        }
+    }
+    let no_regs: Vec<(str, Value)> = []
+    let kind: i64 = 0
+    let idx: u64 = 0
+    let msg: str = ""
+    let i: u64 = 0
+    while i < inv_plans.len() {
+        let done = false
+        try {
+            let (ok, _r) = invariant_eval_plan(m, inv_plans[i], mut env, no_regs.clone())?
+            if !ok { kind = 1; idx = i; done = true }
+        } catch {
+            EvalError { message } => { kind = 2; idx = i; msg = message; done = true },
+        }
+        if done { i = inv_plans.len() } else { i += 1 }
+    }
+    let out = st
+    out.inv_kind = kind
+    out.inv_idx = idx
+    out.inv_msg = msg
+    out
+}
+
+priv fn annotate_owned_inv(m: view Module, inv_plans: view Vec<InvPlan>, move r: OwnedParSucc) -> OwnedParSucc {
+    if inv_plans.len() == 0 { return r }
+    let out = r
+    for i in 0..out.states.len() {
+        let s0 = out.states[i].clone()
+        out.states[i] = owned_state_inv_check(m, inv_plans, move s0)
+    }
+    out
 }
 
 priv fn make_owned_state(m: view Module, move values: Vec<OwnedVal>, prev: view Vec<u64>, reuse: view Vec<bool>, prev_tok: view Vec<bool>) -> OwnedState fails { EvalError } {
@@ -5757,6 +5839,9 @@ priv struct ParSucc {
     msg: str
     states: Vec<State>
     regs: Vec<(str, Value)> = []
+    inv_kinds: Vec<i64> = []
+    inv_idxs: Vec<u64> = []
+    inv_msgs: Vec<str> = []
 }
 
 priv struct ArmSlice {
@@ -5848,7 +5933,7 @@ priv fn par_succ_one_owned(m: view Module, plan: view ActPlan, next_idx: u64, ne
     }
 }
 
-priv fn eval_jobs_par(mut m: Module, plan: view ActPlan, next_idx: u64, jobs: Vec<ParJob>, workers: u64) -> Vec<ParSucc> needs { std.tasks.Tasks } {
+priv fn eval_jobs_par(mut m: Module, plan: view ActPlan, next_idx: u64, jobs: Vec<ParJob>, workers: u64, inv_plans: view Vec<InvPlan>, inv_par: bool) -> Vec<ParSucc> needs { std.tasks.Tasks } {
     let n = jobs.len()
     if n == 0 { return [] }
     if workers > 1 && n < workers && plan.ok && plan.next_idx == next_idx.to_i64() {
@@ -5905,7 +5990,8 @@ priv fn eval_jobs_par(mut m: Module, plan: view ActPlan, next_idx: u64, jobs: Ve
                         let sl = slices[ui]
                         let j = sl.job
                         let res: Option<OwnedParSucc> = try {
-                            .Some(successors_owned_par_slice(m, plan, jobs[j].st, jobs[j].depth, sl)?)
+                            let r0 = successors_owned_par_slice(m, plan, jobs[j].st, jobs[j].depth, sl)?
+                            .Some(if inv_par { annotate_owned_inv(m, inv_plans, move r0) } else { r0 })
                         } catch {
                             EvalError { .. } => .None,
                             NotPure { .. } => .None,
@@ -5928,19 +6014,30 @@ priv fn eval_jobs_par(mut m: Module, plan: view ActPlan, next_idx: u64, jobs: Ve
                 if !any_missing {
                     let out: Vec<ParSucc> = []
                     let cur_states: Vec<State> = []
+                    let cur_kinds: Vec<i64> = []
+                    let cur_idxs: Vec<u64> = []
+                    let cur_msgs: Vec<str> = []
                     let ui: u64 = 0
                     let ji: u64 = 0
                     for item in move flat {
                         match item {
                             .Some(r) => {
-                                for o in move r.states { cur_states.push(intern_owned_state(mut m, move o)) }
+                                for o in move r.states {
+                                    cur_kinds.push(o.inv_kind)
+                                    cur_idxs.push(o.inv_idx)
+                                    cur_msgs.push(o.inv_msg.clone())
+                                    cur_states.push(intern_owned_state(mut m, move o))
+                                }
                             },
                             .None => (),
                         }
                         ui += 1
                         if ji < n && ui >= ranges[ji].1 {
-                            out.push(ParSucc { ok: true, msg: "", states: cur_states, regs: [] })
+                            out.push(ParSucc { ok: true, msg: "", states: cur_states, regs: [], inv_kinds: cur_kinds.clone(), inv_idxs: cur_idxs.clone(), inv_msgs: cur_msgs.clone() })
                             cur_states = []
+                            cur_kinds = []
+                            cur_idxs = []
+                            cur_msgs = []
                             ji += 1
                         }
                     }
@@ -5959,7 +6056,8 @@ priv fn eval_jobs_par(mut m: Module, plan: view ActPlan, next_idx: u64, jobs: Ve
         for j in start..end {
             if jobs[j].skip { out.push(OwnedParSucc { ok: true, msg: "", states: [] }) }
             else {
-                out.push(par_succ_one_owned(m, plan, next_idx, nb, jobs[j].st.clone(), jobs[j].depth, jobs[j].trace.clone(), jobs[j].stats))
+                let r0 = par_succ_one_owned(m, plan, next_idx, nb, jobs[j].st.clone(), jobs[j].depth, jobs[j].trace.clone(), jobs[j].stats)
+                out.push(if inv_par { annotate_owned_inv(m, inv_plans, move r0) } else { r0 })
             }
         }
         out
@@ -5971,8 +6069,16 @@ priv fn eval_jobs_par(mut m: Module, plan: view ActPlan, next_idx: u64, jobs: Ve
                 out.push(ParSucc { ok: false, msg: r.msg.clone(), states: [] })
             } else {
                 let sts: Vec<State> = []
-                for o in move r.states { sts.push(intern_owned_state(mut m, move o)) }
-                out.push(ParSucc { ok: true, msg: "", states: sts, regs: r.regs.clone() })
+                let iks: Vec<i64> = []
+                let iis: Vec<u64> = []
+                let ims: Vec<str> = []
+                for o in move r.states {
+                    iks.push(o.inv_kind)
+                    iis.push(o.inv_idx)
+                    ims.push(o.inv_msg.clone())
+                    sts.push(intern_owned_state(mut m, move o))
+                }
+                out.push(ParSucc { ok: true, msg: "", states: sts, regs: r.regs.clone(), inv_kinds: iks, inv_idxs: iis, inv_msgs: ims })
             }
         }
     }
