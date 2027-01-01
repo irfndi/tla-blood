@@ -3768,6 +3768,15 @@ def union_over_interval_sets():
     assert r.returncode == 0, (r.returncode, d)
 
 
+
+@case
+def wave116_nested_quantifier_action_under_guards():
+    r, d = check_counts(SPEC_DIR / 'Wave116NestedAction.tla',
+                        {'status': 'ok', 'generated': 10, 'distinct': 6},
+                        ['--cfg', str(SPEC_DIR / 'Wave116NestedAction.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
 if __name__ == '__main__':
     sys.exit(main())
 
