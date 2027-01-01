@@ -3796,6 +3796,15 @@ def union_over_interval_sets():
     assert r.returncode == 0, (r.returncode, d)
 
 
+
+@case
+def wave120_simple_independent_init():
+    r, d = check_counts(SPEC_DIR / 'Wave120SimpleInit.tla',
+                        {'status': 'ok', 'generated': 12, 'distinct': 6},
+                        ['--cfg', str(SPEC_DIR / 'Wave120SimpleInit.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
 if __name__ == '__main__':
     sys.exit(main())
 
