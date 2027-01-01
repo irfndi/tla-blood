@@ -10939,7 +10939,36 @@ priv fn prop_card_i64(m: view Module, v: Value) -> Option<i64> fails { EvalError
     }
 }
 
-priv fn prop_random_subset_values(m: view Module, k: i64, sv: Value) -> Vec<Value> fails { EvalError } {
+@overflow(wrap)
+priv fn rng_mix(x: u64) -> u64 {
+    let z = x + 0x9e3779b97f4a7c15u64
+    let a = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9u64
+    let b = (a ^ (a >> 27)) * 0x94d049bb133111ebu64
+    b ^ (b >> 31)
+}
+
+@overflow(wrap)
+priv fn random_call_seed(m: view Module, env: view Env, extra: str) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for i in 0..env.vars.len() {
+        match env_slot_read(m, env.vars, i) {
+            .Some(v) => {
+                let d = value_digest(m, v)
+                for j in 0..d.len() {
+                    h = (h ^ d.byte(j).to_u64()) * 1099511628211u64
+                }
+                h = rng_mix(h + i)
+            },
+            .None => (),
+        }
+    }
+    for j in 0..extra.len() {
+        h = (h ^ extra.byte(j).to_u64()) * 1099511628211u64
+    }
+    rng_mix(h)
+}
+
+priv fn prop_random_subset_values(m: view Module, k: i64, sv: Value, seed: u64) -> Vec<Value> fails { EvalError } {
     let out: Vec<Value> = []
     if k <= 0 || set_known_empty(sv) {
         return out
@@ -10952,13 +10981,55 @@ priv fn prop_random_subset_values(m: view Module, k: i64, sv: Value) -> Vec<Valu
         return out
     }
     let take = if k < n { k } else { n }
+    let a = (rng_mix(seed) % n.to_u64()).to_i64()
+    let step: i64 = if n < 191 { 191 } else { 2147483647 }
     let i: i64 = 0
     while i < take {
-        match prop_random_set_value(m, sv, i)? {
+        let idx = (step * i + a) % n
+        match prop_random_set_value(m, sv.clone(), idx)? {
             .Some(v) => out.push(v),
             .None => (),
         }
         i += 1
+    }
+    out
+}
+
+priv fn prop_random_set_of_subsets_values(m: view Module, k: i64, n_elem: i64, sv: Value, seed: u64) -> Vec<Value> fails { EvalError } {
+    let out: Vec<Value> = []
+    let card = match prop_card_i64(m, sv.clone())? {
+        .Some(n) => n,
+        .None => fail EvalError { message: "RandomSetOfSubsets requires a finite set" },
+    }
+    if k < 0 || n_elem < 0 || n_elem > card {
+        fail EvalError { message: "RandomSetOfSubsets arguments out of range" }
+    }
+    if card <= 0 {
+        let empty = make_set(m, [])
+        out.push(empty.clone())
+        return out
+    }
+    let j: i64 = 0
+    while j < k {
+        let subset: Vec<Value> = []
+        let i: i64 = 0
+        while i < card {
+            let h = rng_mix(seed ^ (j.to_u64() * 0x9e3779b97f4a7c15u64) ^ i.to_u64())
+            if (h % card.to_u64()).to_i64() < n_elem {
+                match prop_random_set_value(m, sv.clone(), i)? {
+                    .Some(v) => subset.push(v),
+                    .None => (),
+                }
+            }
+            i += 1
+        }
+        let item = make_set(m, subset)
+        let dup = false
+        for prev in out.clone() {
+            if value_eq(m, prev, item.clone()) { dup = true }
+        }
+        if !dup { out.push(item.clone()) }
+        j += 1
     }
     out
 }
@@ -11091,17 +11162,39 @@ priv fn eval_builtin_op_call(m: view Module, name: str, args: view Vec<Expr>, mo
         }
         let so = eval_single(m, args[1], ko.env)?
         let sv = un_lazy(m, vref_take(so.value))?
-        let vals = prop_random_subset_values(m, k, sv)?
+        let extra = "RandomSubset:${expr_fingerprint(args[1].clone())}:${expr_fingerprint(args[0].clone())}"
+        let seed = random_call_seed(m, so.env, extra)
+        let vals = prop_random_subset_values(m, k, sv, seed)?
         return outcome(make_set(m, vals), so.env)
     }
     if (name == "RandomElement" || name.ends_with("!RandomElement")) && args.len() == 1 {
         let so = eval_single(m, args[0], env)?
         let sv = un_lazy(m, vref_take(so.value))?
-        let vals = prop_random_subset_values(m, 1, sv)?
+        let extra = "RandomElement:${expr_fingerprint(args[0].clone())}"
+        let seed = random_call_seed(m, so.env, extra)
+        let vals = prop_random_subset_values(m, 1, sv, seed)?
         if vals.len() == 0 {
             fail EvalError { message: "RandomElement of an empty set" }
         }
         return outcome(vals[0].clone(), so.env)
+    }
+    if (name == "RandomSetOfSubsets" || name.ends_with("!RandomSetOfSubsets")) && args.len() == 3 {
+        let ko = eval_single(m, args[0], env)?
+        let k = match vref_view(ko.value) {
+            Value.Int(n) => n,
+            _ => fail EvalError { message: "RandomSetOfSubsets requires an integer" },
+        }
+        let no = eval_single(m, args[1], ko.env)?
+        let ne = match vref_view(no.value) {
+            Value.Int(n) => n,
+            _ => fail EvalError { message: "RandomSetOfSubsets requires an integer" },
+        }
+        let so = eval_single(m, args[2], no.env)?
+        let sv = un_lazy(m, vref_take(so.value))?
+        let extra = "RandomSetOfSubsets:${expr_fingerprint(args[2].clone())}:${expr_fingerprint(args[0].clone())}:${expr_fingerprint(args[1].clone())}"
+        let seed = random_call_seed(m, so.env, extra)
+        let vals = prop_random_set_of_subsets_values(m, k, ne, sv, seed)?
+        return outcome(make_set(m, vals), so.env)
     }
 
     if name == "Len" && args.len() == 1 {
@@ -12721,23 +12814,32 @@ priv fn eval_builtin_op_call(m: view Module, name: str, args: view Vec<Expr>, mo
         let ko = eval_single(m, args[0], env)?
         let so = eval_single(m, args[1], ko.env)?
         let k = match vref_view(ko.value) { Value.Int(n) => n, _ => fail EvalError { message: "RandomSubset requires an integer" } }
-        if set_known_empty(vref_view(so.value)) {
-            return outcome(make_set(m, []), so.env)
-        }
-        let items = match vref_view(so.value.clone()) { Value.Set(xs) => xs, _ => fail EvalError { message: "RandomSubset requires a set" } }
-        let sorted = sort_values(m, items)
-        let out: Vec<Value> = []
-        for i in 0..sorted.len() {
-            if i.to_i64() < k { out.push(sorted[i].clone()) }
-        }
-        return outcome(make_set(m, out), so.env)
+        let sv = un_lazy(m, vref_take(so.value))?
+        let extra = "RandomSubset:${expr_fingerprint(args[1].clone())}:${expr_fingerprint(args[0].clone())}"
+        let seed = random_call_seed(m, so.env, extra)
+        let vals = prop_random_subset_values(m, k, sv, seed)?
+        return outcome(make_set(m, vals), so.env)
     }
     if (name == "RandomElement" || name.ends_with("!RandomElement")) && args.len() == 1 {
         let so = eval_single(m, args[0], env)?
-        let items = match vref_view(so.value.clone()) { Value.Set(xs) => xs, _ => fail EvalError { message: "RandomElement requires a set" } }
-        let sorted = sort_values(m, items)
-        if sorted.len() == 0 { fail EvalError { message: "RandomElement of empty set" } }
-        return outcome(sorted[0].clone(), so.env)
+        let sv = un_lazy(m, vref_take(so.value))?
+        let extra = "RandomElement:${expr_fingerprint(args[0].clone())}"
+        let seed = random_call_seed(m, so.env, extra)
+        let vals = prop_random_subset_values(m, 1, sv, seed)?
+        if vals.len() == 0 { fail EvalError { message: "RandomElement of empty set" } }
+        return outcome(vals[0].clone(), so.env)
+    }
+    if (name == "RandomSetOfSubsets" || name.ends_with("!RandomSetOfSubsets")) && args.len() == 3 {
+        let ko = eval_single(m, args[0], env)?
+        let no = eval_single(m, args[1], ko.env)?
+        let k = match vref_view(ko.value) { Value.Int(n) => n, _ => fail EvalError { message: "RandomSetOfSubsets requires an integer" } }
+        let ne = match vref_view(no.value) { Value.Int(n) => n, _ => fail EvalError { message: "RandomSetOfSubsets requires an integer" } }
+        let so = eval_single(m, args[2], no.env)?
+        let sv = un_lazy(m, vref_take(so.value))?
+        let extra = "RandomSetOfSubsets:${expr_fingerprint(args[2].clone())}:${expr_fingerprint(args[0].clone())}:${expr_fingerprint(args[1].clone())}"
+        let seed = random_call_seed(m, so.env, extra)
+        let vals = prop_random_set_of_subsets_values(m, k, ne, sv, seed)?
+        return outcome(make_set(m, vals), so.env)
     }
     if name == "BagOfAll" && args.len() == 2 {
         let bo = eval_single(m, args[1], env)?
@@ -14756,7 +14858,7 @@ priv fn eval_apply(m: view Module, f: view Expr, args: view Vec<Expr>, move env:
             if nm == "!" && a.len() == 2 {
                 match a[1] {
                     Expr.Str(field) => {
-                        if (field == "RandomSubset" || field == "RandomElement") && args.len() >= 1 {
+                        if (field == "RandomSubset" || field == "RandomElement" || field == "RandomSetOfSubsets") && args.len() >= 1 {
                             return eval_op_call(m, field.clone(), args, move env)?
                         }
                         match op_qual_direct_name(m, a[0], field.clone(), args.len()) {
