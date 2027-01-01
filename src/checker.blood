@@ -3548,6 +3548,7 @@ priv struct InvPlan {
     plans: Vec<Option<EPlan>>
     uses_regs: bool
     vars_mask: u64 = 0
+    conj_masks: Vec<u64> = []
 }
 
 priv fn inv_op_impure(name: str) -> bool {
@@ -3694,8 +3695,7 @@ priv fn inv_vars_mask(m: view Module, e: view Expr) -> u64 {
 /// An added state whose variables cover every variable the invariant reads
 /// (identical arena ids as its parent) has the same invariant value as its
 /// parent, which already passed.
-priv fn inv_skip_unchanged(m: view Module, mask: u64, nodes: view Vec<Node>, parent: u64, s: view State) -> bool {
-    if mask == 0 { return false }
+priv fn inv_vars_unchanged(m: view Module, mask: u64, nodes: view Vec<Node>, parent: u64, s: view State) -> bool {
     if parent >= nodes.len() { return false }
     let n = m.vars.len()
     if n == 0 || s.ids.len() < n || nodes[parent].state.ids.len() < n { return false }
@@ -3706,6 +3706,25 @@ priv fn inv_skip_unchanged(m: view Module, mask: u64, nodes: view Vec<Node>, par
         i += 1
     }
     true
+}
+
+priv fn inv_skip_unchanged(m: view Module, mask: u64, nodes: view Vec<Node>, parent: u64, s: view State) -> bool {
+    if mask == 0 { return false }
+    inv_vars_unchanged(m, mask, nodes, parent, s)
+}
+
+priv fn inv_skip_conj_mask(m: view Module, plan: view InvPlan, nodes: view Vec<Node>, parent: u64, s: view State) -> u64 {
+    let out: u64 = 0
+    let n = plan.conj_masks.len()
+    let i: u64 = 0
+    while i < n && i < 63 {
+        let cm = plan.conj_masks[i]
+        if cm != 0 && inv_vars_unchanged(m, cm, nodes, parent, s) {
+            out = out | (1u64 << i)
+        }
+        i += 1
+    }
+    out
 }
 
 priv fn flatten_inv_conjuncts(e: view Expr, mut out: Vec<Expr>) {
@@ -3753,11 +3772,19 @@ priv fn build_inv_plan(m: view Module, move body: Expr, uses_regs: bool) -> InvP
         }
     }
     let plans: Vec<Option<EPlan>> = []
-    for c in kept { plans.push(compile_expr_plan(m, c)) }
-    InvPlan { body, conjuncts: kept, plans, uses_regs: false, vars_mask: vmask }
+    let cmasks: Vec<u64> = []
+    for c in kept {
+        plans.push(compile_expr_plan(m, c))
+        cmasks.push(inv_vars_mask(m, c))
+    }
+    InvPlan { body, conjuncts: kept, plans, uses_regs: false, vars_mask: vmask, conj_masks: cmasks }
 }
 
 priv fn invariant_eval_plan(m: view Module, plan: view InvPlan, mut env: Env, regs: Vec<(str, Value)>) -> (bool, Vec<(str, Value)>) fails { EvalError } {
+    invariant_eval_plan_skip(m, plan, mut env, regs, 0u64)?
+}
+
+priv fn invariant_eval_plan_skip(m: view Module, plan: view InvPlan, mut env: Env, regs: Vec<(str, Value)>, conj_skip: u64) -> (bool, Vec<(str, Value)>) fails { EvalError } {
     if plan.uses_regs {
         return invariant_eval_body_known(m, plan.body, true, mut env, regs)?
     }
@@ -3772,6 +3799,7 @@ priv fn invariant_eval_plan(m: view Module, plan: view InvPlan, mut env: Env, re
     let pure = true
     let i = 0
     while i < plan.conjuncts.len() {
+        if i < 63 && (conj_skip & (1u64 << i)) != 0 { i += 1; continue }
         let c = plan.conjuncts[i]
         let compiled: Option<Value> = .None
         if !has_regs && env.locals.len() == 0 && i < plan.plans.len() {
@@ -4400,7 +4428,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
     let next_trace = module_uses_trace(m)
     let max_depth = cfg.max_depth
     let cont = cfg.continue_on_violation
-    let inv_inc_on = !uses_regs && !need_trace && invariants.len() > 0 && invariants.len() <= 64 && !cont
+    let inv_inc_on = !uses_regs && !need_trace && cfg.initial_regs.len() == 0 && invariants.len() > 0 && invariants.len() <= 64 && !cont
     let violations: Vec<Violation> = []
     let init_regs: Vec<(str, Value)> = cfg.initial_regs.clone()
     let regs: Vec<(str, Value)> = cfg.initial_regs.clone()
@@ -4869,7 +4897,8 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                     for inv_i in 0..invariants.len() {
                     let inv = invariants[inv_i].clone()
                         if inv_inc_on && inv_skip_unchanged(m, inv_plans[inv_i].vars_mask, nodes, id, s) { continue }
-                        let (inv_ok, regs2) = try { invariant_eval_plan(m, inv_plans[inv_i], mut env0, regs)? } catch {
+                        let conj_skip = if inv_inc_on { inv_skip_conj_mask(m, inv_plans[inv_i], nodes, id, s) } else { 0u64 }
+                        let (inv_ok, regs2) = try { invariant_eval_plan_skip(m, inv_plans[inv_i], mut env0, regs, conj_skip)? } catch {
                             EvalError { message } => {
                                 if is_assert_failure(message.clone()) {
                                     let trace = if nodes.len() > new_id { build_trace(nodes, new_id) } else { build_trace(nodes, id) }
