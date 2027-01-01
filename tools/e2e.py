@@ -3696,6 +3696,18 @@ def property_alias_names_the_violated_operator():
                               'distinct': 3, 'generated': 3},
                         ['--cfg', str(SPEC_DIR / 'PropAliasNameSplit.cfg')])
     assert r.returncode == 12, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'InstancePropLocation.tla',
+                        {'status': 'liveness',
+                         'name': 'line 7, col 19 to line 7, col 32 of module InstancePropLocationInner',
+                         'distinct': 2, 'generated': 3},
+                        ['--cfg', str(SPEC_DIR / 'InstancePropLocation.cfg')])
+    assert r.returncode == 13, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'LetPropLocation.tla',
+                        {'status': 'invariant',
+                         'name': 'line 7, col 31 to line 7, col 31 of module LetPropLocation',
+                         'distinct': 3, 'generated': 3},
+                        ['--cfg', str(SPEC_DIR / 'LetPropLocation.cfg')])
+    assert r.returncode == 12, (r.returncode, d)
 
 
 @case

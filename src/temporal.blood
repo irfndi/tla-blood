@@ -6379,6 +6379,11 @@ pub fn prop_location_name(spec_text: str, module_name: str, pname: str, src: Exp
     let matched = false
     let i: u64 = 0
     while i < idxs.len() && !matched {
+        let si_try = idxs[i]
+        if si_try + 1 < dtoks.len() && dtoks[si_try + 1].text == "==" {
+            i += 1
+            continue
+        }
         let pi: u64 = 0
         let ti = i
         let ok = true
@@ -6609,21 +6614,102 @@ pub fn prop_expr_is_safety_for_deadlock(m: Module, e: Expr, depth: u64) -> bool 
     prop_ltl_safety_m(m, e, depth)
 }
 
+priv fn prop_selector_target(e: Expr) -> Option<(str, str)> {
+    match e.clone() {
+        Expr.OpCall(name, args) => if name == "!" && args.len() == 2 {
+            match args[0].clone() {
+                Expr.Var(alias) => match args[1].clone() {
+                    Expr.Str(field) => .Some((alias, field)),
+                    _ => .None,
+                },
+                _ => .None,
+            }
+        } else { .None },
+        Expr.Var(n) => {
+            let found = false
+            let bang: u64 = 0
+            let k: u64 = 0
+            while k < n.len() {
+                if n[k..k + 1] == "!" {
+                    found = true
+                    bang = k
+                }
+                k += 1
+            }
+            if found {
+                let pre = n[0..bang].clone()
+                let suf = n[bang + 1..].clone()
+                .Some((pre, suf))
+            } else { .None }
+        },
+        _ => .None,
+    }
+}
+
+priv fn prop_find_action_sub(m: Module, e: Expr, depth: u64) -> Option<Expr> {
+    if depth > 16 { return .None }
+    match e.clone() {
+        Expr.Always(inner) => match inner.clone() {
+            Expr.ActionOp(_, _) => .Some(e.clone()),
+            _ => .None,
+        },
+        Expr.Binary(BinOp.And, l, r) => match prop_find_action_sub(m.clone(), l, depth + 1) {
+            .Some(x) => .Some(x),
+            .None => prop_find_action_sub(m, r, depth + 1),
+        },
+        Expr.Var(n) => match find_def_exact(m.clone(), n, 0) {
+            .Some(d) => prop_find_action_sub(m, d.body, depth + 1),
+            .None => .None,
+        },
+        _ => .None,
+    }
+}
+
+priv fn prop_selector_action_location(m: Module, pexpr: Expr) -> str {
+    match prop_selector_target(pexpr) {
+        .Some(pair) => {
+            let alias = pair.0
+            let field = pair.1
+            let src_text = ""
+            let mod_name = ""
+            for inst in m.instances.clone() {
+                if inst.alias == alias && inst.source_text.len() > 0 {
+                    src_text = inst.source_text.clone()
+                    mod_name = inst.module.clone()
+                }
+            }
+            if src_text.len() == 0 { return "" }
+            let toks = try { lex(src_text.clone())? } catch { SyntaxError { .. } => [] }
+            let pm = try { parse_module(toks)? } catch { SyntaxError { .. } => empty_module() }
+            if pm.name.len() == 0 { return "" }
+            match find_def_exact(pm.clone(), field.clone(), 0) {
+                .Some(d) => match prop_find_action_sub(pm, d.body, 0) {
+                    .Some(act) => prop_location_name(src_text, mod_name, field, act),
+                    .None => "",
+                },
+                .None => "",
+            }
+        },
+        .None => "",
+    }
+}
+
 pub fn split_config_properties(m: Module, spec_text: str, properties: Vec<(str, Expr)>) -> SplitParts fails { EvalError } {
     let parts = SplitParts { state: [], action: [], temporal: [], local_liveness: [] }
     for pair in properties {
         let pname = pair.0.clone()
         let pexpr = pair.1.clone()
+        let selector_loc = if prop_expr_has_selector(pexpr.clone()) { prop_selector_action_location(m.clone(), pexpr.clone()) } else { "" }
         let leaves = if prop_expr_has_selector(pexpr.clone()) {
             let one: Vec<PropLeaf> = []
-            one.push(PropLeaf { kind: "temporal", expr: pexpr.clone(), src: pexpr.clone(), split: false, inner_op: "", def_name: "", whole: false })
+            one.push(PropLeaf { kind: "temporal", expr: pexpr.clone(), src: pexpr.clone(), split: false, inner_op: "", def_name: selector_loc.clone(), whole: false })
             one
         } else {
             prop_expand_leaf(m.clone(), pexpr.clone(), pexpr.clone(), false, 0, [], "", true)
         }
         for leaf in leaves.clone() {
             let name = if leaf.kind == "temporal" {
-                pname.clone()
+                if leaf.def_name.len() > 0 { leaf.def_name.clone() } else { pname.clone() }
             } else if leaf.kind == "state" && leaf.inner_op.len() > 0 {
                 leaf.inner_op.clone()
             } else if leaf.def_name.len() > 0 && leaf.whole {
