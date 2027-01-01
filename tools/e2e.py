@@ -4035,6 +4035,14 @@ def wave130_json_native_io():
     assert r.returncode == 0, (r.returncode, d)
 
 
+@case
+def instance_property_shadow_and_tuple_unchanged():
+    r, d = check_counts(SPEC_DIR / 'InstancePropertyShadow.tla',
+                        {'status': 'ok', 'generated': 9, 'distinct': 4},
+                        ['--cfg', str(SPEC_DIR / 'InstancePropertyShadow.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
 if __name__ == '__main__':
     sys.exit(main())
 
