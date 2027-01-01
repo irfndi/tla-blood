@@ -4013,6 +4013,14 @@ def wave134_operand_shortcuts():
 
 
 @case
+def wave136_random_set_of_subsets():
+    r, d = check_counts(SPEC_DIR / 'Wave136RandomSetOfSubsets.tla',
+                        {'status': 'ok', 'generated': 359, 'distinct': 58},
+                        ['--cfg', str(SPEC_DIR / 'Wave136RandomSetOfSubsets.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
+@case
 def wave133_spec_disjunction_init():
     r, d = check_counts(SPEC_DIR / 'Wave133SpecDisjunctionInit.tla',
                         {'status': 'ok', 'generated': 4, 'distinct': 2},
