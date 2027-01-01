@@ -3482,9 +3482,12 @@ priv fn expr_single_outcome(m: view Module, env: view Env, e: view Expr, depth: 
                     Expr.Lambda(ps, _) => if ps.len() == 0 { expr_single_outcome(m, env, op, depth + 1) } else { false },
                     _ => expr_single_outcome(m, env, op, depth + 1),
                 },
-                .None => match find_with_arity_idx(m, n, 0) {
-                    .Some(i) => i < m.def_single.len() && m.def_single[i],
-                    .None => true,
+                .None => {
+                    if is_module_var(m, n.clone()) { return true }
+                    match find_with_arity_idx(m, n, 0) {
+                        .Some(i) => i < m.def_single.len() && m.def_single[i],
+                        .None => true,
+                    }
                 },
             }
         },
@@ -10949,7 +10952,7 @@ priv fn eval_builtin_op_call(m: view Module, name: str, args: view Vec<Expr>, mo
                 Value.Set(xs) => { for x in xs { merged.push(x.clone()) } },
                 Value.NatSet => { has_inf = 1u64; all_plain = false },
                 Value.IntSet => { has_inf = 2u64; all_plain = false },
-                Value.FuncSet(_, _) | Value.RecordSet(_) | Value.Powerset(_) | Value.SeqSet(_) | Value.Product(_, _) | Value.UnionSet(_, _) | Value.DiffSet(_, _) | Value.LazySet(_, _, _, _, _) => {
+                Value.Interval(_, _) | Value.StrSet | Value.FuncSet(_, _) | Value.RecordSet(_) | Value.Powerset(_) | Value.SeqSet(_) | Value.Product(_, _) | Value.UnionSet(_, _) | Value.DiffSet(_, _) | Value.LazySet(_, _, _, _, _) => {
                     let enum_inner = enumerable_set(m, inner.clone())?
                     if enum_inner is .Some(_) {
                         let xs = match enum_inner { .Some(xs) => xs, .None => [] }
@@ -16770,7 +16773,7 @@ priv fn eval_value_quant_rec(m: view Module, kind: QuantKind, binders: view Vec<
 
 priv fn eval_value_quant(m: view Module, kind: QuantKind, binders: view Vec<Binder>, idx: u64, body: view Expr, mut cur: Env) -> Value fails { EvalError, NotPure } {
     let entry_locals = cur.locals.len()
-    if idx == 0 && binders.len() > 1 {
+    if idx == 0 {
         let kept: Vec<Binder> = []
         let dropped = false
         let cur2 = cur.clone()
@@ -17422,31 +17425,22 @@ priv fn eval_binary(m: view Module, op: BinOp, left: view Expr, right: view Expr
     }
     let and_like = op is .And || op is .Implies
     let left_single = and_like && expr_single_outcome(m, env, left, 0)
-    let single_lr = left_single && expr_single_outcome(m, env, right, 0)
-    if single_lr {
+    let single_lr = false
+    if left_single {
         let lo = eval_single(m, left, move env)?
-        match op {
-            BinOp.And => match vref_view(lo.value) {
-                Value.Bool(false) => return outcome(Value.Bool(false), lo.env),
-                Value.Bool(true) => {
-                    let ro = eval_single(m, right, lo.env)?
-                    match vref_view(ro.value) {
-                        Value.Bool(_) => return outcome(vref_take(ro.value), ro.env),
-                        _ => fail EvalError { message: "/\\ requires booleans" },
-                    }
-                },
-                _ => fail EvalError { message: "/\\ requires booleans" },
+        match vref_view(lo.value) {
+            Value.Bool(false) => {
+                if op is BinOp.And { return outcome(Value.Bool(false), lo.env) }
+                return outcome(Value.Bool(true), lo.env)
             },
-            _ => match vref_view(lo.value) {
-                Value.Bool(false) => return outcome(Value.Bool(true), lo.env),
-                Value.Bool(true) => {
-                    let ro = eval_single(m, right, lo.env)?
-                    match vref_view(ro.value) {
-                        Value.Bool(_) => return outcome(vref_take(ro.value), ro.env),
-                        _ => fail EvalError { message: "=> requires booleans" },
-                    }
-                },
-                _ => fail EvalError { message: "=> requires booleans" },
+            Value.Bool(true) => {
+                if op is BinOp.And { return eval_bool_rhs(m, right, lo.env, "/\\ requires booleans")? }
+                return eval_bool_rhs(m, right, lo.env, "=> requires booleans")?
+            },
+            _ => if op is BinOp.And {
+                fail EvalError { message: "/\\ requires booleans" }
+            } else {
+                fail EvalError { message: "=> requires booleans" }
             },
         }
     }
@@ -24228,26 +24222,7 @@ priv fn plan_compile_node(m: view Module, e: view Expr, locals: view Vec<(str, u
             .Some(EPlan.Record(ps))
         },
         Expr.Quant(kind, binders, body) => {
-            if binders.len() != 1 { return .None }
-            let b = binders[0]
-            let names = plan_split_binder_names(b.name)
-            if names.len() == 0 { return .None }
-            let domp = match plan_compile_node(m, b.domain, locals, depth + 1, mut ctx, stack) {
-                .Some(p) => p,
-                .None => return .None,
-            }
-            let inner = locals.to_owned()
-            let slots: Vec<u64> = []
-            for nm in names {
-                let s = ctx.next_slot
-                ctx.next_slot += 1
-                slots.push(s)
-                inner.push((nm.clone(), s))
-            }
-            match plan_compile_node(m, body, inner, depth + 1, mut ctx, stack) {
-                .Some(bp) => .Some(EPlan.Quant(kind, slots, domp, bp)),
-                .None => .None,
-            }
+            plan_compile_quant(m, kind, binders, 0, body, locals, depth, mut ctx, stack)
         },
         Expr.OpCall(name, args) => {
             if name == "__JUNC_AND__" || name == "__JUNC_OR__" {
@@ -24289,6 +24264,31 @@ priv fn plan_compile_node(m: view Module, e: view Expr, locals: view Vec<(str, u
             }
         },
         _ => .None,
+    }
+}
+
+priv fn plan_compile_quant(m: view Module, kind: QuantKind, binders: view Vec<Binder>, bi: u64, body: view Expr, locals: view Vec<(str, u64)>, depth: u64, mut ctx: PlanCompileCtx, stack: view Vec<u64>) -> Option<EPlan> {
+    if bi >= binders.len() {
+        return plan_compile_node(m, body, locals, depth + 1, mut ctx, stack)
+    }
+    let b = binders[bi]
+    let names = plan_split_binder_names(b.name)
+    if names.len() == 0 { return .None }
+    let domp = match plan_compile_node(m, b.domain, locals, depth + 1, mut ctx, stack) {
+        .Some(p) => p,
+        .None => return .None,
+    }
+    let inner = locals.to_owned()
+    let slots: Vec<u64> = []
+    for nm in names {
+        let s = ctx.next_slot
+        ctx.next_slot += 1
+        slots.push(s)
+        inner.push((nm.clone(), s))
+    }
+    match plan_compile_quant(m, kind, binders, bi + 1, body, inner, depth + 1, mut ctx, stack) {
+        .Some(bp) => .Some(EPlan.Quant(kind, slots, domp, bp)),
+        .None => .None,
     }
 }
 
