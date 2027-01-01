@@ -4076,6 +4076,22 @@ def nested_leads_to_deadlock_fast():
     assert r.returncode == 11, (r.returncode, d)
 
 
+@case
+def multi_init_if_property_branch():
+    r, d = check_counts(SPEC_DIR / 'MultiInitIfProp.tla',
+                        {'status': 'ok', 'generated': 4, 'distinct': 2},
+                        ['--cfg', str(SPEC_DIR / 'MultiInitIfProp.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
+@case
+def instance_liveness_uses_property_name():
+    r, d = check_counts(SPEC_DIR / 'InstanceLivenessName.tla',
+                        {'status': 'liveness', 'name': 'Refines', 'distinct': 2},
+                        ['--cfg', str(SPEC_DIR / 'InstanceLivenessName.cfg')])
+    assert r.returncode == 13, (r.returncode, d)
+
+
 if __name__ == '__main__':
     sys.exit(main())
 
