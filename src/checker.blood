@@ -2079,6 +2079,166 @@ pub fn resolve_spec(m: Module, spec_name: str) -> Option<(str, str)> {
     }
 }
 
+priv fn value_is_eager(v: view Value) -> bool {
+    match v {
+        Value.LazySet(_, _, _, _, _) => false,
+        Value.LazyFunc(_, _, _, _, _, _) => false,
+        Value.Thunk(_) => false,
+        Value.Set(xs) | Value.Seq(xs) | Value.Tuple(xs) => {
+            for x in xs { if !value_is_eager(x) { return false } }
+            true
+        },
+        Value.Func(ps) => {
+            for p in ps {
+                if !value_is_eager(p.0) || !value_is_eager(p.1) { return false }
+            }
+            true
+        },
+        Value.Rec(fs) => {
+            for f in fs { if !value_is_eager(f.1) { return false } }
+            true
+        },
+        Value.Product(a, b) | Value.UnionSet(a, b) | Value.DiffSet(a, b) => value_is_eager(a) && value_is_eager(b),
+        Value.FuncSet(a, b) => value_is_eager(a) && value_is_eager(b),
+        Value.Powerset(a) | Value.SeqSet(a) => value_is_eager(a),
+        Value.RecordSet(fs) => {
+            for f in fs { if !value_is_eager(f.1) { return false } }
+            true
+        },
+        _ => true,
+    }
+}
+
+priv fn collect_simple_init(m: view Module, e: view Expr, mut out: Vec<(u64, Vec<Value>)>, depth: u64) -> bool {
+    if depth > 8 { return false }
+    match e {
+        Expr.Binary(BinOp.And, l, r) => {
+            if !collect_simple_init(m, l, mut out, depth + 1) { return false }
+            collect_simple_init(m, r, mut out, depth + 1)
+        },
+        Expr.OpCall(nm, args) => if nm == "__JUNC_AND__" && args.len() >= 1 {
+            for i in 0..args.len() {
+                if !collect_simple_init(m, args[i], mut out, depth + 1) { return false }
+            }
+            true
+        } else {
+            false
+        },
+        Expr.Binary(BinOp.In, l, r) => match l {
+            Expr.Var(name) => match var_slot_of(m, name.clone()) {
+                .Some(idx) => {
+                    let e0 = Env.new()
+                    let dv: Option<Value> = try {
+                        .Some(eval_value_scoped(m, r, mut e0)?)
+                    } catch {
+                        EvalError { .. } => .None,
+                        NotPure { .. } => .None,
+                    }
+                    match dv {
+                        .Some(v) => {
+                            if !value_is_eager(v) { return false }
+                            let xs: Option<Vec<Value>> = try {
+                                enumerable_set(m, v)?
+                            } catch {
+                                EvalError { .. } => .None,
+                            }
+                            match xs {
+                                .Some(vals) => {
+                                    for j in 0..vals.len() {
+                                        if !value_is_eager(vals[j]) { return false }
+                                    }
+                                    out.push((idx, vals))
+                                    true
+                                },
+                                .None => false,
+                            }
+                        },
+                        .None => false,
+                    }
+                },
+                .None => false,
+            },
+            _ => false,
+        },
+        Expr.Binary(BinOp.Eq, l, r) => match l {
+            Expr.Var(name) => match var_slot_of(m, name.clone()) {
+                .Some(idx) => {
+                    let e0 = Env.new()
+                    let dv: Option<Value> = try {
+                        .Some(eval_value_scoped(m, r, mut e0)?)
+                    } catch {
+                        EvalError { .. } => .None,
+                        NotPure { .. } => .None,
+                    }
+                    match dv {
+                        .Some(v) => {
+                            if !value_is_eager(v) { return false }
+                            let vals: Vec<Value> = []
+                            vals.push(v)
+                            out.push((idx, vals))
+                            true
+                        },
+                        .None => false,
+                    }
+                },
+                .None => false,
+            },
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn simple_init_domains(m: view Module, e: view Expr) -> Option<Vec<Vec<Value>>> {
+    let parts: Vec<(u64, Vec<Value>)> = []
+    if !collect_simple_init(m, e, mut parts, 0) { return .None }
+    if parts.len() != m.vars.len() { return .None }
+    let domains: Vec<Vec<Value>> = []
+    for i in 0..parts.len() {
+        if parts[i].0 != i { return .None }
+        domains.push(parts[i].1.clone())
+    }
+    if domains.len() != m.vars.len() { return .None }
+    let total: u64 = 1
+    for i in 0..domains.len() {
+        let n = domains[i].len()
+        if n > 0 && total > 500000 / n { return .None }
+        total *= n
+    }
+    .Some(domains)
+}
+
+priv fn build_simple_init_states(mut m: Module, domains: view Vec<Vec<Value>>) -> Vec<State> fails { EvalError } {
+    for i in 0..domains.len() {
+        if domains[i].len() == 0 { return [] }
+    }
+    let idxs: Vec<u64> = Vec.with_capacity(domains.len())
+    for i in 0..domains.len() { idxs.push(0) }
+    let states: Vec<State> = []
+    let more = true
+    while more {
+        let vals: Vec<Value> = Vec.with_capacity(domains.len())
+        for i in 0..domains.len() {
+            vals.push(domains[i][idxs[i]].clone())
+        }
+        states.push(make_state(mut m, move vals)?)
+        let carry = true
+        for rev in 0..domains.len() {
+            let i = domains.len() - 1 - rev
+            if carry {
+                idxs[i] += 1
+                if idxs[i] < domains[i].len() {
+                    carry = false
+                } else {
+                    idxs[i] = 0
+                }
+            }
+        }
+        if carry { more = false }
+    }
+    states
+}
+
 pub fn initial_states(mut m: Module, init_name: str) -> Vec<State> fails { EvalError } {
     let d = match m.find(init_name) {
         .Some(d) => d,
@@ -2087,6 +2247,13 @@ pub fn initial_states(mut m: Module, init_name: str) -> Vec<State> fails { EvalE
     if d.body is Expr.Bool(true) {
         let none: Vec<State> = []
         return none
+    }
+    match simple_init_domains(m, d.body) {
+        .Some(domains) => {
+            let fast = build_simple_init_states(mut m, domains)?
+            return fast
+        },
+        .None => (),
     }
     let raw = eval_expr(m, d.body, Env.new())?
     let outcomes: Vec<Outcome> = []
@@ -2810,6 +2977,33 @@ priv fn expand_action_item(m: view Module, e: view Expr, mut out: Vec<Expr>, dep
     }
 }
 
+priv fn act_collect_exists(m: view Module, e: view Expr, mut binders: Vec<Binder>, mut rest: Vec<Expr>, depth: u64) -> bool {
+    if depth > 8 { rest.push(own_expr(e)); return true }
+    match e {
+        Expr.Binary(BinOp.And, l, r) => {
+            if !act_collect_exists(m, l, mut binders, mut rest, depth + 1) { return false }
+            act_collect_exists(m, r, mut binders, mut rest, depth + 1)
+        },
+        Expr.OpCall(nm, args) => if nm == "__JUNC_AND__" && args.len() >= 1 {
+            for a in args {
+                if !act_collect_exists(m, a, mut binders, mut rest, depth + 1) { return false }
+            }
+            true
+        } else {
+            rest.push(own_expr(e))
+            true
+        },
+        Expr.Quant(QuantKind.Exists, bs, body) => {
+            for b in bs { binders.push(b.clone()) }
+            act_collect_exists(m, body, mut binders, mut rest, depth + 1)
+        },
+        _ => {
+            rest.push(own_expr(e))
+            true
+        },
+    }
+}
+
 priv fn compile_next_plan(m: view Module, next_idx: u64, body: view Expr) -> Vec<ActArm> {
     let raw_items: Vec<Expr> = []
     flatten_act_disjuncts(body, mut raw_items)
@@ -2918,13 +3112,81 @@ priv fn compile_next_plan(m: view Module, next_idx: u64, body: view Expr) -> Vec
                 }
             },
             _ => {
+                let hb: Vec<Binder> = []
+                let hrest: Vec<Expr> = []
+                if !act_collect_exists(m, item, mut hb, mut hrest, 0) { return [] }
                 let av: Vec<u64> = []
                 let uv: Vec<u64> = []
                 let steps: Vec<ActStep> = []
-                if !compile_act_body(m, item, mut av, mut uv, mut steps, 0) { return [] }
-                let empty_b: Vec<str> = []
-                let splans = compile_act_step_plans(m, empty_b, steps)
-                arms.push(ActArm { binders: [], domains: [], domain_exprs: [], rev: false, body: steps, step_plans: splans })
+                if hb.len() == 0 {
+                    for re in hrest {
+                        if !compile_act_body(m, re, mut av, mut uv, mut steps, 0) { return [] }
+                    }
+                    let empty_b: Vec<str> = []
+                    let splans = compile_act_step_plans(m, empty_b, steps)
+                    arms.push(ActArm { binders: [], domains: [], domain_exprs: [], rev: false, body: steps, step_plans: splans })
+                } else {
+                    let domains: Vec<Vec<Value>> = []
+                    let domain_exprs: Vec<Option<Expr>> = []
+                    let bnames: Vec<str> = []
+                    let simple_b = true
+                    for b in hb {
+                        bnames.push(b.name.clone())
+                        if b.name.contains(",") || b.name.len() == 0 { simple_b = false }
+                        let e0 = Env.new()
+                        let dv: Option<Value> = try {
+                            .Some(eval_value_scoped(m, b.domain, mut e0)?)
+                        } catch {
+                            EvalError { .. } => .None,
+                            NotPure { .. } => .None,
+                        }
+                        match dv {
+                            .Some(v) => {
+                                let items_opt: Option<Vec<Value>> = try {
+                                    enumerable_set(m, v)?
+                                } catch {
+                                    EvalError { .. } => .None,
+                                }
+                                match items_opt {
+                                    .Some(xs) => {
+                                        domains.push(xs)
+                                        domain_exprs.push(.None)
+                                    },
+                                    .None => {
+                                        domains.push([])
+                                        domain_exprs.push(.Some(b.domain.clone()))
+                                    },
+                                }
+                            },
+                            .None => {
+                                domains.push([])
+                                domain_exprs.push(.Some(b.domain.clone()))
+                            },
+                        }
+                    }
+                    if !simple_b || bnames.len() == 0 { return [] }
+                    let dup_b = false
+                    for i in 0..bnames.len() {
+                        for j in 0..i {
+                            if bnames[j] == bnames[i] { dup_b = true }
+                        }
+                    }
+                    if dup_b { return [] }
+                    for re in hrest {
+                        if !compile_act_body(m, re, mut av, mut uv, mut steps, 0) { return [] }
+                    }
+                    let has_effect = false
+                    for st in steps {
+                        match st {
+                            ActStep.Assign(_, _) | ActStep.Unchanged(_) => { has_effect = true },
+                            _ => (),
+                        }
+                    }
+                    if !has_effect || steps.len() == 0 { return [] }
+                    let rev = binders_reverse_order(hb)
+                    let splans = compile_act_step_plans(m, bnames, steps)
+                    arms.push(ActArm { binders: bnames, domains: domains.clone(), domain_exprs: domain_exprs.clone(), rev: rev, body: steps, step_plans: splans })
+                }
             },
         }
     }
@@ -3085,12 +3347,22 @@ priv fn compiled_arm_rec(mut m: Module, arm: view ActArm, cur: view State, mut e
     }
     let bi = if arm.rev { nb - 1 - idx } else { idx }
     let bname = arm.binders[bi].clone()
-    let items = arm_domain_items(m, arm, bi, mut env.clone())?
     let base_len = env.locals.len()
-    for v in items {
-        env.locals.truncate(base_len)
-        env.locals.push((bname.clone(), v.clone()))
-        compiled_arm_rec(mut m, arm, cur, mut env, idx + 1, mut out)?
+    let dyn = bi < arm.domain_exprs.len() && arm.domain_exprs[bi] is .Some(_)
+    if !dyn {
+        let items = arm.domains[bi]
+        for ii in 0..items.len() {
+            env.locals.truncate(base_len)
+            env.locals.push((bname.clone(), items[ii].clone()))
+            compiled_arm_rec(mut m, arm, cur, mut env, idx + 1, mut out)?
+        }
+    } else {
+        let items = arm_domain_items(m, arm, bi, mut env.clone())?
+        for v in items {
+            env.locals.truncate(base_len)
+            env.locals.push((bname.clone(), v.clone()))
+            compiled_arm_rec(mut m, arm, cur, mut env, idx + 1, mut out)?
+        }
     }
     env.locals.truncate(base_len)
 }
@@ -3451,12 +3723,22 @@ priv fn compiled_arm_rec_owned(m: view Module, arm: view ActArm, cur: view State
     }
     let bi = if arm.rev { nb - 1 - idx } else { idx }
     let bname = arm.binders[bi].clone()
-    let items = arm_domain_items(m, arm, bi, mut env.clone())?
     let base_len = env.locals.len()
-    for v in items {
-        env.locals.truncate(base_len)
-        env.locals.push((bname.clone(), v.clone()))
-        compiled_arm_rec_owned(m, arm, cur, mut env, idx + 1, cur_vhash, cur_vtok, mut out)?
+    let dyn = bi < arm.domain_exprs.len() && arm.domain_exprs[bi] is .Some(_)
+    if !dyn {
+        let items = arm.domains[bi]
+        for ii in 0..items.len() {
+            env.locals.truncate(base_len)
+            env.locals.push((bname.clone(), items[ii].clone()))
+            compiled_arm_rec_owned(m, arm, cur, mut env, idx + 1, cur_vhash, cur_vtok, mut out)?
+        }
+    } else {
+        let items = arm_domain_items(m, arm, bi, mut env.clone())?
+        for v in items {
+            env.locals.truncate(base_len)
+            env.locals.push((bname.clone(), v.clone()))
+            compiled_arm_rec_owned(m, arm, cur, mut env, idx + 1, cur_vhash, cur_vtok, mut out)?
+        }
     }
     env.locals.truncate(base_len)
 }
@@ -3481,15 +3763,24 @@ priv fn compiled_arm_rec_owned_range(m: view Module, arm: view ActArm, cur: view
     }
     let bi = if arm.rev { nb - 1 - idx } else { idx }
     let bname = arm.binders[bi].clone()
-    let items = arm_domain_items(m, arm, bi, mut env.clone())?
     let base_len = env.locals.len()
     let dyn = bi < arm.domain_exprs.len() && arm.domain_exprs[bi] is .Some(_)
-    let a = if idx == 0 && !dyn { lo } else { 0u64 }
-    let b = if idx == 0 && !dyn { hi } else { items.len() }
-    for ii in a..b {
-        env.locals.truncate(base_len)
-        env.locals.push((bname.clone(), items[ii].clone()))
-        compiled_arm_rec_owned_range(m, arm, cur, mut env, idx + 1, cur_vhash, cur_vtok, mut out, lo, hi)?
+    if !dyn {
+        let items = arm.domains[bi]
+        let a = if idx == 0 { lo } else { 0u64 }
+        let b = if idx == 0 { hi } else { items.len() }
+        for ii in a..b {
+            env.locals.truncate(base_len)
+            env.locals.push((bname.clone(), items[ii].clone()))
+            compiled_arm_rec_owned_range(m, arm, cur, mut env, idx + 1, cur_vhash, cur_vtok, mut out, lo, hi)?
+        }
+    } else {
+        let items = arm_domain_items(m, arm, bi, mut env.clone())?
+        for ii in 0..items.len() {
+            env.locals.truncate(base_len)
+            env.locals.push((bname.clone(), items[ii].clone()))
+            compiled_arm_rec_owned_range(m, arm, cur, mut env, idx + 1, cur_vhash, cur_vtok, mut out, lo, hi)?
+        }
     }
     env.locals.truncate(base_len)
 }

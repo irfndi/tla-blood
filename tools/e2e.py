@@ -3692,6 +3692,20 @@ def wave101_unchanged_alias_tuple():
     assert r.returncode == 0, (r.returncode, d)
 
 @case
+def wave118_action_exists_under_and():
+    r, d = check_counts(SPEC_DIR / 'Wave118ActionExistsUnderAnd.tla',
+                        {'status': 'ok', 'generated': 6, 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'Wave118ActionExistsUnderAnd.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+@case
+def wave102_expr_plan_len_domain_invariants():
+    r, d = check_counts(SPEC_DIR / 'Wave102ExprPlanLenDomain.tla',
+                        {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'Wave102ExprPlanLenDomain.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+@case
 def wave64_expr_plan_invariants():
     r, d = check_counts(SPEC_DIR / 'Wave64ExprPlan.tla',
                         {'status': 'ok', 'generated': 13, 'distinct': 8},
@@ -3779,6 +3793,15 @@ def union_over_interval_sets():
     r, d = check_counts(SPEC_DIR / 'UnionInterval.tla',
                         {'status': 'ok', 'generated': 2, 'distinct': 1},
                         ['--cfg', str(SPEC_DIR / 'UnionInterval.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
+
+@case
+def wave120_simple_independent_init():
+    r, d = check_counts(SPEC_DIR / 'Wave120SimpleInit.tla',
+                        {'status': 'ok', 'generated': 12, 'distinct': 6},
+                        ['--cfg', str(SPEC_DIR / 'Wave120SimpleInit.cfg')])
     assert r.returncode == 0, (r.returncode, d)
 
 
