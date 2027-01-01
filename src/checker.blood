@@ -4327,7 +4327,7 @@ pub fn check_with_config(m: Module, invariants: Vec<str>, max_states: Option<u64
         .Some(i) => i,
         .None => fail EvalError { message: "unknown operator '$next_name' for Next" },
     }
-    check_impl(m, invariants, max_states, init_name, next_name, cfg, 1, { mut mm, plan, jobs, ips, ipar => eval_jobs_seq(mut mm, next_idx, jobs) })?
+    check_impl(m, invariants, max_states, init_name, next_name, cfg, 1, { mut mm, plan, jobs, ips, ipar, inc => eval_jobs_seq(mut mm, next_idx, jobs) })?
 }
 
 pub fn check_with_config_parallel(m: Module, invariants: Vec<str>, max_states: Option<u64>, init_name: str, next_name: str, cfg: CheckCfg) -> CheckResult needs { std.tasks.Tasks } fails { EvalError } {
@@ -4345,10 +4345,10 @@ pub fn check_with_config_parallel(m: Module, invariants: Vec<str>, max_states: O
         .Some(i) => i,
         .None => fail EvalError { message: "unknown operator '$next_name' for Next" },
     }
-    check_impl(m, invariants, max_states, init_name, next_name, cfg, workers, { mut mm, plan, jobs, ips, ipar => eval_jobs_par(mut mm, plan, next_idx, jobs, workers, ips, ipar) })?
+    check_impl(m, invariants, max_states, init_name, next_name, cfg, workers, { mut mm, plan, jobs, ips, ipar, inc => eval_jobs_par(mut mm, plan, next_idx, jobs, workers, ips, ipar, inc) })?
 }
 
-priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, init_name: str, next_name: str, cfg: CheckCfg, workers_in: u64, eval_batch: (mut Module, view ActPlan, Vec<ParJob>, view Vec<InvPlan>, bool) -> Vec<ParSucc>) -> CheckResult fails { EvalError } {
+priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, init_name: str, next_name: str, cfg: CheckCfg, workers_in: u64, eval_batch: (mut Module, view ActPlan, Vec<ParJob>, view Vec<InvPlan>, bool, bool) -> Vec<ParSucc>) -> CheckResult fails { EvalError } {
     let view = cfg.view.clone()
     let constraints = cfg.constraints.clone()
     let action_constraints = cfg.action_constraints.clone()
@@ -4688,7 +4688,7 @@ priv fn check_impl(m: Module, invariants: Vec<str>, max_states: Option<u64>, ini
                     jobs.push(ParJob { st: state_with_regs(nodes[nid].state.clone(), regs), depth: nodes[nid].depth, trace: jtr, skip: false, stats: if uses_regs { stats_locals(m, generated, nodes.len(), jq, nodes[nid].depth) } else { no_stats.clone() } })
                 }
             }
-            batch_results = eval_batch(mut m, act_plan, jobs, inv_plans, inv_parallel)
+            batch_results = eval_batch(mut m, act_plan, jobs, inv_plans, inv_parallel, inv_inc_on)
         }
         let succ_res: ParSucc = if workers > 1 {
             batch_results[cur_idx - batch_start].clone()
@@ -5792,7 +5792,37 @@ priv struct OwnedParSucc {
     regs: Vec<(str, Value)> = []
 }
 
-priv fn owned_state_inv_check(m: view Module, inv_plans: view Vec<InvPlan>, move st: OwnedState) -> OwnedState {
+priv fn owned_inv_vars_unchanged(m: view Module, mask: u64, parent: view State, st: view OwnedState) -> bool {
+    let n = m.vars.len()
+    if n == 0 || parent.ids.len() < n || st.values.len() < n { return false }
+    let i: u64 = 0
+    while i < n {
+        if (mask & (1u64 << i)) != 0 {
+            match st.values[i] {
+                OwnedVal.Arena(id) => if id != parent.ids[i] { return false },
+                OwnedVal.Val(_) => return false,
+            }
+        }
+        i += 1
+    }
+    true
+}
+
+priv fn owned_inv_conj_skip(m: view Module, plan: view InvPlan, parent: view State, st: view OwnedState) -> u64 {
+    let out: u64 = 0
+    let n = plan.conj_masks.len()
+    let i: u64 = 0
+    while i < n && i < 63 {
+        let cm = plan.conj_masks[i]
+        if cm != 0 && owned_inv_vars_unchanged(m, cm, parent, st) {
+            out = out | (1u64 << i)
+        }
+        i += 1
+    }
+    out
+}
+
+priv fn owned_state_inv_check(m: view Module, inv_plans: view Vec<InvPlan>, move st: OwnedState, parent: view State, inc_ok: bool) -> OwnedState {
     if inv_plans.len() == 0 { return st }
     let env = Env.new()
     let n = if st.values.len() < m.vars.len() { st.values.len() } else { m.vars.len() }
@@ -5806,14 +5836,19 @@ priv fn owned_state_inv_check(m: view Module, inv_plans: view Vec<InvPlan>, move
     let kind: i64 = 0
     let idx: u64 = 0
     let msg: str = ""
+    let inc = inc_ok && parent.ids.len() >= m.vars.len() && m.vars.len() > 0
     let i: u64 = 0
     while i < inv_plans.len() {
         let done = false
-        try {
-            let (ok, _r) = invariant_eval_plan(m, inv_plans[i], mut env, no_regs.clone())?
-            if !ok { kind = 1; idx = i; done = true }
-        } catch {
-            EvalError { message } => { kind = 2; idx = i; msg = message; done = true },
+        let skip_all = inc && inv_plans[i].vars_mask != 0 && owned_inv_vars_unchanged(m, inv_plans[i].vars_mask, parent, st)
+        if !skip_all {
+            let cskip = if inc { owned_inv_conj_skip(m, inv_plans[i], parent, st) } else { 0u64 }
+            try {
+                let (ok, _r) = invariant_eval_plan_skip(m, inv_plans[i], mut env, no_regs.clone(), cskip)?
+                if !ok { kind = 1; idx = i; done = true }
+            } catch {
+                EvalError { message } => { kind = 2; idx = i; msg = message; done = true },
+            }
         }
         if done { i = inv_plans.len() } else { i += 1 }
     }
@@ -5824,12 +5859,12 @@ priv fn owned_state_inv_check(m: view Module, inv_plans: view Vec<InvPlan>, move
     out
 }
 
-priv fn annotate_owned_inv(m: view Module, inv_plans: view Vec<InvPlan>, move r: OwnedParSucc) -> OwnedParSucc {
+priv fn annotate_owned_inv(m: view Module, inv_plans: view Vec<InvPlan>, move r: OwnedParSucc, parent: view State, inc_ok: bool) -> OwnedParSucc {
     if inv_plans.len() == 0 { return r }
     let out = r
     for i in 0..out.states.len() {
         let s0 = out.states[i].clone()
-        out.states[i] = owned_state_inv_check(m, inv_plans, move s0)
+        out.states[i] = owned_state_inv_check(m, inv_plans, move s0, parent, inc_ok)
     }
     out
 }
@@ -6124,7 +6159,7 @@ priv fn par_succ_one_owned(m: view Module, plan: view ActPlan, next_idx: u64, ne
     }
 }
 
-priv fn eval_jobs_par(mut m: Module, plan: view ActPlan, next_idx: u64, jobs: Vec<ParJob>, workers: u64, inv_plans: view Vec<InvPlan>, inv_par: bool) -> Vec<ParSucc> needs { std.tasks.Tasks } {
+priv fn eval_jobs_par(mut m: Module, plan: view ActPlan, next_idx: u64, jobs: Vec<ParJob>, workers: u64, inv_plans: view Vec<InvPlan>, inv_par: bool, inc_ok: bool) -> Vec<ParSucc> needs { std.tasks.Tasks } {
     let n = jobs.len()
     if n == 0 { return [] }
     if workers > 1 && n < workers && plan.ok && plan.next_idx == next_idx.to_i64() {
@@ -6182,7 +6217,7 @@ priv fn eval_jobs_par(mut m: Module, plan: view ActPlan, next_idx: u64, jobs: Ve
                         let j = sl.job
                         let res: Option<OwnedParSucc> = try {
                             let r0 = successors_owned_par_slice(m, plan, jobs[j].st, jobs[j].depth, sl)?
-                            .Some(if inv_par { annotate_owned_inv(m, inv_plans, move r0) } else { r0 })
+                            .Some(if inv_par { annotate_owned_inv(m, inv_plans, move r0, jobs[j].st, inc_ok) } else { r0 })
                         } catch {
                             EvalError { .. } => .None,
                             NotPure { .. } => .None,
@@ -6248,7 +6283,7 @@ priv fn eval_jobs_par(mut m: Module, plan: view ActPlan, next_idx: u64, jobs: Ve
             if jobs[j].skip { out.push(OwnedParSucc { ok: true, msg: "", states: [] }) }
             else {
                 let r0 = par_succ_one_owned(m, plan, next_idx, nb, jobs[j].st.clone(), jobs[j].depth, jobs[j].trace.clone(), jobs[j].stats)
-                out.push(if inv_par { annotate_owned_inv(m, inv_plans, move r0) } else { r0 })
+                out.push(if inv_par { annotate_owned_inv(m, inv_plans, move r0, jobs[j].st, inc_ok) } else { r0 })
             }
         }
         out
