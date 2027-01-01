@@ -2508,6 +2508,89 @@ priv fn act_expr_safe(m: view Module, e: view Expr, depth: u64) -> bool {
     }
 }
 
+priv fn expr_actionish(m: view Module, e: view Expr, depth: u64) -> bool {
+    if depth > 12 { return true }
+    match e {
+        Expr.Int(_) | Expr.Bool(_) | Expr.Str(_) | Expr.At => false,
+        Expr.Prime(_) | Expr.PrimeExpr(_) | Expr.Unchanged(_) | Expr.ActionOp(_, _) | Expr.Always(_) | Expr.Eventually(_) => true,
+        Expr.Var(n) => {
+            if is_module_var(m, n.clone()) {
+                false
+            } else {
+                match find_with_arity_idx(m, n.clone(), 0) {
+                    .Some(di) => if di < m.defs.len() && m.defs[di].params.len() == 0 && !m.defs[di].stdlib {
+                        expr_actionish(m, m.defs[di].body, depth + 1)
+                    } else {
+                        false
+                    },
+                    .None => false,
+                }
+            }
+        },
+        Expr.OpCall(n, args) => {
+            for a in args { if expr_actionish(m, a, depth + 1) { return true } }
+            match find_with_arity_idx(m, n.clone(), args.len()) {
+                .Some(di) => if di < m.defs.len() && m.defs[di].params.len() == args.len() && !m.defs[di].stdlib {
+                    expr_actionish(m, m.defs[di].body, depth + 1)
+                } else {
+                    false
+                },
+                .None => false,
+            }
+        },
+        Expr.Apply(f, args) => {
+            if expr_actionish(m, f, depth + 1) { return true }
+            for a in args { if expr_actionish(m, a, depth + 1) { return true } }
+            false
+        },
+        Expr.Field(b, _) | Expr.Unary(_, b) => expr_actionish(m, b, depth + 1),
+        Expr.Binary(_, l, r) => expr_actionish(m, l, depth + 1) || expr_actionish(m, r, depth + 1),
+        Expr.If(c, a, b) => expr_actionish(m, c, depth + 1) || expr_actionish(m, a, depth + 1) || expr_actionish(m, b, depth + 1),
+        Expr.Tuple(items) | Expr.SetEnum(items) => {
+            for x in items { if expr_actionish(m, x, depth + 1) { return true } }
+            false
+        },
+        Expr.Record(fs) | Expr.RecordSet(fs) => {
+            for f in fs { if expr_actionish(m, f.1, depth + 1) { return true } }
+            false
+        },
+        Expr.Let(defs, body) => {
+            for d in defs { if expr_actionish(m, d.2, depth + 1) { return true } }
+            expr_actionish(m, body, depth + 1)
+        },
+        Expr.Quant(_, bs, body) | Expr.SetFilter(bs, body) | Expr.FuncCtor(bs, body) | Expr.Choose(bs, body) => {
+            for b in bs { if expr_actionish(m, b.domain, depth + 1) { return true } }
+            expr_actionish(m, body, depth + 1)
+        },
+        Expr.SetMap(body, bs) => {
+            for b in bs { if expr_actionish(m, b.domain, depth + 1) { return true } }
+            expr_actionish(m, body, depth + 1)
+        },
+        Expr.ChooseAny(_, body) | Expr.Lambda(_, body) => expr_actionish(m, body, depth + 1),
+        Expr.Except(base, updates) => {
+            if expr_actionish(m, base, depth + 1) { return true }
+            for u in updates {
+                for pp in u.path {
+                    match pp {
+                        ExceptPath.Index(ke) => if expr_actionish(m, ke, depth + 1) { return true },
+                        ExceptPath.Field(_) => (),
+                    }
+                }
+                if expr_actionish(m, u.value, depth + 1) { return true }
+            }
+            false
+        },
+        Expr.Case(arms, default) => {
+            for a in arms {
+                if expr_actionish(m, a.0, depth + 1) { return true }
+                if expr_actionish(m, a.1, depth + 1) { return true }
+            }
+            match default { .Some(d) => expr_actionish(m, d, depth + 1), .None => false }
+        },
+        Expr.FuncSet(a, b) => expr_actionish(m, a, depth + 1) || expr_actionish(m, b, depth + 1),
+    }
+}
+
 priv fn own_expr(e: view Expr) -> Expr {
     e.to_owned()
 }
@@ -2585,7 +2668,20 @@ priv fn compile_act_body(m: view Module, e: view Expr, mut assign_vars: Vec<u64>
             }
             if do_guard { act_guard(m, e, mut out) } else { true }
         } else {
-            act_guard(m, e, mut out)
+            let inlined = false
+            match find_with_arity_idx(m, nm.clone(), args.len()) {
+                .Some(di) => if di < m.defs.len() && !m.defs[di].stdlib && m.defs[di].params.len() == args.len() && m.defs[di].op_params.len() == 0 && expr_actionish(m, m.defs[di].body, 0) {
+                    let subs: Vec<(str, Expr)> = []
+                    for k in 0..args.len() {
+                        subs.push((m.defs[di].params[k].clone(), args[k].clone()))
+                    }
+                    let b2 = spec_subst_expr(m.defs[di].body.clone(), subs)
+                    if !compile_act_body(m, b2, mut assign_vars, mut unchanged_vars, mut out, depth + 1) { return false }
+                    inlined = true
+                },
+                .None => (),
+            }
+            if !inlined { act_guard(m, e, mut out) } else { true }
         },
         Expr.Binary(BinOp.Eq, l, r) => match l {
             Expr.Prime(name) => {
@@ -2677,17 +2773,56 @@ priv fn compile_act_step_plans(m: view Module, binders: view Vec<str>, steps: vi
     out
 }
 
+priv fn expand_action_item(m: view Module, e: view Expr, mut out: Vec<Expr>, depth: u64) {
+    if depth > 8 { out.push(e.to_owned()); return }
+    match e {
+        Expr.Var(n) => {
+            if !is_module_var(m, n.clone()) {
+                match find_with_arity_idx(m, n.clone(), 0) {
+                    .Some(di) => if di < m.defs.len() && !m.defs[di].stdlib && m.defs[di].params.len() == 0 && m.defs[di].op_params.len() == 0 && expr_actionish(m, m.defs[di].body, 0) {
+                        let inner: Vec<Expr> = []
+                        flatten_act_disjuncts(m.defs[di].body, mut inner)
+                        for x in inner { expand_action_item(m, x, mut out, depth + 1) }
+                    } else {
+                        out.push(e.to_owned())
+                    },
+                    .None => out.push(e.to_owned()),
+                }
+            } else {
+                out.push(e.to_owned())
+            }
+        },
+        Expr.OpCall(n, args) => if args.len() == 0 {
+            match find_with_arity_idx(m, n.clone(), 0) {
+                .Some(di) => if di < m.defs.len() && !m.defs[di].stdlib && m.defs[di].params.len() == 0 && m.defs[di].op_params.len() == 0 && expr_actionish(m, m.defs[di].body, 0) {
+                    let inner: Vec<Expr> = []
+                    flatten_act_disjuncts(m.defs[di].body, mut inner)
+                    for x in inner { expand_action_item(m, x, mut out, depth + 1) }
+                } else {
+                    out.push(e.to_owned())
+                },
+                .None => out.push(e.to_owned()),
+            }
+        } else {
+            out.push(e.to_owned())
+        },
+        _ => out.push(e.to_owned()),
+    }
+}
+
 priv fn compile_next_plan(m: view Module, next_idx: u64, body: view Expr) -> Vec<ActArm> {
+    let raw_items: Vec<Expr> = []
+    flatten_act_disjuncts(body, mut raw_items)
     let items: Vec<Expr> = []
-    flatten_act_disjuncts(body, mut items)
+    for it in raw_items { expand_action_item(m, it, mut items, 0) }
     if items.len() == 0 { return [] }
     let arms: Vec<ActArm> = []
     for item in items {
         match item {
             Expr.Quant(QuantKind.Exists, binders, inner) => {
                 let domains: Vec<Vec<Value>> = []
+                let domain_exprs: Vec<Option<Expr>> = []
                 let bnames: Vec<str> = []
-                let dom_ok = true
                 for b in binders {
                     bnames.push(b.name.clone())
                     let e0 = Env.new()
@@ -2705,14 +2840,23 @@ priv fn compile_next_plan(m: view Module, next_idx: u64, body: view Expr) -> Vec
                                 EvalError { .. } => .None,
                             }
                             match items_opt {
-                                .Some(xs) => domains.push(xs),
-                                .None => { dom_ok = false },
+                                .Some(xs) => {
+                                    domains.push(xs)
+                                    domain_exprs.push(.None)
+                                },
+                                .None => {
+                                    domains.push([])
+                                    domain_exprs.push(.Some(b.domain.clone()))
+                                },
                             }
                         },
-                        .None => { dom_ok = false },
+                        .None => {
+                            domains.push([])
+                            domain_exprs.push(.Some(b.domain.clone()))
+                        },
                     }
                 }
-                if !dom_ok || domains.len() != binders.len() { return [] }
+                if domains.len() != binders.len() { return [] }
                 let call_def: Option<u64> = match inner {
                     Expr.OpCall(fname, args) => {
                         let arity_ok = args.len() == binders.len() && args.len() > 0
@@ -2745,10 +2889,32 @@ priv fn compile_next_plan(m: view Module, next_idx: u64, body: view Expr) -> Vec
                         let rev = binders_reverse_order(binders)
                         let bparams = m.defs[di].params.clone()
                         let splans = compile_act_step_plans(m, bparams, steps)
-                        let arm = ActArm { binders: bparams, domains: domains.clone(), rev: rev, body: steps, step_plans: splans }
+                        let arm = ActArm { binders: bparams, domains: domains.clone(), domain_exprs: domain_exprs.clone(), rev: rev, body: steps, step_plans: splans }
                         arms.push(arm)
                     },
-                    .None => return [],
+                    .None => {
+                        let bnames: Vec<str> = []
+                        let simple_b = true
+                        for b in binders {
+                            if b.name.contains(",") || b.name.len() == 0 { simple_b = false } else { bnames.push(b.name.clone()) }
+                        }
+                        if !simple_b || bnames.len() == 0 { return [] }
+                        let av: Vec<u64> = []
+                        let uv: Vec<u64> = []
+                        let steps: Vec<ActStep> = []
+                        if !compile_act_body(m, inner, mut av, mut uv, mut steps, 0) { return [] }
+                        let has_effect = false
+                        for s in steps {
+                            match s {
+                                ActStep.Assign(_, _) | ActStep.Unchanged(_) => { has_effect = true },
+                                _ => (),
+                            }
+                        }
+                        if !has_effect || steps.len() == 0 { return [] }
+                        let rev = binders_reverse_order(binders)
+                        let splans = compile_act_step_plans(m, bnames, steps)
+                        arms.push(ActArm { binders: bnames, domains: domains.clone(), domain_exprs: domain_exprs.clone(), rev: rev, body: steps, step_plans: splans })
+                    },
                 }
             },
             _ => {
@@ -2758,7 +2924,7 @@ priv fn compile_next_plan(m: view Module, next_idx: u64, body: view Expr) -> Vec
                 if !compile_act_body(m, item, mut av, mut uv, mut steps, 0) { return [] }
                 let empty_b: Vec<str> = []
                 let splans = compile_act_step_plans(m, empty_b, steps)
-                arms.push(ActArm { binders: [], domains: [], rev: false, body: steps, step_plans: splans })
+                arms.push(ActArm { binders: [], domains: [], domain_exprs: [], rev: false, body: steps, step_plans: splans })
             },
         }
     }
@@ -2891,6 +3057,22 @@ priv fn run_compiled_arm(mut m: Module, arm: view ActArm, cur: view State, mut e
     .Some(State { ids, key: "", hash: acc })
 }
 
+priv fn arm_domain_items(m: view Module, arm: view ActArm, bi: u64, mut env: Env) -> Vec<Value> fails { EvalError, NotPure } {
+    if bi < arm.domain_exprs.len() {
+        match arm.domain_exprs[bi] {
+            .Some(e) => {
+                let dv = eval_value_walk(m, e, mut env)?
+                match enumerable_set(m, dv)? {
+                    .Some(xs) => return xs,
+                    .None => fail EvalError { message: "quantifier binder domain is not enumerable" },
+                }
+            },
+            .None => (),
+        }
+    }
+    arm.domains[bi].clone()
+}
+
 priv fn compiled_arm_rec(mut m: Module, arm: view ActArm, cur: view State, mut env: Env, idx: u64, mut out: Vec<State>) fails { EvalError, NotPure } {
     let nb = arm.binders.len()
     if idx >= nb {
@@ -2903,7 +3085,7 @@ priv fn compiled_arm_rec(mut m: Module, arm: view ActArm, cur: view State, mut e
     }
     let bi = if arm.rev { nb - 1 - idx } else { idx }
     let bname = arm.binders[bi].clone()
-    let items = arm.domains[bi].clone()
+    let items = arm_domain_items(m, arm, bi, mut env.clone())?
     let base_len = env.locals.len()
     for v in items {
         env.locals.truncate(base_len)
@@ -3269,7 +3451,7 @@ priv fn compiled_arm_rec_owned(m: view Module, arm: view ActArm, cur: view State
     }
     let bi = if arm.rev { nb - 1 - idx } else { idx }
     let bname = arm.binders[bi].clone()
-    let items = arm.domains[bi].clone()
+    let items = arm_domain_items(m, arm, bi, mut env.clone())?
     let base_len = env.locals.len()
     for v in items {
         env.locals.truncate(base_len)
@@ -3299,10 +3481,11 @@ priv fn compiled_arm_rec_owned_range(m: view Module, arm: view ActArm, cur: view
     }
     let bi = if arm.rev { nb - 1 - idx } else { idx }
     let bname = arm.binders[bi].clone()
-    let items = arm.domains[bi].clone()
+    let items = arm_domain_items(m, arm, bi, mut env.clone())?
     let base_len = env.locals.len()
-    let a = if idx == 0 { lo } else { 0u64 }
-    let b = if idx == 0 { hi } else { items.len() }
+    let dyn = bi < arm.domain_exprs.len() && arm.domain_exprs[bi] is .Some(_)
+    let a = if idx == 0 && !dyn { lo } else { 0u64 }
+    let b = if idx == 0 && !dyn { hi } else { items.len() }
     for ii in a..b {
         env.locals.truncate(base_len)
         env.locals.push((bname.clone(), items[ii].clone()))
@@ -5954,7 +6137,8 @@ priv fn eval_jobs_par(mut m: Module, plan: view ActPlan, next_idx: u64, jobs: Ve
                         elems += 1
                     } else {
                         let bi = if arm.rev { arm.binders.len() - 1 } else { 0u64 }
-                        let len = arm.domains[bi].len()
+                        let dyn = bi < arm.domain_exprs.len() && arm.domain_exprs[bi] is .Some(_)
+                        let len = if dyn { 1u64 } else { arm.domains[bi].len() }
                         if len > 1 { elems += len } else { elems += 1 }
                     }
                 }
@@ -5965,7 +6149,8 @@ priv fn eval_jobs_par(mut m: Module, plan: view ActPlan, next_idx: u64, jobs: Ve
                         slices.push(ArmSlice { job: j, arm: ai, lo: 0, hi: 1 })
                     } else {
                         let bi = if arm.rev { arm.binders.len() - 1 } else { 0u64 }
-                        let len = arm.domains[bi].len()
+                        let dyn = bi < arm.domain_exprs.len() && arm.domain_exprs[bi] is .Some(_)
+                        let len = if dyn { 1u64 } else { arm.domains[bi].len() }
                         let lo = 0
                         while lo < len {
                             let hi = if lo + chunk < len { lo + chunk } else { len }
