@@ -5123,6 +5123,16 @@ priv fn build_graph_impl(m: Module, max_states: Option<u64>, init_name: str, nex
         .None => LiveMonitor {},
     }
     let live_t0 = std.sys.Clock.now()
+    let live_stop_deadlock = match live_req.clone() {
+        .Some(req) => {
+            let any_safety = false
+            for p in req.properties.clone() {
+                if prop_expr_is_safety_for_deadlock(m.clone(), p.1.clone(), 0) { any_safety = true }
+            }
+            req.properties.len() > 0 && !any_safety
+        },
+        .None => false,
+    }
     let live_sc: LitCache = LitCache {}
     let live_ac: LitCache = LitCache {}
     let live_ec: Map<u64, Vec<VarSlot>> = Map.new()
@@ -5284,6 +5294,9 @@ priv fn build_graph_impl(m: Module, max_states: Option<u64>, init_name: str, nex
                     },
                 }
             }
+        }
+        if live_stop_deadlock && cfg.check_deadlock && edges[id].len() == 0 {
+            stop_exit = true
         }
         if uses_regs {
             let qlen = queue.len() - head
