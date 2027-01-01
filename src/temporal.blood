@@ -702,37 +702,30 @@ fn ltl_is_false(f: view LFormula) -> bool {
     }
 }
 
-fn ltl_always_inner(f: view LFormula) -> Option<LFormula> {
+fn ltl_is_always(f: view LFormula) -> bool {
     match f {
-        LFormula.R(a, b) => if ltl_is_false(a) { .Some(b.clone()) } else { .None },
-        _ => .None,
+        LFormula.R(a, _) => ltl_is_false(a),
+        _ => false,
     }
 }
 
-fn ltl_event_inner(f: view LFormula) -> Option<LFormula> {
+fn ltl_is_event(f: view LFormula) -> bool {
     match f {
-        LFormula.U(a, b) => if ltl_is_true(a) { .Some(b.clone()) } else { .None },
-        _ => .None,
+        LFormula.U(a, _) => ltl_is_true(a),
+        _ => false,
     }
 }
 
-fn ltl_event_atom(f: view LFormula) -> Option<LFormula> {
+fn ltl_is_always_of(f: view LFormula, x: view LFormula) -> bool {
     match f {
-        LFormula.U(x, y) => if ltl_is_true(x) {
-            match y { LFormula.At(_) => .Some(y.clone()), _ => .None }
-        } else { .None },
-        _ => .None,
+        LFormula.R(a, b) => ltl_is_false(a) && ltl_same(b, x),
+        _ => false,
     }
 }
 
-fn ltl_is_always_complement(f: view LFormula, x: view LFormula) -> bool {
-    match x {
-        LFormula.At(xa) => match f {
-            LFormula.R(a, b) => if ltl_is_false(a) {
-                match b { LFormula.At(ba) => atom_complements(xa, ba), _ => false }
-            } else { false },
-            _ => false,
-        },
+fn ltl_is_event_of(f: view LFormula, x: view LFormula) -> bool {
+    match f {
+        LFormula.U(a, b) => ltl_is_true(a) && ltl_same(b, x),
         _ => false,
     }
 }
@@ -742,22 +735,10 @@ fn ltl_mk_and(move a: LFormula, move b: LFormula) -> LFormula {
     if ltl_is_true(b) { return a }
     if ltl_is_false(a) || ltl_is_false(b) { return LFormula.F }
     if ltl_same(a, b) { return a }
-    match ltl_always_inner(a) {
-        .Some(x) => if ltl_same(x, b) { return a },
-        .None => (),
-    }
-    match ltl_always_inner(b) {
-        .Some(x) => if ltl_same(x, a) { return b },
-        .None => (),
-    }
-    match ltl_event_inner(a) {
-        .Some(x) => if ltl_same(x, b) { return b },
-        .None => (),
-    }
-    match ltl_event_inner(b) {
-        .Some(x) => if ltl_same(x, a) { return a },
-        .None => (),
-    }
+    if ltl_is_always_of(a, b) { return a }
+    if ltl_is_always_of(b, a) { return b }
+    if ltl_is_event_of(a, b) { return b }
+    if ltl_is_event_of(b, a) { return a }
     match a {
         LFormula.Or(x, y) => if ltl_same(x, b) || ltl_same(y, b) { return b },
         _ => (),
@@ -796,22 +777,10 @@ fn ltl_mk_or(move a: LFormula, move b: LFormula) -> LFormula {
     if ltl_is_false(b) { return a }
     if ltl_is_true(a) || ltl_is_true(b) { return LFormula.T }
     if ltl_same(a, b) { return a }
-    match ltl_always_inner(a) {
-        .Some(x) => if ltl_same(x, b) { return b },
-        .None => (),
-    }
-    match ltl_always_inner(b) {
-        .Some(x) => if ltl_same(x, a) { return a },
-        .None => (),
-    }
-    match ltl_event_inner(a) {
-        .Some(x) => if ltl_same(x, b) { return a },
-        .None => (),
-    }
-    match ltl_event_inner(b) {
-        .Some(x) => if ltl_same(x, a) { return b },
-        .None => (),
-    }
+    if ltl_is_always_of(a, b) { return b }
+    if ltl_is_always_of(b, a) { return a }
+    if ltl_is_event_of(a, b) { return a }
+    if ltl_is_event_of(b, a) { return b }
     match a {
         LFormula.And(x, y) => if ltl_same(x, b) || ltl_same(y, b) { return b },
         _ => (),
@@ -828,12 +797,7 @@ fn ltl_mk_until(move a: LFormula, move b: LFormula) -> LFormula {
     if ltl_is_false(b) { return LFormula.F }
     if ltl_is_true(b) { return LFormula.T }
     if ltl_same(a, b) { return a }
-    if ltl_is_true(a) {
-        match ltl_event_inner(b) {
-            .Some(_) => return b,
-            .None => (),
-        }
-    }
+    if ltl_is_true(a) && ltl_is_event(b) { return b }
     LFormula.U(a, b)
 }
 
@@ -842,13 +806,29 @@ fn ltl_mk_release(move a: LFormula, move b: LFormula) -> LFormula {
     if ltl_is_true(b) { return LFormula.T }
     if ltl_is_false(b) { return LFormula.F }
     if ltl_same(a, b) { return a }
-    if ltl_is_false(a) {
-        match ltl_always_inner(b) {
-            .Some(_) => return b,
-            .None => (),
-        }
-    }
+    if ltl_is_false(a) && ltl_is_always(b) { return b }
     LFormula.R(a, b)
+}
+
+fn ltl_event_atom(f: view LFormula) -> Option<LFormula> {
+    match f {
+        LFormula.U(x, y) => if ltl_is_true(x) {
+            match y { LFormula.At(_) => .Some(y.clone()), _ => .None }
+        } else { .None },
+        _ => .None,
+    }
+}
+
+fn ltl_is_always_complement(f: view LFormula, x: view LFormula) -> bool {
+    match x {
+        LFormula.At(xa) => match f {
+            LFormula.R(a, b) => if ltl_is_false(a) {
+                match b { LFormula.At(ba) => atom_complements(xa, ba), _ => false }
+            } else { false },
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 fn ltl_simplify(f: LFormula, depth: u64) -> LFormula {
