@@ -8638,7 +8638,7 @@ priv fn is_builtin_op_name(name: str) -> bool {
         return name == "Head" || name == "Last" || name == "Tail" || name == "atoi"
     }
     if n == 5 {
-        return name == "BagIn" || name == "Front" || name == "IOEnv" || name == "Print" || name == "Range" || name == "SeqOf" || name == "Seq_n" || name == "ToSet" || name == "UNION" || name == "\\circ"
+        return name == "BagIn" || name == "Front" || name == "IOEnv" || name == "Print" || name == "Range" || name == "SeqOf" || name == "Seq_n" || name == "TLCFP" || name == "ToSet" || name == "UNION" || name == "\\circ"
     }
     if n == 6 {
         return name == "Append" || name == "Assert" || name == "choose" || name == "IsABag" || name == "SubBag" || name == "DOMAIN" || name == "IOExec" || name == "PrintT" || name == "SUBSET" || name == "SubSeq" || name == "SumBag" || name == "SumSet" || name == "TLCGet" || name == "TLCSet" || name == "ToJson" || name == "ToCBOR" || name == "\\equiv" || name == "\\oplus"
@@ -10936,6 +10936,13 @@ priv fn prop_card_i64(m: view Module, v: Value) -> Option<i64> fails { EvalError
 }
 
 @overflow(wrap)
+priv fn tlc_fp_hash(text: str) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for i in 0..text.len() { h = (h ^ text.byte(i).to_u64()) * 1099511628211u64 }
+    h
+}
+
+@overflow(wrap)
 priv fn rng_mix(x: u64) -> u64 {
     let z = x + 0x9e3779b97f4a7c15u64
     let a = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9u64
@@ -11505,6 +11512,20 @@ priv fn eval_builtin_op_call(m: view Module, name: str, args: view Vec<Expr>, mo
             },
         }
     }
+    if name == "TLCFP" && args.len() == 1 {
+        let o = eval_single(m, args[0], env)?
+        let v = un_lazy(m, vref_take(o.value))?
+        let text = if value_card_opt(m, v.clone())? is .Some(0) {
+            "{}".clone()
+        } else {
+            match v.clone() {
+                Value.FuncSet(d, _) => if value_card_opt(m, d)? is .Some(0) { "{<<>>}".clone() } else { value_to_string(m, v) },
+                _ => value_to_string(m, v),
+            }
+        }
+        let n = (tlc_fp_hash(text) % 9223372036854775807u64).to_i64()
+        return outcome(Value.Int(n), o.env)
+    }
     if name == "IsFiniteSet" && args.len() == 1 {
         match args[0].clone() {
             Expr.OpCall(nm, sargs) => {
@@ -11519,7 +11540,7 @@ priv fn eval_builtin_op_call(m: view Module, name: str, args: view Vec<Expr>, mo
             _ => (),
         }
         let o = eval_single(m, args[0], env)?
-        return outcome(Value.Bool(vref_view(o.value) is Value.Set(_)), o.env)
+        return outcome(Value.Bool(value_is_finite_set(m, vref_take(o.value))?), o.env)
     }
     if (name == "ToJson" || name == "ToJsonArray" || name == "ToJsonObject") && args.len() == 1 {
         let o = eval_single(m, args[0], env)?
@@ -12194,7 +12215,7 @@ priv fn eval_builtin_op_call(m: view Module, name: str, args: view Vec<Expr>, mo
             _ => (),
         }
         let o = eval_single(m, args[0], env)?
-        return outcome(Value.Bool(vref_view(o.value) is Value.Set(_)), o.env)
+        return outcome(Value.Bool(value_is_finite_set(m, vref_take(o.value))?), o.env)
     }
     if name == "SelectSeq" && args.len() == 2 {
         let so = eval_single(m, args[0], env)?
@@ -16189,7 +16210,7 @@ pub fn eval_value_walk(m: view Module, e: view Expr, mut env: Env) -> Value fail
             }
             if name == "IsFiniteSet" && args.len() == 1 {
                 let v = eval_value_walk(m, args[0], mut env)?
-                return Value.Bool(v is Value.Set(_))
+                return Value.Bool(value_is_finite_set(m, v)?)
             }
             if name == "choose" && args.len() == 2 && !op_local_has(env, name) && !module_def_is_user(m, name, 2) {
                 let n = match eval_value_walk(m, args[0], mut env)? {
@@ -19675,16 +19696,11 @@ priv fn value_card_opt(m: view Module, v: Value) -> Option<i64> fails { EvalErro
         Value.FuncSet(dom, cod) => {
             let d = value_card_opt(m, dom)?
             let c = value_card_opt(m, cod)?
+            if d is .Some(0) { return .Some(1) }
+            if c is .Some(0) { return .Some(0) }
+            if c is .Some(1) { return .Some(1) }
             match (d, c) {
-                (.Some(dn), .Some(cn)) => {
-                    if dn == 0 {
-                        .Some(1)
-                    } else if cn == 0 {
-                        .Some(0)
-                    } else {
-                        card_pow(cn, dn)
-                    }
-                },
+                (.Some(dn), .Some(cn)) => card_pow(cn, dn),
                 _ => .None,
             }
         },
@@ -19692,15 +19708,21 @@ priv fn value_card_opt(m: view Module, v: Value) -> Option<i64> fails { EvalErro
             .Some(n) => card_pow(2, n),
             .None => .None,
         },
-        Value.Product(a, b) => match (value_card_opt(m, a)?, value_card_opt(m, b)?) {
-            (.Some(x), .Some(y)) => card_mul(x, y),
-            _ => .None,
+        Value.Product(a, b) => {
+            let x = value_card_opt(m, a)?
+            let y = value_card_opt(m, b)?
+            if x is .Some(0) || y is .Some(0) { return .Some(0) }
+            match (x, y) {
+                (.Some(xn), .Some(yn)) => card_mul(xn, yn),
+                _ => .None,
+            }
         },
         Value.RecordSet(fields) => {
             let acc: i64 = 1
             let ok = true
-            for f in fields {
+            for f in fields.clone() {
                 match value_card_opt(m, f.1)? {
+                    .Some(0) => return .Some(0),
                     .Some(n) => match card_mul(acc, n) {
                         .Some(v) => acc = v,
                         .None => ok = false,
@@ -20102,6 +20124,35 @@ pub fn enumerable_set(m: view Module, move v: Value) -> Option<Vec<Value>> fails
             .None => .None,
         },
         _ => .None,
+    }
+}
+
+priv fn value_is_finite_set(m: view Module, v: view Value) -> bool fails { EvalError } {
+    match v {
+        Value.Set(_) | Value.Interval(_, _) => true,
+        Value.NatSet | Value.IntSet | Value.StrSet => false,
+        Value.Product(a, b) => {
+            if value_card_opt(m, v.clone())? is .Some(0) { return true }
+            value_is_finite_set(m, a.clone())? && value_is_finite_set(m, b.clone())?
+        },
+        Value.FuncSet(d, c) => {
+            let cc = value_card_opt(m, c.clone())?
+            if cc is .Some(0) || cc is .Some(1) { return true }
+            if value_card_opt(m, d.clone())? is .Some(0) { return true }
+            value_is_finite_set(m, d.clone())? && value_is_finite_set(m, c.clone())?
+        },
+        Value.RecordSet(fs) => {
+            if value_card_opt(m, v.clone())? is .Some(0) { return true }
+            let ok = true
+            for f in fs { if !value_is_finite_set(m, f.1.clone())? { ok = false } }
+            ok
+        },
+        Value.Powerset(a) => value_is_finite_set(m, a.clone())?,
+        Value.SeqSet(a) => value_card_opt(m, a.clone())? is .Some(0),
+        Value.UnionSet(a, b) => value_is_finite_set(m, a.clone())? && value_is_finite_set(m, b.clone())?,
+        Value.DiffSet(a, _) => value_is_finite_set(m, a.clone())?,
+        Value.ConstFunc(d, _) => value_is_finite_set(m, d.clone())?,
+        _ => false,
     }
 }
 

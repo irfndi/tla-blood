@@ -3910,6 +3910,14 @@ def wave126_stdlib_semantics_correctness():
         assert r.returncode == 0, (name, r.returncode, d)
 
 
+@case
+def wave129_set_function_fingerprint_semantics():
+    r, d = check_counts(SPEC_DIR / 'Wave129SetFunctionFp.tla',
+                        {'status': 'ok', 'generated': 2, 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'Wave129SetFunctionFp.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
 if __name__ == '__main__':
     sys.exit(main())
 

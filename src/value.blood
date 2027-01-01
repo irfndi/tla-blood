@@ -1145,7 +1145,25 @@ pub fn str_vals_eq(m: view Module, a: view Value, b: view Value) -> bool {
     }
 }
 
+priv fn set_value_known_empty(v: view Value) -> bool {
+    match v {
+        Value.Set(xs) => xs.len() == 0,
+        Value.Interval(lo, hi) => hi < lo,
+        Value.Product(x, y) => set_value_known_empty(x) || set_value_known_empty(y),
+        Value.FuncSet(d, c) => !set_value_known_empty(d) && set_value_known_empty(c),
+        Value.RecordSet(fs) => {
+            let empty = false
+            for f in fs {
+                if set_value_known_empty(f.1) { empty = true }
+            }
+            empty
+        },
+        _ => false,
+    }
+}
+
 pub fn value_eq(m: view Module, a: view Value, b: view Value) -> bool {
+    if set_value_known_empty(a) && set_value_known_empty(b) { return true }
     match a {
         Value.Int(x) => match b {
             Value.Int(y) => x == y,
@@ -1163,6 +1181,13 @@ pub fn value_eq(m: view Module, a: view Value, b: view Value) -> bool {
         Value.DynStr(_, _) => str_vals_eq(m, a, b),
         Value.Set(xs) => match b {
             Value.Set(ys) => sets_eq(m, xs, ys),
+            Value.FuncSet(d, c) => if set_value_known_empty(d) {
+                sets_eq(m, xs, [Value.Tuple([])])
+            } else if set_value_known_empty(c) {
+                xs.len() == 0
+            } else {
+                false
+            },
             _ => false,
         },
         Value.Seq(xs) => match b {
@@ -1202,6 +1227,13 @@ pub fn value_eq(m: view Module, a: view Value, b: view Value) -> bool {
         },
         Value.FuncSet(x, y) => match b {
             Value.FuncSet(x2, y2) => value_eq(m, x, x2) && value_eq(m, y, y2),
+            Value.Set(ys) => if set_value_known_empty(x) {
+                sets_eq(m, [Value.Tuple([])], ys)
+            } else if set_value_known_empty(y) {
+                ys.len() == 0
+            } else {
+                false
+            },
             _ => false,
         },
         Value.RecordSet(fs) => match b {
