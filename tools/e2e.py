@@ -3966,6 +3966,16 @@ def wave130_operand_error_counts():
 
 
 @case
+def wave132_membership_fallback_preserves_errors():
+    for inv in ['InvFunc', 'InvFilter', 'InvSubset']:
+        r, d = check_counts(SPEC_DIR / 'Wave132MembershipFallback.tla',
+                            {'status': 'error', 'generated': 1, 'distinct': 1},
+                            ['--cfg', str(SPEC_DIR / 'Wave132MembershipFallback.cfg'),
+                             '--invariant', inv])
+        assert r.returncode == 75, (inv, r.returncode, d)
+
+
+@case
 def wave131_init_error_counts():
     r, d = check_counts(SPEC_DIR / 'Wave131InitErrorCounts.tla',
                         {'status': 'error', 'generated': 1, 'distinct': 1},
@@ -3975,6 +3985,14 @@ def wave131_init_error_counts():
                         {'status': 'invariant', 'name': 'Inv', 'generated': 1, 'distinct': 1},
                         ['--cfg', str(SPEC_DIR / 'Wave131InvariantBeforeInitError.cfg')])
     assert r.returncode == 12, (r.returncode, d)
+
+
+@case
+def wave133_spec_disjunction_init():
+    r, d = check_counts(SPEC_DIR / 'Wave133SpecDisjunctionInit.tla',
+                        {'status': 'ok', 'generated': 4, 'distinct': 2},
+                        ['--cfg', str(SPEC_DIR / 'Wave133SpecDisjunctionInit.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
 
 
 @case
