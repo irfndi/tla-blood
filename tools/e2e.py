@@ -3828,6 +3828,34 @@ def wave124_recursive_let_memo():
                         ['--cfg', str(SPEC_DIR / 'Wave124RecursiveLetMemo.cfg')])
     assert r.returncode == 0, (r.returncode, d)
 
+@case
+def wave125_pow_overflow_is_eval_error():
+    r, d = check_counts(SPEC_DIR / 'Wave125PowOverflow.tla',
+                        {'status': 'error'},
+                        ['--cfg', str(SPEC_DIR / 'Wave125PowOverflow.cfg')])
+    assert r.returncode == 75, (r.returncode, d)
+    assert d['message'] == 'Overflow when computing 2^31', d
+
+@case
+def wave125_replace_all_subseqs_empty_and_mixed():
+    r, d = check_counts(SPEC_DIR / 'Wave125ReplaceAllSubSeqs.tla',
+                        {'status': 'ok', 'distinct': 1},
+                        ['--cfg', str(SPEC_DIR / 'Wave125ReplaceAllSubSeqs.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'Wave125ReplaceAllSubSeqsMixed.tla',
+                        {'status': 'error'},
+                        ['--cfg', str(SPEC_DIR / 'Wave125ReplaceAllSubSeqsMixed.cfg')])
+    assert r.returncode == 75, (r.returncode, d)
+    assert d['message'] == 'The first argument of ReplaceAllSubSeqs should be a sequence', d
+
+@case
+def wave125_deep_recursion_errors_cleanly():
+    r, d = check_counts(SPEC_DIR / 'Wave125DeepRecursion.tla',
+                        {'status': 'error'},
+                        ['--cfg', str(SPEC_DIR / 'Wave125DeepRecursion.cfg')])
+    assert r.returncode == 75, (r.returncode, d)
+    assert d['message'] == 'evaluation recursion limit exceeded', d
+
 
 if __name__ == '__main__':
     sys.exit(main())
