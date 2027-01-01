@@ -64,7 +64,11 @@ const STACK_BYTES_PER_LEVEL: u64 = 524288
 /// limit can only lower it, so a small-stack host still fails cleanly. Deep
 /// expression nesting is rejected earlier by the parser guard, so this only
 /// bounds recursive operator evaluation.
-const DEPTH_LIMIT_DEFAULT: u64 = 1000
+/// Evaluator work runs on Blood worker threads, whose native stack is 8 MiB
+/// even when the process rlimit is unlimited. Cap the default budget so deep
+/// or non-terminating recursion fails with a clean EvalError instead of
+/// exhausting that stack, while still allowing operators nested ~300 deep.
+const DEPTH_LIMIT_DEFAULT: u64 = 330
 
 /// Largest set the evaluator will materialise while enumerating a range,
 /// product or record set. Bigger sets fail with a clean evaluability error
@@ -11854,13 +11858,10 @@ priv fn eval_builtin_op_call(m: view Module, name: str, args: view Vec<Expr>, mo
                 if exp < 0 {
                     fail EvalError { message: "negative exponent is not an integer" }
                 }
-                let result: i64 = 1
-                let i: i64 = 0
-                while i < exp {
-                    result = result * base
-                    i += 1
+                match pow_tlc(base, exp) {
+                    .Some(v) => return outcome(Value.Int(v), bo.env),
+                    .None => fail EvalError { message: "Overflow when computing ${base}^${exp}" },
                 }
-                return outcome(Value.Int(result), bo.env)
             },
             _ => fail EvalError { message: "^ requires integers" },
         }
@@ -12632,16 +12633,27 @@ priv fn eval_builtin_op_call(m: view Module, name: str, args: view Vec<Expr>, mo
         let ro = eval_single(m, args[0], env)?
         let so = eval_single(m, args[1], ro.env)?
         let to = eval_single(m, args[2], so.env)?
-        let all_str = is_str_value(vref_view(ro.value)) && is_str_value(vref_view(so.value)) && is_str_value(vref_view(to.value))
+        let r_str = is_str_value(vref_view(ro.value))
+        let s_str = is_str_value(vref_view(so.value))
+        let t_str = is_str_value(vref_view(to.value))
+        let all_str = r_str && s_str && t_str
+        if !all_str && (r_str || s_str || t_str) {
+            fail EvalError { message: "The first argument of ReplaceAllSubSeqs should be a sequence" }
+        }
+        if value_eq(m, vref_view(so.value), vref_view(to.value)) {
+            return outcome(vref_take(ro.value), to.env)
+        }
+        if value_eq(m, vref_view(ro.value), vref_view(so.value)) {
+            return outcome(vref_take(to.value), to.env)
+        }
         let r_items = match seq_items(m, force_value(m, vref_take(ro.value))?) { .Some(xs) => xs, .None => fail EvalError { message: "ReplaceAllSubSeqs requires sequences" } }
         let s_items = match seq_items(m, force_value(m, vref_take(so.value))?) { .Some(xs) => xs, .None => fail EvalError { message: "ReplaceAllSubSeqs requires sequences" } }
         let t_items = match seq_items(m, force_value(m, vref_take(to.value))?) { .Some(xs) => xs, .None => fail EvalError { message: "ReplaceAllSubSeqs requires sequences" } }
         let out: Vec<Value> = []
         if s_items.len() == 0 {
-            out.push(r_items[0].clone())
             for i in 0..t_items.len() {
+                for x in r_items.clone() { out.push(x.clone()) }
                 out.push(t_items[i].clone())
-                if i + 1 < t_items.len() { out.push(r_items[0].clone()) }
             }
         } else {
             let i = 0
@@ -19435,6 +19447,27 @@ priv fn card_add(a: i64, b: i64) -> Option<i64> {
     if a < 0 || b < 0 { return .None }
     if a > 2147483647 - b { return .None }
     .Some(a + b)
+}
+
+/// TLA+/TLC exponentiation: integers are bounded to the signed 32-bit range,
+/// so an overflowing power is a clean evaluation error instead of a trap.
+priv fn pow_tlc(base: i64, exp: i64) -> Option<i64> {
+    let limit: i64 = 2147483647
+    let min_limit: i64 = -2147483648
+    if exp == 0 { return .Some(1) }
+    if base == 1 { return .Some(1) }
+    if base == 0 { return .Some(0) }
+    if base == -1 { return .Some(if exp % 2 == 0 { 1 } else { -1 }) }
+    if base > limit || base < min_limit { return .None }
+    let result: i64 = 1
+    let i: i64 = 0
+    while i < exp {
+        let prod = result * base
+        if prod > limit || prod < min_limit { return .None }
+        result = prod
+        i = i + 1
+    }
+    .Some(result)
 }
 
 priv fn card_mul(a: i64, b: i64) -> Option<i64> {
