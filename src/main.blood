@@ -2331,6 +2331,28 @@ priv fn prop_selector_or_if(e: Expr) -> bool {
     }
 }
 
+priv fn prop_is_always_eventually(e: Expr, depth: u64) -> bool {
+    if depth > 20 { return false }
+    match e {
+        Expr.Always(inner) => match inner {
+            Expr.Eventually(_) => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+priv fn prop_is_neg_always(e: Expr, depth: u64) -> bool {
+    if depth > 20 { return false }
+    match e {
+        Expr.Unary(UnOp.Not, inner) => match inner {
+            Expr.Always(_) => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 priv fn split_prop_prefers_liveness(m: Module, props: view Vec<(str, Expr)>, name: str) -> bool {
     let i: u64 = 0
     let found = false
@@ -2338,7 +2360,7 @@ priv fn split_prop_prefers_liveness(m: Module, props: view Vec<(str, Expr)>, nam
     while i < props.len() && !found {
         if props[i].0 == name {
             found = true
-            res = prop_expr_is_safety_for_deadlock(m.clone(), props[i].1.clone(), 0) || prop_selector_or_if(props[i].1.clone()) || props[i].0.starts_with("line ")
+            res = (prop_expr_is_safety_for_deadlock(m.clone(), props[i].1.clone(), 0) && !prop_is_neg_always(props[i].1.clone(), 0)) || prop_selector_or_if(props[i].1.clone()) || props[i].0.starts_with("line ") || prop_is_always_eventually(props[i].1.clone(), 0)
         }
         i += 1
     }
@@ -5795,7 +5817,7 @@ priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs
                             let live_res = graph.live_result.clone()
                             match live_res {
                                 .Some(lr) => {
-                                    if base.status is .Deadlock && lr.status is .Liveness && !split_prop_prefers_liveness(module.clone(), split.temporal, lr.invariant.clone()) && !split_prop_is_temporal(module.clone(), split.temporal, lr.invariant.clone()) { base } else { lr }
+                                    if base.status is .Deadlock && lr.status is .Liveness && !split_prop_prefers_liveness(module.clone(), split.temporal, lr.invariant.clone()) { base } else { lr }
                                 },
                                 .None => {
                                     let competing = (base.status is .Invariant || (base.status is .Deadlock && split_any_competing_prop(module.clone(), split.temporal))) && split.temporal.len() > 0 && graph.states.len() <= 1000u64

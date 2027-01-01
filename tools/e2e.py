@@ -4110,6 +4110,10 @@ def deadlock_property_name_precedence():
                         {'status': 'liveness', 'name': 'Prop'},
                         ['--cfg', str(SPEC_DIR / 'DeadlockSafetyBox.cfg')])
     assert r.returncode == 13, (r.returncode, d)
+    r, d = check_counts(SPEC_DIR / 'DeadlockNegAlways.tla',
+                        {'status': 'deadlock', 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'DeadlockNegAlways.cfg')])
+    assert r.returncode == 11, (r.returncode, d)
 
 
 if __name__ == '__main__':
