@@ -3671,6 +3671,13 @@ def wave60_unchanged_alias():
     assert r.returncode == 0, (r.returncode, d)
 
 @case
+def wave101_unchanged_alias_tuple():
+    r, d = check_counts(SPEC_DIR / 'Wave101UnchangedAliasTuple.tla',
+                        {'status': 'ok', 'generated': 4, 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'Wave101UnchangedAliasTuple.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+@case
 def wave64_expr_plan_invariants():
     r, d = check_counts(SPEC_DIR / 'Wave64ExprPlan.tla',
                         {'status': 'ok', 'generated': 13, 'distinct': 8},
