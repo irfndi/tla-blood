@@ -4116,6 +4116,13 @@ def deadlock_property_name_precedence():
     assert r.returncode == 11, (r.returncode, d)
 
 
+
+@case
+def string_vs_non_string_comparison_errors_like_tlc():
+    r, d = json_case(SPEC_DIR / 'StringVsNonStringCompare.tla',
+                     ['--cfg', str(SPEC_DIR / 'StringVsNonStringCompare.cfg')])
+    assert d.get('status') == 'assumption' and 'Attempted to compare string with non-string' in d.get('message', ''), (r.returncode, d)
+
 if __name__ == '__main__':
     sys.exit(main())
 
