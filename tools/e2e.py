@@ -4116,6 +4116,14 @@ def deadlock_property_name_precedence():
     assert r.returncode == 11, (r.returncode, d)
 
 
+@case
+def boxed_action_property_uses_temporal_path():
+    r, d = check_counts(SPEC_DIR / 'BoxActionTemporal.tla',
+                        {'status': 'ok', 'generated': 4, 'distinct': 3},
+                        ['--cfg', str(SPEC_DIR / 'BoxActionTemporal.cfg')])
+    assert r.returncode == 0, (r.returncode, d)
+
+
 if __name__ == '__main__':
     sys.exit(main())
 

@@ -5216,6 +5216,79 @@ pub fn live_check_partial(m: Module, mon: view LiveMonitor, sub: view StateGraph
     .None
 }
 
+fn prop_expr_has_quantifier(m: Module, e: Expr, depth: u64, vis: Vec<str>) -> bool {
+    if depth > 24 { return false }
+    match e {
+        Expr.Quant(_, _, _) => true,
+        Expr.Binary(_, l, r) => prop_expr_has_quantifier(m, l.clone(), depth + 1, vis.clone()) || prop_expr_has_quantifier(m, r, depth + 1, vis),
+        Expr.Unary(_, x) => prop_expr_has_quantifier(m, x, depth + 1, vis),
+        Expr.If(c, a, b) => prop_expr_has_quantifier(m, c.clone(), depth + 1, vis.clone()) || prop_expr_has_quantifier(m, a.clone(), depth + 1, vis.clone()) || prop_expr_has_quantifier(m, b, depth + 1, vis),
+        Expr.Let(_, body) => prop_expr_has_quantifier(m, body, depth + 1, vis),
+        Expr.ActionOp(inner, _) | Expr.Unchanged(inner) | Expr.PrimeExpr(inner) => prop_expr_has_quantifier(m, inner, depth + 1, vis),
+        Expr.OpCall(name, args) => {
+            for a in args.clone() { if prop_expr_has_quantifier(m, a, depth + 1, vis.clone()) { return true } }
+            if vis.contains(name.clone()) { return false }
+            match find_def_exact(m, name.clone(), args.len()) {
+                .Some(d) => {
+                    let body = apply_call_def(m, d, args)
+                    let v2: Vec<str> = []
+                    for x in vis.clone() { v2.push(x.clone()) }
+                    v2.push(name.clone())
+                    prop_expr_has_quantifier(m, body, depth + 1, v2)
+                },
+                .None => false,
+            }
+        },
+        Expr.Var(name) => {
+            if vis.contains(name.clone()) { return false }
+            match find_def_exact(m, name.clone(), 0) {
+                .Some(d) => {
+                    let v2: Vec<str> = []
+                    for x in vis.clone() { v2.push(x.clone()) }
+                    v2.push(name.clone())
+                    prop_expr_has_quantifier(m, d.body, depth + 1, v2)
+                },
+                .None => false,
+            }
+        },
+        Expr.Tuple(items) | Expr.SetEnum(items) => {
+            for x in items { if prop_expr_has_quantifier(m, x, depth + 1, vis.clone()) { return true } }
+            false
+        },
+        Expr.Apply(f, args) => {
+            if prop_expr_has_quantifier(m, f, depth + 1, vis.clone()) { return true }
+            for a in args { if prop_expr_has_quantifier(m, a, depth + 1, vis.clone()) { return true } }
+            false
+        },
+        Expr.Field(b, _) => prop_expr_has_quantifier(m, b, depth + 1, vis),
+        _ => false,
+    }
+}
+
+fn expr_is_box_action(m: Module, e: Expr, depth: u64, vis: Vec<str>) -> bool {
+    if depth > 20 { return false }
+    match e {
+        Expr.Always(inner) => match inner {
+            Expr.ActionOp(_, _) => true,
+            _ => false,
+        },
+        Expr.Var(name) => if vis.contains(name.clone()) {
+            false
+        } else {
+            match find_def_exact(m, name.clone(), 0) {
+                .Some(d) => {
+                    let v2: Vec<str> = []
+                    for x in vis.clone() { v2.push(x.clone()) }
+                    v2.push(name.clone())
+                    expr_is_box_action(m, d.body, depth + 1, v2)
+                },
+                .None => false,
+            }
+        },
+        _ => false,
+    }
+}
+
 priv fn check_property_on_graph(m: Module, graph: view StateGraph, pname: str, pexpr: Expr, extras: Vec<Expr>, fair: Vec<FairnessObligation>, product_limit: u64, workers: u64, mut prop_scache: LitCache, mut prop_acache: LitCache, mut prop_ecache: Map<u64, Vec<VarSlot>>) -> CheckResult needs { std.tasks.Tasks } fails { EvalError } {
     let rep_env = if graph.states.len() > 0 {
         state_env(m, graph.states[0].clone(), [])
@@ -5263,6 +5336,7 @@ priv fn check_property_on_graph(m: Module, graph: view StateGraph, pname: str, p
         conjs
     }
     for conj0 in active_conjs {
+        let box_action = expr_is_box_action(m.clone(), conj0.clone(), 0, [])
         let conj = prop_if_initial(m.clone(), conj0.clone(), rep_env.clone())
         let ctx = Ctx { locals: [], lets: [], env: rep_env.clone() }
         let acc = to_ltl(m, conj.clone(), true, ctx.clone(), 0)?
@@ -5309,7 +5383,7 @@ priv fn check_property_on_graph(m: Module, graph: view StateGraph, pname: str, p
             }
             let depth = trace.len()
             return CheckResult {
-                status: Status.Liveness,
+                status: if box_action { Status.Invariant } else { Status.Liveness },
                 invariant: pname.clone(),
                 message: res.message,
                 generated: graph.generated,
@@ -5366,6 +5440,9 @@ pub fn check_temporal_properties(m: Module, graph: view StateGraph, properties: 
         let pexpr = pair.1.clone()
         let res = check_property_on_graph(m, graph, pname.clone(), pexpr, extras.clone(), fair.clone(), product_limit, workers, mut prop_scache, mut prop_acache, mut prop_ecache)?
         if res.status is .Incomplete {
+            return res
+        }
+        if res.status is .Invariant {
             return res
         }
         if res.status is .Liveness {
@@ -5531,8 +5608,12 @@ priv fn make_prop_leaf(m: Module, e: Expr, src: Expr, split: bool, def_name: str
     match e.clone() {
         Expr.Always(inner) => match inner.clone() {
             Expr.ActionOp(act, sub) => {
-                let step = prop_action_step(act.clone(), sub)
-                PropLeaf { kind: "action", expr: prop_clean_action(m.clone(), step), src: src.clone(), split, inner_op: "", def_name: def_name.clone(), whole }
+                if prop_expr_has_quantifier(m.clone(), act.clone(), 0, []) {
+                    PropLeaf { kind: "temporal", expr: e.clone(), src: src.clone(), split, inner_op: "", def_name: def_name.clone(), whole }
+                } else {
+                    let step = prop_action_step(act.clone(), sub)
+                    PropLeaf { kind: "action", expr: prop_clean_action(m.clone(), step), src: src.clone(), split, inner_op: "", def_name: def_name.clone(), whole }
+                }
             },
             _ => {
                 if expr_is_temporal(m, inner.clone(), 0) {
