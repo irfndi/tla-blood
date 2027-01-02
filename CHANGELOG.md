@@ -12,6 +12,18 @@ release workflow.
 
 ### Added
 
+- TLC/everystate CLI compatibility: parallel BFS successor evaluation
+  (`-workers N|auto`), random-walk `-simulate` and `-generate` modes with
+  `-depth`/`-seed`, `-continue` (report every violation), `-coverage`,
+  `-tool` framing, `-dump dot|projected:VAR FILE` state graphs,
+  `-DTLA-Library=DIR` module search paths, validated-but-ignored `-XmxSIZE`,
+  and `java ... tlc2.TLC` command-line unwrapping.
+- Symmetry/VIEW/ALIAS config directives, `INSTANCE ... WITH`, sibling-module
+  `EXTENDS`, Bags operators, alongside liveness, fairness and PlusCal.
+- Corpus grew to 37 pinned sources and 6,623 configs; the full sweep now
+  matches everystate exactly on 3,424 of the 3,486 oracle-comparable configs
+  (98.22%) after a quiet 30 s replay, with 2 false positives and 0 missed
+  violations. `pcal` and `conform` subcommands accept TLC-style arguments.
 - Vendored the tla-ts bug corpus (987 formal-verification bug reports from
   tla-ts.com/bugs): TypeScript models, shown TLA+ slices, the tla-ts ES runtime
   modules and provenance/manifest, plus `tools/bench/fetch_tla_ts_bugs.py` and
@@ -37,6 +49,14 @@ release workflow.
 
 ### Fixed
 
+- CLI hygiene: all user-facing errors print one line and use the documented
+  exit codes — unreadable spec/source paths exit `150`, a missing config exits
+  `151`, and invalid flag values (`--lang`, zero `--max-states`/`-depth`/
+  `-workers`/`--recursion-limit`, zero simulation counts) exit `2`. The
+  `--help` text now lists the `check` subcommand, every supported flag, the
+  compatibility options and the exit codes; `--version` prints the version.
+  Documentation (README, CHANGELOG, `docs/`) was reconciled with the current
+  binary and the 98.22% corpus result.
 - `load_extends` merges inherited definitions through a `Map<name#arity>` set
   instead of re-cloning and scanning the definition vector for every inherited
   definition; extending the 1,819-definition tla-ts ES runtime now loads in
