@@ -48,19 +48,20 @@ TypeScript/JavaScript and Python extractors, CLI dispatch).
 2. **`UNCHANGED` tuples.** The emitter writes one `/\ UNCHANGED v` conjunct per
    unchanged variable rather than a tuple; the core accepts both forms, so
    semantics are identical.
-3. **Domain sets are concrete.** The core does not parse `SUBSET` or `UNION`.
-   `DomainSet` is emitted as an explicit finite set literal enumerated from the
-   `IrDomain` (capped at 4096 values), which is semantically the same finite set
-   for the small default domains and accepted by the core and standard TLA+
-   tools.
+3. **Domain sets are concrete.** `DomainSet` is emitted as an explicit finite
+   set literal enumerated from the `IrDomain` (capped at 4096 values), which is
+   the same finite set for the small default domains and accepted by the core
+   and standard TLA+ tools.
 4. **Fairness.** `@fair` / `@strong_fair` are recorded on the action and noted
-   in the emitted module as a comment; the core does not parse `WF_`/`SF_`, so
-   the `Spec` definition omits fairness conjuncts.
+   in the emitted module as a comment; the generated `Spec` still omits fairness
+   conjuncts, so source-mode models are safety/liveness checks without fairness
+   (the TLA+ engine itself parses and checks `WF_`/`SF_` when a spec asks for
+   them).
 5. **Temporal properties.** `Eventually`, `AlwaysEventually`,
    `EventuallyAlways` and `LeadsTo` emit standard TLA+ temporal syntax and cfg
-   `PROPERTY` entries; the core only parses these, it does not check liveness
-   yet. `@tla:leads_to` currently has no target-expression grammar and emits
-   `~> TRUE`.
+   `PROPERTY` entries, which the engine checks (violations exit `13` with a
+   lasso trace). `@tla:leads_to` currently has no target-expression grammar and
+   emits `~> TRUE`.
 6. **IR shape.** Blood has no imports, so all IR types live in `tla_blood` with
    an `Ir` prefix and positional enum payloads instead of the named-field
    variants in the handoff `ir.blood`. Semantics match.
@@ -213,8 +214,11 @@ module/config. Emitter change: `IF ... THEN ... ELSE ...` expressions are now
 always parenthesized so a following `/\` conjunct is not swallowed by the core
 parser.
 
-`blood test` runs 38 tests including the end-to-end frontend tests (TS/JS,
+`blood test` runs 44 tests including the end-to-end frontend tests (TS/JS,
 Python, Go, Java, Ruby, C#, C++, Rust, PHP; happy paths and out-of-scope diagnostics).
+Source-mode failures: an unreadable source file exits `150`, a missing `--cfg`
+exits `151`, an invalid `--lang` value is a usage error (exit `2`), and a model
+rejected by a frontend prints its `E_*` diagnostic and exits `255`.
 - C#: one class; `static` fields and `static` auto-properties as state,
   `const`/`static readonly` primitives as constants, `public static` methods as
   exports, non-public static methods as helpers. `async`/`await`, `lock`,

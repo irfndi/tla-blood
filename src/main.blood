@@ -113,7 +113,7 @@ pub struct ReportContext {
     pub repro: str
 }
 
-const USAGE: str = "Usage: tla-blood <spec.tla> [--cfg file] [-json] [--invariant NAME] [--max-states N]\n       [--recursion-limit N] [--report DIR] [--github-issue] [--repo owner/repo]\n       TLC/everystate compatibility:\n       [-workers N|auto] [-deadlock] [-continue] [-tool] [-depth N] [-seed N]\n       [-simulate [num=N]] [-generate [num=N]] [-dump [dot|projected:VAR] FILE]\n       [-XmxSIZE] [-DTLA-Library=DIR] [-postCondition OP] [-inv OP]\n       [-help] [-version] [--allow-import]\n"
+const USAGE: str = "Usage: tla-blood <spec.tla> [options]\n       tla-blood check <source> [options]\n       tla-blood pcal [options] <spec.tla>\n       tla-blood conform -trace TRACE <spec.tla>\n\nCore options:\n  --cfg FILE           TLC configuration file (default: SPEC.cfg)\n  -config, --config    alias of --cfg\n  -json, --json        print one everystate-shaped JSON object\n  --invariant NAME     add an invariant on top of the .cfg (repeatable)\n  --max-states N       stop after N distinct states (exit 124)\n  --recursion-limit N  explicit evaluator recursion budget (default 1000)\n  --report DIR         write the report bundle on failure/incomplete\n  --github-issue       file the report bundle with gh issue create\n  --repo owner/repo    repository for --github-issue\n  -version, --version  print the version and exit\n  -help, -h, --help    print this help and exit\n\nSource check options (tla-blood check <source>):\n  --lang LANG          ts|js|py|go|java|cs|cpp|rust|php|rb (or tla)\n  --bound NAME=...     override an inferred integer bound (repeatable)\n  --emit-tla           print the generated TLA+ module instead of checking\n  --emit-cfg           print the generated .cfg (with --emit-tla, both)\n  --allow-import       allow imports in the source model\n\nTLC / everystate compatibility:\n  -workers N|auto      parallel successor evaluation (default auto)\n  -deadlock            do not check deadlocks\n  -continue            report every violation and keep searching\n  -depth N             cap search or simulation depth\n  -seed N              random seed for -simulate / -generate\n  -simulate [num=N]    random-walk simulation of N traces (default 1000)\n  -generate [num=N]    TLC generator-mode framing for random behaviours\n  -dump [dot|projected:VAR] FILE  write the explored state graph\n  -tool                TLC @!@!@STARTMSG/@!@!@ENDMSG framing\n  -coverage [MIN]      record per-label coverage\n  -aril N              everystate ARIL selector\n  -DTLA-Library=DIR    add a TLA+ library directory\n  -XmxSIZE             validated, then ignored (no JVM heap)\n  -checkDeadlock, -frame, -github, -strictThrows, -calls  tla-ts aliases\n  -dfid, -fpmem, -maxSetSize, -view, -difftrace, -postCondition, -inv\n                       warned and ignored\n\nExit codes:\n  0 ok, 2 usage error, 10 assumption false or postcondition failure,\n  11 deadlock, 12 invariant violation, 13 temporal property violation,\n  14 assert failure, 75 evaluation error, 124 incomplete (max-states/depth),\n  150 parse/read/semantic error, 151 configuration error,\n  255 source model rejected by a frontend diagnostic.\n"
 
 priv fn sim_value_arg(s: str) -> bool {
     if s.starts_with("-") || s.ends_with(".tla") || s.ends_with(".cfg") || s.ends_with(".ts") { return false }
@@ -157,7 +157,11 @@ priv fn parse_cli(args: Vec<str>) -> CliOptions fails { UsageError } {
             if i + 1 >= args.len() {
                 fail UsageError { message: "missing value for --lang" }
             }
-            opts.lang = args[i + 1].clone()
+            let lv = args[i + 1].clone()
+            if !(lv == "ts" || lv == "js" || lv == "py" || lv == "go" || lv == "java" || lv == "cs" || lv == "csharp" || lv == "cpp" || lv == "cxx" || lv == "rust" || lv == "rs" || lv == "php" || lv == "rb" || lv == "ruby" || lv == "tla") {
+                fail UsageError { message: "invalid --lang value '$lv' (expected ts|js|py|go|java|cs|cpp|rust|php|rb)" }
+            }
+            opts.lang = lv
             i += 2
         } else if a == "--bound" {
             if i + 1 >= args.len() {
@@ -186,6 +190,9 @@ priv fn parse_cli(args: Vec<str>) -> CliOptions fails { UsageError } {
                 std.Malformed { .. } => fail UsageError { message: "invalid --max-states value '$text'" },
                 std.Overflow { .. } => fail UsageError { message: "invalid --max-states value '$text'" },
             }
+            if parsed == 0 {
+                fail UsageError { message: "invalid --max-states value '0'" }
+            }
             opts.max_states = .Some(parsed)
             i += 2
         } else if a == "--recursion-limit" {
@@ -212,6 +219,9 @@ priv fn parse_cli(args: Vec<str>) -> CliOptions fails { UsageError } {
                     std.Malformed { .. } => fail UsageError { message: "invalid $a value '$text'" },
                     std.Overflow { .. } => fail UsageError { message: "invalid $a value '$text'" },
                 }
+            }
+            if n == 0 && text != "auto" {
+                fail UsageError { message: "invalid $a value '$text'" }
             }
             opts.workers = n
             i += 2
@@ -245,6 +255,9 @@ priv fn parse_cli(args: Vec<str>) -> CliOptions fails { UsageError } {
                                 std.Malformed { .. } => fail UsageError { message: "invalid simulation count '$num_text'" },
                                 std.Overflow { .. } => fail UsageError { message: "invalid simulation count '$num_text'" },
                             }
+                            if n == 0 {
+                                fail UsageError { message: "invalid simulation count '0'" }
+                            }
                             if is_gen {
                                 opts.generate_count = .Some(n)
                             } else {
@@ -258,12 +271,13 @@ priv fn parse_cli(args: Vec<str>) -> CliOptions fails { UsageError } {
                             std.Malformed { .. } => fail UsageError { message: "invalid simulation count '$p'" },
                             std.Overflow { .. } => fail UsageError { message: "invalid simulation count '$p'" },
                         }
-                        if pv > 0 {
-                            if is_gen {
-                                opts.generate_count = .Some(pv)
-                            } else {
-                                opts.simulate_count = .Some(pv)
-                            }
+                        if pv == 0 {
+                            fail UsageError { message: "invalid simulation count '0'" }
+                        }
+                        if is_gen {
+                            opts.generate_count = .Some(pv)
+                        } else {
+                            opts.simulate_count = .Some(pv)
                         }
                     }
                 }
@@ -277,6 +291,9 @@ priv fn parse_cli(args: Vec<str>) -> CliOptions fails { UsageError } {
             let dval = try { std.num.parse_u64(dtext.clone())? } catch {
                 std.Malformed { .. } => fail UsageError { message: "invalid -depth value '$dtext'" },
                 std.Overflow { .. } => fail UsageError { message: "invalid -depth value '$dtext'" },
+            }
+            if dval == 0 {
+                fail UsageError { message: "invalid -depth value '0'" }
             }
             opts.depth = dval
             i += 2
@@ -5193,7 +5210,11 @@ priv fn run_cli_args(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Stdio, st
         opts.workers = if capped < 2 { 1u64 } else { capped }
     }
     if opts.spec_path == "" {
-        std.sys.Stdio.eprintln("Error: Missing input TLA+ module.")
+        if opts.command_check {
+            std.sys.Stdio.eprintln("Error: Missing source file for 'check'.")
+        } else {
+            std.sys.Stdio.eprintln("Error: Missing input TLA+ module.")
+        }
         std.sys.Stdio.eprintln(USAGE)
         return 2u8
     }
@@ -5339,7 +5360,7 @@ priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs
                 }
             },
             .None => {
-                let msg = "TLC encountered the following error when trying to read the configuration file ${cfg_path_resolved}:\nFile not found."
+                let msg = "cannot read configuration file '${cfg_path_resolved}': File not found"
                 return report_setup_failure(ctx_base.clone(), opts.clone(), .None, "config", msg, 151u8)
             },
         }
@@ -5352,7 +5373,7 @@ priv fn run_check_one(opts: CliOptions, args: Vec<str>) -> u8 needs { std.sys.Fs
         match read_file(path_try.clone()) {
             .Some(t) => .Some(t),
             .None => {
-                let msg = "TLC encountered the following error when trying to read the configuration file ${path_try}:\nFile not found."
+                let msg = "cannot read configuration file '${path_try}': File not found"
                 return report_setup_failure(ctx_base.clone(), opts.clone(), .None, "config", msg, 151u8)
             },
         }

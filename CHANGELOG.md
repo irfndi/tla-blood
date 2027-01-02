@@ -12,10 +12,23 @@ release workflow.
 
 ### Added
 
+- TLC/everystate CLI compatibility: parallel BFS successor evaluation
+  (`-workers N|auto`), random-walk `-simulate` and `-generate` modes with
+  `-depth`/`-seed`, `-continue` (report every violation), `-coverage`,
+  `-tool` framing, `-dump dot|projected:VAR FILE` state graphs,
+  `-DTLA-Library=DIR` module search paths, validated-but-ignored `-XmxSIZE`,
+  and `java ... tlc2.TLC` command-line unwrapping.
+- Symmetry/VIEW/ALIAS config directives, `INSTANCE ... WITH`, sibling-module
+  `EXTENDS`, Bags operators, alongside liveness, fairness and PlusCal.
+- Corpus grew to 37 pinned sources and 6,623 configs; the full sweep now
+  matches everystate exactly on 3,424 of the 3,486 oracle-comparable configs
+  (98.22%) after a quiet 30 s replay, with 2 false positives and 0 missed
+  violations. `pcal` and `conform` subcommands accept TLC-style arguments.
 - Vendored the tla-ts bug corpus (987 formal-verification bug reports from
   tla-ts.com/bugs): TypeScript models, shown TLA+ slices, the tla-ts ES runtime
   modules and provenance/manifest, plus `tools/bench/fetch_tla_ts_bugs.py` and
   `tools/bench/run_tla_ts_bugs.py` (`ts`, `snippet`, `full` modes) — TLAB-43.
+- In-memory JSON native IO and `IOExec` emulation in the evaluator (#461).
 
 - Liveness and fairness checking for `PROPERTY`/`PROPERTIES` configs (#53):
   `[]`, `<>`, `[]<>`, `<>[]`, `~>`, `WF_`/`SF_`, quantified temporal formulas
@@ -35,8 +48,58 @@ release workflow.
   `PlusCalSequential` and `PlusCalProcesses` check the translated behavior.
 
 
+### Changed
+
+- Blood toolchain pin raised to 0.0.30 (#442); CI, release, render-assets and
+  the docs declare the same version.
+- Corpus result for the 6,623-config sweep (round eight, 3,486 oracle-comparable
+  configs): **3,424/3,486 = 98.22% exact match** after a quiet 30 s replay (raw
+  2 s: 3,134/3,486 = 89.90%); corrected pass 4,186, corrected timeouts 342,
+  false positives 2, missed violations 0. The two known oracle divergences remain
+  the `Github1515Enabled.cfg` pair (tla-ts fixture and tlaplus test-model),
+  where tla-blood reports a violation everystate calls `ok`.
+- Evaluator and exploration performance work from the #440–#479 window:
+  memoized integer-recursive local functions (#440), malloc arena cap under a
+  tight `RLIMIT_AS` (#441), worker-side invariant checks skipped on
+  duplicate-heavy specs (#460), fewer value copies when binding and storing
+  states (#464), function-set membership without materializing codomains
+  (#457, #467), the state arena kept alive instead of deep-copying states
+  (#472), and cheaper n-ary conjunctions/disjunctions (#456) and temporal
+  precompute/deadlock paths (#466, #477).
+
 ### Fixed
 
+- Soundness and correctness fixes from the #440–#480 window (everystate
+  triage): assumption selectors and stdlib correctness (#444, #449);
+  randomization choices and `RandomSetOfSubsets` overflow (#446, #479);
+  NanoBlockchain stack exhaustion and rc-101 traps (#445); `LET` shadowing in
+  recursive operator evaluation and restored default depth limit (#448);
+  record field comparison by intern token order (#447); parser CASE arm
+  ending at the enclosing conjunction (#443); evaluation errors carrying
+  state counts and using the assumption status class (#450, #454, #458);
+  violated property named by the resolved operator (#451), with module source
+  locations preserved (#462); empty-set/function-set semantics and TLCFP
+  fingerprints (#452); `~` precedence (#453); action subscripts qualified
+  through instance aliases (#455); primed `ENABLED` and VIEW fairness edge
+  identity (#459); earlier property violations preferred over later safety
+  violations (#463); bundled Graphs path bounds and reachable cycle counts
+  (#465); CASE no-match action short-circuit and operand residuals (#468);
+  membership fast-path fallback (#469); disjunctive `Init` conjuncts kept
+  when resolving `SPECIFICATION` (#470); total TLC value ordering across
+  sorts (#471); liveness false positives for instance properties and
+  unchanged tuples (#473); impossible angle subscripts short-circuited and
+  complete next states (#474); temporal IF branch selection and instance
+  liveness naming (#475); configured temporal property names preserved
+  (#476); temporal naming precedence and constant-IF simplification (#478);
+  deadlock precedence for negated always properties (#480).
+- CLI hygiene: all user-facing errors print one line and use the documented
+  exit codes — unreadable spec/source paths exit `150`, a missing config exits
+  `151`, and invalid flag values (`--lang`, zero `--max-states`/`-depth`/
+  `-workers`/`--recursion-limit`, zero simulation counts) exit `2`. The
+  `--help` text now lists the `check` subcommand, every supported flag, the
+  compatibility options and the exit codes; `--version` prints the version.
+  Documentation (README, CHANGELOG, `docs/`) was reconciled with the current
+  binary and the 98.22% corpus result.
 - `load_extends` merges inherited definitions through a `Map<name#arity>` set
   instead of re-cloning and scanning the definition vector for every inherited
   definition; extending the 1,819-definition tla-ts ES runtime now loads in
