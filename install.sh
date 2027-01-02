@@ -26,6 +26,11 @@
 # from replacement by other users.
 set -eu
 
+# Pinned toolchain version for this repository's copy of the Blood installer.
+# Keep in sync with .github/workflows/*.yml and the README; scripts/check-version.sh
+# enforces it.
+BLOOD_PINNED_VERSION="0.0.30"
+
 say() { printf '%s\n' "$*"; }
 err() { printf 'blood-install: %s\n' "$*" >&2; }
 die() { err "$*"; exit 1; }
@@ -33,7 +38,7 @@ die() { err "$*"; exit 1; }
 usage() {
   cat <<'EOF'
 usage: install.sh [options]
-  --version VER      Install exact X.Y.Z version (or "latest"; default: BLOOD_VERSION or latest)
+  --version VER      Install exact X.Y.Z version (or "latest"; default: BLOOD_VERSION or 0.0.30)
   --repo OWNER/REPO  GitHub release repository (default: BLOOD_TOOLCHAIN_REPO, BLOOD_RELEASE_REPO, or anomalyco/blood)
   --root DIR         Toolchain root directory (default: BLOOD_HOME or $HOME/.blood; note: `blood` auto-dispatch reads $HOME/.blood)
   --archive FILE     Install from a local .tar.gz archive instead of downloading (max 512 MiB)
@@ -383,7 +388,7 @@ normalize_root_tail() {
 }
 
 main() {
-  ver="${BLOOD_VERSION:-latest}"
+  ver="${BLOOD_VERSION:-${BLOOD_PINNED_VERSION:-latest}}"
   repo="${BLOOD_TOOLCHAIN_REPO:-${BLOOD_RELEASE_REPO:-anomalyco/blood}}"
   root="${BLOOD_HOME:-}"
   local_archive=""

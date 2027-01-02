@@ -2200,6 +2200,7 @@ def ci_and_release_workflow_contract():
     ci = (ROOT / '.github' / 'workflows' / 'ci.yml').read_text()
     assert 'tools/e2e.py --binary' in ci
     assert 'scripts/check-version.sh' in ci
+    assert 'tools/verify.sh' in ci, 'CI must run the documented tools/verify.sh pass'
     rel = (ROOT / '.github' / 'workflows' / 'release.yml').read_text()
     assert 'concurrency:' in rel
     assert 'gh release upload' in rel and '--clobber' in rel
@@ -4122,6 +4123,33 @@ def string_vs_non_string_comparison_errors_like_tlc():
     r, d = json_case(SPEC_DIR / 'StringVsNonStringCompare.tla',
                      ['--cfg', str(SPEC_DIR / 'StringVsNonStringCompare.cfg')])
     assert d.get('status') == 'assumption' and 'Attempted to compare string with non-string' in d.get('message', ''), (r.returncode, d)
+
+@case
+def cli_hygiene_documented_error_codes():
+    spec = ROOT / 'examples' / 'Counter.tla'
+    with tempfile.TemporaryDirectory() as tmp:
+        t = Path(tmp)
+        r = run(t / 'nope.tla')
+        assert r.returncode == 150 and "Error: cannot read spec '" in r.stderr and r.stderr.count('\n') == 1, (r.returncode, r.stderr)
+        r = check_source(t / 'nope.ts')
+        assert r.returncode == 150 and "Error: cannot read source '" in r.stderr and r.stderr.count('\n') == 1, (r.returncode, r.stderr)
+        r = check_source(ROOT / 'examples' / 'counter.ts', ['--lang', 'klingon'])
+        assert r.returncode == 2 and "invalid --lang value 'klingon'" in r.stderr, (r.returncode, r.stderr)
+        r = run(spec, ['--cfg', str(t / 'missing.cfg')])
+        assert r.returncode == 151 and 'File not found' in r.stderr and r.stderr.strip().count('\n') == 0, (r.returncode, r.stderr)
+        for opt in (['--max-states', '0'], ['-workers', '0'], ['-depth', '0'],
+                    ['--recursion-limit', '0'], ['-simulate', 'num=0'], ['-generate', '0']):
+            r = run(spec, opt)
+            assert r.returncode == 2 and r.stderr.startswith('Error: invalid'), (opt, r.returncode, r.stderr)
+        c = subprocess.run([str(BINARY), 'check'], capture_output=True, text=True)
+        assert c.returncode == 2 and 'Missing source file' in c.stderr, (c.returncode, c.stderr)
+        h = subprocess.run([str(BINARY), '--help'], capture_output=True, text=True)
+        assert h.returncode == 0
+        for needle in ('tla-blood check <source>', '--emit-tla', '-workers N|auto', 'Exit codes:'):
+            assert needle in h.stdout, (needle, h.stdout[:200])
+        v = subprocess.run([str(BINARY), '--version'], capture_output=True, text=True)
+        assert v.returncode == 0 and v.stdout.strip() == 'tla-blood 0.3.0', (v.returncode, v.stdout)
+
 
 if __name__ == '__main__':
     sys.exit(main())

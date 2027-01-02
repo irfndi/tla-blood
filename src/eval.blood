@@ -24082,25 +24082,98 @@ priv fn k_unchanged_collect(m: view Module, env: view Env, e: view Expr, mut out
     }
 }
 
-priv fn eval_unchanged_tuple(m: view Module, items: Vec<Expr>, env: Env) -> Vec<Outcome> fails { EvalError } {
-    if items.len() == 0 { return outcome(Value.Bool(true), env.clone()) }
-    let cur = env.clone()
+priv fn unchanged_slot_status(m: view Module, env: view Env, name: str) -> Option<bool> fails { EvalError } {
+    match var_slot_of(m, name) {
+        .Some(idx) => {
+            if idx < env.vars.len() && env.vars[idx].bound {
+                if idx < env.next.len() && env.next[idx].bound {
+                    let conflict_here = match (env_slot_read(m, env.next, idx), env_slot_read(m, env.vars, idx)) {
+                        (.Some(old), .Some(cur)) => {
+                            if value_has_lazy(old) || value_has_lazy(cur) {
+                                let ov = force_value(m, old.to_owned())?
+                                let cv = force_value(m, cur.to_owned())?
+                                !value_eq(m, ov, cv)
+                            } else {
+                                !value_eq(m, old, cur)
+                            }
+                        },
+                        _ => false,
+                    }
+                    .Some(conflict_here)
+                } else {
+                    .Some(false)
+                }
+            } else {
+                .None
+            }
+        },
+        .None => .None,
+    }
+}
+
+priv fn eval_unchanged_tuple(m: view Module, items: Vec<Expr>, move env: Env) -> Vec<Outcome> fails { EvalError } {
+    if items.len() == 0 { return outcome(Value.Bool(true), env) }
+    let simple = true
+    for it in items {
+        match it {
+            Expr.Var(n) => if unchanged_slot_status(m, env, n.clone())? is .None { simple = false },
+            _ => { simple = false },
+        }
+    }
+    if simple {
+        let conflict = false
+        for it in items {
+            match it {
+                Expr.Var(n) => if unchanged_slot_status(m, env, n.clone())? is .Some(true) { conflict = true },
+                _ => (),
+            }
+        }
+        if conflict { return outcome(Value.Bool(false), env) }
+        let cur = env
+        for it in items {
+            match it {
+                Expr.Var(n) => match var_slot_of(m, n.clone()) {
+                    .Some(idx) => {
+                        if !(idx < cur.next.len() && cur.next[idx].bound) {
+                            if cur.vars[idx].aref != NO_ARENA_REF {
+                                let rid = cur.vars[idx].aref
+                                cur = env_set_next_ref_idx(cur, idx, rid)
+                            } else {
+                                let cur_val = cur.vars[idx].value.clone()
+                                cur = env_set_next_idx(cur, idx, cur_val)
+                            }
+                        }
+                    },
+                    .None => (),
+                },
+                _ => (),
+            }
+        }
+        return outcome(Value.Bool(true), cur)
+    }
+    let orig = env.clone()
+    let cur = env
     let all_ok = true
     for it in items {
-        let outs = eval_unchanged(m, it.clone(), cur.clone())?
-        let next = cur.clone()
+        let saved = cur.clone()
+        let outs = eval_unchanged(m, it, cur)?
         let one = false
-        for o in outs {
-            if vref_view(o.value) is Value.Bool(true) { one = true; next = o.env.clone() }
+        let next: Option<Env> = .None
+        for o in move outs {
+            if vref_view(o.value) is Value.Bool(true) { one = true; next = .Some(o.env) }
         }
-        if !one { all_ok = false } else { cur = next.clone() }
+        match next {
+            .Some(ne) => cur = ne,
+            .None => cur = saved,
+        }
+        if !one { all_ok = false }
     }
-    if all_ok { outcome(Value.Bool(true), cur) } else { outcome(Value.Bool(false), env.clone()) }
+    if all_ok { outcome(Value.Bool(true), cur) } else { outcome(Value.Bool(false), orig) }
 }
 
 priv fn eval_unchanged(m: view Module, inner: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     match inner.clone() {
-        Expr.Tuple(items) => return eval_unchanged_tuple(m, items, env)?,
+        Expr.Tuple(items) => return eval_unchanged_tuple(m, items, move env)?,
         _ => (),
     }
     match unchanged_alias_body(m, env, inner) {
