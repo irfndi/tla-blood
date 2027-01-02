@@ -70,8 +70,9 @@ frontends on one shared IR, PlusCal translation, liveness and fairness checking,
 ### Build from source
 
 Requires the [Blood](https://github.com/anomalyco/blood) toolchain (v0.0.30 at the time of
-writing). The checked-in `install.sh` is a copy of Blood's own toolchain installer; the upstream
-copy works the same way:
+writing). The checked-in `install.sh` is a copy of Blood's own toolchain installer pinned to the
+same version (`BLOOD_PINNED_VERSION="0.0.30"`), so `sh install.sh` without `--version` installs
+exactly what CI, the release workflow and the docs use; the upstream copy works the same way:
 
 ```sh
 curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh

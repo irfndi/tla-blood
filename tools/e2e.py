@@ -2200,6 +2200,7 @@ def ci_and_release_workflow_contract():
     ci = (ROOT / '.github' / 'workflows' / 'ci.yml').read_text()
     assert 'tools/e2e.py --binary' in ci
     assert 'scripts/check-version.sh' in ci
+    assert 'tools/verify.sh' in ci, 'CI must run the documented tools/verify.sh pass'
     rel = (ROOT / '.github' / 'workflows' / 'release.yml').read_text()
     assert 'concurrency:' in rel
     assert 'gh release upload' in rel and '--clobber' in rel
