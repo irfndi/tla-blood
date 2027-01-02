@@ -1,7 +1,12 @@
 # Blood language notes (from building tla-blood)
 
-Blood toolchain used: **0.0.21** (`blood 0.0.21 (#ecd70744, store vintage #84dcf744)`), installed
-with `curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh`
+> These notes were written while building the first slice with Blood **0.0.21**
+> (`blood 0.0.21 (#ecd70744, store vintage #84dcf744)`). The repository now pins and builds
+> with Blood **0.0.30** (see `AGENTS.md`, `.github/workflows/` and `package.blood`); the
+> language notes below remain valid unless noted.
+
+Blood toolchain used at the time: **0.0.21**, installed with
+`curl -fsSLO https://github.com/anomalyco/blood/raw/HEAD/tools/install/install.sh && sh install.sh`
 (binaries in `~/.blood/bin`; add that directory to `PATH`). Upstream docs live in the
 `anomalyco/blood` repo: `skills/blood/SKILL.md`, `skills/blood/references/language.md`,
 `skills/blood/references/traps.md`, `docs/guide/*`.
