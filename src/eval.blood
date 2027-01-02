@@ -24072,25 +24072,31 @@ priv fn k_unchanged_collect(m: view Module, env: view Env, e: view Expr, mut out
     }
 }
 
-priv fn eval_unchanged_tuple(m: view Module, items: Vec<Expr>, env: Env) -> Vec<Outcome> fails { EvalError } {
-    if items.len() == 0 { return outcome(Value.Bool(true), env.clone()) }
-    let cur = env.clone()
+priv fn eval_unchanged_tuple(m: view Module, items: Vec<Expr>, move env: Env) -> Vec<Outcome> fails { EvalError } {
+    if items.len() == 0 { return outcome(Value.Bool(true), env) }
+    let orig = env.clone()
+    let cur = env
     let all_ok = true
     for it in items {
-        let outs = eval_unchanged(m, it.clone(), cur.clone())?
-        let next = cur.clone()
+        let saved = cur.clone()
+        let outs = eval_unchanged(m, it, cur)?
         let one = false
-        for o in outs {
-            if vref_view(o.value) is Value.Bool(true) { one = true; next = o.env.clone() }
+        let next: Option<Env> = .None
+        for o in move outs {
+            if vref_view(o.value) is Value.Bool(true) { one = true; next = .Some(o.env) }
         }
-        if !one { all_ok = false } else { cur = next.clone() }
+        match next {
+            .Some(ne) => cur = ne,
+            .None => cur = saved,
+        }
+        if !one { all_ok = false }
     }
-    if all_ok { outcome(Value.Bool(true), cur) } else { outcome(Value.Bool(false), env.clone()) }
+    if all_ok { outcome(Value.Bool(true), cur) } else { outcome(Value.Bool(false), orig) }
 }
 
 priv fn eval_unchanged(m: view Module, inner: view Expr, move env: Env) -> Vec<Outcome> fails { EvalError } {
     match inner.clone() {
-        Expr.Tuple(items) => return eval_unchanged_tuple(m, items, env)?,
+        Expr.Tuple(items) => return eval_unchanged_tuple(m, items, move env)?,
         _ => (),
     }
     match unchanged_alias_body(m, env, inner) {
