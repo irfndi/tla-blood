@@ -64,6 +64,17 @@ for wf in .github/workflows/ci.yml .github/workflows/release.yml; do
   fi
 done
 
+if [ -n "$pinned" ] && [ -f install.sh ]; then
+  installer_v="$(sed -n 's/^BLOOD_PINNED_VERSION="\([^"]*\)".*/\1/p' install.sh | head -n1)"
+  if [ -z "$installer_v" ]; then
+    echo "error: install.sh does not declare BLOOD_PINNED_VERSION" >&2
+    fail=1
+  elif [ "$installer_v" != "$pinned" ]; then
+    echo "error: install.sh pins Blood '${installer_v}' but workflows pin '${pinned}'" >&2
+    fail=1
+  fi
+fi
+
 if [ -n "$pinned" ] && [ -f README.md ]; then
   readme_v="$(sed -n 's/.*Blood.*toolchain (v\([0-9][0-9A-Za-z.-]*\).*/\1/p' README.md | head -n1)"
   if [ -z "$readme_v" ]; then
